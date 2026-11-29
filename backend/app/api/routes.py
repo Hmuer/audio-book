@@ -83,6 +83,8 @@ from ..services.build import (
     get_build_status,
     delete_build,
     cancel_build,
+    pause_build,
+    resume_build,
     retry_failed_build,
     _ensure_project_not_running,
     _parse_zip_shards,
@@ -2015,6 +2017,40 @@ async def api_delete_build(
             exc_info=True,
         )
         raise HTTPException(500, f"删除 build 失败: {type(e).__name__}: {e}")
+
+
+@router.post("/projects/{project_id}/builds/{build_id}/pause", response_model=BuildResp)
+async def api_pause_build(
+    project_id: str,
+    build_id: str,
+    request: Request,
+    current: User = Depends(get_current_user),
+):
+    """暂停构建（当前章完成后停在章边界，保留断点，可继续）。"""
+    factory = get_session_factory()
+    async with factory() as s:
+        await assert_project_writable(s, project_id, current)
+    try:
+        return await pause_build(project_id, build_id)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+
+
+@router.post("/projects/{project_id}/builds/{build_id}/resume", response_model=BuildResp)
+async def api_resume_build(
+    project_id: str,
+    build_id: str,
+    request: Request,
+    current: User = Depends(get_current_user),
+):
+    """继续已暂停的构建（同一 Build 断点续跑，已完成章跳过）。"""
+    factory = get_session_factory()
+    async with factory() as s:
+        await assert_project_writable(s, project_id, current)
+    try:
+        return await resume_build(project_id, build_id)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
 
 
 @router.post("/projects/{project_id}/builds/{build_id}/cancel", response_model=BuildResp)

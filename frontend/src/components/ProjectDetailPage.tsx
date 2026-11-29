@@ -2291,6 +2291,7 @@ function BuildRow({
   const [loadingDetail, setLoadingDetail] = useState(false);
   const [retrying, setRetrying] = useState(false);
   const [deleting, setDeleting] = useState(false);
+  const [pausing, setPausing] = useState(false);
 
   const pct =
     item.total_chapters > 0
@@ -2334,6 +2335,30 @@ function BuildRow({
       alert(`删除失败: ${e?.message || e}`);
     } finally {
       setDeleting(false);
+    }
+  };
+
+  // 暂停 / 继续合成（同一 Build 断点续跑，已完成章跳过）
+  const onPause = async () => {
+    setPausing(true);
+    try {
+      await api.buildPause(projectId, item.build_id);
+      await onReload();
+    } catch (e: any) {
+      alert(`暂停失败: ${e?.message || e}`);
+    } finally {
+      setPausing(false);
+    }
+  };
+  const onResume = async () => {
+    setPausing(true);
+    try {
+      await api.buildResume(projectId, item.build_id);
+      await onReload();
+    } catch (e: any) {
+      alert(`继续失败: ${e?.message || e}`);
+    } finally {
+      setPausing(false);
     }
   };
 
@@ -2450,6 +2475,40 @@ function BuildRow({
               <span className="inline-block w-3.5 h-3.5 border-2 border-amber-400 border-t-transparent rounded-full animate-spin" />
             ) : (
               <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg>
+            )}
+          </button>
+        )}
+        {isRunning && (
+          <button
+            onClick={onPause}
+            disabled={pausing}
+            className="inline-flex items-center justify-center shrink-0 rounded-md
+              border border-amber-500/30 bg-amber-500/10 text-amber-300
+              hover:border-amber-500/50 hover:bg-amber-500/20 transition-all duration-150 disabled:opacity-40"
+            style={{ width: 34, height: 34 }}
+            title="暂停构建（当前章完成后停止，可继续；断点续跑）"
+          >
+            {pausing ? (
+              <span className="inline-block w-3.5 h-3.5 border-2 border-amber-400 border-t-transparent rounded-full animate-spin" />
+            ) : (
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><rect x="6" y="4" width="4" height="16"/><rect x="14" y="4" width="4" height="16"/></svg>
+            )}
+          </button>
+        )}
+        {item.status === 'paused' && (
+          <button
+            onClick={onResume}
+            disabled={pausing}
+            className="inline-flex items-center justify-center shrink-0 rounded-md
+              border border-emerald-500/30 bg-emerald-500/10 text-emerald-300
+              hover:border-emerald-500/50 hover:bg-emerald-500/20 transition-all duration-150 disabled:opacity-40"
+            style={{ width: 34, height: 34 }}
+            title="继续合成（同一 Build 断点续跑，已完成章跳过）"
+          >
+            {pausing ? (
+              <span className="inline-block w-3.5 h-3.5 border-2 border-emerald-400 border-t-transparent rounded-full animate-spin" />
+            ) : (
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><polygon points="5 3 19 12 5 21 5 3"/></svg>
             )}
           </button>
         )}

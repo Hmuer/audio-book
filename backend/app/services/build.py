@@ -1956,6 +1956,119 @@ async def cancel_build(project_id: str, build_id: str, reason: str | None = None
     return _build_to_resp(b)
 
 
+def _is_worker_active(build_id: str) -> bool:
+    return build_id in _ACTIVE_BUILDS
+
+
+async def _launch_build_worker(
+    build_id: str, project_id: str, voice_assignments: dict[str, str],
+    narrator_voice_id: str, speed: float = 1.0, trigger: str = "resume",
+) -> None:
+    """为「已存在、处于 paused/queued」的 Build 重新拉起 worker（断点续跑：done 章会跳过）。"""
+    await _register_active_build(build_id, project_id)
+    from .job_tasks import register_task, HeartbeatContext, finish_task
+
+    async def _runner() -> None:
+        job_task_id: str | None = None
+        try:
+            job = await register_task("build", build_id, trigger=trigger)
+            job_task_id = job.task_id
+        except Exception as e:
+            logger.warning(f"[build_worker] 注册 JobTask 失败 build_id={build_id[:8]}... {e}")
+        job_final = "failed"
+        final_error: str | None = None
+        try:
+            async with HeartbeatContext(job_task_id):
+                await _run_build_inner(
+                    build_id=build_id, project_id=project_id,
+                    voice_assignments=voice_assignments,
+                    narrator_voice_id=narrator_voice_id, speed=speed,
+                    only_chapter_idxs=None, source_build_id=None,
+                )
+                f1 = get_session_factory()
+                async with f1() as s1:
+                    ba = await s1.get(Build, build_id)
+                    if ba and ba.status in ("success", "partial_success"):
+                        job_final = "success"
+                    elif ba and ba.status in ("cancelled", "paused"):
+                        job_final = "cancelled"
+        except asyncio.CancelledError:
+            job_final = "cancelled"
+            raise
+        except Exception as e:
+            final_error = f"{type(e).__name__}: {e}"
+            job_final = "failed"
+            try:
+                f2 = get_session_factory()
+                async with f2() as s:
+                    b2 = await s.get(Build, build_id)
+                    if b2 and b2.status not in ("cancelled", "paused"):
+                        b2.status = "failed"
+                        b2.progress_msg = f"合成失败: {type(e).__name__}: {e}"[:200]
+                        b2.completed_at = datetime.now(UTC).replace(tzinfo=None)
+                        await s.commit()
+            except Exception:
+                pass
+        finally:
+            if job_task_id:
+                try:
+                    await finish_task(job_task_id, status=job_final, error_msg=final_error)
+                except Exception:
+                    pass
+            await _unregister_active_build(build_id, project_id)
+
+    asyncio.create_task(_runner(), name=f"build_{build_id[:8]}_{trigger}")
+
+
+async def pause_build(project_id: str, build_id: str, reason: str | None = None) -> BuildResp:
+    """暂停构建：worker 会在**当前章完成后的章边界**停下（不丢当前章），保留断点。
+    重新继续用 resume_build（同 build 断点续跑，done 章会跳过）。"""
+    factory = get_session_factory()
+    async with factory() as session:
+        b = await session.get(Build, build_id)
+        if not b:
+            raise ValueError(f"Build 不存在: {build_id}")
+        if b.project_id != project_id:
+            raise ValueError(f"Build 不属于项目 {project_id}")
+        if b.status not in ("queued", "running"):
+            raise ValueError(f"当前状态 {b.status} 不能暂停")
+        b.status = "paused"
+        b.progress_msg = "已暂停（当前章完成后停止；可继续，从断点续跑）"[:200]
+        await session.commit()
+        await session.refresh(b)
+        resp = _build_to_resp(b)
+    logger.info(f"[build_pause] project_id={project_id[:8]}... build_id={build_id[:8]}... 已请求暂停")
+    return resp
+
+
+async def resume_build(project_id: str, build_id: str) -> BuildResp:
+    """继续已暂停的构建（同 build 断点续跑）。"""
+    factory = get_session_factory()
+    async with factory() as session:
+        b = await session.get(Build, build_id)
+        if not b:
+            raise ValueError(f"Build 不存在: {build_id}")
+        if b.project_id != project_id:
+            raise ValueError(f"Build 不属于项目 {project_id}")
+        if b.status != "paused":
+            raise ValueError(f"当前状态 {b.status} 不能继续（仅 paused 可继续）")
+        if _is_worker_active(build_id):
+            raise ValueError("旧 worker 仍在收尾当前章，请稍后再点继续")
+        voice_assignments = json.loads(b.voice_assignments_json or "{}")
+        narrator_voice_id = b.narrator_voice_id or ""
+        speed = float(b.speed or 1.0)
+        b.status = "queued"
+        b.progress_msg = "继续合成（断点续跑）…"
+        await session.commit()
+        await session.refresh(b)
+        resp = _build_to_resp(b)
+    _launch_build_worker(
+        build_id, project_id, voice_assignments, narrator_voice_id, speed, trigger="resume"
+    )
+    logger.info(f"[build_resume] project_id={project_id[:8]}... build_id={build_id[:8]}... 已继续")
+    return resp
+
+
 async def retry_failed_build(
     source_build_id: str,
     force_restart_failed_only: bool = True,
@@ -2560,23 +2673,33 @@ async def _run_build_inner(
     tts_chars_used = 0
 
     for ch_idx, ch in enumerate(chapters):
-        cancelled_now = False
+        stop_status = None
         async with factory() as s:
             b_check = await s.get(Build, build_id)
-            if b_check and b_check.status == "cancelled":
-                cancelled_now = True
-        if cancelled_now:
-            logger.warning(
-                f"[build_worker] build_id={build_id[:8]}... "
-                f"检测到 cancelled 标志，停止合成 at ch {ch_idx+1}/{total}"
-            )
+            if b_check and b_check.status in ("cancelled", "paused"):
+                stop_status = b_check.status
+        if stop_status:
             async with factory() as s:
                 b2 = await s.get(Build, build_id)
-                if b2:
+                if b2 and b2.status == stop_status:
                     b2.completed_chapters = completed
-                    b2.progress_msg = f"已取消：已完成 {completed}/{total} 章"
-                    b2.completed_at = datetime.now(UTC).replace(tzinfo=None)
+                    if stop_status == "cancelled":
+                        b2.progress_msg = f"已取消：已完成 {completed}/{total} 章"
+                        b2.completed_at = datetime.now(UTC).replace(tzinfo=None)
+                    else:
+                        # 暂停：不改状态、不写 completed_at，保留断点可继续
+                        b2.progress_msg = f"已暂停：已完成 {completed}/{total} 章（继续时从断点续跑）"
                     await s.commit()
+            if stop_status == "cancelled":
+                logger.warning(
+                    f"[build_worker] build_id={build_id[:8]}... "
+                    f"检测到 cancelled 标志，停止合成 at ch {ch_idx+1}/{total}"
+                )
+            else:
+                logger.info(
+                    f"[build_worker] build_id={build_id[:8]}... "
+                    f"检测到 paused 标志，已暂停 at ch {ch_idx+1}/{total}（完成 {completed}）"
+                )
             break
 
         ch_t0 = _time.perf_counter()
@@ -3058,6 +3181,22 @@ async def _run_build_inner(
                 if b and b.status == "cancelled":
                     break
             continue
+
+    was_paused = False
+    async with factory() as s:
+        b_pause = await s.get(Build, build_id)
+        if b_pause and b_pause.status == "paused":
+            was_paused = True
+    if was_paused:
+        await _record_build_usage(
+            build_id, project_id, build_mode, tts_calls_used, tts_chars_used,
+        )
+        logger.info(
+            f"[build_worker] PAUSED build_id={build_id[:8]}... "
+            f"completed={completed}/{total} tts_calls={tts_calls_used} "
+            f"tts_chars={tts_chars_used}（保留断点，可继续）"
+        )
+        return
 
     was_cancelled = False
     async with factory() as s:

@@ -24,6 +24,7 @@ const STATUS_DEFS: Record<string, { label: string; bg: string; color: string; do
   partial_success: { label: '部分成功',  bg: 'rgba(var(--status-partial-bg), 0.12)',  color: 'rgb(var(--status-partial-fg))',  dot: 'rgb(var(--status-partial-dot))' },
   failed:          { label: '失败',      bg: 'rgba(var(--status-error-bg), 0.12)',    color: 'rgb(var(--status-error-fg))',    dot: 'rgb(var(--status-error-dot))' },
   cancelled:       { label: '已取消',    bg: 'rgba(var(--status-muted-bg), 0.12)',    color: 'rgb(var(--status-muted-fg))',    dot: 'rgb(var(--status-muted-dot))' },
+  paused:          { label: '已暂停',    bg: 'rgba(var(--status-warn-bg), 0.14)',     color: 'rgb(var(--status-warn-fg))',     dot: 'rgb(var(--status-warn-dot))' },
 };
 
 const STAGE_LABELS: Record<string, string> = {

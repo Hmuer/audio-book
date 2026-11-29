@@ -429,6 +429,12 @@ export const api = {
     _fetch<{ ok: boolean }>(`/api/projects/${projectId}/builds/${buildId}`, {
       method: 'DELETE',
     }),
+  // 暂停构建（当前章完成后停，保留断点）
+  buildPause: (projectId: string, buildId: string) =>
+    _fetch<BuildResp>(`/api/projects/${projectId}/builds/${buildId}/pause`, { method: 'POST' }),
+  // 继续已暂停的构建（同 build 断点续跑）
+  buildResume: (projectId: string, buildId: string) =>
+    _fetch<BuildResp>(`/api/projects/${projectId}/builds/${buildId}/resume`, { method: 'POST' }),
   // 重试失败章节（生成新 build，复用成功章节 MP3，继承原 mode/tts_provider）。
   // H-5：chapters 显式指定要重跑的章（0-based chapter_idx）—— 质检可疑章重跑用
   buildRetryFailed: (projectId: string, buildId: string, chapters?: number[]) =>
