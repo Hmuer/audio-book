@@ -303,8 +303,13 @@ export const api = {
       body: JSON.stringify({ uid }),
     }),
   // 触发后端识别（章节/角色/对白归属）：202 Accepted，后台异步执行
-  projectPrepare: (id: string) =>
-    _fetch<ProjectPrepareTriggerResp>(`/api/projects/${id}/prepare`, { method: 'POST' }),
+  // force/scope：强制重新识别（对已识别完成的书也生效）。scope="dialogue" 只重跑对白归属+情绪（保留角色/润色）；
+  // scope="all" 连角色识别等一起重做。
+  projectPrepare: (id: string, opts?: { force?: boolean; scope?: 'dialogue' | 'all' }) =>
+    _fetch<ProjectPrepareTriggerResp>(`/api/projects/${id}/prepare`, {
+      method: 'POST',
+      ...(opts ? { body: JSON.stringify(opts) } : {}),
+    }),
   // H-2：取消正在运行的识别（不算失败；checkpoint 保留，可断点续跑）
   projectPrepareCancel: (id: string) =>
     _fetch<ProjectPrepareCancelResp>(`/api/projects/${id}/prepare/cancel`, { method: 'POST' }),

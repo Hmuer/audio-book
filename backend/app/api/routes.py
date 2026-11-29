@@ -1020,6 +1020,15 @@ async def api_project_import_text(
         raise HTTPException(500, f"导入失败: {type(e).__name__}: {e}")
 
 
+class PrepareTriggerReq(BaseModel):
+    """强制重新识别选项。force=True 时清 checkpoint 真正重跑。
+
+    scope: "dialogue"（默认，重跑对白归属+情绪，保留角色/润色）| "all"（角色识别等也重做）。
+    """
+    force: bool = False
+    scope: str = "dialogue"
+
+
 @router.post(
     "/projects/{project_id}/prepare",
     response_model=ProjectPrepareTriggerResp,
@@ -1028,6 +1037,7 @@ async def api_project_import_text(
 async def api_project_prepare(
     project_id: str,
     request: Request,
+    req: PrepareTriggerReq | None = None,
     current: User = Depends(get_current_user),
 ):
     """
@@ -1053,7 +1063,11 @@ async def api_project_prepare(
         f"client={remote} user={current.username!r}"
     )
     try:
-        resp = await trigger_prepare_project(project_id)
+        resp = await trigger_prepare_project(
+            project_id,
+            force=bool(req.force) if req else False,
+            scope=(req.scope if req and req.scope else "dialogue"),
+        )
         elapsed_ms = int((_time.perf_counter() - t0) * 1000)
         logger.info(
             f"[HTTP] 202 /api/projects/{project_id[:8]}.../prepare "

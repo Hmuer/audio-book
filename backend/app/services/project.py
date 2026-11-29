@@ -619,7 +619,36 @@ async def import_text(
     return result
 
 
-async def trigger_prepare_project(project_id: str) -> ProjectPrepareTriggerResp:
+_FORCE_DIALOGUE_RESET_KEYS = (
+    "dialogue_completed_chapters", "dialogue_completed_chapters_count",
+    "dialogue_attrs_by_chapter_json", "dialogue_failed_batches",
+    "dialogue_failed_batch_count", "dialogue_completed_batches_count",
+    "dialogue_total_batches", "dialogue_total_chapters",
+    "dialogue_total_dialogues", "instructions_done", "instructions_raw",
+    "emotion_raw", "auto_retry_failed",
+)
+_FORCE_ALL_EXTRA_KEYS = (
+    "char_slice_mode", "char_slice_completed", "char_extract_raw_list",
+    "char_slice_total", "char_failed_slices", "dedup_done", "voice_recs_done",
+)
+
+
+def _clear_force_checkpoints(prog: dict, scope: str) -> None:
+    """强制重新识别前清 checkpoint（纯函数，便于单测）。
+
+    scope="dialogue"：只清对白归属+情绪/指令，保留角色识别与润色 → 真正重跑对白归属。
+    scope="all"：再清角色识别/去重/音色推荐 checkpoint（角色/对白行由调用方删除）。
+    """
+    for k in _FORCE_DIALOGUE_RESET_KEYS:
+        prog.pop(k, None)
+    if scope == "all":
+        for k in _FORCE_ALL_EXTRA_KEYS:
+            prog.pop(k, None)
+
+
+async def trigger_prepare_project(
+    project_id: str, force: bool = False, scope: str = "dialogue"
+) -> ProjectPrepareTriggerResp:
     """
     触发项目识别（202 Accepted 模式）：校验项目状态 → 把项目置为 preparing →
     用 asyncio.create_task 后台启动 _run_prepare_project_in_background，立即返回。
@@ -683,6 +712,26 @@ async def trigger_prepare_project(project_id: str) -> ProjectPrepareTriggerResp:
                 prog = {}
         except Exception:
             prog = {}
+        # ===== 强制重新识别（对已识别完成的书也生效）=====
+        # force=True：清掉对应 checkpoint，让 prepare 真正重跑而不是全部命中断点。
+        #   scope="dialogue"（默认）：只重跑「对白归属 + 情绪/指令」，保留角色识别与润色（省钱省时、
+        #       正好应用最新说话人判定纠偏）。
+        #   scope="all"：角色识别/去重/音色推荐也全部重做（耗时/费额度更大）。
+        if force:
+            _clear_force_checkpoints(prog, scope)
+            if scope == "all":
+                # 清掉旧角色/对白行，避免重识别产生重复或残留
+                await session.execute(
+                    delete(ProjectCharacter).where(ProjectCharacter.project_id == project_id)
+                )
+                await session.execute(
+                    delete(ProjectDialogue).where(ProjectDialogue.project_id == project_id)
+                )
+            prog["force_scope"] = scope
+            logger.info(
+                f"[project_prepare] project_id={project_id[:8]}... 强制重新识别 force=1 scope={scope}"
+            )
+
         can_resume = bool(prog.get("char_slice_mode") and prog.get("char_extract_raw_list"))
         prog.update({
             "version": 1,

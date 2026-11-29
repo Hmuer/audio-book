@@ -896,6 +896,21 @@ function OverviewTab({
     }
   };
 
+  // 强制重新识别：对已识别完成的书也能重跑（清 checkpoint）。
+  const handleReidentify = async (scope: 'dialogue' | 'all') => {
+    const msg = scope === 'all'
+      ? '全量重新识别：会重跑 切章→角色识别→对白归属→情绪/音色（耗时/费额度最大，保留历史音频）。\n确定继续？'
+      : '重新识别：重跑「对白归属 + 情绪」（保留角色识别与润色，用于修复说话人判定/群众/省略号等问题）。\n确定继续？';
+    if (!window.confirm(msg)) return;
+    setPrepareTip(null);
+    try {
+      await api.projectPrepare(project.project_id, { force: true, scope });
+      await onReload();
+    } catch (e: any) {
+      alert(`重新识别触发失败: ${e?.message || e}`);
+    }
+  };
+
   // H-2：取消正在运行的识别（不算失败；checkpoint 保留，可断点续跑）
   const handlePrepareCancel = async () => {
     if (!window.confirm('确定取消识别？已完成的部分会保留，之后可从断点继续。')) return;
@@ -1193,6 +1208,28 @@ function OverviewTab({
               <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
               开始识别
             </button>
+          </div>
+        </div>
+      )}
+
+      {/* 已识别完成：强制重新识别（应用最新说话人判定/群众/省略号等修复） */}
+      {(project.status === 'ready' || project.status === 'partial_success') && !isPreparing && (
+        <div className="glass-panel !border-brand-500/30 !bg-brand-500/[0.04]">
+          <div className="flex items-center justify-between gap-3 flex-wrap">
+            <div className="text-sm">
+              <span className="font-semibold text-ink-800">已识别完成。</span>{' '}
+              <span className="text-ink-600">
+                想应用最新的说话人判定/群众/省略号等修复？可强制重新识别：默认只重跑「对白归属 + 情绪」（保留角色识别与润色，较省时），或全量重做。
+              </span>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              <button className="btn-primary text-xs !py-1.5" onClick={() => handleReidentify('dialogue')}>
+                重新识别（重跑对白+情绪）
+              </button>
+              <button className="btn-ghost text-xs !py-1.5" onClick={() => handleReidentify('all')}>
+                全量重识别
+              </button>
+            </div>
           </div>
         </div>
       )}
