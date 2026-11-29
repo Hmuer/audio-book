@@ -24,6 +24,13 @@ _SENTENCE_END = "。！？；!?;…\n"
 # 句末标点后可跟随的收尾引号/括号（切分点放在引号之后）
 _CLOSERS = "」』\"'））》"
 
+_SPEAKABLE_RE = re.compile(r"[\u4e00-\u9fffA-Za-z0-9]")
+
+
+def _has_speakable(text: str | None) -> bool:
+    """是否含可朗读文字（中文/字母/数字）；纯标点/省略号 → False（不合成）。"""
+    return bool(_SPEAKABLE_RE.search(text or ""))
+
 
 def _split_long_text(text: str, max_chars: int) -> list[str]:
     """按句读边界把超长文本切成 ≤max_chars 的子段。
@@ -240,6 +247,8 @@ def _build_segments_for_chapter(
     ) -> None:
         """追加文本段（title/narrator，用旁白风格）；超长自动按句读切分成同 voice/情感的多个子段。"""
         for piece in _split_long_text(text, max_seg_chars):
+            if not _has_speakable(piece):
+                continue  # L5：纯标点/省略号不生成 TTS 段
             segs_out.append(_Segment(
                 kind=kind,
                 chapter_idx=ch.idx,
@@ -312,7 +321,7 @@ def _build_segments_for_chapter(
         seg_voice_id = voice_assignments.get(speaker or "", narrator_voice_id)
         dlg_emotion = (getattr(dlg, "emotion", "") or "").strip()
         dlg_instruction = (getattr(dlg, "instruction", "") or "").strip()
-        dlg_pieces = _split_long_text(getattr(dlg, "text", ""), max_seg_chars)
+        dlg_pieces = [p for p in _split_long_text(getattr(dlg, "text", ""), max_seg_chars) if _has_speakable(p)]
         for piece in dlg_pieces:
             segs.append(_Segment(
                 kind="dialogue", chapter_idx=ch.idx, idx=idx,

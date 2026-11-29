@@ -35,6 +35,12 @@ FEW_SHOT = r"""
    ⚠️ anchor.text 字段**必须输出**（与 start/end 一起，不可省略、不可用 null 代替）。
 5. confidence 0-1：0.7 以下表示你不太确定，让人工复核。
 6. 每段对白 text 字段去掉引号后的纯对白文本。
+7. **引号里出现的人名 ≠ 说话人**：如「丁院李通，挑战丙院吴剑！」通常是**裁判/司仪/主持**在宣布，不是李通本人说的；引号里被点到的人名是"被宣布/被称呼"的对象。若角色表里有裁判/主持/司仪/解说/族长等宣布者就用他，否则 speaker 留空 ""。
+8. **群众/集体说话**（众人、学员们、所有人、大家、齐声、高呼、呼喊、欢呼、议论）→ speaker 留空 ""（系统用默认音色）。
+9. **呼语**：以某角色名开头、且是在对TA说话（如「周元，你快走！」），说话人不是周元，而是对他说话的人。
+10. **拿不准就不要猜**：speaker 留空 ""，confidence 给低值；系统会自动默认音色兜底（宁可默认音色，也不要硬配一个角色念错）。
+11. **非对白/无内容**：纯标点或省略号（"……"）、拟声（"轰！"）、牌匾/书信/口诀/成语强调等非口语引号，不要输出为对白。
+12. **内心独白**（心想/暗道/心中/暗自）按上下文判断，不确定就给低 confidence。
 
 【示例】
 章节正文：
@@ -218,24 +224,126 @@ def _norm_inner(s: str | None) -> str:
     return (s or "").strip().strip("「」『』“”\"'＂„‟").strip()
 
 
-def _infer_speaker_from_context(chapter_text: str, start: int, known_names) -> str:
-    """从引号区间前 ~28 字内找最靠后的已知角色名，作为缺省说话人（best-effort）。
+_SPEAKABLE_RE = re.compile(r"[\u4e00-\u9fffA-Za-z0-9]")
+_SPEECH_VERB_RE = re.compile(
+    r"(说道|问道|答道|喊道|叫道|吼道|喝道|骂道|笑道|叹道|回答|说|道|喊|问|答|应|"
+    r"喝|骂|笑|哭|叫|嚷|呼|吼|斥|喃喃|嘀咕|冷笑|沉声|低声|怒道|高喝|暴喝)"
+)
+_CROWD_NOUN_RE = re.compile(r"(众人|众学员|众多|大家|所有人|人群|学员们|弟子们|群雄|众位|一众|百姓|观众|众人皆)")
+_CROWD_VERB_RE = re.compile(r"(呼喊|高呼|齐声|齐喝|齐道|高喊|喊道|叫道|叫嚷|议论|欢呼|吼道|喝道|附和|回应)")
+_ANNOUNCE_RE = re.compile(
+    r"(挑战|迎战|对战|切磋|轮空|胜出|获胜|胜者|夺魁|"
+    r"第[一二三四五六七八九十百千零廿卅0-9]+[场轮回合次]|上台|上场|出场|点到|点名)"
+)
+_ANNOUNCER_KW = ("裁判", "主持", "司仪", "解说", "公证", "宣布", "族长", "掌门", "宗主", "执事", "长老")
 
-    找不到就返回 ""：合成时该段会落到「默认男/女声」而不是旁白音色，
-    绝不会退化成「旁白念对白」。
+
+def _has_speakable(text: str | None) -> bool:
+    """是否含可朗读文字（中文/字母/数字）；纯标点/省略号/符号 → False。"""
+    return bool(_SPEAKABLE_RE.search(text or ""))
+
+
+def _is_non_speech(text: str | None) -> bool:
+    return not _has_speakable(text)
+
+
+def _announcer_name(known_names) -> str:
+    for kw in _ANNOUNCER_KW:
+        for n in known_names:
+            if n and kw in n:
+                return n
+    return ""
+
+
+def _is_crowd_speaker(chapter_text: str, end: int, known_names=()) -> bool:
+    """引号后窗口出现「群众名词 + 呼喊类动词」→ 判为群众在说。
+
+    防误伤：① 窗口在换行/下一个引号处截断（不能读到下一句的"众人高呼"）；
+            ② 若引号后紧跟"已知角色名+说话动词"（单人在说），也不算群众。
+    """
+    tail = chapter_text[end:end + 30]
+    # 去掉紧跟的收尾引号/空白，再在换行或下一个"开引号"处截断（不读到下一句）
+    tail = tail.lstrip("」』\"'＂）)》 \t\u3000")
+    _m = re.search(r"[\n「『]", tail)
+    if _m:
+        tail = tail[:_m.start()]
+    for n in (known_names or ()):
+        if n and tail.startswith(n):
+            if _SPEECH_VERB_RE.search(tail[len(n):len(n) + 8]):
+                return False
+    return bool(_CROWD_NOUN_RE.search(tail) and _CROWD_VERB_RE.search(tail))
+
+
+def _refine_speaker(
+    chapter_text: str, start: int, end: int, inner: str,
+    speaker: str, confidence, known_names,
+) -> tuple[str, float]:
+    """确定性纠偏 speaker（方案 L2）：宁可留空走默认音色，也不“见名归人/群众配真人”。"""
+    spk = (speaker or "").strip()
+    try:
+        conf = float(confidence) if confidence is not None else 0.5
+    except (TypeError, ValueError):
+        conf = 0.5
+    known = {n for n in (known_names or set()) if n}
+    inner = inner or ""
+
+    # 1) 群众/集体
+    if _is_crowd_speaker(chapter_text, end, known):
+        return "", min(conf, 0.3)
+
+    # 2) 宣布/挑战/点名类：引号里点了某角色名 → 说话人应是裁判/司仪；无则默认
+    if _ANNOUNCE_RE.search(inner):
+        named = [n for n in known if n and n in inner]
+        # "强宣布"特征：≥2个已知人名 / "X，挑战Y"这种点名句式 / 第X场·点到·上场
+        strong = (
+            len(named) >= 2
+            or bool(re.search(r"[\u4e00-\u9fff]{2,6}，挑战[\u4e00-\u9fff]{2,6}", inner))
+            or bool(re.search(r"第[一二三四五六七八九十百千零廿卅0-9]+[场轮回合次]|点到|点名|上台|上场|出场", inner))
+        )
+        if strong:
+            ann = _announcer_name(known)
+            if ann and ann not in inner:
+                return ann, min(conf, 0.6)
+            return "", min(conf, 0.3)
+
+    # 3) 呼语：引号以当前 speaker 名字开头且在对TA说话 → 说话人不是他
+    if spk and spk in known and inner.startswith(spk):
+        rest = inner[len(spk):len(spk) + 1]
+        if rest == "" or rest in "，,、你您别快住手给滚站":
+            return "", min(conf, 0.3)
+
+    # 4) 低置信 → 未知（默认音色）
+    if conf < 0.5:
+        return "", conf
+    return spk, conf
+
+
+def _infer_speaker_from_context(chapter_text: str, start: int, known_names) -> str:
+    """从引号区间前 ~24 字内找「名字 + 说话动词」相邻的角色名作为缺省说话人。
+
+    收紧（L2）：只有出现"XX 说/道/喊…"这种明确提示语才认人，否则返回 ""（默认音色）。
+    绝不再"就近抓一个名字"硬配 —— 那正是「识别不出却配了真人、念错人」的主要来源。
     """
     if not known_names:
         return ""
-    window = chapter_text[max(0, start - 28):start]
+    window = chapter_text[max(0, start - 24):start]
     best = ""
-    best_pos = -1
+    best_end = -1
     for name in known_names:
         if not name:
             continue
-        p = window.rfind(name)
-        if p > best_pos:
-            best_pos = p
-            best = name
+        idx = 0
+        while True:
+            p = window.find(name, idx)
+            if p < 0:
+                break
+            e = p + len(name)
+            tail = window[e:]
+            if len(tail) <= 12 and not re.search(r"[。！？；\n]", tail) and _SPEECH_VERB_RE.search(tail):
+                if e > best_end:
+                    best_end = e
+                    best = name
+            idx = p + 1
     return best
 
 
@@ -301,6 +409,13 @@ def complete_dialogues_with_quotes(
         else:
             speaker = _infer_speaker_from_context(chapter_text, span.start, known)
             conf = 0.2
+        # L2：非语音（纯标点/省略号/拟声符号等）→ 丢弃，不生成对白段、不朗读
+        if _is_non_speech(span.inner):
+            continue
+        # L2：确定性纠偏（群众/宣布类/呼语/低置信 → 留空走默认音色）
+        speaker, conf = _refine_speaker(
+            chapter_text, span.start, span.end, span.inner, speaker, conf, known
+        )
         out.append(DialogueAttribution(
             anchor=Anchor(text=span.outer, start=span.start, end=span.end),
             speaker=speaker,
@@ -321,12 +436,14 @@ async def attribute_dialogues_with_llm(
     # 100k+ 字符，塞进每个批 prompt 纯烧 token（实测 27 批 × ~75k 字符
     # ≈ 2M 字符 ≈ 55 万 token 的无效输入）。
     names = [c.name for c in characters]
+    # 提示词缓存（DeepSeek 命中价便宜 50 倍）：稳定前缀放最前，可变正文放最后。
+    # FEW_SHOT + 角色表每次完全相同 → 可命中缓存；正文每章不同 → 放最后。
     prompt = (
         FEW_SHOT
-        + "\n【现在处理以下正文（单章）】\n---TEXT START---\n"
+        + f"\n可用角色列表：{_json.dumps(names, ensure_ascii=False)}"
+        + "\n\n【现在处理以下正文（单章）】\n---TEXT START---\n"
         + text
         + "\n---TEXT END---\n"
-        + f"\n可用角色列表：{_json.dumps(names, ensure_ascii=False)}"
         + "\n\nspeaker 优先从角色列表中选；说话人明显是列表外人物时按正文里的名字原样输出，绝对不许 narrator/unknown/旁白！"
         + "\n⚠️输出格式必须是 {\"data\": [DialogueAttribution,...]}，顶层一定要有 data 字段!"
     )
@@ -372,6 +489,11 @@ _BATCH_PROLOGUE = r"""
    anchor.text 字段**必须输出**（与 start/end 一起，不可省略、不可用 null 代替）。
 4. confidence 0-1，0.7 以下表示不确定。
 5. 每段对白 text 字段去掉引号后的纯对白文本。
+6. **引号里的人名 ≠ 说话人**：如「丁院李通，挑战丙院吴剑！」通常是裁判/司仪/主持在宣布，不是李通本人说的。角色表里有裁判/主持/司仪/解说/族长等宣布者就用他，否则 speaker 留空 ""。
+7. **群众/集体说话**（众人、学员们、所有人、大家、齐声、高呼、呼喊、欢呼、议论）→ speaker 留空 ""（系统用默认音色）。
+8. **呼语**：以某角色名开头、且是在对TA说话（如「周元，你快走！」），说话人不是周元，而是对他说话的人。
+9. **拿不准就不要猜**：speaker 留空 ""，confidence 给低值（系统会自动默认音色兜底，宁可默认也不硬配角色念错）。
+10. **非对白/无内容**：纯标点/省略号（"……"）、拟声（"轰！"）、牌匾/书信/口诀/成语强调等非口语引号，不要输出为对白；**内心独白**（心想/暗道/心中/暗自）按上下文判断，不确定给低 confidence。
 
 ⚠️ **批量输出格式严格要求**：
 - 顶层是一个对象 `{"data": [...]}`
@@ -414,12 +536,14 @@ async def _attribute_dialogues_batch_direct(
             f"===== CHAPTER idx={idx} END ====="
         )
 
+    # 提示词缓存优化：稳定前缀（序言 + 角色表）放最前，可变正文（章节块）放最后。
+    # 角色表整本不变，放前面才能被 DeepSeek prompt cache 命中（命中价便宜 50 倍）。
     prompt = (
         _BATCH_PROLOGUE
-        + "\n\n【以下是本次要处理的所有章节】\n\n"
-        + "\n\n".join(chapter_blocks)
         + "\n\n【角色列表（所有章节共用）】\n"
         + _json.dumps(names, ensure_ascii=False, indent=2)
+        + "\n\n【以下是本次要处理的所有章节】\n\n"
+        + "\n\n".join(chapter_blocks)
         + f"\n\n⚠️ 一共需要输出 {len(chapters)} 个 ChapterDialogueBatchResult，"
         + "chapter_idx 必须和输入里的 idx 一致，顺序任意，但必须覆盖全部章节。"
         + " 某章没对白也要输出 dialogues=[] 占位。"

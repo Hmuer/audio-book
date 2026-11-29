@@ -12,6 +12,7 @@
 """
 from __future__ import annotations
 
+import re
 from typing import Any
 
 try:
@@ -24,6 +25,11 @@ CPS_MIN = 0.8
 CPS_MAX = 25.0
 
 _UNKNOWN_SPEAKERS = {"", "unknown", "未知", "旁白", "其他", "narrator"}
+_SPEAKABLE_RE = re.compile(r"[\u4e00-\u9fffA-Za-z0-9]")
+
+
+def _has_speakable(text: Any) -> bool:
+    return bool(_SPEAKABLE_RE.search(str(text or "")))
 
 
 def _field(obj: Any, key: str, default=None):
@@ -51,7 +57,8 @@ def assess_chapter_quality(
     quote_count = 0
     if segment_quotes is not None and text:
         try:
-            quote_count = len(segment_quotes(text))
+            # 只统计"可朗读"的引号句（纯省略号/拟声符号不算对白，避免误报漏识别）
+            quote_count = sum(1 for s in segment_quotes(text) if _has_speakable(s.inner))
         except Exception:
             quote_count = 0
 
@@ -63,9 +70,15 @@ def assess_chapter_quality(
             reasons.append("duration_anomaly")
 
     dlg_count = len(dlgs)
+    empty_n = 0
+    for d in dlgs:
+        if not _has_speakable(_field(d, "text", "")):
+            empty_n += 1
     # 对白覆盖率：引号句明显多于已识别对白 → 有漏识别（旁白平读）
     if quote_count >= 3 and dlg_count < quote_count * 0.9:
         reasons.append("dialogue_missed")
+    if empty_n > 0:
+        reasons.append("empty_dialogue")
 
     low_conf_ratio = 0.0
     unknown_ratio = 0.0
@@ -98,4 +111,5 @@ def assess_chapter_quality(
         "dialogue_count": dlg_count,
         "low_conf_ratio": round(low_conf_ratio, 3),
         "unknown_ratio": round(unknown_ratio, 3),
+        "empty_dialogue_n": empty_n,
     }
