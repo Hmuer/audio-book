@@ -191,6 +191,8 @@ export default function HomePage() {
               ))}
             </div>
           </div>
+          {/* 右上角：谷时/峰时 · 日期 · 时间（时间最右） */}
+          <BeijingTimeBar />
         </header>
 
         {/* 主内容 —— 统一右侧、底部边距：画布画布 */}
@@ -209,6 +211,83 @@ export default function HomePage() {
           )}
         </main>
       </div>
+    </div>
+  );
+}
+
+// ---- 右上角：北京实时时间 + 日期 + 谷时/峰时 ----
+// 峰时规则：工作日 09:00–12:00、14:00–18:00（北京时间），其余为谷时。
+// 依据 opencode-go「峰时 UTC 01–04 / 06–10 工作日用量 ×2」换算（UTC+8）。
+function beijingNowParts(d: Date): { date: string; time: string; peak: boolean } {
+  const b = new Date(d.getTime() + 8 * 3600_000);
+  const pad = (n: number) => String(n).padStart(2, '0');
+  const hh = b.getUTCHours();
+  const wd = '日一二三四五六'[b.getUTCDay()];
+  return {
+    date: `${b.getUTCFullYear()}-${pad(b.getUTCMonth() + 1)}-${pad(b.getUTCDate())} 周${wd}`,
+    time: `${pad(hh)}:${pad(b.getUTCMinutes())}:${pad(b.getUTCSeconds())}`,
+    peak: b.getUTCDay() >= 1 && b.getUTCDay() <= 5
+      && ((hh >= 9 && hh < 12) || (hh >= 14 && hh < 18)),
+  };
+}
+
+function BeijingTimeBar() {
+  const [now, setNow] = useState<Date | null>(null);
+
+  useEffect(() => {
+    const tick = () => setNow(new Date());
+    tick();
+    const id = setInterval(tick, 1000);
+    return () => clearInterval(id);
+  }, []);
+
+  // 首帧（静态导出 SSR/水合）先占位，挂载后再走真实时间，避免水合不一致
+  if (!now) {
+    return (
+      <div className="flex items-center gap-3 shrink-0 opacity-60">
+        <span className="text-[11px] text-ink-500">谷时/峰时</span>
+        <span className="text-[11px] text-ink-500 tabular-nums">----/--/--</span>
+        <span className="text-[11px] text-ink-700 tabular-nums">--:--:--</span>
+      </div>
+    );
+  }
+
+  const { date, time, peak } = beijingNowParts(now);
+  const fg = peak ? 'rgb(var(--status-error-fg))' : 'rgb(var(--status-success-fg))';
+
+  return (
+    <div className="flex items-center gap-3 shrink-0">
+      <span className="group relative inline-flex items-center gap-1.5 cursor-help">
+        <span className="w-1.5 h-1.5 rounded-full" style={{ background: fg }} />
+        <span className="text-[11px] font-semibold" style={{ color: fg }}>
+          {peak ? '峰时' : '谷时'}
+        </span>
+        <span className="pointer-events-none absolute right-0 top-full z-[100] mt-2 hidden w-72 group-hover:block">
+          <span
+            className="block rounded-lg border p-3 shadow-xl text-left"
+            style={{ background: 'rgb(var(--ink-100))', borderColor: 'rgb(var(--ink-300))' }}
+          >
+            <span className="block text-[11px] font-semibold text-ink-700 mb-1.5">
+              模型调用时段（北京时间 UTC+8）
+            </span>
+            <span className="block text-[11px] leading-relaxed text-ink-600">
+              <span className="block">
+                <span className="font-semibold" style={{ color: 'rgb(var(--status-success-fg))' }}>谷时</span>
+                ：工作日 18:00–次日 09:00、12:00–14:00，及周末全天
+              </span>
+              <span className="block">
+                <span className="font-semibold" style={{ color: 'rgb(var(--status-error-fg))' }}>峰时</span>
+                ：工作日 09:00–12:00、14:00–18:00
+              </span>
+              <span className="block pt-1 text-ink-500">
+                依据 opencode-go 峰时用量 ×2；DeepSeek 官方错峰折扣以官网为准。
+              </span>
+            </span>
+          </span>
+        </span>
+      </span>
+      <span className="hidden sm:inline text-[11px] text-ink-500 tabular-nums" title="北京时间 UTC+8">{date}</span>
+      <span className="text-[11px] font-medium text-ink-700 tabular-nums" title="北京时间 UTC+8">{time}</span>
     </div>
   );
 }
