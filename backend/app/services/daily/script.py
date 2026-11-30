@@ -89,7 +89,8 @@ def build_prompt(
         "单句尽量不超过 35 字；每 2–4 句成一段，段落之间空一行；"
         "不要网络热词、玩梗、夸张情绪；不要念 URL、域名，不要提「积分/评论/点赞/排名」，"
         "不要出现 markdown 标题符号。",
-        "3. 全篇 3700–4300 字，对应约 12–14 分钟；main 约 1400 字，sub1/sub2 各约 650 字，"
+        "3. 全篇 3700–4300 字（少于 3600 字视为不合格，必须重写扩写），对应约 12–14 分钟；"
+        "main 约 1400 字，sub1/sub2 各约 650 字，"
         "quick 约 700 字，intro/outro 各 120 字以内。素材少时用「为什么重要 / 谁受影响 / "
         "接下来看什么 / 我举个更直观的例子」展开每个话题，但**不得编造事实、数字与引语**。",
         "4. intro 必须包含节目名「科技前沿日报」与日期；像跟听众打招呼一样开头，"
@@ -256,6 +257,7 @@ async def generate_script(
     used_llm = False
     sections = _fallback_sections(topics, date=date, localized=localized)
     title = ""
+    llm = None
 
     if settings.DAILY_LLM_ENABLED:
         try:
@@ -288,6 +290,38 @@ async def generate_script(
 
     sections = {k: _polish_spoken(v) for k, v in sections.items()}
     text = _assemble(sections)
+
+    # 篇幅兜底：LLM 偶尔只写 2000 多字（约 7 分钟），自动重写扩写一次
+    min_chars = int(settings.DAILY_SCRIPT_MIN_CHARS or 3400)
+    if used_llm and llm is not None and len(text) < min_chars:
+        try:
+            logger.warning("[daily] 脚本仅 %d 字（< %d），触发一次扩写重试", len(text), min_chars)
+            expand_prompt = (
+                build_prompt(topics, date=date, localized=localized)
+                + f"\n\n【长度不合格】上一版只有 {len(text)} 字，远低于 3700–4300 字。"
+                "请重写并扩写：每个话题补充背景、为什么重要、谁受影响、接下来观察什么、"
+                "一个具体例子；不要重复，不要编造，最终不少于 3800 字。"
+            )
+            out2: DailyScriptLLM = await llm.chat_structured(
+                expand_prompt, DailyScriptLLM,
+                system_prompt=(
+                    "你是一位做了十年科技播客的主播，像跟朋友聊天一样讲科技："
+                    "会停顿、会自问自答、会举例子。只使用用户提供的事实，输出合法 JSON。"
+                ),
+                temperature=0.6, max_tokens=9000,
+            )
+            sections2 = {
+                "intro": out2.intro, "main": out2.main, "sub1": out2.sub1,
+                "sub2": out2.sub2, "quick": out2.quick, "outro": out2.outro,
+            }
+            text2 = _assemble({k: _polish_spoken(v) for k, v in sections2.items()})
+            if len(text2) > len(text):
+                text = text2
+                if out2.title.strip():
+                    title = out2.title.strip()
+                logger.info("[daily] 扩写后 %d 字", len(text2))
+        except Exception as e:  # 扩写失败不阻塞出片
+            logger.warning("[daily] 扩写重试失败: %s: %s", type(e).__name__, e)
     if show_number > 0:
         text = text.replace("我是你的 AI 主播。", f"我是你的 AI 主播。这是第 {show_number} 期。", 1)
     text = _truncate(text, int(settings.DAILY_MAX_SCRIPT_CHARS or 4200))

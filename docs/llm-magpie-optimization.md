@@ -176,3 +176,63 @@ else:
 - magpie：`ghcr.io/yetone/magpie` v0.1.4829，网关 `127.0.0.1:3425` / Web `127.0.0.1:3430`，反代 `https://magpie.ls-lh.cn`（3600s 超时）
 - 测试用网关密钥为客户端的 `audio-book`/临时 key；模型能力取自 `GET /v1/models`
 - 关思考矩阵、长输出对比均在 magpie 上以 OpenAI `json_object` + `thinking` 参数复现
+
+---
+
+## 9. 真实章节 A/B + 提示词缓存实测（2026-11-28）
+
+用项目**真实的第一章**（《武动乾坤》1331 章 / 第一章 4420 字 / 角色表 794 个）和项目真实的对白归属
+prompt（`_BATCH_PROLOGUE`）+ JSON schema 跑 A/B：
+
+| | MiniMax-M3 | **DeepSeek V4.1 Flash** |
+|---|---|---|
+| 耗时 | 8.6s | **4.0s（快 2 倍）** |
+| 合法 JSON | ✅ | ✅ |
+| 对白条数 | 18 | 19 |
+| 每本成本（输入17M+输出8M） | $14.70 | **$7.35（省一半）** |
+| reasoning tokens | 0 | 0 |
+
+speaker 抽查（同一章前 6 条）：两模型都正确落在 林动/柳妍/林啸 上，质量相当。
+**结论：DeepSeek V4.1 Flash 作为付费主力，又快又便宜，质量不掉。**
+
+### 提示词缓存：现状 vs 优化
+
+DeepSeek 官方 prompt cache 命中价 $0.003/M（未命中 $0.15/M，**便宜 50 倍**）。实测：
+
+| 场景 | 每次请求命中缓存 token |
+|---|---|
+| 现状（序言 → 正文 → 角色表） | **384**（角色表在正文后，永远不命中） |
+| 优化后（序言 + 角色表 → 正文 → 尾部） | **3840（10 倍）** |
+
+**改法**：把「schema + 序言 + 角色表」这些**每次完全相同**的内容放到 prompt **最前面**，
+可变内容（章节正文）放**最后**。对 `dialogue.py` 两处：
+
+```python
+# _attribute_dialogues_batch_direct（约 L441）与 attribute_dialogues_with_llm（约 L331）
+# 旧：PROLOGUE + 章节块 + 角色表
+# 新：PROLOGUE + 角色表(稳定) + 章节块(可变) + 尾部要求
+prompt = (
+    _BATCH_PROLOGUE
+    + "\n\n【角色列表（所有章节共用）】\n" + _json.dumps(names, ensure_ascii=False, indent=2)
+    + "\n\n【以下是本次要处理的所有章节】\n\n" + "\n\n".join(chapter_blocks)
+    + "\n\n⚠️ 顶层格式必须是 {\"data\": [...]}"
+)
+```
+
+**省钱幅度（诚实）**：输出 token 占大头（8M×$0.60=$4.8 / $7.35），缓存只降输入，单本最多省 ~$1
+（$7.35→~$6.35）；但大书角色表可达 10 万字、以及 JSON 抢救重试场景，收益会放大。零风险、值得做。
+
+### 付费模型选型（每本成本，含缓存修正）
+
+| 模型 | 无缓存 | 缓存80% | 可用性 |
+|---|---|---|---|
+| **deepseek/deepseek-flash（推荐）** | $7.35 | $5.35 | ✅ 稳 |
+| minimax-cn/MiniMax-M3.1-Flash | $7.35 | $5.51 | ⚠️ 额度留TTS/无none档 |
+| workbuddy/glm-5.3-flash | $5.38 | $4.22 | ⚠️ 订阅、当前额度耗尽 |
+| google/models/gemini-3.1-flash-lite | $16.25 | $13.19 | ✅ 但贵 2 倍 |
+| google/models/gemini-2.5-flash-lite | $4.90 | — | ❌ 404 已下线 |
+| xai/grok-4.20 | $41.25 | — | ✅ 但贵 5 倍 |
+| 免费 gemini-3.1-flash-lite-preview | $0 | $0 | ✅ 免费（book 组第一位） |
+
+**未接入的供应商**：DeepSeek 官方在「质量+价格」上已是甜点；更便宜的 Qwen-Flash/GLM-Air 需实测严格 24K JSON，
+中转站（OpenRouter/AiHubMix）一般加价，不推荐。

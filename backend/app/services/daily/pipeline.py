@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from datetime import UTC, datetime
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -41,6 +42,44 @@ def is_running() -> bool:
 def _stage(stage: str, progress: int, message: str) -> None:
     store.write_run_status(stage=stage, progress=progress)
     store.append_run_log(message)
+
+
+async def _synthesize_with_quota_wait(text: str, voice_id: str):
+    """MiniMax TTS 额度用尽时按固定间隔重试，直到额度恢复或超过等待上限。
+
+    套餐额度按 5 小时滚动重置，失败不应让整期作废：等待期间把 stage 置为
+    `tts_wait` 并在日志里写清重试次数，UI 会显示「等待 TTS 额度」。
+    """
+    from ...ai.providers.minimax.tts import MiniMaxTTSRateLimitError
+
+    retry_seconds = max(60, int(settings.MINIMAX_TTS_QUOTA_RETRY_SECONDS or 300))
+    max_wait = max(300, int(settings.MINIMAX_TTS_QUOTA_WAIT_MAX_SECONDS or 21600))
+    started = time.monotonic()
+    probe = 0
+    attempt_timeout = max(60, int(settings.DAILY_TTS_ATTEMPT_TIMEOUT_SECONDS or 420))
+    while True:
+        try:
+            return await asyncio.wait_for(
+                synthesize(text, voice_id=voice_id), timeout=attempt_timeout,
+            )
+        except asyncio.TimeoutError:
+            reason = f"TTS 尝试超过 {attempt_timeout} 秒未返回（额度/并发受限）"
+        except MiniMaxTTSRateLimitError as e:
+            reason = f"MiniMax 额度用尽（{e}）"
+        probe += 1
+        elapsed = time.monotonic() - started
+        remaining = max_wait - elapsed
+        if remaining <= 0:
+            raise DailyError(
+                f"MiniMax TTS 持续受限，已等待约 {int(elapsed / 60)} 分钟；"
+                "请充值 Token Plan 或稍后重试"
+            )
+        delay = int(min(remaining, retry_seconds))
+        _stage(
+            "tts_wait", 75,
+            f"[tts] {reason}，约 {delay} 秒后第 {probe} 次重试",
+        )
+        await asyncio.sleep(delay)
 
 
 def start_run(*, date: str | None = None, max_items: int | None = None) -> dict[str, Any]:
@@ -217,7 +256,9 @@ async def run_pipeline(*, date: str | None = None, max_items: int | None = None)
     voices = await prefs.available_voices()
     voice_id = prefs.resolve_voice_id(voices)
     voice_name = prefs.voice_name_of(voices, voice_id)
-    audio, duration_ms, tts_stats = await synthesize(script.text, voice_id=voice_id)
+    audio, duration_ms, tts_stats = await _synthesize_with_quota_wait(
+        script.text, voice_id,
+    )
     timings = tts_stats.pop("segment_timings", [])
     srt = (
         subtitles.build_from_timings(timings)

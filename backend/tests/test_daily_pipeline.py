@@ -621,3 +621,32 @@ def test_lrc_does_not_split_english_words():
     flat = "".join(cues)
     assert "Kubernetes" in flat, cues
     assert "Slurm" in flat, cues
+
+
+@pytest.mark.asyncio
+async def test_synthesize_waits_for_minimax_quota(monkeypatch):
+    """额度用尽时应等待并重试，而不是让整期失败。"""
+    from backend.app.ai.providers.minimax.tts import MiniMaxTTSRateLimitError
+    from backend.app.services.daily import pipeline
+
+    calls = {"n": 0}
+
+    async def fake_synthesize(text, voice_id=""):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise MiniMaxTTSRateLimitError("Token Plan 用量上限", 120)
+        return b"audio", 1000, {"segments": 1}
+
+    async def fake_sleep(_seconds):
+        return None
+
+    logs: list[str] = []
+    monkeypatch.setattr(pipeline, "synthesize", fake_synthesize)
+    monkeypatch.setattr(pipeline.asyncio, "sleep", fake_sleep)
+    monkeypatch.setattr(pipeline, "_stage", lambda _s, _p, msg: logs.append(msg))
+    monkeypatch.setattr(pipeline.settings, "MINIMAX_TTS_QUOTA_RETRY_SECONDS", 60)
+
+    audio, duration, _stats = await pipeline._synthesize_with_quota_wait("稿子", "minimax:x")
+    assert audio == b"audio" and duration == 1000
+    assert calls["n"] == 2
+    assert any("额度用尽" in m and "重试" in m for m in logs)

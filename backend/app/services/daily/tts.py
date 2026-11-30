@@ -16,7 +16,7 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
-from ...ai.factory import get_tts, get_tts_sem
+from ...ai.factory import get_tts
 from ...core.config import settings
 from ...core.mp3_util import concat_mp3_files, make_silent_mp3
 
@@ -145,15 +145,18 @@ async def _normalize_loudness(mp3: bytes) -> bytes:
 async def synthesize(text: str, *, voice_id: str = "") -> tuple[bytes, int, dict[str, Any]]:
     """合成整期音频，返回 (mp3 bytes, duration_ms, stats)。"""
     tts = get_tts()
-    voices = await tts.list_voices()
+    # 音色列表走 prefs 的 5 分钟缓存，避免额度受限时 list_voices 也被拖住
+    from . import prefs as _prefs
+
+    try:
+        voices = await _prefs.available_voices()
+    except Exception:
+        voices = await tts.list_voices()
     voice = voice_id.strip()
     if not voice:
         voice = _pick_voice(voices)
-    from .prefs import voice_name_of
+    voice_name = _prefs.voice_name_of(voices, voice)
 
-    voice_name = voice_name_of(voices, voice)
-
-    sem = get_tts_sem()
     parts: list[bytes] = []
     duration_ms = 0
     chars = 0
@@ -168,10 +171,11 @@ async def synthesize(text: str, *, voice_id: str = "") -> tuple[bytes, int, dict
     timings: list[dict[str, Any]] = []
 
     for idx, (segment, para_end) in enumerate(chunks):
-        async with sem:
-            data, dur = await tts.synthesize_to_bytes(
-                segment, voice, emotion=emotion, speed=speed,
-            )
+        # 这里刻意不使用全局 get_tts_sem()：有声书构建可能长期占满并发槽，
+        # 日报只要 1 个并发槽就会无限排队；provider 内部已有 RPM 节流。
+        data, dur = await tts.synthesize_to_bytes(
+            segment, voice, emotion=emotion, speed=speed,
+        )
         if not data:
             raise RuntimeError(f"第 {idx + 1} 段合成返回空音频")
         parts.append(data)

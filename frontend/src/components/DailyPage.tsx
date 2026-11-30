@@ -72,6 +72,7 @@ const STAGE_LABELS: Record<string, string> = {
   filter: '筛选选题', dedup: '选题去重', rank: '选题打分', ranking: '选题打分', score: '选题打分', select: '选题确认',
   llm: 'LLM 撰写', write: '撰写稿件', writing: '撰写稿件', script: '生成脚本', shownotes: '生成简介',
   tts: '语音合成', synthesize: '语音合成', synthesizing: '语音合成', audio: '音频处理',
+  tts_wait: '等待 TTS 额度',
   store: '写入产物', package: '打包发布', publish: '发布', feed: '生成订阅源',
   done: '完成', success: '完成', failed: '失败', cancel: '已取消', cancelled: '已取消',
 };

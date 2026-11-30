@@ -375,6 +375,8 @@ class Settings(BaseSettings):
     # 目标时长（分钟）与脚本字数上限（12 分钟中文口播约 3000–3600 字）
     DAILY_TARGET_MINUTES: int = 12
     DAILY_MAX_SCRIPT_CHARS: int = 4800
+    # 低于该字数视为没写够，自动让 LLM 扩写一次
+    DAILY_SCRIPT_MIN_CHARS: int = 3400
     # TTS 音色；为空 → 取当前 TTS 厂商的第一个可用音色
     DAILY_TTS_VOICE_ID: str = ""
     # 单段 TTS 字符上限（越大越连贯、越少"拼接感"；MiniMax 单次上限 10000）
@@ -386,6 +388,8 @@ class Settings(BaseSettings):
     # 语速与情绪（MiniMax 支持 happy/sad/angry/fearful/disgusted/surprised/calm）
     DAILY_TTS_SPEED: float = 1.0
     DAILY_TTS_EMOTION: str = "calm"
+    # 单次整期 TTS 尝试的超时：被有声书构建/限流拖住时，超时后进入额度等待再试
+    DAILY_TTS_ATTEMPT_TIMEOUT_SECONDS: int = 420
     # 是否用 LLM 写口播稿；关闭后用离线模板（无 Key 环境也能出稿）
     DAILY_LLM_ENABLED: bool = True
     # RSS 对外地址；留空 = 按请求的 scheme://host 推导

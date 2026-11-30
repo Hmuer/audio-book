@@ -97,6 +97,8 @@ cp .env.example "${NOVEL_TTS_HOME:-$HOME/.novel-tts}/.env"
 | `DAILY_TTS_PARAGRAPH_GAP_MS` | | `900` | 段落间停顿（毫秒，实际会 ±90ms 抖动） |
 | `DAILY_TTS_SPEED` | | `1.0` | 语速（0.85–1.1 之间较自然） |
 | `DAILY_TTS_EMOTION` | | `calm` | MiniMax 情绪参数（calm/happy/sad/angry/fearful/disgusted/surprised） |
+| `DAILY_TTS_ATTEMPT_TIMEOUT_SECONDS` | | `420` | 单次整期合成尝试超时，超时后进入额度等待重试 |
+| `DAILY_SCRIPT_MIN_CHARS` | | `3400` | 脚本低于该字数时自动让 LLM 扩写一次 |
 | `DAILY_FEED_KEY` | | 空 | 播客 RSS 的 `?key=` 订阅密钥；**留空则 RSS 不开放** |
 | `DAILY_LLM_ENABLED` | | `true` | 关闭后用离线模板出稿（无 LLM Key 也能跑） |
 | `DAILY_TARGET_MINUTES` | | `12` | 目标时长（写进脚本 prompt） |
@@ -457,6 +459,20 @@ P1 待做：建项目 / 导入书库 / 启动构建 / 保存文案 / 质检 / �
 - 翻译失败不影响出片：自动回退英文原文，`run_summary` 里记 warning。
 
 成本：每期多一次很小的 LLM 调用（只翻标题+摘要，约 1–2k tokens）。
+
+### MiniMax 额度用尽时自动等待（参考有声书构建）
+
+MiniMax TTS 的 Token Plan 额度按 **5 小时滚动窗口**重置。日报不再"失败即熔断"：
+
+- 合成时若命中额度上限，本次生成进入「等待 TTS 额度」状态，日志写清重试次数，
+  **不记为失败、不触发熔断**；
+- 每 `MINIMAX_TTS_QUOTA_RETRY_SECONDS`（默认 300 秒）重试一次，
+  持续最多 `MINIMAX_TTS_QUOTA_WAIT_MAX_SECONDS`（默认 6 小时）；
+- 单次合成尝试最多 `DAILY_TTS_ATTEMPT_TIMEOUT_SECONDS`（默认 420 秒），
+  被有声书构建/限流拖住时超时后回到等待重试；
+- 日报 TTS 不再抢有声书构建的全局并发槽（构建可能长时间占满），避免无限排队。
+
+额度恢复后自动继续，产出与平时一致（音频 + LRC/SRT）。
 
 ### 停顿与自然度（为什么现在听起来不那么"机器"）
 
