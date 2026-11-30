@@ -184,13 +184,15 @@ export function PrepareProgressInline({
 // ===== 全局运行中任务条 =====
 export function RunningTasksBar({ items }: { items: ProjectListItem[] }) {
   const running = useMemo(
-    () => items.filter(p => p.status === 'preparing' || p.status === 'synthesizing'),
+    () => items.filter(p => p.status === 'preparing' || p.status === 'synthesizing' || p.status === 'queued'),
     [items],
   );
   if (running.length === 0) return null;
   const preparing = running.filter(p => p.status === 'preparing');
   const synthesizing = running.filter(p => p.status === 'synthesizing');
+  const queued = running.filter(p => p.status === 'queued');
   const summary: string[] = [];
+  if (queued.length) summary.push(`${queued.length} 个任务排队中`);
   if (preparing.length) summary.push(`${preparing.length} 个识别任务进行中`);
   if (synthesizing.length) summary.push(`${synthesizing.length} 个合成任务进行中`);
   return (
@@ -549,7 +551,7 @@ export default function ProjectListPage() {
             </thead>
             <tbody>
               {items.map((p, i) => {
-                const isRunning = ['preparing', 'synthesizing', 'importing'].includes(p.status);
+                const isRunning = ['preparing', 'synthesizing', 'importing', 'queued'].includes(p.status);
                 const detailHref = `#/audiobooks/${p.project_id}`;
                 return (
                   <tr

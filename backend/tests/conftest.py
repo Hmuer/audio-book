@@ -119,6 +119,12 @@ def _reset_global_singletons() -> None:
     if p is not None:
         p._prepare_running_tasks = {}
 
+    tq = _get("backend.app.services.task_queue")
+    if tq is not None:
+        tq._STARTED = False
+        tq._LANE_TASKS = {}
+        tq._LANE_EVENTS = {}
+
     s = _get("backend.app.services.storage")
     if s is not None:
         s._storage = None

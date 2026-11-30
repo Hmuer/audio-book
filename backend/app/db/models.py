@@ -562,3 +562,28 @@ class AgentRun(Base):
     status: Mapped[str] = mapped_column(String(16), default="ok")  # ok | failed
     output_json: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
+
+
+class TaskQueueItem(Base):
+    """识别 / 构建 的任务队列（两条独立车道，各自串行 1 并发）。
+
+    kind='prepare' 时 project_id 指向项目、build_id 为空；
+    kind='build'   时 build_id 指向已创建（status=queued）的 Build。
+    status: queued | running | success | failed | cancelled
+    """
+    __tablename__ = "task_queue"
+    __table_args__ = (
+        Index("ix_task_queue_kind_status", "kind", "status"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    kind: Mapped[str] = mapped_column(String(16), index=True)
+    project_id: Mapped[str] = mapped_column(String(64), index=True)
+    build_id: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
+    status: Mapped[str] = mapped_column(String(16), default="queued", index=True)
+    payload_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    error_msg: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime)
+    started_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(DateTime)

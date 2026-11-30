@@ -9,7 +9,7 @@ import VoiceLibraryPage from '@/components/VoiceLibraryPage';
 import SettingsPage from '@/components/SettingsPage';
 import DailyPage from '@/components/DailyPage';
 import LoginPage from '@/components/LoginPage';
-import { api, errToLog, Voice, ProjectListItem } from '@/lib/api';
+import { api, errToLog, Voice, ProjectListItem, QueueSnapshot } from '@/lib/api';
 import { voiceProvider } from '@/lib/voiceUtils';
 
 // ---- 新路由结构 ----
@@ -191,8 +191,11 @@ export default function HomePage() {
               ))}
             </div>
           </div>
-          {/* 右上角：谷时/峰时 · 日期 · 时间（时间最右） */}
-          <BeijingTimeBar />
+          {/* 右上角：任务队列 · 谷时/峰时 · 日期 · 时间（时间最右） */}
+          <div className="flex items-center gap-3 shrink-0">
+            <QueueIndicator />
+            <BeijingTimeBar />
+          </div>
         </header>
 
         {/* 主内容 —— 统一右侧、底部边距：画布画布 */}
@@ -212,6 +215,59 @@ export default function HomePage() {
         </main>
       </div>
     </div>
+  );
+}
+
+// ---- 右上角：任务队列（识别/构建各自串行）----
+function QueueIndicator() {
+  const [snap, setSnap] = useState<QueueSnapshot | null>(null);
+
+  useEffect(() => {
+    let alive = true;
+    const load = async () => {
+      try {
+        const d = await api.queueList();
+        if (alive) setSnap(d);
+      } catch {
+        /* 队列接口失败不打扰主流程 */
+      }
+    };
+    load();
+    const id = setInterval(load, 5000);
+    return () => { alive = false; clearInterval(id); };
+  }, []);
+
+  if (!snap) return null;
+  const c = snap.counts;
+  const total = c.prepare_queued + c.build_queued;
+  if (total === 0) return null;
+  const parts: string[] = [];
+  if (c.prepare_queued) parts.push(`识别 ${c.prepare_queued}`);
+  if (c.build_queued) parts.push(`构建 ${c.build_queued}`);
+  const queued = snap.items.filter(i => i.status === 'queued');
+
+  return (
+    <span className="group relative inline-flex items-center gap-1.5 cursor-help">
+      <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" className="text-ink-500">
+        <line x1="8" y1="6" x2="21" y2="6" /><line x1="8" y1="12" x2="21" y2="12" /><line x1="8" y1="18" x2="21" y2="18" />
+        <line x1="3" y1="6" x2="3.01" y2="6" /><line x1="3" y1="12" x2="3.01" y2="12" /><line x1="3" y1="18" x2="3.01" y2="18" />
+      </svg>
+      <span className="text-[11px] font-medium text-ink-600">排队 {parts.join(' · ')}</span>
+      <span className="pointer-events-none absolute right-0 top-full z-[100] mt-2 hidden w-64 group-hover:block">
+        <span className="block rounded-lg border p-3 shadow-xl text-left"
+          style={{ background: 'rgb(var(--ink-100))', borderColor: 'rgb(var(--ink-300))' }}>
+          <span className="block text-[11px] font-semibold text-ink-700 mb-1.5">
+            任务队列（识别 / 构建各自 1 并发）
+          </span>
+          {queued.map(it => (
+            <span key={it.id} className="block text-[11px] text-ink-600 leading-relaxed">
+              {it.kind === 'prepare' ? '识别' : '构建'} · {it.project_name}（第 {it.position} 位）
+            </span>
+          ))}
+          <span className="block pt-1 text-[11px] text-ink-500">前面的任务完成后会自动开始。</span>
+        </span>
+      </span>
+    </span>
   );
 }
 

@@ -16,6 +16,7 @@ import {
   CharacterWithVoice,
   ChapterSummary,
   ChapterDetail,
+  QueueSnapshot,
 } from '@/lib/api';
 import { parseTime, relativeTime, fmtElapsed } from '@/lib/time';
 import { normalizeGender } from '@/lib/voiceUtils';
@@ -851,6 +852,25 @@ function OverviewTab({
   const isPreparing = project.status === 'preparing';
   const hasPrepareError = Boolean(prog?.last_error);
 
+  // 识别排队中：轮询队列，拿到本项目在识别车道的位置，支持取消排队
+  const [queueSnap, setQueueSnap] = useState<QueueSnapshot | null>(null);
+  useEffect(() => {
+    if (project.status !== 'queued') { setQueueSnap(null); return; }
+    let alive = true;
+    const load = async () => {
+      try {
+        const d = await api.queueList();
+        if (alive) setQueueSnap(d);
+      } catch { /* ignore */ }
+    };
+    load();
+    const id = setInterval(load, 5000);
+    return () => { alive = false; clearInterval(id); };
+  }, [project.status]);
+  const myPrepareQueue = queueSnap?.items.find(
+    i => i.kind === 'prepare' && i.project_id === project.project_id && i.status === 'queued',
+  );
+
   // H-13：服务器时钟校准 + 每秒 tick —— 识别中正在执行的阶段耗时直观跳动；
   // ready 后（stage=done）各阶段耗时已写死，无需 tick
   const serverNowMs = useServerNow(prog?.server_now_ms, isPreparing);
@@ -887,12 +907,25 @@ function OverviewTab({
   const handlePrepare = async () => {
     setPrepareTip(null);
     try {
-      await api.projectPrepare(project.project_id);
-      // 不再弹「已开始后台识别」短时提醒框：onReload 后识别进度面板
-      // 会立即接管页面，提醒框纯属重复信息
+      const res = await api.projectPrepare(project.project_id);
+      if (res?.message) {
+        setPrepareTip(res.message);
+        setTimeout(() => setPrepareTip(null), 8000);
+      }
       await onReload();
     } catch (e: any) {
       alert(`识别触发失败: ${e?.message || e}`);
+    }
+  };
+
+  // 取消失败/排队中的识别（仅 queued 项）
+  const handleCancelQueue = async () => {
+    if (!myPrepareQueue) return;
+    try {
+      await api.queueCancel(myPrepareQueue.id);
+      await onReload();
+    } catch (e: any) {
+      alert(`取消排队失败: ${e?.message || e}`);
     }
   };
 
@@ -904,7 +937,11 @@ function OverviewTab({
     if (!window.confirm(msg)) return;
     setPrepareTip(null);
     try {
-      await api.projectPrepare(project.project_id, { force: true, scope });
+      const res = await api.projectPrepare(project.project_id, { force: true, scope });
+      if (res?.message) {
+        setPrepareTip(res.message);
+        setTimeout(() => setPrepareTip(null), 8000);
+      }
       await onReload();
     } catch (e: any) {
       alert(`重新识别触发失败: ${e?.message || e}`);
@@ -1163,6 +1200,32 @@ function OverviewTab({
               </span>
             </div>
           )}
+        </div>
+      )}
+
+      {/* ===== 识别排队中（识别车道串行，前面任务完成后自动开始）===== */}
+      {project.status === 'queued' && (
+        <div className="glass-panel !border-brand-500/40 !bg-brand-500/[0.06]">
+          <div className="flex items-center justify-between gap-3 flex-wrap">
+            <div className="flex items-start gap-3 min-w-0 flex-1">
+              <div className="w-10 h-10 rounded-md grid place-items-center bg-brand-500/20 text-brand-300 shrink-0">
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/><line x1="3" y1="6" x2="3.01" y2="6"/><line x1="3" y1="12" x2="3.01" y2="12"/><line x1="3" y1="18" x2="3.01" y2="18"/></svg>
+              </div>
+              <div className="min-w-0">
+                <div className="font-semibold text-ink-800 mb-0.5">已加入识别队列</div>
+                <div className="text-sm text-ink-600">
+                  {myPrepareQueue
+                    ? <>前面还有 <b>{Math.max(0, myPrepareQueue.position - 1)}</b> 个识别任务，前面的任务完成后会自动开始。</>
+                    : '正在排队，前面的识别任务完成后会自动开始。'}
+                </div>
+              </div>
+            </div>
+            {myPrepareQueue && (
+              <button className="btn-ghost shrink-0 text-xs" onClick={handleCancelQueue}>
+                取消排队
+              </button>
+            )}
+          </div>
         </div>
       )}
 

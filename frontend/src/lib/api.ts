@@ -313,6 +313,10 @@ export const api = {
   // H-2：取消正在运行的识别（不算失败；checkpoint 保留，可断点续跑）
   projectPrepareCancel: (id: string) =>
     _fetch<ProjectPrepareCancelResp>(`/api/projects/${id}/prepare/cancel`, { method: 'POST' }),
+  // 任务队列（识别 / 构建两条独立车道）
+  queueList: () => _fetch<QueueSnapshot>('/api/queue'),
+  queueCancel: (itemId: number) =>
+    _fetch<{ ok: boolean }>(`/api/queue/${itemId}`, { method: 'DELETE' }),
   // 拉取章节列表
   projectChapters: (id: string) =>
     _fetch<ChapterSummary[]>(`/api/projects/${id}/chapters`),
@@ -1029,6 +1033,29 @@ export interface BuildResp {
   created_at: string;
   mode?: 'classic' | null;
   tts_provider?: 'doubao' | 'minimax' | null;
+  progress_msg?: string | null;
+}
+
+// 任务队列（识别 prepare / 构建 build 两条独立车道，各自串行 1 并发）
+export interface QueueItem {
+  id: number;
+  kind: 'prepare' | 'build';
+  project_id: string;
+  project_name: string;
+  build_id: string | null;
+  status: 'queued' | 'running';
+  position: number;
+  created_at?: string | null;
+  started_at?: string | null;
+}
+export interface QueueSnapshot {
+  items: QueueItem[];
+  counts: {
+    prepare_running: number;
+    prepare_queued: number;
+    build_running: number;
+    build_queued: number;
+  };
 }
 
 // ---------- 系统设置 ----------

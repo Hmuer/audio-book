@@ -647,7 +647,8 @@ def _clear_force_checkpoints(prog: dict, scope: str) -> None:
 
 
 async def trigger_prepare_project(
-    project_id: str, force: bool = False, scope: str = "dialogue"
+    project_id: str, force: bool = False, scope: str = "dialogue",
+    enqueue_only: bool = False,
 ) -> ProjectPrepareTriggerResp:
     """
     触发项目识别（202 Accepted 模式）：校验项目状态 → 把项目置为 preparing →
@@ -699,6 +700,35 @@ async def trigger_prepare_project(
             raise RuntimeError(
                 f"数据库表结构与代码不一致（{', '.join(_issues)}），已阻止识别。"
                 f"请按服务启动日志中的 ALTER TABLE 指引手动修复后重试。"
+            )
+
+        # 入队模式：车道空闲则直接启动（保持即时开始），车道忙才排队。
+        if enqueue_only:
+            from .task_queue import submit_prepare_item, has_active_prepare
+            if not await has_active_prepare() and not is_prepare_running_any():
+                enqueue_only = False  # 车道空闲 → 直接走下面的启动逻辑
+        if enqueue_only:
+            from .task_queue import submit_prepare_item
+            prev_status = p.status
+            # 先结束当前读事务再写队列，避免 SQLite 读写锁冲突
+            await session.commit()
+            res = await submit_prepare_item(
+                project_id, force=force, scope=scope, prev_status=prev_status,
+            )
+            # 若还没有真正开始（不是已有 preparing/queued 任务），把项目标成「排队中」
+            if prev_status not in ("preparing", "queued"):
+                p.status = "queued"
+                await session.commit()
+            ahead = max(0, int(res.get("position") or 1) - 1)
+            return ProjectPrepareTriggerResp(
+                project_id=project_id,
+                status="queued" if res.get("status") != "running" else "preparing",
+                message=(
+                    f"已加入识别队列（前面还有 {ahead} 个任务），前面的任务完成后会自动开始。"
+                    if ahead > 0 else
+                    "已加入识别队列，正在启动识别…"
+                ),
+                prepare_progress=None,
             )
 
         # 防并发重复触发：若当前进程内已有该项目的后台任务，则先取消旧任务
@@ -782,6 +812,14 @@ def _is_prepare_running_for(project_id: str) -> bool:
     """当前进程内是否有某 pid 的 prepare 在真的跑着。"""
     info = _prepare_running_tasks.get(project_id)
     return bool(info and info["task"] and not info["task"].done())
+
+
+def is_prepare_running_any() -> bool:
+    """当前进程内是否有任意项目的 prepare 正在跑（识别任务队列用）。"""
+    return any(
+        info.get("task") and not info["task"].done()
+        for info in _prepare_running_tasks.values()
+    )
 
 
 def _cancel_running_prepare_task(project_id: str, reason: str = "", kind: str = "retrigger") -> None:

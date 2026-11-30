@@ -228,7 +228,20 @@ async def lifespan(app: FastAPI):
         ensure_job_task_watchdog_started()
     except Exception as e:
         logger.error(f"[job_task] 启动 watchdog 失败: {type(e).__name__}: {e}")
-    yield
+    # 任务队列：识别/构建两条独立串行车道；服务重启后自动恢复排队任务
+    try:
+        from .services.task_queue import ensure_task_queue_started
+        await ensure_task_queue_started()
+    except Exception as e:
+        logger.error(f"[task_queue] 启动调度器失败: {type(e).__name__}: {e}")
+    try:
+        yield
+    finally:
+        try:
+            from .services.task_queue import stop_task_queue
+            await stop_task_queue()
+        except Exception:
+            pass
 
 
 app = FastAPI(

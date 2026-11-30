@@ -1573,6 +1573,7 @@ async def _start_build_impl(
     narrator_emotion: str = "",
     narrator_instruction: str = "",
     chapter_range: "tuple[int, int] | None" = None,
+    defer: bool = False,
 ) -> BuildResp:
     """
     创建 Build + 每章 BuildArtifact（pending），启动后台 worker，立即返回。
@@ -1822,6 +1823,14 @@ async def _start_build_impl(
         await session.refresh(b)
         cur_resp = _build_to_resp(b)
 
+    if defer:
+        # 只创建 Build(status=queued)+Artifacts，不启动 worker；由 task_queue 构建车道拉起。
+        logger.info(
+            f"[build_start] project_id={project_id[:8]}... build_id={build_id[:8]}... "
+            f"defer=True（仅入队，等构建车道调度）"
+        )
+        return cur_resp
+
     await _register_active_build(build_id, project_id)
 
     async def _runner() -> None:
@@ -1958,6 +1967,11 @@ async def cancel_build(project_id: str, build_id: str, reason: str | None = None
 
 def _is_worker_active(build_id: str) -> bool:
     return build_id in _ACTIVE_BUILDS
+
+
+def is_build_running_any() -> bool:
+    """是否有任意构建 worker 正在跑（构建任务队列用）。"""
+    return bool(_ACTIVE_BUILDS)
 
 
 async def _launch_build_worker(

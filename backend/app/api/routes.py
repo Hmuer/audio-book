@@ -1069,6 +1069,7 @@ async def api_project_prepare(
             project_id,
             force=bool(req.force) if req else False,
             scope=(req.scope if req and req.scope else "dialogue"),
+            enqueue_only=True,
         )
         elapsed_ms = int((_time.perf_counter() - t0) * 1000)
         logger.info(
@@ -1614,6 +1615,9 @@ async def api_start_build(
         f"narrator={req.narrator_voice_id} speed={req.speed}"
     )
     try:
+        from ..services.task_queue import submit_build_item, set_build_queue_message, has_active_build
+        from ..services.build import is_build_running_any
+        lane_busy = is_build_running_any() or await has_active_build()
         resp = await start_build(
             project_id=project_id,
             voice_assignments=req.voice_assignments,
@@ -1625,7 +1629,21 @@ async def api_start_build(
             tts_provider=req.tts_provider,
             narrator_emotion=req.narrator_emotion,
             narrator_instruction=req.narrator_instruction,
+            defer=lane_busy,
         )
+        # 构建车道忙时才入队；空闲则已直接启动（defer=False）。
+        if lane_busy and resp.status == "queued":
+            q = await submit_build_item(resp.build_id, project_id)
+            ahead = max(0, int(q.get("position") or 1) - 1)
+            msg = (
+                f"已排队：前面还有 {ahead} 个构建任务，完成后自动开始"
+                if ahead > 0 else "已加入构建队列，正在启动合成…"
+            )
+            await set_build_queue_message(resp.build_id, msg)
+            try:
+                resp.progress_msg = msg
+            except Exception:
+                pass
         elapsed_ms = int((_time.perf_counter() - t0) * 1000)
         logger.info(
             f"[HTTP] 200 /api/projects/{project_id[:8]}.../builds "
@@ -2017,6 +2035,23 @@ async def api_delete_build(
             exc_info=True,
         )
         raise HTTPException(500, f"删除 build 失败: {type(e).__name__}: {e}")
+
+
+@router.get("/queue")
+async def api_get_queue(current: User = Depends(get_current_user)):
+    """当前识别/构建任务队列（两条独立车道）。"""
+    from ..services.task_queue import list_queue
+    return await list_queue()
+
+
+@router.delete("/queue/{item_id}")
+async def api_cancel_queue_item(item_id: int, current: User = Depends(get_current_user)):
+    """取消排队中的任务（仅 queued；运行中的走各自 cancel 接口）。"""
+    from ..services.task_queue import cancel_item
+    ok = await cancel_item(item_id)
+    if not ok:
+        raise HTTPException(404, "队列项不存在或已不在排队状态")
+    return {"ok": True}
 
 
 @router.post("/projects/{project_id}/builds/{build_id}/pause", response_model=BuildResp)
