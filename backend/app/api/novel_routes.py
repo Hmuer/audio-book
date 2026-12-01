@@ -344,11 +344,17 @@ async def run_stage(job_id: str, stage: str, req: StageReq = Body(default=StageR
         raise HTTPException(409, _block)
     queued = 0
     if stage == "write":
-        _hi = min(int(req.to_chapter or target), target, int(getattr(settings, "NOVEL_MAX_CHAPTERS", 400) or 400))
-        _lo = max(1, int(req.from_chapter or 1))
-        for idx in range(_lo, _hi + 1):
-            await novel_queue.submit(job_id, "write", chapter_idx=idx)
-            queued += 1
+        if req.from_chapter or req.to_chapter or req.chapter_idx:
+            _hi = min(int(req.to_chapter or req.chapter_idx or target), target,
+                      int(getattr(settings, "NOVEL_MAX_CHAPTERS", 400) or 400))
+            _lo = max(1, int(req.from_chapter or req.chapter_idx or 1))
+            for idx in range(_lo, _hi + 1):
+                await novel_queue.submit(job_id, "write", chapter_idx=idx)
+                queued += 1
+        else:
+            # 生成全部章节：单任务内补齐未完成章节（已 final 跳过）
+            await novel_queue.submit(job_id, "write", chapter_idx=0)
+            queued = 1
     elif stage == "qa":
         if req.chapter_idx:
             await novel_queue.submit(job_id, "qa", chapter_idx=int(req.chapter_idx))

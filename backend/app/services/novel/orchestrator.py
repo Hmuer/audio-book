@@ -465,10 +465,14 @@ async def _save_draft(job_id: str, idx: int, prose: str, meta: schemas.ChapterMe
     raise RuntimeError("保存草稿版本冲突重试失败")
 
 
-async def gen_chapter(job_id: str, chapter_idx: int) -> dict:
+async def gen_chapter(job_id: str, chapter_idx: int, force: bool = False) -> dict:
     _st = await _active_state(job_id)
     if _st in ("cancelled", "paused", "blocked"):
         return {"stage": "writing", "chapter_idx": chapter_idx, "status": _st, "skipped": True}
+    if not force:
+        _existing = await _current_draft(job_id, chapter_idx)
+        if _existing is not None and _existing.status == "final":
+            return {"stage": "writing", "chapter_idx": chapter_idx, "skipped": True, "reason": "already_final"}
     payload = await _get_payload(job_id)
     outline = payload.get("outline", {})
     plan = _find_plan(outline, chapter_idx)
@@ -593,7 +597,9 @@ async def finalize_job(job_id: str) -> dict:
         out_dir.mkdir(parents=True, exist_ok=True)
         md = exporter.assemble_markdown(title, chapters, metadata)
         (out_dir / "final.md").write_text(md, encoding="utf-8")
-        blocking = sorted(int(i) for i, r in latest.items() if r.status != "final")
+        _target = int((payload.get("params", {}) or {}).get("target_chapters") or len(latest) or 0)
+        _missing = [i for i in range(1, _target + 1) if i not in latest]
+        blocking = sorted(set(_missing + [int(i) for i, r in latest.items() if r.status != "final"]))
         final_status = "ready" if not blocking else "in_review"
         if job:
             job.title = title
@@ -641,11 +647,11 @@ async def run_full_pipeline(job_id: str) -> dict:
     if _pre:
         return {"stage": "run_all", "status": _pre, "chapter_done": 0, "chapter_total": 0}
 
-    await gen_concept(job_id)
-    await gen_bible(job_id)
-    await gen_characters(job_id)
-    await gen_outline(job_id)
-    await freeze_outline(job_id)
+    for _step in (gen_concept, gen_bible, gen_characters, gen_outline, freeze_outline):
+        _a = await aborted()
+        if _a:
+            return {"stage": "run_all", "status": _a, "chapter_done": 0, "chapter_total": 0}
+        await _step(job_id)
     payload = await _get_payload(job_id)
     target = int(payload.get("params", {}).get("target_chapters") or 10)
     done = 0
@@ -685,13 +691,32 @@ def stage_precondition(job_status: str | None, payload: dict | None, stage: str)
     return None
 
 
+async def gen_all_chapters(job_id: str) -> dict:
+    """补齐整本书未完成的章节：已 final 的章节跳过，只写缺失/未定稿章节。"""
+    payload = await _get_payload(job_id)
+    target = int((payload.get("params", {}) or {}).get("target_chapters") or 10)
+    done = 0
+    for idx in range(1, target + 1):
+        st = await _active_state(job_id)
+        if st in ("cancelled", "paused", "blocked"):
+            return {"stage": "writing", "status": st, "chapter_done": done, "chapter_total": target}
+        d = await _current_draft(job_id, idx)
+        if d is not None and d.status == "final":
+            done += 1
+            continue
+        await gen_chapter(job_id, idx, force=False)
+        done += 1
+        await _set_progress(job_id, done, target, stage="writing")
+    return {"stage": "writing", "chapter_done": done, "chapter_total": target}
+
+
 STAGE_HANDLERS = {
     "concept": lambda jid, idx: gen_concept(jid),
     "bible": lambda jid, idx: gen_bible(jid),
     "characters": lambda jid, idx: gen_characters(jid),
     "outline": lambda jid, idx: gen_outline(jid),
     "freeze": lambda jid, idx: freeze_outline(jid),
-    "write": lambda jid, idx: gen_chapter(jid, idx),
+    "write": lambda jid, idx: (gen_chapter(jid, idx, force=True) if int(idx or 0) > 0 else gen_all_chapters(jid)),
     "qa": lambda jid, idx: run_qa(jid, idx),
     "finalize": lambda jid, idx: finalize_job(jid),
     "run_all": lambda jid, idx: run_full_pipeline(jid),

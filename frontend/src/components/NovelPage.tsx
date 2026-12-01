@@ -659,7 +659,7 @@ function NovelStudio({ jobId }: { jobId: string }) {
             })}
             {(() => { const g = stageGate('write', st); return (
               <button className="btn-ghost !py-1.5 !px-3 text-[12.5px]" disabled={busy || !g.ok}
-                title={g.ok ? '按大纲生成第 1…N 章正文（不含质检）' : g.why} onClick={() => doAct('write', undefined, '生成全部章节')}>生成全部章节</button>
+                title={g.ok ? '补齐未完成章节：按大纲生成第 1…N 章正文，已定稿章节自动跳过（不含质检）' : g.why} onClick={() => doAct('write', undefined, '生成全部章节')}>生成全部章节</button>
             ); })()}
             {(() => { const g = stageGate('qa', st); return (
               <button className="btn-ghost !py-1.5 !px-3 text-[12.5px]" disabled={busy || !g.ok}
@@ -675,7 +675,7 @@ function NovelStudio({ jobId }: { jobId: string }) {
             <summary className="text-[11px] text-ink-500 cursor-pointer select-none">流程说明与术语</summary>
             <ul className="mt-1.5 text-[11.5px] text-ink-600 space-y-1 leading-relaxed">
               {STAGE_DEFS.map(s => <li key={s.key}><b className="text-ink-800">{s.label}</b>：{s.desc}</li>)}
-              <li><b className="text-ink-800">生成全部章节</b>：按锁定后的大纲生成第 1…N 章正文（只写作，不含质检）。</li>
+              <li><b className="text-ink-800">生成全部章节</b>：按锁定后的大纲补齐第 1…N 章正文（只写作，不含质检；已定稿章节自动跳过）。</li>
               <li><b className="text-ink-800">全章质检</b>：逐章检查一致性/人设/情节/世界观/可读性/钩子，未达标自动定向返修（有上限）。</li>
               <li><b className="text-ink-800">生成定稿</b>：汇总每章最新稿生成定稿文件（final.md）。质量闸门：只有全部章节存在且质检通过才会置为「已就绪」，否则转入「待复核」。</li>
               <li><b className="text-ink-800">暂停 / 恢复 / 取消</b>：作用于本书的全部任务。暂停=后续步骤不再推进（可恢复）；恢复=从已完成处继续；取消=终止本书所有排队任务。</li>
