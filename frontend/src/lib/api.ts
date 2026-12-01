@@ -99,9 +99,26 @@ async function _fetch<T>(path: string, init?: RequestInit): Promise<T> {
     try {
       const j = await res.json();
       const d = (j as any)?.detail;
-      // FastAPI 的 HTTPException.detail 可能是 string，也可能是 {message, logid} 字典
+      // FastAPI 的 HTTPException.detail 可能是 string / {message,logid} / 校验错误数组
       if (typeof d === 'string') {
         msg += `: ${d}`;
+      } else if (Array.isArray(d)) {
+        const FIELD: Record<string, string> = {
+          theme: '主题', genre: '题材', subgenre: '二级题材', audience: '受众',
+          target_chapters: '目标章数', words_per_chapter: '每章字数', budget_cny: '预算',
+          idempotency_key: '幂等键', content: '正文',
+        };
+        msg += ': ' + d.map((e: any) => {
+          const f = String(e?.loc?.slice(-1)[0] || '');
+          const label = FIELD[f] || f || '参数';
+          let m = String(e?.msg || '格式不正确');
+          if (e?.type === 'less_than_equal') m = `不能大于 ${e?.ctx?.le}`;
+          else if (e?.type === 'greater_than_equal') m = `不能小于 ${e?.ctx?.ge}`;
+          else if (e?.type === 'missing') m = '必填';
+          else if (e?.type === 'string_too_long') m = '长度超过上限';
+          else if (e?.type === 'int_parsing' || e?.type === 'float_parsing') m = '必须是数字';
+          return `${label}${m}`;
+        }).join('；');
       } else if (d && typeof d === 'object') {
         if (typeof d.message === 'string') msg += `: ${d.message}`;
         else msg += `: ${JSON.stringify(d)}`;
@@ -623,6 +640,7 @@ export const api = {
     _fetch<any>(`/api/novel/jobs/${id}/pause`, { method: 'POST' }),
   novelResume: (id: string) =>
     _fetch<any>(`/api/novel/jobs/${id}/resume`, { method: 'POST' }),
+  novelLimits: () => _fetch<any>('/api/novel/limits'),
   novelStatus: (id: string) => _fetch<any>(`/api/novel/jobs/${id}/status`),
   novelPayload: (id: string) => _fetch<any>(`/api/novel/jobs/${id}/payload`),
   novelStats: () => _fetch<any>('/api/novel/stats'),

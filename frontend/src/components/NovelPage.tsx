@@ -13,7 +13,7 @@ function goto(hash: string) {
   if (typeof window !== 'undefined') window.location.hash = hash;
 }
 function errMsg(e: unknown): string {
-  return String((errToLog(e) as any)?.message || e || '未知错误');
+  return String((errToLog(e) as any)?.message || e || '未知错误').replace(/^HTTP \d+:\s*/, '');
 }
 
 const NOVEL_STATUS: Record<string, { label: string; bg: string; color: string; pulse?: boolean }> = {
@@ -45,6 +45,7 @@ function NovelStatusBadge({ status }: { status: string }) {
 const DIM_LABEL: Record<string, string> = {
   overall: '综合', consistency: '一致性', character: '人设一致性', plot: '情节推进',
   world: '世界观', readability: '可读性', hook: '章末钩子', logic: '逻辑', style: '文风', pacing: '节奏',
+  ai_flavor: 'AI 味', word_count_compliance: '字数达标', word_count: '字数',
 };
 const ISSUE_LABEL: Record<string, string> = {
   placeholder: '占位符/未完成', truncation: '章节截断', ai_flavor: 'AI 味过重',
@@ -298,6 +299,7 @@ function NovelList() {
   const [target, setTarget] = useState(20);
   const [words, setWords] = useState(2500);
   const [busy, setBusy] = useState(false);
+  const [limits, setLimits] = useState<any>({ max_chapters: 10000, max_words_per_chapter: 100000, min_words_per_chapter: 300, segment_words: 3500 });
 
   const load = useCallback(async () => {
     try {
@@ -307,9 +309,18 @@ function NovelList() {
     finally { setLoading(false); }
   }, [push]);
   useEffect(() => { load(); const id = setInterval(load, 8000); return () => clearInterval(id); }, [load]);
+  useEffect(() => { api.novelLimits().then(setLimits).catch(() => {}); }, []);
 
   const createSingle = async () => {
     if (!theme.trim()) { push('info', '请填写主题'); return; }
+    const maxCh = Number(limits.max_chapters || 10000);
+    const maxW = Number(limits.max_words_per_chapter || 100000);
+    if (!Number.isFinite(target) || target < 1 || target > maxCh) {
+      push('info', '目标章数不合法', `需在 1–${maxCh.toLocaleString()} 之间（你输入了 ${target}）`); return;
+    }
+    if (!Number.isFinite(words) || words < 300 || words > maxW) {
+      push('info', '每章字数不合法', `需在 300–${maxW.toLocaleString()} 之间（你输入了 ${words}）`); return;
+    }
     setBusy(true);
     try {
       const job = await api.novelCreate({
@@ -383,12 +394,16 @@ function NovelList() {
               </select></label>
             <div className="grid grid-cols-2 gap-3">
               <label className="block"><span className="text-[12px] text-ink-600">目标章数</span>
-                <input type="number" className="input mt-1.5" value={target} onChange={e => setTarget(Number(e.target.value) || 1)} /></label>
+                <input type="number" min={1} max={limits.max_chapters} className="input mt-1.5" value={target} onChange={e => setTarget(Number(e.target.value) || 1)} /></label>
               <label className="block"><span className="text-[12px] text-ink-600">每章字数</span>
-                <input type="number" className="input mt-1.5" value={words} onChange={e => setWords(Number(e.target.value) || 2500)} /></label>
+                <input type="number" min={300} max={limits.max_words_per_chapter} className="input mt-1.5" value={words} onChange={e => setWords(Number(e.target.value) || 2500)} /></label>
             </div>
           </div>
-          <div className="mt-4 flex justify-end">
+          <div className="mt-3 text-[11px] text-ink-500 leading-relaxed">
+            目标章数 1–{Number(limits.max_chapters || 10000).toLocaleString()}；每章字数 300–{Number(limits.max_words_per_chapter || 100000).toLocaleString()}
+            （超过 {Number(limits.segment_words || 3500).toLocaleString()} 字将自动分段生成）｜预计总字数约 {(Math.max(0, target) * Math.max(0, words)).toLocaleString()} 字。
+          </div>
+          <div className="mt-3 flex justify-end">
             <button className="btn-primary" disabled={busy} onClick={createSingle}>{busy ? '创建中…' : '创建并进入工作台'}</button>
           </div>
         </div>

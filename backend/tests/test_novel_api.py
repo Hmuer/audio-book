@@ -65,3 +65,15 @@ def test_publish_package_empty(client):
     assert rr.status_code == 200
     assert rr.headers["content-type"] == "application/zip"
     assert rr.content[:2] == b"PK"
+
+
+def test_limits_and_large_inputs(client):
+    lim = client.get("/api/novel/limits")
+    assert lim.status_code == 200 and lim.json()["max_chapters"] >= 10000
+    r = client.post("/api/novel/jobs", json={
+        "theme": "超长测试", "genre": "玄幻", "subgenre": "东方玄幻",
+        "target_chapters": 5000, "words_per_chapter": 90000,
+    })
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["target_chapters"] == 5000

@@ -615,6 +615,12 @@ class AgentNovelStageReq(BaseModel):
 
 @router.post("/novel/jobs")
 async def agent_novel_create(req: AgentNovelCreateReq):
+    _max_ch = int(getattr(settings, "NOVEL_MAX_CHAPTERS", 10000) or 10000)
+    _max_w = int(getattr(settings, "NOVEL_MAX_WORDS_PER_CHAPTER", 100000) or 100000)
+    if req.target_chapters > _max_ch:
+        raise HTTPException(400, f"目标章数需在 1–{_max_ch} 之间")
+    if req.words_per_chapter > _max_w:
+        raise HTTPException(400, f"每章字数需在 300–{_max_w} 之间")
     import uuid as _uuid
     from datetime import UTC as _UTC, datetime as _dt
     from ..services import novel_queue  # noqa: F401

@@ -46,8 +46,8 @@ class CreateNovelReq(BaseModel):
     genre: str = Field(default="", max_length=64)
     subgenre: str = Field(default="", max_length=64)
     audience: str = Field(default="general", max_length=16)
-    target_chapters: int = Field(default=10, ge=1, le=1000)
-    words_per_chapter: int = Field(default=2500, ge=300, le=10000)
+    target_chapters: int = Field(default=10, ge=1)
+    words_per_chapter: int = Field(default=2500, ge=300)
     mode: str = Field(default="collab", max_length=16)
     goal: str = Field(default="audiobook", max_length=16)
     title: str = Field(default="", max_length=200)
@@ -84,8 +84,8 @@ class BatchCreateReq(BaseModel):
     themes: list[str] = Field(min_length=1, max_length=50)
     genre: str = "玄幻"
     audience: str = "general"
-    target_chapters: int = Field(default=10, ge=1, le=1000)
-    words_per_chapter: int = Field(default=2500, ge=300, le=10000)
+    target_chapters: int = Field(default=10, ge=1)
+    words_per_chapter: int = Field(default=2500, ge=300)
     budget_cny: float = 0.0
 
 
@@ -183,13 +183,26 @@ async def novel_health_public():
     return {"enabled": bool(getattr(settings, "NOVEL_ENABLED", False)), "status": "ok"}
 
 
+@router.get("/limits")
+async def novel_limits(user: User = Depends(get_current_user)):
+    return {
+        "max_chapters": int(getattr(settings, "NOVEL_MAX_CHAPTERS", 10000) or 10000),
+        "max_words_per_chapter": int(getattr(settings, "NOVEL_MAX_WORDS_PER_CHAPTER", 100000) or 100000),
+        "min_words_per_chapter": 300,
+        "segment_words": int(getattr(settings, "NOVEL_CHAPTER_SEGMENT_WORDS", 3500) or 3500),
+    }
+
+
 @router.post("/jobs")
 async def create_job(req: CreateNovelReq, user: User = Depends(get_current_user)):
     _ensure_enabled()
     _rate_limit(f"create:{user.id}", 10, 60)
-    _max_ch = int(getattr(settings, "NOVEL_MAX_CHAPTERS", 400) or 400)
+    _max_ch = int(getattr(settings, "NOVEL_MAX_CHAPTERS", 10000) or 10000)
     if req.target_chapters > _max_ch:
-        raise HTTPException(400, f"目标章数 {req.target_chapters} 超过上限 {_max_ch}")
+        raise HTTPException(400, f"目标章数需在 1–{_max_ch} 之间（可在系统设置中调整上限）")
+    _max_w = int(getattr(settings, "NOVEL_MAX_WORDS_PER_CHAPTER", 100000) or 100000)
+    if req.words_per_chapter > _max_w:
+        raise HTTPException(400, f"每章字数需在 300–{_max_w} 之间（可在系统设置中调整上限）")
     factory = get_session_factory()
     async with factory() as s:
         if req.idempotency_key:
@@ -346,7 +359,7 @@ async def run_stage(job_id: str, stage: str, req: StageReq = Body(default=StageR
     if stage == "write":
         if req.from_chapter or req.to_chapter or req.chapter_idx:
             _hi = min(int(req.to_chapter or req.chapter_idx or target), target,
-                      int(getattr(settings, "NOVEL_MAX_CHAPTERS", 400) or 400))
+                      int(getattr(settings, "NOVEL_MAX_CHAPTERS", 10000) or 10000))
             _lo = max(1, int(req.from_chapter or req.chapter_idx or 1))
             for idx in range(_lo, _hi + 1):
                 await novel_queue.submit(job_id, "write", chapter_idx=idx)

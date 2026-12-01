@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 from pathlib import Path
 
 from sqlalchemy import select, delete
@@ -352,16 +353,42 @@ async def gen_outline(job_id: str) -> dict:
     concept = payload.get("concept", {})
     target = int(payload.get("params", {}).get("target_chapters")
                  or concept.get("target_chapters") or 20)
-    prompt = prompts.render(
-        "outline", target_chapters=target,
-        concept=json.dumps(concept, ensure_ascii=False),
-        bible=json.dumps(payload.get("bible", {}), ensure_ascii=False),
-        characters=json.dumps(payload.get("characters", []), ensure_ascii=False),
-    )
-    tree = await _call_structured(job_id, "outline", prompt, schemas.OutlineTree,
-                                  system_prompt="你是小说大纲策划", temperature=0.8, max_tokens=6000,
-                                  role="outline")
-    chapters = list(tree.chapters)
+    concept_s = json.dumps(concept, ensure_ascii=False)
+    bible_s = json.dumps(payload.get("bible", {}), ensure_ascii=False)
+    chars_s = json.dumps(payload.get("characters", []), ensure_ascii=False)
+    chunk = int(getattr(settings, "NOVEL_OUTLINE_CHUNK", 50) or 50)
+    main_line = ""
+    chapters: list[schemas.ChapterPlan] = []
+    if target <= chunk * 2:
+        prompt = prompts.render("outline", target_chapters=target, concept=concept_s,
+                                bible=bible_s, characters=chars_s)
+        tree = await _call_structured(job_id, "outline", prompt, schemas.OutlineTree,
+                                      system_prompt="你是小说大纲策划", temperature=0.8, max_tokens=6000,
+                                      role="outline")
+        main_line = tree.main_line
+        chapters = list(tree.chapters)
+    else:
+        # 超长书：分块生成大纲（每块 chunk 章），避免单次输出爆炸
+        for start in range(1, target + 1, chunk):
+            end = min(target, start + chunk - 1)
+            previous = "\n".join(f"第{c.idx}章 {c.title}：{c.goal}" for c in chapters[-10:]) or "（开篇）"
+            cp = prompts.render("outline_chunk", start=start, end=end, count=end - start + 1,
+                                concept=concept_s, bible=bible_s, characters=chars_s, previous=previous)
+            tchunk = await _call_structured(job_id, "outline", cp, schemas.OutlineTree,
+                                            system_prompt="你是小说大纲策划", temperature=0.8,
+                                            max_tokens=6000, role="outline")
+            if not main_line:
+                main_line = tchunk.main_line
+            got = list(tchunk.chapters)
+            for j in range(end - start + 1):
+                idx = start + j
+                if j < len(got):
+                    c = got[j]
+                    c.idx = idx
+                else:
+                    c = schemas.ChapterPlan(idx=idx, title=f"第{idx}章", goal="推进主线",
+                                            word_target=int(concept.get("words_per_chapter") or settings.NOVEL_CHAPTER_WORDS))
+                chapters.append(c)
     if len(chapters) < target:
         for i in range(len(chapters) + 1, target + 1):
             chapters.append(schemas.ChapterPlan(idx=i, title=f"第{i}章", goal="推进主线",
@@ -378,8 +405,8 @@ async def gen_outline(job_id: str) -> dict:
             volumes.append({"idx": vi, "title": f"第{vi}卷", "summary": "", "start": start, "end": end})
     else:
         volumes.append({"idx": 1, "title": "第一卷", "summary": "", "start": 1, "end": target})
-    payload["outline"] = {"main_line": tree.main_line,
-                          "volumes": [v.model_dump() for v in tree.volumes] or volumes,
+    payload["outline"] = {"main_line": main_line,
+                          "volumes": volumes,
                           "chapters": [c.model_dump() for c in chapters], "frozen": False}
     await _set_payload(job_id, payload)
     factory = get_session_factory()
@@ -465,6 +492,11 @@ async def _save_draft(job_id: str, idx: int, prose: str, meta: schemas.ChapterMe
     raise RuntimeError("保存草稿版本冲突重试失败")
 
 
+def segment_count(word_target: int, segment_words: int) -> int:
+    """超长章节按 segment_words 分段生成时的段数。"""
+    return max(1, math.ceil(max(1, int(word_target)) / max(1, int(segment_words))))
+
+
 async def gen_chapter(job_id: str, chapter_idx: int, force: bool = False) -> dict:
     _st = await _active_state(job_id)
     if _st in ("cancelled", "paused", "blocked"):
@@ -480,17 +512,40 @@ async def gen_chapter(job_id: str, chapter_idx: int, force: bool = False) -> dic
     recent = await _recent_summaries(job_id, chapter_idx, k)
     rag = await _rag_facts(job_id, plan, int(settings.NOVEL_RAG_TOP_K or 6))
     word_target = int(plan.get("word_target") or settings.NOVEL_CHAPTER_WORDS)
-    prompt = prompts.render(
-        "chapter_prose",
-        bible=memory.format_bible(payload.get("bible")),
-        characters=memory.format_characters(payload.get("characters")),
-        recent_summaries=memory.format_recent_summaries(recent, k),
-        rag_facts=rag,
-        chapter_plan=memory.format_chapter_plan(plan),
-        word_target=word_target,
-    )
-    prose = await _chat_text(job_id, "prose", prompt, role="prose", chapter_idx=chapter_idx,
-                             max_tokens=int(settings.NOVEL_CHAPTER_MAX_TOKENS or 6000))
+    max_tokens = int(settings.NOVEL_CHAPTER_MAX_TOKENS or 6000)
+    segment_words = max(500, int(getattr(settings, "NOVEL_CHAPTER_SEGMENT_WORDS", 3500) or 3500))
+    total_segments = segment_count(word_target, segment_words)
+    if total_segments <= 1:
+        prompt = prompts.render(
+            "chapter_prose",
+            bible=memory.format_bible(payload.get("bible")),
+            characters=memory.format_characters(payload.get("characters")),
+            recent_summaries=memory.format_recent_summaries(recent, k),
+            rag_facts=rag,
+            chapter_plan=memory.format_chapter_plan(plan),
+            word_target=word_target,
+        )
+        prose = await _chat_text(job_id, "prose", prompt, role="prose", chapter_idx=chapter_idx,
+                                 max_tokens=max_tokens)
+    else:
+        parts: list[str] = []
+        for seg in range(1, total_segments + 1):
+            _st = await _active_state(job_id)
+            if _st in ("cancelled", "paused", "blocked"):
+                return {"stage": "writing", "chapter_idx": chapter_idx, "status": _st, "skipped": True}
+            seg_prompt = prompts.render(
+                "chapter_segment",
+                bible=memory.format_bible(payload.get("bible")),
+                characters=memory.format_characters(payload.get("characters")),
+                recent_summaries=memory.format_recent_summaries(recent, k),
+                chapter_plan=memory.format_chapter_plan(plan),
+                segment_no=seg, segment_total=total_segments, segment_words=segment_words,
+                previous_tail=(parts[-1][-1200:] if parts else "（本章开头，请起笔）"),
+            )
+            part = await _chat_text(job_id, "prose", seg_prompt, role="prose", chapter_idx=chapter_idx,
+                                    max_tokens=max_tokens)
+            parts.append((part or "").strip())
+        prose = "\n\n".join([p for p in parts if p])
     meta_prompt = prompts.render("chapter_meta", prose=prose[:8000])
     meta = await _call_structured(job_id, "chapter_meta", meta_prompt, schemas.ChapterMeta,
                                   system_prompt="你是小说编辑", temperature=0.2, max_tokens=1500,

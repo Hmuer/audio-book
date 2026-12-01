@@ -226,3 +226,38 @@ def test_stage_precondition_order_and_lock():
                                         "outline": {"chapters": [1], "frozen": True}}, "concept") is not None
     assert stage_precondition("published", {}, "run_all") is not None
     assert stage_precondition("ready", {}, "qa") is None                 # 定稿后仍可质检
+
+
+def test_segment_count():
+    from backend.app.services.novel.orchestrator import segment_count
+    assert segment_count(1200, 3500) == 1
+    assert segment_count(90000, 3500) == 26
+    assert segment_count(3501, 3500) == 2
+
+
+async def test_long_chapter_segmented_generation(db_session, monkeypatch):
+    import json as _json
+    from backend.app.db.models import CreationJob
+    fake = FakeNovelLLM(); monkeypatch.setattr(orchestrator, "get_llm", lambda: fake)
+    job = _new_job("job_seg", target=1)
+    payload = {"params": {"target_chapters": 1, "words_per_chapter": 9000},
+               "bible": {"world": "x"}, "characters": [],
+               "outline": {"chapters": [{"idx": 1, "title": "长章", "goal": "g", "word_target": 9000}], "frozen": True}}
+    job.payload_json = _json.dumps(payload, ensure_ascii=False)
+    db_session.add(job); await db_session.commit()
+    r = await orchestrator.run_stage("job_seg", "write", 1)
+    assert r["chapter_idx"] == 1
+    assert fake.texts == 3  # 9000 / 3500 → 3 段
+
+
+async def test_outline_chunked_for_large_book(db_session, monkeypatch):
+    fake = FakeNovelLLM(); monkeypatch.setattr(orchestrator, "get_llm", lambda: fake)
+    db_session.add(_new_job("job_big", target=120)); await db_session.commit()
+    await orchestrator.run_stage("job_big", "concept")
+    await orchestrator.run_stage("job_big", "bible")
+    await orchestrator.run_stage("job_big", "characters")
+    await orchestrator.run_stage("job_big", "outline")
+    payload = await orchestrator._get_payload("job_big")
+    assert len(payload["outline"]["chapters"]) == 120
+    assert payload["outline"]["chapters"][-1]["idx"] == 120
+    assert fake.structured.count("OutlineTree") == 3  # 120 / 50 → 3 块
