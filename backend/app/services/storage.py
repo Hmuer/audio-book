@@ -100,9 +100,21 @@ class StorageBackend(ABC):
         """
         return b""
 
+    async def list_keys(self, prefix: str) -> list[str]:
+        """列出前缀下的对象 key（用于日报这类按前缀恢复列表的场景）。"""
+        return []
+
+    async def exists(self, key: str) -> bool:
+        """对象是否存在（不下载内容）。"""
+        return False
+
     @abstractmethod
-    def url(self, key: str) -> str | None:
-        """远端下载直链；local 后端返回 None（调用方回落到媒体 token）。"""
+    def url(self, key: str, *, filename: str | None = None, disposition: str = "inline") -> str | None:
+        """远端下载直链；local 后端返回 None（调用方回落到媒体 token）。
+
+        filename：设置 Content-Disposition 的下载文件名（签名链接里带响应头参数）；
+        disposition：inline（流式播放）或 attachment（下载）。
+        """
 
 
 class LocalStorage(StorageBackend):
@@ -126,7 +138,7 @@ class LocalStorage(StorageBackend):
     async def delete_prefix(self, prefix: str) -> int:
         return 0
 
-    def url(self, key: str) -> str | None:
+    def url(self, key: str, *, filename: str | None = None, disposition: str = "inline") -> str | None:
         return None
 
 
@@ -422,16 +434,57 @@ class S3Storage(StorageBackend):
             return f"{scheme}://{host}/{self._bucket}"
         return f"{scheme}://{self._bucket}.{host}"
 
-    def url(self, key: str) -> str | None:
+    async def list_keys(self, prefix: str) -> list[str]:
+        def _run() -> list[str]:
+            client = self._ensure_client()
+            keys: list[str] = []
+            token: str | None = None
+            while True:
+                kwargs: dict[str, Any] = {"Bucket": self._bucket, "Prefix": prefix.lstrip("/")}
+                if token:
+                    kwargs["ContinuationToken"] = token
+                resp = client.list_objects_v2(**kwargs)
+                keys.extend(obj["Key"] for obj in resp.get("Contents") or [])
+                if not resp.get("IsTruncated"):
+                    break
+                token = resp.get("NextContinuationToken")
+            return keys
+
+        return await asyncio.to_thread(_run)
+
+    async def exists(self, key: str) -> bool:
+        from botocore.exceptions import ClientError
+
+        def _run() -> bool:
+            try:
+                self._ensure_client().head_object(Bucket=self._bucket, Key=key.lstrip("/"))
+                return True
+            except ClientError as e:
+                code = str((e.response.get("Error") or {}).get("Code") or "")
+                if code in ("404", "NoSuchKey", "NotFound"):
+                    return False
+                raise
+
+        return await asyncio.to_thread(_run)
+
+    def url(
+        self, key: str, *, filename: str | None = None, disposition: str = "inline",
+    ) -> str | None:
         if not key:
             return None
         if self._public_base:
             return f"{self._public_base}/{key.lstrip('/')}"
+        params: dict[str, Any] = {"Bucket": self._bucket, "Key": key.lstrip("/")}
+        if filename:
+            from urllib.parse import quote
+            ascii_fallback = filename.encode("ascii", "ignore").decode() or "download"
+            params["ResponseContentDisposition"] = (
+                f"{disposition}; filename=\"{ascii_fallback}\"; "
+                f"filename*=UTF-8''{quote(filename)}"
+            )
         # 默认使用私有桶签名链接，避免依赖公有读 ACL；签名在本地计算，无网络调用。
         return self._ensure_client().generate_presigned_url(
-            "get_object",
-            Params={"Bucket": self._bucket, "Key": key.lstrip("/")},
-            ExpiresIn=3600,
+            "get_object", Params=params, ExpiresIn=3600,
         )
 
 

@@ -222,7 +222,7 @@ async def run_pipeline(*, date: str | None = None, max_items: int | None = None)
     store.append_run_log(f"[cluster] {len(clusters)} 个事件簇")
 
     _stage("score", 45, "[score] 打分与闸门")
-    history = store.previous_topics(
+    history = await store.aprevious_topics(
         days=int(settings.DAILY_DEDUPE_DAYS or 7), exclude_date=date,
     )
     dropped: list = []
@@ -245,7 +245,7 @@ async def run_pipeline(*, date: str | None = None, max_items: int | None = None)
 
     _stage("script", 60, "[script] 生成口播稿")
     script = await generate_script(
-        selected, date=date, show_number=store.next_issue_number(),
+        selected, date=date, show_number=await store.aissue_number(),
         localized=localized,
     )
     store.append_run_log(
@@ -327,6 +327,17 @@ async def run_pipeline(*, date: str | None = None, max_items: int | None = None)
             store.append_run_log("[publish] 已自动发布（无需人工确认），可直接下载/推送到平台")
         except Exception as e:
             logger.warning("[daily] 自动发布失败: %s: %s", type(e).__name__, e)
+
+    # 归档到对象存储并清理本地（本地不留产出）
+    from . import remote
+
+    if remote.enabled():
+        archived = await remote.archive_issue(date, meta)
+        if archived:
+            store.append_run_log("[storage] 已上传对象存储并删除本地副本")
+        else:
+            logger.error("[daily] %s 对象存储归档失败，本地副本已保留", date)
+            store.append_run_log("[storage] 归档失败，本地副本保留（请检查对象存储配置）")
 
     store.write_run_status(
         status="success",

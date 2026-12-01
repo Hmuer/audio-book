@@ -170,6 +170,8 @@ def _isolate_data_dir(tmp_path, monkeypatch):
     )
     # 测试期间默认启用鉴权（真实链路）；个别用例可 monkeypatch 关掉
     monkeypatch.setattr(cfgmod.settings, "DISABLE_AUTH", False)
+    # 默认本地存储：日报/书库测试不应真的访问对象存储；需要 s3 的用例自行 override
+    monkeypatch.setattr(cfgmod.settings, "STORAGE_BACKEND", "local")
 
     # 重置 DB engine / session_factory 全局缓存，确保每个测试用独立 DB
     # （session.py 的 _engine / _session_factory 是模块级缓存，

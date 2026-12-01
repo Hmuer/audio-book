@@ -20,7 +20,7 @@ from urllib.parse import quote
 from typing import Any, Iterator
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
-from fastapi.responses import JSONResponse, Response, StreamingResponse
+from fastapi.responses import JSONResponse, RedirectResponse, Response, StreamingResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field
 
@@ -169,7 +169,7 @@ async def daily_issues(
     limit: int = Query(default=30, ge=1, le=100),
     operator: str = Depends(daily_operator),
 ) -> dict[str, Any]:
-    items = store.list_issues(limit=limit)
+    items = await store.alist_issues(limit=limit)
     return {"items": items, "total": len(items)}
 
 
@@ -179,7 +179,7 @@ async def daily_issue_detail(
     operator: str = Depends(daily_operator),
 ) -> dict[str, Any]:
     try:
-        detail = store.read_issue(date)
+        detail = await store.aread_issue(date)
     except DailyError as e:
         raise HTTPException(404, str(e))
     return {
@@ -253,13 +253,22 @@ async def daily_issue_audio(
 ):
     try:
         base = store.issue_dir(date)
-        meta = store.load_meta(date)
+        meta = await store.ameta(date)
     except DailyError as e:
         raise HTTPException(404, str(e))
     if access == "feed" and store.issue_summary(meta)["status"] != "approved":
-        raise HTTPException(403, "本期还未通过人工审核，不能通过订阅源访问")
+        raise HTTPException(403, "本期尚未发布，不能通过订阅源访问")
     path = base / store.AUDIO_NAME
     if not path.is_file():
+        from ..services.daily import remote
+
+        if remote.enabled():
+            sign = remote.url(
+                date, store.AUDIO_NAME,
+                filename=f"科技前沿日报_{date}.mp3", disposition="inline",
+            )
+            if sign:
+                return RedirectResponse(sign, status_code=307)
         raise HTTPException(404, "本期还没有音频（可能仍在生成或生成失败）")
 
     size = path.stat().st_size
@@ -299,17 +308,22 @@ async def daily_issue_audio(
     )
 
 
-def _subtitle_payload(date: str, kind: str) -> tuple[str, str, str]:
-    """返回 (text, media_type, 后缀)；kind = srt | lrc。"""
-    from ..services.daily import subtitles
+async def _subtitle_payload(date: str, kind: str):
+    """返回 (text, media_type, 后缀) 或 ("", "", "") 表示应走对象存储直链。"""
+    from ..services.daily import remote, subtitles
+    from ..services.storage import get_storage
 
     base = store.issue_dir(date)
-    meta = store.load_meta(date)
+    meta = await store.ameta(date)
     if kind == "lrc":
         path = base / store.SUBTITLES_LRC_NAME
         if path.is_file():
             return path.read_text(encoding="utf-8"), "text/plain; charset=utf-8", "lrc"
-        detail = store.read_issue(date)
+        if remote.enabled() and await get_storage().exists(
+            remote.key(date, store.SUBTITLES_LRC_NAME)
+        ):
+            return "", "", ""
+        detail = await store.aread_issue(date)
         text = subtitles.build_lrc_from_script(
             detail["script_md"], int(meta.get("duration_ms") or 0),
         )
@@ -317,19 +331,34 @@ def _subtitle_payload(date: str, kind: str) -> tuple[str, str, str]:
     path = base / store.SUBTITLES_NAME
     if path.is_file():
         return path.read_text(encoding="utf-8"), "application/x-subrip; charset=utf-8", "srt"
-    detail = store.read_issue(date)
+    if remote.enabled() and await get_storage().exists(
+        remote.key(date, store.SUBTITLES_NAME)
+    ):
+        return "", "", ""
+    detail = await store.aread_issue(date)
     text = subtitles.build_from_script(detail["script_md"], int(meta.get("duration_ms") or 0))
     return text, "application/x-subrip; charset=utf-8", "srt"
 
 
 async def _subtitles_response(date: str, kind: str, access: str) -> Response:
     try:
-        meta = store.load_meta(date)
+        meta = await store.ameta(date)
     except DailyError as e:
         raise HTTPException(404, str(e))
     if access == "feed" and store.issue_summary(meta)["status"] != "approved":
-        raise HTTPException(403, "本期还未通过人工审核，不能通过订阅源访问")
-    text, media_type, suffix = _subtitle_payload(date, kind)
+        raise HTTPException(403, "本期尚未发布，不能通过订阅源访问")
+    text, media_type, suffix = await _subtitle_payload(date, kind)
+    if not text:
+        from ..services.daily import remote
+
+        sign = remote.url(
+            date,
+            store.SUBTITLES_LRC_NAME if kind == "lrc" else store.SUBTITLES_NAME,
+            filename=f"{meta.get('title') or date}.{kind}", disposition="inline",
+        )
+        if sign:
+            return RedirectResponse(sign, status_code=307)
+        raise HTTPException(404, "本期还没有字幕")
     if not text:
         raise HTTPException(404, "本期还没有字幕")
     title = str(meta.get("title") or date).replace("/", "_").replace("\\", "_")
@@ -378,11 +407,21 @@ async def daily_issue_export(
     from ..services.daily.export import build_package
 
     try:
-        detail = store.read_issue(date)
+        detail = await store.aread_issue(date)
     except DailyError as e:
         raise HTTPException(404, str(e))
     if detail["issue"]["status"] != "approved":
-        raise HTTPException(409, "只有审核通过的期数才能导出上架包")
+        raise HTTPException(409, "本期尚未发布，不能导出上架包")
+    from ..services.daily import remote
+
+    if remote.enabled() and not (store.issue_dir(date) / store.AUDIO_NAME).is_file():
+        sign = remote.url(
+            date, "package.zip",
+            filename=f"科技前沿日报_{date}_上架包.zip", disposition="attachment",
+        )
+        if sign:
+            return RedirectResponse(sign, status_code=307)
+        raise HTTPException(404, "上架包缺失")
     try:
         data = await asyncio.to_thread(
             build_package,
@@ -418,7 +457,7 @@ async def daily_review(
     operator: str = Depends(daily_operator),
 ) -> dict[str, Any]:
     try:
-        meta = store.update_review(
+        meta = await store.aupdate_review(
             date,
             decision=req.decision,
             note=req.note,
@@ -497,7 +536,7 @@ async def daily_feed(
     if not key or not secrets.compare_digest(key, expected):
         raise HTTPException(401, "feed key 无效")
     # 只有人工终审通过的期数才进入 RSS（方案：发布前必须人工审核）
-    issues = [i for i in store.list_issues(limit=60) if i.get("status") == "approved"]
+    issues = [i for i in await store.alist_issues(limit=60) if i.get("status") == "approved"]
     xml = build_feed(
         issues,
         base_url=public_base_url(request),

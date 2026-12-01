@@ -109,6 +109,7 @@ def issue_summary(meta: dict[str, Any]) -> dict[str, Any]:
     audio_path = issue_dir(date) / AUDIO_NAME if date else None
     srt_path = issue_dir(date) / SUBTITLES_NAME if date else None
     lrc_path = issue_dir(date) / SUBTITLES_LRC_NAME if date else None
+    files = meta.get("files") if isinstance(meta.get("files"), dict) else {}
     return {
         "date": date,
         "title": str(meta.get("title") or ""),
@@ -119,10 +120,14 @@ def issue_summary(meta: dict[str, Any]) -> dict[str, Any]:
         "reviewed_at": review.get("reviewed_at"),
         "review_note": review.get("note") or None,
         "error": meta.get("error"),
-        "has_audio": bool(audio_path and audio_path.is_file()),
-        "has_subtitles": bool(
+        "has_audio": bool(files.get("audio")) if "audio" in files else bool(
+            audio_path and audio_path.is_file()
+        ),
+        "has_subtitles": bool(files.get("subtitles")) if "subtitles" in files else bool(
             (srt_path and srt_path.is_file()) or (lrc_path and lrc_path.is_file())
         ),
+        "audio_size": int(files.get("audio_size") or 0),
+        "description": str(meta.get("description") or "") or None,
     }
 
 
@@ -207,6 +212,105 @@ def list_issues(limit: int = 30) -> list[dict[str, Any]]:
         if isinstance(meta, dict):
             issues.append(issue_summary(meta))
     return issues
+
+
+async def ameta(date: str) -> dict[str, Any]:
+    """取元数据：本地优先（生成中），否则回源对象存储。"""
+    try:
+        return load_meta(date)
+    except DailyError:
+        from . import remote
+
+        if not remote.enabled():
+            raise
+        return await remote.fetch_meta(date)
+
+
+async def aread_issue(date: str) -> dict[str, Any]:
+    try:
+        return read_issue(date)
+    except DailyError:
+        from . import remote
+
+        if not remote.enabled():
+            raise
+        return await remote.read_issue(date)
+
+
+async def alist_issues(limit: int = 30) -> list[dict[str, Any]]:
+    local = list_issues(limit=limit)
+    from . import remote
+
+    if not remote.enabled():
+        return local
+    merged = {i["date"]: i for i in local}
+    for issue in await remote.list_issues(limit=limit):
+        merged.setdefault(issue["date"], issue)
+    return sorted(merged.values(), key=lambda i: str(i.get("date") or ""), reverse=True)[
+        : max(1, min(int(limit), 200))
+    ]
+
+
+async def aprevious_topics(
+    days: int = 7, *, exclude_date: str | None = None,
+) -> list[dict[str, str]]:
+    local = previous_topics(days=days, exclude_date=exclude_date)
+    from . import remote
+
+    if not remote.enabled():
+        return local
+    seen = {(i["date"], i["title"], i["url"]) for i in local}
+    out = list(local)
+    for item in await remote.previous_topics(days=days, exclude_date=exclude_date):
+        sig = (item["date"], item["title"], item["url"])
+        if sig not in seen:
+            seen.add(sig)
+            out.append(item)
+    return out
+
+
+async def aissue_number() -> int:
+    from . import remote
+
+    if remote.enabled():
+        try:
+            return await remote.issue_number()
+        except Exception:
+            pass
+    return next_issue_number()
+
+
+async def aupdate_review(date: str, *, decision: str, note: str, reviewed_by: str) -> dict[str, Any]:
+    """审核/发布状态更新：本地存在就写本地，否则改远端 meta.json。"""
+    from . import remote
+
+    if not remote.enabled():
+        return update_review(date, decision=decision, note=note, reviewed_by=reviewed_by)
+    try:
+        meta = load_meta(date)
+        updated = update_review(date, decision=decision, note=note, reviewed_by=reviewed_by)
+        # 发布状态变化后重新归档 meta（本地目录可能仍存在）
+        return updated
+    except DailyError:
+        meta = await remote.fetch_meta(date)
+        review = meta.get("review") or {}
+        review.update({
+            "decision": decision,
+            "note": (note or "").strip()[:500],
+            "reviewed_at": utcnow_iso(),
+            "reviewed_by": reviewed_by,
+        })
+        meta["review"] = review
+        from ..storage import get_storage
+        from . import remote as remote_mod
+
+        await get_storage().put_bytes(
+            key=remote_mod.key(date, META_NAME),
+            data=json.dumps(meta, ensure_ascii=False, indent=2).encode("utf-8"),
+            content_type="application/json; charset=utf-8",
+        )
+        remote_mod.invalidate(date)
+        return meta
 
 
 def previous_topics(

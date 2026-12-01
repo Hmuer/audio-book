@@ -153,7 +153,7 @@ audio-book/
 │   │   ├── main.py                 # FastAPI 入口 + StaticFiles 挂载前端 + /media 鉴权
 │   │   ├── api/routes.py           # /api/* 路由（薄壳 → services；所有路由强制鉴权）
 │   │   ├── api/agent_routes.py     # /api/agent/*（DSH 插件桥接，独立 X-DSH-Token 鉴权）
-│   │   ├── api/daily_routes.py     # /api/daily/*（科技前沿日报：列表/详情/审核/音频/RSS）
+│   │   ├── api/daily_routes.py     # /api/daily/*（科技前沿日报：列表/详情/发布/音频/RSS）
 │   │   ├── ai/
 │   │   │   ├── base.py             # BaseLLMProvider / BaseTTSProvider 抽象
 │   │   │   ├── factory.py          # get_llm() / get_tts()（多厂商 + ACTIVE_* 指针）
@@ -582,6 +582,24 @@ MiniMax TTS 的 Token Plan 额度按 **5 小时滚动窗口**重置。日报不�
 
 > 后续「生成后直接推送到喜马拉雅等平台」：目前尚未接（个人开发者无上传 API），
 > 但本步骤已经是发布流的唯一入口，接入平台时在自动发布后追加一个 publish adapter 即可。
+
+### 对象存储：本地不留任何产出
+
+日报产物**全部归档到对象存储（COS）**，本地只做生成期间的临时暂存：
+
+- 归档内容：`audio.mp3`、`subtitles.lrc`、`subtitles.srt`、`script.md`、
+  `shownotes.md`、`meta.json`，以及生成时一次性打好的 `package.zip`；
+- key：`{S3_PREFIX}/daily/{date}/{filename}`；
+- 本地 `DAILY_OUTPUT_DIR` 只用于合成期间暂存音频/字幕/文稿；归档校验通过后
+  **立刻删除整期目录**，`prefs.json` / `run_status.json` 这类状态文件仍保留；
+- 页面与 API 的音频/字幕/上架包下载：`302` 到 COS **签名直链**（私有桶，1 小时有效），
+  下载流量不经过服务器；
+- 列表/详情/跨期去重需要的 meta、文稿从 COS 按需回源（60 秒内存缓存）；
+- 归档失败时**保留本地副本**并在运行日志里报错，不会出现"本地删了、远端没有"。
+
+前置条件：`STORAGE_BACKEND=s3` + `S3_ENDPOINT/S3_REGION/S3_BUCKET/S3_ACCESS_KEY/S3_SECRET_KEY`
+（与有声书共用同一套配置）。切换前已有的本地期数可一次性迁移：
+调用 `remote.archive_issue()` 即可（本项目已迁移 11-25 ~ 12-01 共 6 期）。
 
 ### 上架到喜马拉雅（个人开发者版）
 
