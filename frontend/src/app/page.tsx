@@ -8,6 +8,7 @@ import ProjectDetailPage from '@/components/ProjectDetailPage';
 import VoiceLibraryPage from '@/components/VoiceLibraryPage';
 import SettingsPage from '@/components/SettingsPage';
 import DailyPage from '@/components/DailyPage';
+import NovelPage from '@/components/NovelPage';
 import LoginPage from '@/components/LoginPage';
 import { api, errToLog, Voice, ProjectListItem, QueueSnapshot } from '@/lib/api';
 import { voiceProvider } from '@/lib/voiceUtils';
@@ -21,6 +22,8 @@ type Route =
   | { name: 'daily-list' }               // #/daily              科技前沿日报列表
   | { name: 'daily-detail'; date: string } // #/daily/:date       日报详情
   | { name: 'settings' }                 // #/settings           设置
+  | { name: 'novel-list' }               // #/novel              AI 小说创作列表
+  | { name: 'novel-detail'; id: string } // #/novel/:id          小说创作工作台
   | { name: 'unknown' };                 // fallback
 
 // 旧路由 → 新路由重定向表
@@ -54,6 +57,10 @@ function parseHash(): { route: Route; path: string } {
     return { route: { name: 'ab-list' }, path: '/audiobooks' };
   if (h === '/voices')            return { route: { name: 'voices' }, path: '/voices' };
   if (h === '/settings')          return { route: { name: 'settings' }, path: '/settings' };
+  // AI 小说创作：#/novel 列表 / #/novel/:id 工作台
+  if (h === '/novel' || h === '/novel/') return { route: { name: 'novel-list' }, path: '/novel' };
+  const mNovel = h.match(/^\/novel\/([^/]+)$/);
+  if (mNovel) return { route: { name: 'novel-detail', id: decodeURIComponent(mNovel[1]) }, path: h };
   // 科技前沿日报：#/daily 列表 / #/daily/YYYY-MM-DD 详情
   if (h === '/daily' || h === '/daily/') return { route: { name: 'daily-list' }, path: '/daily' };
   const mDaily = h.match(/^\/daily\/([^/]+)$/);
@@ -183,6 +190,8 @@ export default function HomePage() {
               {R.name === 'daily-list' && '日报 · 科技前沿日报'}
               {R.name === 'daily-detail' && '日报 · 当日详情'}
               {R.name === 'settings' && '系统 · 设置'}
+              {R.name === 'novel-list' && '创作 · AI 小说创作'}
+              {R.name === 'novel-detail' && '创作 · 小说工作台'}
             </div>
             {/* 状态胶囊组 */}
             <div className="hidden sm:flex items-center gap-1.5 pl-3 ml-1 border-l border-ink-300/60">
@@ -209,6 +218,8 @@ export default function HomePage() {
           {R.name === 'daily-list' && <DailyPage />}
           {R.name === 'daily-detail' && <DailyPage date={R.date} />}
           {R.name === 'settings' && <SettingsPage />}
+          {R.name === 'novel-list' && <NovelPage />}
+          {R.name === 'novel-detail' && <NovelPage jobId={R.id} />}
           {R.name === 'unknown' && (
             <PlaceholderPage title="页面不存在" desc="该路由暂未实现" iconName="unknown" actionHref="#/audiobooks" actionLabel="返回有声书列表" />
           )}

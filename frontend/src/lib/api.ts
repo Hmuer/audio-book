@@ -599,6 +599,35 @@ export const api = {
     _fetch<{ ok: boolean; run: DailyRunStatus }>('/api/daily/reset-circuit', {
       method: 'POST',
     }),
+
+  // ---------- AI 小说创作（novel）----------
+  novelHealth: () => _fetch<{ enabled: boolean }>('/api/novel/health'),
+  novelCreate: (body: Record<string, any>) =>
+    _fetch<any>('/api/novel/jobs', { method: 'POST', body: JSON.stringify(body) }),
+  novelList: (status?: string) =>
+    _fetch<any>(`/api/novel/jobs${status ? `?status=${encodeURIComponent(status)}` : ''}`),
+  novelGet: (id: string) => _fetch<any>(`/api/novel/jobs/${id}`),
+  novelChapters: (id: string) => _fetch<any>(`/api/novel/jobs/${id}/chapters`),
+  novelChapter: (id: string, idx: number) =>
+    _fetch<any>(`/api/novel/jobs/${id}/chapters/${idx}`),
+  novelStage: (id: string, stage: string, body?: Record<string, any>) =>
+    _fetch<any>(`/api/novel/jobs/${id}/stage/${stage}`, {
+      method: 'POST',
+      body: JSON.stringify(body || {}),
+    }),
+  novelToAudiobook: (id: string, triggerBuild = false) =>
+    _fetch<any>(`/api/novel/jobs/${id}/to-audiobook?trigger_build=${triggerBuild}`, { method: 'POST' }),
+  novelCancel: (id: string) =>
+    _fetch<any>(`/api/novel/jobs/${id}/cancel`, { method: 'POST' }),
+  novelPause: (id: string) =>
+    _fetch<any>(`/api/novel/jobs/${id}/pause`, { method: 'POST' }),
+  novelResume: (id: string) =>
+    _fetch<any>(`/api/novel/jobs/${id}/resume`, { method: 'POST' }),
+  novelExportUrl: (id: string, format = 'md'): string => {
+    const token = getToken();
+    const base = `/api/novel/jobs/${id}/export?format=${format}`;
+    return token ? `${base}&token=${encodeURIComponent(token)}` : base;
+  },
 };
 
 // ---------- 公共书库（从书库导入） ----------

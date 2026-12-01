@@ -28,7 +28,7 @@ type Module = {
 // 音色库是跨内容类型共享的资源（AI 有声书 / 科技前沿日报都用它），
 // 因此从「AI有声书」的二级菜单上移为系统级一级菜单。
 const MODULES: Module[] = [
-  { key: 'novel',      label: 'AI小说创作', icon: 'pen',     disabled: true },
+  { key: 'novel',      label: 'AI小说创作', icon: 'pen',     href: '#/novel' },
   { key: 'audiobooks', label: 'AI有声书',   icon: 'speaker', href: '#/audiobooks' },
   { key: 'comic',      label: 'AI漫剧',     icon: 'palette', disabled: true },
   { key: 'drama',      label: 'AI短剧',     icon: 'clapper', disabled: true },
@@ -46,7 +46,7 @@ const SETTINGS_ITEM: MenuItem = {
 // 所有拥有独立菜单项的路径（去掉 # 前缀）。
 // 用于消歧：currentPath 精确命中其中某项时，仅有那一项激活。
 const EXACT_NAV_PATHS: Set<string> = new Set<string>(
-  [SETTINGS_ITEM.href, VOICES_ITEM.href, '#/daily', '#/audiobooks']
+  [SETTINGS_ITEM.href, VOICES_ITEM.href, '#/daily', '#/audiobooks', '#/novel']
     .map(h => h.replace(/^#/, ''))
 );
 
