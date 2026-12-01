@@ -55,6 +55,26 @@ async def to_audiobook(job_id: str, trigger_build: bool = False) -> dict:
     project_id = getattr(proj, "project_id", None) or getattr(proj, "id", None)
     await import_text(project_id, text, filename_hint=f"{title}.txt")
     await trigger_prepare_project(project_id, enqueue_only=True)
+    # 元信息 + 封面（best-effort，失败不阻断）
+    payload = await _get_payload(job_id)
+    concept = payload.get("concept", {})
+    factory = get_session_factory()
+    async with factory() as s:
+        proj2 = await s.get(Project, project_id)
+        if proj2 is not None:
+            if concept.get("premise"):
+                proj2.description = concept["premise"]
+            sp = "、".join(concept.get("selling_points") or [])
+            if sp:
+                proj2.selling_points = sp
+            if concept.get("genre"):
+                proj2.book_category = concept["genre"]
+            await s.commit()
+    try:
+        from ...services.cover import start_cover_generation
+        await start_cover_generation(project_id)
+    except Exception as e:  # noqa: BLE001
+        logger.warning(f"[novel] cover skip job={job_id[:8]}: {type(e).__name__}: {e}")
     async with factory() as s:
         job2 = await s.get(CreationJob, job_id)
         if job2:

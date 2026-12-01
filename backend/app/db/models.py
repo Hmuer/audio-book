@@ -708,3 +708,80 @@ class NovelLlmUsage(Base):
     cost_cny: Mapped[float] = mapped_column(Float, default=0.0)
     estimated: Mapped[bool] = mapped_column(Boolean, default=False)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
+
+
+# =====================================================================
+# AI 小说创作 P1：故事圣经 / 角色状态 / 章节摘要 / 事实台账 / 质检报告
+# =====================================================================
+
+class NovelBible(Base):
+    """设定圣经（每 job 一份）。"""
+    __tablename__ = "novel_bible"
+
+    job_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    world_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    power_system_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    timeline_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    factions_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    glossary_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow, onupdate=_utcnow)
+
+
+class NovelCharacter(Base):
+    """角色卡 + 当前状态（每章可回写 state_json）。"""
+    __tablename__ = "novel_character"
+    __table_args__ = (Index("ix_novel_character_job", "job_id"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    job_id: Mapped[str] = mapped_column(String(64), index=True)
+    name: Mapped[str] = mapped_column(String(128), default="")
+    role: Mapped[str] = mapped_column(String(32), default="supporting")
+    profile_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    state_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    first_appear_idx: Mapped[int] = mapped_column(Integer, default=0)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow, onupdate=_utcnow)
+
+
+class NovelChapterSummary(Base):
+    """结构化章摘要（记忆压缩 + RAG 检索源）。"""
+    __tablename__ = "novel_chapter_summary"
+    __table_args__ = (UniqueConstraint("job_id", "chapter_idx", name="uq_novel_summary"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    job_id: Mapped[str] = mapped_column(String(64), index=True)
+    chapter_idx: Mapped[int] = mapped_column(Integer, default=0)
+    summary_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
+
+
+class NovelFactLedger(Base):
+    """事实台账（fact/foreshadow/resource/knowledge 条目，双轨 + 伏笔回收）。"""
+    __tablename__ = "novel_fact_ledger"
+    __table_args__ = (Index("ix_novel_ledger_job_kind", "job_id", "kind"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    job_id: Mapped[str] = mapped_column(String(64), index=True)
+    kind: Mapped[str] = mapped_column(String(16), default="fact")
+    key: Mapped[str] = mapped_column(String(256), default="")
+    value_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    opened_idx: Mapped[int] = mapped_column(Integer, default=0)
+    planned_close_idx: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    closed_idx: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    status: Mapped[str] = mapped_column(String(16), default="open")  # open|closed|dropped
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow, onupdate=_utcnow)
+
+
+class NovelQaReport(Base):
+    """章节质检报告。"""
+    __tablename__ = "novel_qa_report"
+    __table_args__ = (Index("ix_novel_qa_job_ch", "job_id", "chapter_idx"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    job_id: Mapped[str] = mapped_column(String(64), index=True)
+    chapter_idx: Mapped[int] = mapped_column(Integer, default=0)
+    scores_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    issues_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    verdict: Mapped[str] = mapped_column(String(16), default="pass")
+    model: Mapped[str] = mapped_column(String(128), default="")
+    cost_cny: Mapped[float] = mapped_column(Float, default=0.0)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)

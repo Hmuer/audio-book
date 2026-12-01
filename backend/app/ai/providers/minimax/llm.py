@@ -453,6 +453,7 @@ class MiniMaxLLMProvider(BaseLLMProvider):
         use_fast_model: bool = False,
         max_retries: int = 3,
         usage_sink: Optional[Callable[[LLMUsage], None]] = None,
+        model: Optional[str] = None,
     ) -> T:
         import time as _time
         # H-22 熔断快速失败：402 配额窗口内的调用不发 HTTP、瞬间失败。
@@ -463,7 +464,7 @@ class MiniMaxLLMProvider(BaseLLMProvider):
                 "LLM 配额已耗尽（HTTP 402 熔断中，本周期内调用直接快速失败）。"
                 "请等待配额周期重置后重试；已完成部分有 checkpoint，重跑将断点续跑。"
             )
-        model = self.model_fast if use_fast_model else self.model_pro
+        model = model or (self.model_fast if use_fast_model else self.model_pro)
         sys_prompt = (
             system_prompt
             or "你是一个专业的中文 AI 助手，严格按照 JSON Schema 返回结构化结果，只输出 JSON，不要任何额外文字或 markdown。"

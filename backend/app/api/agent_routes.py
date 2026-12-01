@@ -36,7 +36,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Query
+from fastapi import APIRouter, Body, Depends, Header, HTTPException, Query
 from pydantic import BaseModel, Field
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
@@ -592,3 +592,103 @@ async def agent_list_runs(
         "count": len(rows),
         "spent_cny": round(sum(float(r.cost_cny or 0) for r in rows), 6),
     }
+
+
+# =====================================================================
+# AI 小说创作（novel）Agent 接口 —— P1，供 DSH 无头编排
+# =====================================================================
+class AgentNovelCreateReq(BaseModel):
+    theme: str = ""
+    genre: str = ""
+    audience: str = "general"
+    target_chapters: int = 10
+    words_per_chapter: int = 2500
+    budget_cny: float = 0.0
+    idempotency_key: str | None = None
+
+
+class AgentNovelStageReq(BaseModel):
+    from_chapter: int | None = None
+    to_chapter: int | None = None
+    chapter_idx: int | None = None
+
+
+@router.post("/novel/jobs")
+async def agent_novel_create(req: AgentNovelCreateReq):
+    import uuid as _uuid
+    from datetime import UTC as _UTC, datetime as _dt
+    from ..services import novel_queue  # noqa: F401
+
+    factory = get_session_factory()
+    async with factory() as s:
+        if req.idempotency_key:
+            existing = (await s.execute(
+                select(CreationJob).where(CreationJob.idempotency_key == req.idempotency_key)
+            )).scalar_one_or_none()
+            if existing:
+                return _job_public(existing)
+        now = _dt.now(_UTC).replace(tzinfo=None)
+        job = CreationJob(
+            job_id=_uuid.uuid4().hex, content_type="novel", workflow_version="novel-v1",
+            stage="concept", status="draft", title="", owner_user_id=None,
+            idempotency_key=req.idempotency_key,
+            payload_json=json.dumps({"params": {
+                "theme": req.theme, "genre": req.genre, "audience": req.audience,
+                "target_chapters": int(req.target_chapters or 10),
+                "words_per_chapter": int(req.words_per_chapter or 2500),
+                "mode": "batch", "goal": "audiobook",
+            }}, ensure_ascii=False),
+            budget_cny=float(req.budget_cny or settings.AGENT_TASK_BUDGET_CNY or 0.0),
+            created_at=now, updated_at=now,
+        )
+        s.add(job)
+        await s.commit()
+        await s.refresh(job)
+        return _job_public(job)
+
+
+@router.get("/novel/jobs/{job_id}")
+async def agent_novel_get(job_id: str):
+    factory = get_session_factory()
+    async with factory() as s:
+        job = await s.get(CreationJob, job_id)
+        if not job or job.content_type != "novel":
+            raise HTTPException(404, "创作任务不存在")
+        return _job_public(job)
+
+
+@router.post("/novel/jobs/{job_id}/stage/{stage}")
+async def agent_novel_stage(job_id: str, stage: str, req: AgentNovelStageReq = Body(default=AgentNovelStageReq())):
+    from ..services import novel_queue
+    from ..services.novel import orchestrator
+
+    if stage not in orchestrator.STAGE_HANDLERS:
+        raise HTTPException(400, f"未知阶段: {stage}")
+    factory = get_session_factory()
+    async with factory() as s:
+        job = await s.get(CreationJob, job_id)
+        if not job or job.content_type != "novel":
+            raise HTTPException(404, "创作任务不存在")
+        target = int((json.loads(job.payload_json or "{}").get("params", {}) or {}).get("target_chapters") or 10)
+    if stage == "write":
+        for idx in range(int(req.from_chapter or 1), int(req.to_chapter or target) + 1):
+            await novel_queue.submit(job_id, "write", chapter_idx=idx)
+    elif stage == "qa" and not req.chapter_idx:
+        for idx in range(1, target + 1):
+            await novel_queue.submit(job_id, "qa", chapter_idx=idx)
+    else:
+        await novel_queue.submit(job_id, stage, chapter_idx=int(req.chapter_idx or 0))
+    return {"queued": True, "stage": stage}
+
+
+@router.post("/novel/jobs/{job_id}/run-all")
+async def agent_novel_run_all(job_id: str):
+    from ..services import novel_queue
+    await novel_queue.submit(job_id, "run_all")
+    return {"queued": True, "stage": "run_all"}
+
+
+@router.post("/novel/jobs/{job_id}/to-audiobook")
+async def agent_novel_to_audiobook(job_id: str):
+    from ..services.novel.audiobook_bridge import to_audiobook
+    return await to_audiobook(job_id, trigger_build=False)

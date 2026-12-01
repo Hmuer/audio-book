@@ -227,6 +227,8 @@ function NovelStudio({ jobId }: { jobId: string }) {
         <div className="flex items-center gap-2">
           <a className="btn-secondary" href={api.novelExportUrl(jobId, 'md')}>导出 md</a>
           <a className="btn-secondary" href={api.novelExportUrl(jobId, 'txt')}>导出 txt</a>
+          <a className="btn-secondary" href={api.novelExportUrl(jobId, 'epub')}>导出 epub</a>
+          <button className="btn-secondary" disabled={busy} onClick={() => act('run_all')}>一键成书</button>
           <button className="btn-primary" disabled={busy} onClick={toAudio}>一键转有声书</button>
         </div>
       </div>

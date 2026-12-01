@@ -1,4 +1,4 @@
-"""AI 小说创作 P0 单元/集成测试（离线，使用 Fake LLM）。"""
+"""AI 小说创作 P0/P1 单元/集成测试（离线，Fake LLM）。"""
 from __future__ import annotations
 
 import json
@@ -8,17 +8,19 @@ import pytest
 
 from backend.app.ai.base import LLMUsage, LLMTextResult
 from backend.app.services.novel import qa, exporter, orchestrator
-from backend.app.services.novel.schemas import ConceptCard, OutlineTree, QAReport
+from backend.app.services.novel.schemas import ConceptCard, OutlineTree, QAReport, ChapterMeta
 
 
 class FakeNovelLLM:
     def __init__(self):
         self.structured = []
         self.texts = 0
+        self.models = []
 
     async def chat_structured(self, prompt, schema, **kw):
         name = schema.__name__
         self.structured.append(name)
+        self.models.append(kw.get("model"))
         if name == "ConceptCard":
             return schema(title="试炼之路", title_candidates=["试炼之路"], premise="少年踏入险境",
                           genre="玄幻", audience="male", target_chapters=2, words_per_chapter=1200,
@@ -33,7 +35,8 @@ class FakeNovelLLM:
                 {"idx": 2, "title": "初战", "goal": "试炼", "word_target": 1200},
             ])
         if name == "ChapterMeta":
-            return schema(title="初入江湖", summary={"events": ["入宗"]}, hook_type="悬念")
+            return schema(title="初入江湖", summary={"events": ["入宗"], "foreshadow_planted": ["神秘玉佩"]},
+                          hook_type="悬念")
         if name == "QAReport":
             return schema(scores={"consistency": 82, "character": 82, "plot": 82,
                                   "world": 82, "readability": 82, "hook": 82}, issues=[], verdict="pass")
@@ -42,17 +45,17 @@ class FakeNovelLLM:
     async def chat_text(self, prompt, **kw):
         self.texts += 1
         return LLMTextResult(text=("测试正文内容一段。" * 300),
-                             usage=LLMUsage(tokens_in=100, tokens_out=200, model="fake-model"),
+                             usage=LLMUsage(tokens_in=100, tokens_out=200, model=kw.get("model") or "fake-model"),
                              finish_reason="stop")
 
 
-def _new_job(job_id="jobtest1", budget=50.0):
+def _new_job(job_id="jobtest1", budget=50.0, target=2):
     from backend.app.db.models import CreationJob
     return CreationJob(
         job_id=job_id, content_type="novel", workflow_version="novel-v1",
         stage="concept", status="draft", title="", owner_user_id=1,
         payload_json=json.dumps({"params": {"theme": "少年成长", "genre": "玄幻",
-                                            "target_chapters": 2, "words_per_chapter": 1200}}),
+                                            "target_chapters": target, "words_per_chapter": 1200}}),
         budget_cny=budget,
         created_at=datetime.now(UTC).replace(tzinfo=None),
         updated_at=datetime.now(UTC).replace(tzinfo=None),
@@ -63,8 +66,7 @@ def _new_job(job_id="jobtest1", budget=50.0):
 def test_qa_placeholder_and_truncation():
     report = qa.evaluate("主角走进房间，他", word_target=100)
     dims = {i.dimension for i in report.issues}
-    assert "placeholder" in dims
-    assert "truncation" in dims
+    assert "placeholder" in dims and "truncation" in dims
     assert report.verdict == "needs_human"
 
 
@@ -73,24 +75,31 @@ def test_qa_pass():
     report = qa.evaluate(text, word_target=1200,
                          llm_scores={"consistency": 85, "character": 85, "plot": 85,
                                      "world": 85, "readability": 85, "hook": 85})
-    assert report.scores["overall"] > 75
-    assert report.verdict == "pass"
+    assert report.scores["overall"] > 75 and report.verdict == "pass"
 
 
-def test_exporter_heading_and_bytes():
+def test_exporter_formats_and_label():
     assert exporter.chapter_heading(3, "风起") == "第3章 风起"
     content, filename, _ = exporter.export_bytes("测试书", [(1, "开端", "正文。")], "txt")
-    assert filename == "测试书.txt"
-    assert "第1章 开端" in content.decode("utf-8")
+    s = content.decode("utf-8")
+    assert filename == "测试书.txt" and "第1章 开端" in s and "AI" in s
+    md, _, _ = exporter.export_bytes("测试书", [(1, "开端", "正文。")], "md")
+    assert b"AI" in md
+
+
+def test_export_epub():
+    try:
+        import ebooklib  # noqa: F401
+    except Exception:
+        pytest.skip("ebooklib 未安装")
+    data, filename, media = exporter.export_bytes("测试书", [(1, "开端", "正文。")], "epub")
+    assert filename.endswith(".epub") and media == "application/epub+zip" and len(data) > 100
 
 
 def test_schemas_defaults():
-    card = ConceptCard()
-    assert card.audience == "general"
-    tree = OutlineTree()
-    assert tree.chapters == []
-    rep = QAReport()
-    assert rep.verdict == "pass"
+    assert ConceptCard().audience == "general"
+    assert OutlineTree().chapters == []
+    assert QAReport().verdict == "pass"
 
 
 # ---------------- 集成（Fake LLM + 临时 DB） ----------------
@@ -109,13 +118,51 @@ async def test_pipeline_end_to_end(db_session, monkeypatch):
     fin = await orchestrator.run_stage("job_e2e", "finalize")
     assert fin["status"] == "ready" and fin["chapters"] == 2
 
-    from backend.app.db.models import CreationJob, NovelChapterDraft
+    from backend.app.db.models import (CreationJob, NovelChapterDraft, NovelBible,
+                                       NovelCharacter, NovelChapterSummary, NovelFactLedger, NovelQaReport)
     from sqlalchemy import select
     job = await db_session.get(CreationJob, "job_e2e")
-    assert job.stage == "finalize" and job.status == "ready"
-    drafts = (await db_session.execute(
-        select(NovelChapterDraft).where(NovelChapterDraft.job_id == "job_e2e"))).scalars().all()
-    assert len({d.chapter_idx for d in drafts}) == 2
+    assert job.status == "ready"
+    assert (await db_session.get(NovelBible, "job_e2e")) is not None
+    chars = (await db_session.execute(select(NovelCharacter).where(NovelCharacter.job_id == "job_e2e"))).scalars().all()
+    assert len(chars) == 1
+    summ = (await db_session.execute(select(NovelChapterSummary).where(NovelChapterSummary.job_id == "job_e2e"))).scalars().all()
+    assert len(summ) == 2
+    led = (await db_session.execute(select(NovelFactLedger).where(NovelFactLedger.job_id == "job_e2e"))).scalars().all()
+    assert len(led) >= 2  # 每章埋伏笔
+    qa_rows = (await db_session.execute(select(NovelQaReport).where(NovelQaReport.job_id == "job_e2e"))).scalars().all()
+    assert len(qa_rows) >= 1
+
+
+async def test_run_all(db_session, monkeypatch):
+    fake = FakeNovelLLM()
+    monkeypatch.setattr(orchestrator, "get_llm", lambda: fake)
+    db_session.add(_new_job("job_all"))
+    await db_session.commit()
+    r = await orchestrator.run_stage("job_all", "run_all")
+    assert r["status"] == "ready" and r["chapters"] == 2
+
+
+async def test_model_routing(db_session, monkeypatch):
+    from backend.app.core import config as cfgmod
+    monkeypatch.setattr(cfgmod.settings, "NOVEL_DEFAULT_ROLE_MODELS", '{"concept": "modelC", "extract": "modelE"}')
+    fake = FakeNovelLLM()
+    monkeypatch.setattr(orchestrator, "get_llm", lambda: fake)
+    db_session.add(_new_job("job_route"))
+    await db_session.commit()
+    await orchestrator.run_stage("job_route", "concept")
+    assert "modelC" in fake.models
+
+
+async def test_version_increment(db_session, monkeypatch):
+    fake = FakeNovelLLM()
+    monkeypatch.setattr(orchestrator, "get_llm", lambda: fake)
+    db_session.add(_new_job("job_ver"))
+    await db_session.commit()
+    meta = ChapterMeta(title="t", summary={}, hook_type="x")
+    v1 = await orchestrator._save_draft("job_ver", 1, "正文一。", meta)
+    v2 = await orchestrator._save_draft("job_ver", 1, "正文二。", meta)
+    assert (v1, v2) == (1, 2)
 
 
 async def test_budget_blocks(db_session, monkeypatch):

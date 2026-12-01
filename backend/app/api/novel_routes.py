@@ -329,4 +329,126 @@ async def delete_job(job_id: str, user: User = Depends(get_current_user)):
         await s.execute(delete(NovelQueueItem).where(NovelQueueItem.job_id == job_id))
         await s.execute(delete(NovelChapterDraft).where(NovelChapterDraft.job_id == job_id))
         await s.commit()
+    try:
+        import shutil
+        from pathlib import Path
+        shutil.rmtree(Path(settings.DATA_DIR) / "novel" / job_id, ignore_errors=True)
+    except Exception:
+        pass
     return {"deleted": True}
+
+
+# --------------------------- P1：编辑 / 批量 / 统计 ---------------------------
+class PatchBibleReq(BaseModel):
+    data: dict
+
+
+class PatchCharactersReq(BaseModel):
+    characters: list
+
+
+class PatchOutlineReq(BaseModel):
+    chapters: list
+
+
+class PatchChapterReq(BaseModel):
+    content: str
+    expected_version: Optional[int] = None
+
+
+@router.post("/jobs/{job_id}/run-all")
+async def run_all(job_id: str, user: User = Depends(get_current_user)):
+    _ensure_enabled()
+    factory = get_session_factory()
+    async with factory() as s:
+        await _get_job_checked(s, job_id, user, writable=True)
+    await novel_queue.submit(job_id, "run_all")
+    return {"queued": 1, "stage": "run_all"}
+
+
+@router.patch("/jobs/{job_id}/bible")
+async def patch_bible(job_id: str, req: PatchBibleReq, user: User = Depends(get_current_user)):
+    factory = get_session_factory()
+    async with factory() as s:
+        await _get_job_checked(s, job_id, user, writable=True)
+    payload = await orchestrator._get_payload(job_id)
+    payload["bible"] = req.data
+    await orchestrator._set_payload(job_id, payload)
+    await orchestrator._persist_bible(job_id, req.data)
+    return {"ok": True}
+
+
+@router.patch("/jobs/{job_id}/characters")
+async def patch_characters(job_id: str, req: PatchCharactersReq, user: User = Depends(get_current_user)):
+    factory = get_session_factory()
+    async with factory() as s:
+        await _get_job_checked(s, job_id, user, writable=True)
+    payload = await orchestrator._get_payload(job_id)
+    payload["characters"] = req.characters
+    await orchestrator._set_payload(job_id, payload)
+    await orchestrator._persist_characters(job_id, req.characters)
+    return {"ok": True}
+
+
+@router.patch("/jobs/{job_id}/outline")
+async def patch_outline(job_id: str, req: PatchOutlineReq, user: User = Depends(get_current_user)):
+    factory = get_session_factory()
+    async with factory() as s:
+        await _get_job_checked(s, job_id, user, writable=True)
+    payload = await orchestrator._get_payload(job_id)
+    outline = payload.get("outline", {})
+    outline["chapters"] = req.chapters
+    payload["outline"] = outline
+    await orchestrator._set_payload(job_id, payload)
+    return {"ok": True}
+
+
+@router.patch("/jobs/{job_id}/chapters/{chapter_idx}")
+async def patch_chapter(job_id: str, chapter_idx: int, req: PatchChapterReq,
+                        user: User = Depends(get_current_user)):
+    factory = get_session_factory()
+    async with factory() as s:
+        await _get_job_checked(s, job_id, user, writable=True)
+        rows = (await s.execute(
+            select(NovelChapterDraft).where(
+                NovelChapterDraft.job_id == job_id, NovelChapterDraft.chapter_idx == chapter_idx)
+            .order_by(NovelChapterDraft.version.desc())
+        )).scalars().all()
+    latest = rows[0] if rows else None
+    if req.expected_version is not None and latest and int(req.expected_version) != int(latest.version):
+        raise HTTPException(409, f"版本冲突：当前 v{latest.version}")
+    new_version = (max([r.version for r in rows]) + 1) if rows else 1
+    from pathlib import Path
+    d = Path(settings.DATA_DIR) / "novel" / job_id / "chapters"
+    d.mkdir(parents=True, exist_ok=True)
+    p = d / f"{int(chapter_idx):05d}_v{new_version}.txt"
+    p.write_text(req.content, encoding="utf-8")
+    from ..services.novel.qa import count_chinese_words
+    factory = get_session_factory()
+    async with factory() as s:
+        s.add(NovelChapterDraft(
+            job_id=job_id, chapter_idx=chapter_idx, version=new_version,
+            title=(latest.title if latest else ""), body_path=str(p),
+            word_count=count_chinese_words(req.content), status="draft",
+            summary_json=(latest.summary_json if latest else None),
+            qa_json=None, volume_idx=(latest.volume_idx if latest else 0),
+        ))
+        await s.commit()
+    return {"ok": True, "version": new_version}
+
+
+@router.get("/stats")
+async def novel_stats(user: User = Depends(get_current_user)):
+    from sqlalchemy import func
+    factory = get_session_factory()
+    async with factory() as s:
+        stmt = select(CreationJob).where(CreationJob.content_type == "novel")
+        if not is_admin_user(user):
+            stmt = stmt.where(CreationJob.owner_user_id == user.id)
+        jobs = (await s.execute(stmt)).scalars().all()
+        by_status = {}
+        total_cost = 0.0
+        for j in jobs:
+            by_status[j.status] = by_status.get(j.status, 0) + 1
+            total_cost += float(j.spent_cny or 0.0)
+        return {"total": len(jobs), "by_status": by_status, "total_cost_cny": round(total_cost, 4)}

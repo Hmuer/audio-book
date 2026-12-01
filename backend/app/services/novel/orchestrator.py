@@ -1,7 +1,7 @@
-"""小说创作阶段编排（P0）。
+"""小说创作阶段编排（P0 + P1）。
 
-每个阶段函数自行完成：读取 job/payload → 调 LLM → 记账 → 落库。
-被 novel_queue 的 worker 或单元测试直接调用。
+每个阶段函数自读 job/payload → 调 LLM → 记账 → 落库（含故事圣经/角色/摘要/台账/质检）。
+P1：RAG-lite 事实锚点、双轨/伏笔台账、检查型质检+定向返修、按角色模型路由、分卷、run-all。
 """
 from __future__ import annotations
 
@@ -12,11 +12,15 @@ from pathlib import Path
 from sqlalchemy import select, delete
 
 from ...db.session import get_session_factory
-from ...db.models import CreationJob, NovelOutline, NovelChapterDraft
+from ...db.models import (
+    CreationJob, NovelOutline, NovelChapterDraft, NovelBible, NovelCharacter,
+    NovelChapterSummary, NovelFactLedger, NovelQaReport,
+)
 from ...core.config import settings
 from ...ai.factory import get_llm
 from . import schemas, prompts, memory, qa, exporter
 from .usage import record_usage, check_budget
+from .model_router import role_model
 
 logger = logging.getLogger("novel.orchestrator")
 
@@ -78,17 +82,166 @@ def _usage_sink(holder: dict):
 
 async def _call_structured(job_id: str, stage: str, prompt: str, schema, *,
                            system_prompt: str, temperature: float = 0.8,
-                           max_tokens: int = 4000, chapter_idx: int = 0):
+                           max_tokens: int = 4000, chapter_idx: int = 0,
+                           role: str | None = None):
     holder: dict = {}
     result = await get_llm().chat_structured(
         prompt, schema, system_prompt=system_prompt,
         temperature=temperature, max_tokens=max_tokens,
+        model=role_model(role or stage),
         usage_sink=_usage_sink(holder),
     )
     if holder.get("usage") is not None:
         await record_usage(job_id, chapter_idx=chapter_idx, stage=stage, usage=holder["usage"])
         await check_budget(job_id)
     return result
+
+
+async def _chat_text(job_id: str, stage: str, prompt: str, *, role: str,
+                     max_tokens: int, temperature: float = 0.85, chapter_idx: int = 0) -> str:
+    res = await get_llm().chat_text(
+        prompt, system_prompt="你是专业中文小说作家", temperature=temperature,
+        max_tokens=max_tokens, model=role_model(role),
+    )
+    await record_usage(job_id, chapter_idx=chapter_idx, stage=stage, usage=res.usage)
+    await check_budget(job_id)
+    return res.text
+
+
+# ---------------------------------------------------------------------------
+# 落库：圣经 / 角色 / 摘要 / 台账 / 质检
+# ---------------------------------------------------------------------------
+async def _persist_bible(job_id: str, bible: dict) -> None:
+    factory = get_session_factory()
+    async with factory() as s:
+        row = await s.get(NovelBible, job_id)
+        if row is None:
+            row = NovelBible(job_id=job_id)
+            s.add(row)
+        row.world_json = json.dumps(bible.get("world", ""), ensure_ascii=False)
+        for k in ("power_system", "timeline", "factions", "glossary"):
+            setattr(row, f"{k}_json", json.dumps(bible.get(k, []), ensure_ascii=False))
+        await s.commit()
+
+
+async def _persist_characters(job_id: str, characters: list) -> None:
+    factory = get_session_factory()
+    async with factory() as s:
+        await s.execute(delete(NovelCharacter).where(NovelCharacter.job_id == job_id))
+        for c in characters:
+            s.add(NovelCharacter(
+                job_id=job_id, name=str(c.get("name", "")), role=str(c.get("role", "supporting")),
+                profile_json=json.dumps(c, ensure_ascii=False),
+                state_json=json.dumps({"current_state": c.get("current_state", "")}, ensure_ascii=False),
+            ))
+        await s.commit()
+
+
+async def _persist_summary(job_id: str, idx: int, meta: schemas.ChapterMeta) -> None:
+    factory = get_session_factory()
+    async with factory() as s:
+        row = (await s.execute(
+            select(NovelChapterSummary).where(
+                NovelChapterSummary.job_id == job_id, NovelChapterSummary.chapter_idx == idx)
+        )).scalar_one_or_none()
+        if row is None:
+            row = NovelChapterSummary(job_id=job_id, chapter_idx=idx)
+            s.add(row)
+        row.summary_json = json.dumps(meta.model_dump(), ensure_ascii=False)
+        await s.commit()
+
+
+async def _persist_ledger(job_id: str, idx: int, meta: schemas.ChapterMeta) -> None:
+    summ = meta.summary or {}
+    planted = summ.get("foreshadow_planted") or []
+    paid = summ.get("foreshadow_paid") or []
+    factory = get_session_factory()
+    async with factory() as s:
+        for key in planted:
+            s.add(NovelFactLedger(job_id=job_id, kind="foreshadow", key=str(key)[:256],
+                                 value_json=json.dumps({"text": key}, ensure_ascii=False),
+                                 opened_idx=idx, status="open"))
+        for key in paid:
+            rows = (await s.execute(
+                select(NovelFactLedger).where(
+                    NovelFactLedger.job_id == job_id, NovelFactLedger.kind == "foreshadow",
+                    NovelFactLedger.key == str(key)[:256], NovelFactLedger.status == "open")
+            )).scalars().all()
+            if rows:
+                for r in rows:
+                    r.status = "closed"
+                    r.closed_idx = idx
+            else:
+                s.add(NovelFactLedger(job_id=job_id, kind="foreshadow", key=str(key)[:256],
+                                     value_json=json.dumps({"text": key}, ensure_ascii=False),
+                                     opened_idx=idx, closed_idx=idx, status="closed"))
+        await s.commit()
+
+
+async def _persist_qa(job_id: str, idx: int, report: schemas.QAReport, model: str = "") -> None:
+    factory = get_session_factory()
+    async with factory() as s:
+        s.add(NovelQaReport(
+            job_id=job_id, chapter_idx=idx,
+            scores_json=json.dumps(report.scores, ensure_ascii=False),
+            issues_json=json.dumps([i.model_dump() for i in report.issues], ensure_ascii=False),
+            verdict=report.verdict, model=model,
+        ))
+        await s.commit()
+
+
+# ---------------------------------------------------------------------------
+# RAG-lite 事实锚点 + 记忆
+# ---------------------------------------------------------------------------
+async def _rag_facts(job_id: str, plan: dict, limit: int = 6) -> str:
+    """从章摘要 + 未回收伏笔 + 术语表做关键词检索，返回事实锚点文本。"""
+    terms = [str(x) for x in (plan.get("cast") or [])]
+    goal = str(plan.get("goal", ""))
+    terms += [t for t in [goal[:12]] if t]
+    factory = get_session_factory()
+    async with factory() as s:
+        summaries = (await s.execute(
+            select(NovelChapterSummary).where(NovelChapterSummary.job_id == job_id)
+            .order_by(NovelChapterSummary.chapter_idx)
+        )).scalars().all()
+        open_fs = (await s.execute(
+            select(NovelFactLedger).where(
+                NovelFactLedger.job_id == job_id, NovelFactLedger.kind == "foreshadow",
+                NovelFactLedger.status == "open")
+        )).scalars().all()
+    candidates: list[tuple[int, str]] = []
+    for r in summaries:
+        try:
+            sdata = json.loads(r.summary_json or "{}")
+        except Exception:
+            sdata = {}
+        text = json.dumps(sdata, ensure_ascii=False)
+        score = sum(1 for t in terms if t and t in text)
+        if score > 0:
+            candidates.append((score, f"[第{r.chapter_idx}章摘要] {text[:300]}"))
+    for f in open_fs[:limit]:
+        candidates.append((1, f"[未回收伏笔·{f.key}] 埋设于第{f.opened_idx}章，需在本章/后续回收"))
+    candidates.sort(key=lambda x: -x[0])
+    picked = [c[1] for c in candidates[:limit]]
+    return "\n".join(picked) if picked else "（无）"
+
+
+async def _recent_summaries(job_id: str, before_idx: int, k: int) -> list[dict]:
+    factory = get_session_factory()
+    async with factory() as s:
+        rows = (await s.execute(
+            select(NovelChapterSummary).where(
+                NovelChapterSummary.job_id == job_id,
+                NovelChapterSummary.chapter_idx < before_idx,
+            ).order_by(NovelChapterSummary.chapter_idx)
+        )).scalars().all()
+    out = []
+    for r in rows:
+        try:
+            out.append({"chapter_idx": r.chapter_idx, "summary": json.loads(r.summary_json or "{}")})
+        except Exception:
+            out.append({"chapter_idx": r.chapter_idx, "summary": {}})
+    return out[-int(k or 8):]
 
 
 # ---------------------------------------------------------------------------
@@ -98,15 +251,15 @@ async def gen_concept(job_id: str) -> dict:
     payload = await _get_payload(job_id)
     p = payload.get("params", {})
     prompt = prompts.render(
-        "concept",
-        genre=p.get("genre", ""), subgenre=p.get("subgenre", ""),
+        "concept", genre=p.get("genre", ""), subgenre=p.get("subgenre", ""),
         audience=p.get("audience", "general"),
         target_chapters=p.get("target_chapters", 20),
         words_per_chapter=p.get("words_per_chapter", settings.NOVEL_CHAPTER_WORDS),
         theme=p.get("theme", ""),
     )
     card = await _call_structured(job_id, "concept", prompt, schemas.ConceptCard,
-                                  system_prompt="你是资深中文网文策划", temperature=0.9, max_tokens=2000)
+                                  system_prompt="你是资深中文网文策划", temperature=0.9, max_tokens=2000,
+                                  role="concept")
     payload["concept"] = card.model_dump()
     await _set_payload(job_id, payload)
     await _set_job(job_id, stage="concept", status="in_review", title=card.title or "")
@@ -115,12 +268,14 @@ async def gen_concept(job_id: str) -> dict:
 
 async def gen_bible(job_id: str) -> dict:
     payload = await _get_payload(job_id)
-    concept = payload.get("concept", {})
-    prompt = prompts.render("bible", concept=json.dumps(concept, ensure_ascii=False))
+    prompt = prompts.render("bible", concept=json.dumps(payload.get("concept", {}), ensure_ascii=False))
     bible = await _call_structured(job_id, "bible", prompt, schemas.StoryBible,
-                                   system_prompt="你是小说世界观架构师", temperature=0.8, max_tokens=3000)
-    payload["bible"] = bible.model_dump()
+                                   system_prompt="你是小说世界观架构师", temperature=0.8, max_tokens=3000,
+                                   role="bible")
+    d = bible.model_dump()
+    payload["bible"] = d
     await _set_payload(job_id, payload)
+    await _persist_bible(job_id, d)
     await _set_job(job_id, stage="bible", status="in_review")
     return {"stage": "bible"}
 
@@ -133,11 +288,30 @@ async def gen_characters(job_id: str) -> dict:
         bible=json.dumps(payload.get("bible", {}), ensure_ascii=False),
     )
     roster = await _call_structured(job_id, "characters", prompt, schemas.CharacterRoster,
-                                    system_prompt="你是小说角色设计师", temperature=0.8, max_tokens=3000)
-    payload["characters"] = [c.model_dump() for c in roster.characters]
+                                    system_prompt="你是小说角色设计师", temperature=0.8, max_tokens=3000,
+                                    role="characters")
+    chars = [c.model_dump() for c in roster.characters]
+    payload["characters"] = chars
     await _set_payload(job_id, payload)
+    await _persist_characters(job_id, chars)
     await _set_job(job_id, stage="characters", status="in_review")
-    return {"stage": "characters", "count": len(roster.characters)}
+    return {"stage": "characters", "count": len(chars)}
+
+
+def _volume_rules() -> dict:
+    try:
+        return json.loads(settings.NOVEL_VOLUME_RULES_JSON or "{}")
+    except Exception:
+        return {}
+
+
+def _chapters_per_volume(total: int) -> int:
+    rules = _volume_rules()
+    if total < 100:
+        return 0
+    if total >= 1000:
+        return int(rules.get("gte1000", 100) or 100)
+    return int(rules.get("100_999", 50) or 50)
 
 
 async def gen_outline(job_id: str) -> dict:
@@ -152,29 +326,43 @@ async def gen_outline(job_id: str) -> dict:
         characters=json.dumps(payload.get("characters", []), ensure_ascii=False),
     )
     tree = await _call_structured(job_id, "outline", prompt, schemas.OutlineTree,
-                                  system_prompt="你是小说大纲策划", temperature=0.8, max_tokens=6000)
+                                  system_prompt="你是小说大纲策划", temperature=0.8, max_tokens=6000,
+                                  role="outline")
     chapters = list(tree.chapters)
-    # 数量校验补齐（缺失则用占位章纲补足；多余则截断）
     if len(chapters) < target:
         for i in range(len(chapters) + 1, target + 1):
-            chapters.append(schemas.ChapterPlan(idx=i, title=f"第{i}章", goal="推进主线", word_target=int(concept.get("words_per_chapter") or settings.NOVEL_CHAPTER_WORDS)))
+            chapters.append(schemas.ChapterPlan(idx=i, title=f"第{i}章", goal="推进主线",
+                                                word_target=int(concept.get("words_per_chapter") or settings.NOVEL_CHAPTER_WORDS)))
     chapters = chapters[:target]
     for i, c in enumerate(chapters, start=1):
         c.idx = i
-    payload["outline"] = {"main_line": tree.main_line, "volumes": [v.model_dump() for v in tree.volumes],
+    # 分卷
+    per_vol = _chapters_per_volume(target)
+    volumes = []
+    if per_vol > 0:
+        for vi, start in enumerate(range(1, target + 1, per_vol), start=1):
+            end = min(target, start + per_vol - 1)
+            volumes.append({"idx": vi, "title": f"第{vi}卷", "summary": "", "start": start, "end": end})
+    else:
+        volumes.append({"idx": 1, "title": "第一卷", "summary": "", "start": 1, "end": target})
+    payload["outline"] = {"main_line": tree.main_line,
+                          "volumes": [v.model_dump() for v in tree.volumes] or volumes,
                           "chapters": [c.model_dump() for c in chapters], "frozen": False}
     await _set_payload(job_id, payload)
-    # 落 novel_outline（章级），便于检索/展示
     factory = get_session_factory()
     async with factory() as s:
         await s.execute(delete(NovelOutline).where(NovelOutline.job_id == job_id))
+        for v in volumes:
+            s.add(NovelOutline(job_id=job_id, level="volume", idx=v["idx"], title=v["title"],
+                               summary=f"第{v['start']}-{v['end']}章", data_json=json.dumps(v, ensure_ascii=False)))
         for c in chapters:
+            vidx = next((v["idx"] for v in volumes if v["start"] <= c.idx <= v["end"]), 1)
             s.add(NovelOutline(job_id=job_id, level="chapter", idx=c.idx, title=c.title,
-                               summary=c.goal, data_json=json.dumps(c.model_dump(), ensure_ascii=False),
+                               summary=c.goal, data_json=json.dumps({**c.model_dump(), "volume_idx": vidx}, ensure_ascii=False),
                                status="planned"))
         await s.commit()
     await _set_job(job_id, stage="outline", status="in_review")
-    return {"stage": "outline", "chapters": len(chapters)}
+    return {"stage": "outline", "chapters": len(chapters), "volumes": len(volumes)}
 
 
 async def freeze_outline(job_id: str) -> dict:
@@ -199,39 +387,14 @@ def _find_plan(outline: dict, idx: int) -> dict:
     return {"idx": idx, "title": f"第{idx}章", "goal": "推进主线"}
 
 
-async def _recent_summaries(job_id: str, before_idx: int, k: int) -> list[dict]:
-    factory = get_session_factory()
-    async with factory() as s:
-        rows = (await s.execute(
-            select(NovelChapterDraft).where(
-                NovelChapterDraft.job_id == job_id,
-                NovelChapterDraft.chapter_idx < before_idx,
-            ).order_by(NovelChapterDraft.chapter_idx, NovelChapterDraft.version)
-        )).scalars().all()
-    out, seen = [], set()
-    for r in reversed(rows):
-        if r.chapter_idx in seen:
-            continue
-        seen.add(r.chapter_idx)
-        try:
-            out.append({"chapter_idx": r.chapter_idx,
-                        "summary": json.loads(r.summary_json) if r.summary_json else {}})
-        except Exception:
-            out.append({"chapter_idx": r.chapter_idx, "summary": {}})
-    out.reverse()
-    return out[-int(k or 8):]
-
-
 async def _current_draft(job_id: str, idx: int) -> NovelChapterDraft | None:
     factory = get_session_factory()
     async with factory() as s:
-        row = (await s.execute(
+        return (await s.execute(
             select(NovelChapterDraft).where(
-                NovelChapterDraft.job_id == job_id,
-                NovelChapterDraft.chapter_idx == idx,
+                NovelChapterDraft.job_id == job_id, NovelChapterDraft.chapter_idx == idx,
             ).order_by(NovelChapterDraft.version.desc()).limit(1)
         )).scalar_one_or_none()
-    return row
 
 
 def _read_body(path: str) -> str:
@@ -241,60 +404,58 @@ def _read_body(path: str) -> str:
         return ""
 
 
+async def _save_draft(job_id: str, idx: int, prose: str, meta: schemas.ChapterMeta,
+                      status: str = "draft") -> int:
+    factory = get_session_factory()
+    async with factory() as s:
+        versions = (await s.execute(
+            select(NovelChapterDraft.version).where(
+                NovelChapterDraft.job_id == job_id, NovelChapterDraft.chapter_idx == idx)
+        )).scalars().all()
+        version = (max(versions) + 1) if versions else 1
+    body_path = _body_path(job_id, idx, version)
+    body_path.write_text(prose, encoding="utf-8")
+    factory = get_session_factory()
+    async with factory() as s:
+        s.add(NovelChapterDraft(
+            job_id=job_id, chapter_idx=idx, volume_idx=0,
+            title=meta.title or "", body_path=str(body_path),
+            word_count=qa.count_chinese_words(prose), status=status,
+            summary_json=json.dumps(meta.model_dump(), ensure_ascii=False), version=version,
+        ))
+        await s.commit()
+    return version
+
+
 async def gen_chapter(job_id: str, chapter_idx: int) -> dict:
     payload = await _get_payload(job_id)
     outline = payload.get("outline", {})
     plan = _find_plan(outline, chapter_idx)
     k = int(settings.NOVEL_SUMMARY_LAST_K or 8)
     recent = await _recent_summaries(job_id, chapter_idx, k)
+    rag = await _rag_facts(job_id, plan, int(settings.NOVEL_RAG_TOP_K or 6))
     word_target = int(plan.get("word_target") or settings.NOVEL_CHAPTER_WORDS)
     prompt = prompts.render(
         "chapter_prose",
         bible=memory.format_bible(payload.get("bible")),
         characters=memory.format_characters(payload.get("characters")),
         recent_summaries=memory.format_recent_summaries(recent, k),
+        rag_facts=rag,
         chapter_plan=memory.format_chapter_plan(plan),
         word_target=word_target,
     )
-    text_res = await get_llm().chat_text(
-        prompt, system_prompt="你是专业中文小说作家", temperature=0.85,
-        max_tokens=int(settings.NOVEL_CHAPTER_MAX_TOKENS or 6000),
-    )
-    prose = text_res.text
-    await record_usage(job_id, chapter_idx=chapter_idx, stage="prose", usage=text_res.usage)
-    await check_budget(job_id)
-
-    # 结构化元信息（标题/摘要/连贯性）——正文之外单独调用
+    prose = await _chat_text(job_id, "prose", prompt, role="prose", chapter_idx=chapter_idx,
+                             max_tokens=int(settings.NOVEL_CHAPTER_MAX_TOKENS or 6000))
     meta_prompt = prompts.render("chapter_meta", prose=prose[:8000])
     meta = await _call_structured(job_id, "chapter_meta", meta_prompt, schemas.ChapterMeta,
-                                   system_prompt="你是小说编辑", temperature=0.2,
-                                   max_tokens=1500, chapter_idx=chapter_idx)
-
-    # 落库：版本号 = 现有最大 + 1
-    factory = get_session_factory()
-    async with factory() as s:
-        rows = (await s.execute(
-            select(NovelChapterDraft.version).where(
-                NovelChapterDraft.job_id == job_id,
-                NovelChapterDraft.chapter_idx == chapter_idx,
-            )
-        )).scalars().all()
-        version = (max(rows) + 1) if rows else 1
-    body_path = _body_path(job_id, chapter_idx, version)
-    body_path.write_text(prose, encoding="utf-8")
-    word_count = qa.count_chinese_words(prose)
-    factory = get_session_factory()
-    async with factory() as s:
-        s.add(NovelChapterDraft(
-            job_id=job_id, chapter_idx=chapter_idx, volume_idx=0,
-            title=meta.title or plan.get("title", ""), body_path=str(body_path),
-            word_count=word_count, status="draft",
-            summary_json=json.dumps(meta.model_dump(), ensure_ascii=False),
-            version=version,
-        ))
-        await s.commit()
+                                  system_prompt="你是小说编辑", temperature=0.2, max_tokens=1500,
+                                  chapter_idx=chapter_idx, role="extract")
+    version = await _save_draft(job_id, chapter_idx, prose, meta)
+    await _persist_summary(job_id, chapter_idx, meta)
+    await _persist_ledger(job_id, chapter_idx, meta)
     await _set_job(job_id, stage="writing", status="running")
-    return {"stage": "writing", "chapter_idx": chapter_idx, "word_count": word_count, "version": version}
+    return {"stage": "writing", "chapter_idx": chapter_idx,
+            "word_count": qa.count_chinese_words(prose), "version": version}
 
 
 async def run_qa(job_id: str, chapter_idx: int) -> dict:
@@ -303,30 +464,60 @@ async def run_qa(job_id: str, chapter_idx: int) -> dict:
         return {"stage": "qa", "chapter_idx": chapter_idx, "verdict": "missing"}
     prose = _read_body(draft.body_path)
     payload = await _get_payload(job_id)
-    # LLM 一致性检查（可选，失败则只用硬规则）
-    llm_scores = None
-    try:
-        check_prompt = prompts.render(
-            "chapter_check", bible=memory.format_bible(payload.get("bible")), prose=prose[:8000],
-        )
-        report = await _call_structured(job_id, "qa", check_prompt, schemas.QAReport,
-                                        system_prompt="你是严格的小说质检编辑", temperature=0.1,
-                                        max_tokens=1500, chapter_idx=chapter_idx)
-        llm_scores = report.scores
-    except Exception as e:  # 质检失败不阻断
-        logger.warning(f"[novel] LLM qa failed job={job_id[:8]} ch={chapter_idx}: {type(e).__name__}: {e}")
     plan = _find_plan(payload.get("outline", {}), chapter_idx)
     word_target = int(plan.get("word_target") or settings.NOVEL_CHAPTER_WORDS)
-    final_report = qa.evaluate(prose, word_target, llm_scores=llm_scores)
-    status = "final" if final_report.verdict == "pass" else ("needs_human" if final_report.verdict == "needs_human" else "revising")
+    max_rev = int(settings.NOVEL_MAX_REVISIONS or 3)
+
+    final_report = None
+    for attempt in range(0, max_rev + 1):
+        llm_scores = None
+        try:
+            check_prompt = prompts.render("chapter_check",
+                                          bible=memory.format_bible(payload.get("bible")), prose=prose[:8000])
+            rep = await _call_structured(job_id, "qa", check_prompt, schemas.QAReport,
+                                         system_prompt="你是严格的小说质检编辑", temperature=0.1,
+                                         max_tokens=1500, chapter_idx=chapter_idx, role="checker")
+            llm_scores = rep.scores
+        except Exception as e:
+            logger.warning(f"[novel] LLM qa failed job={job_id[:8]} ch={chapter_idx}: {type(e).__name__}: {e}")
+        final_report = qa.evaluate(prose, word_target, llm_scores=llm_scores)
+        await _persist_qa(job_id, chapter_idx, final_report)
+        if final_report.verdict != "revise" or attempt >= max_rev:
+            break
+        # 定向返修：只改问题处（重新生成全章文本，附问题清单）
+        issues_text = "\n".join(f"- [{i.severity}] {i.dimension}: {i.suggestion}" for i in final_report.issues)
+        revise_prompt = prompts.render("revise_patch", bible=memory.format_bible(payload.get("bible")),
+                                       prose=prose, issues=issues_text or "（整体质量偏低，请提升可读性与钩子）",
+                                       word_target=word_target)
+        try:
+            prose = await _chat_text(job_id, "revise", revise_prompt, role="prose",
+                                     chapter_idx=chapter_idx, max_tokens=int(settings.NOVEL_CHAPTER_MAX_TOKENS or 6000))
+            meta = await _call_structured(job_id, "chapter_meta",
+                                          prompts.render("chapter_meta", prose=prose[:8000]),
+                                          schemas.ChapterMeta, system_prompt="你是小说编辑",
+                                          temperature=0.2, max_tokens=1500, chapter_idx=chapter_idx, role="extract")
+            await _save_draft(job_id, chapter_idx, prose, meta, status="revising")
+            await _persist_summary(job_id, chapter_idx, meta)
+        except Exception as e:
+            logger.warning(f"[novel] revise failed job={job_id[:8]} ch={chapter_idx}: {e}")
+            break
+
+    status = "final" if final_report and final_report.verdict == "pass" else (
+        "needs_human" if final_report and final_report.verdict == "needs_human" else "revising")
     factory = get_session_factory()
     async with factory() as s:
-        d = await s.get(NovelChapterDraft, draft.id)
+        d = (await s.execute(
+            select(NovelChapterDraft).where(
+                NovelChapterDraft.job_id == job_id, NovelChapterDraft.chapter_idx == chapter_idx)
+            .order_by(NovelChapterDraft.version.desc()).limit(1)
+        )).scalar_one_or_none()
         if d:
-            d.qa_json = json.dumps(final_report.model_dump(), ensure_ascii=False)
+            d.qa_json = json.dumps(final_report.model_dump(), ensure_ascii=False) if final_report else None
             d.status = status
             await s.commit()
-    return {"stage": "qa", "chapter_idx": chapter_idx, "verdict": final_report.verdict, "overall": final_report.scores.get("overall")}
+    return {"stage": "qa", "chapter_idx": chapter_idx,
+            "verdict": final_report.verdict if final_report else "unknown",
+            "overall": final_report.scores.get("overall") if final_report else None}
 
 
 async def finalize_job(job_id: str) -> dict:
@@ -338,24 +529,17 @@ async def finalize_job(job_id: str) -> dict:
         )).scalars().all()
         job = await s.get(CreationJob, job_id)
         title = (job.title if job else "") or payload.get("concept", {}).get("title", "") or "未命名"
-        # 取每章最新版本
         latest: dict[int, NovelChapterDraft] = {}
         for r in rows:
             if r.chapter_idx not in latest or r.version > latest[r.chapter_idx].version:
                 latest[r.chapter_idx] = r
-        chapters = []
-        for idx in sorted(latest):
-            r = latest[idx]
-            chapters.append((idx, r.title, _read_body(r.body_path)))
+        chapters = [(idx, latest[idx].title, _read_body(latest[idx].body_path)) for idx in sorted(latest)]
         concept = payload.get("concept", {})
-        metadata = {
-            "description": concept.get("premise", ""),
-            "selling_points": "、".join(concept.get("selling_points", []) or []),
-        }
-        md = exporter.assemble_markdown(title, chapters, metadata)
-        # 落定稿文件到 data 目录（便于下载/审计）
+        metadata = {"description": concept.get("premise", ""),
+                    "selling_points": "、".join(concept.get("selling_points", []) or [])}
         out_dir = Path(settings.DATA_DIR) / "novel" / job_id
         out_dir.mkdir(parents=True, exist_ok=True)
+        md = exporter.assemble_markdown(title, chapters, metadata)
         (out_dir / "final.md").write_text(md, encoding="utf-8")
         if job:
             job.title = title
@@ -367,6 +551,21 @@ async def finalize_job(job_id: str) -> dict:
     return {"stage": "finalize", "chapters": len(chapters), "status": "ready"}
 
 
+async def run_full_pipeline(job_id: str) -> dict:
+    """一键成书：concept→bible→characters→outline→freeze→write→qa→finalize。"""
+    await gen_concept(job_id)
+    await gen_bible(job_id)
+    await gen_characters(job_id)
+    await gen_outline(job_id)
+    await freeze_outline(job_id)
+    payload = await _get_payload(job_id)
+    target = int(payload.get("params", {}).get("target_chapters") or 10)
+    for idx in range(1, target + 1):
+        await gen_chapter(job_id, idx)
+        await run_qa(job_id, idx)
+    return await finalize_job(job_id)
+
+
 STAGE_HANDLERS = {
     "concept": lambda jid, idx: gen_concept(jid),
     "bible": lambda jid, idx: gen_bible(jid),
@@ -376,6 +575,7 @@ STAGE_HANDLERS = {
     "write": lambda jid, idx: gen_chapter(jid, idx),
     "qa": lambda jid, idx: run_qa(jid, idx),
     "finalize": lambda jid, idx: finalize_job(jid),
+    "run_all": lambda jid, idx: run_full_pipeline(jid),
 }
 
 

@@ -66,6 +66,7 @@ class BaseLLMProvider(ABC):
         use_fast_model: bool = False,
         max_retries: int = 3,
         usage_sink: Optional[Callable[["LLMUsage"], None]] = None,
+        model: Optional[str] = None,
     ) -> T:
         """
         调用 LLM 并返回 Pydantic 结构化对象。
