@@ -102,3 +102,29 @@ def test_recommend_chapters(client, monkeypatch):
     # 主题为空 → 友好 400
     r2 = client.post("/api/novel/recommend-chapters", json={"theme": "   "})
     assert r2.status_code == 400
+
+
+def test_optimize_theme(client, monkeypatch):
+    from backend.app.api import novel_routes as nr
+    from backend.app.services.novel import schemas
+
+    class FakeLLM:
+        async def chat_structured(self, *args, **kwargs):
+            return schemas.ThemeOptimization(
+                optimized_theme="【核心设定】少年被逐出宗门后觉醒血脉。\n【主角与目标】复仇并守护。",
+                one_line="被逐少年觉醒血脉，逆天改命",
+                key_elements=["血脉", "复仇", "宗门"],
+                reason="补全了主角目标与核心冲突",
+            )
+
+    monkeypatch.setattr(nr, "get_llm", lambda: FakeLLM())
+    r = client.post("/api/novel/optimize-theme", json={
+        "theme": "少年被逐出宗门后觉醒血脉复仇", "genre": "玄幻", "subgenre": "东方玄幻",
+        "audience": "male", "words_per_chapter": 2500, "target_chapters": 60,
+    })
+    assert r.status_code == 200, r.text
+    d = r.json()
+    assert "核心设定" in d["optimized_theme"]
+    assert d["one_line"] and d["key_elements"] == ["血脉", "复仇", "宗门"]
+    r2 = client.post("/api/novel/optimize-theme", json={"theme": "  "})
+    assert r2.status_code == 400

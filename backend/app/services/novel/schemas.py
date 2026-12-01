@@ -101,3 +101,10 @@ class ChapterRecommendation(BaseModel):
     range_max: int = 40
     reason: str = ""
     structure: str = ""
+
+
+class ThemeOptimization(BaseModel):
+    optimized_theme: str = ""
+    one_line: str = ""
+    key_elements: list[str] = Field(default_factory=list)
+    reason: str = ""

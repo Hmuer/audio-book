@@ -328,6 +328,9 @@ function NovelList() {
   const [limits, setLimits] = useState<any>({ max_chapters: 10000, max_words_per_chapter: 100000, min_words_per_chapter: 300, segment_words: 3500 });
   const [rec, setRec] = useState<any>(null);
   const [recLoading, setRecLoading] = useState(false);
+  const [themeBackup, setThemeBackup] = useState('');
+  const [optLoading, setOptLoading] = useState(false);
+  const [optimizedInfo, setOptimizedInfo] = useState<any>(null);
 
   const load = useCallback(async () => {
     try {
@@ -338,6 +341,22 @@ function NovelList() {
   }, [push]);
   useEffect(() => { load(); const id = setInterval(load, 8000); return () => clearInterval(id); }, [load]);
   useEffect(() => { api.novelLimits().then(setLimits).catch(() => {}); }, []);
+
+  const optimizeTheme = async () => {
+    if (!theme.trim()) { push('info', '请先输入主题', 'AI 会基于你已输入的内容做优化扩写'); return; }
+    setOptLoading(true);
+    try {
+      const r = await api.novelOptimizeTheme({
+        theme, genre, subgenre, audience, words_per_chapter: words, target_chapters: target,
+      });
+      setThemeBackup(theme);
+      setTheme(r.optimized_theme || theme);
+      setOptimizedInfo(r);
+      setRec(null);
+      push('success', '主题已润色扩写', r.reason || '已保留原意并补全设定，可继续编辑');
+    } catch (e) { push('error', 'AI 润色失败', errMsg(e)); }
+    finally { setOptLoading(false); }
+  };
 
   const recommend = async () => {
     if (!theme.trim()) { push('info', '请先填写主题', 'AI 需要先了解故事内容，才能推荐合理章数'); return; }
@@ -415,8 +434,27 @@ function NovelList() {
           </div>
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
             <div className="md:col-span-2">
-              <label className="block"><span className="text-[12px] text-ink-600">主题（一句话概括故事内核）</span>
-                <input className="input mt-1.5" value={theme} onChange={e => { setTheme(e.target.value); setRec(null); }} placeholder="例：少年被逐出宗门后觉醒隐藏血脉，踏上复仇与守护之路" /></label>
+              <div className="flex items-center justify-between gap-2 flex-wrap">
+                <span className="text-[12px] text-ink-600">主题 / 故事梗概（TXT 多行，越具体越好）</span>
+                <div className="flex items-center gap-2">
+                  {themeBackup && (
+                    <button type="button" className="text-[11px] text-ink-500 underline underline-offset-2 hover:text-ink-800"
+                      onClick={() => { setTheme(themeBackup); setThemeBackup(''); setOptimizedInfo(null); }}>撤销润色</button>
+                  )}
+                  <button type="button" className="btn-ghost !py-1 !px-2.5 text-[11.5px] inline-flex items-center gap-1"
+                    onClick={optimizeTheme} disabled={optLoading || busy}
+                    title="保留原意，补全主角/目标/冲突/世界/钩子，扩写成可直接创作的主题稿">
+                    {optLoading ? <><span className="w-3 h-3 border border-brand-400 border-t-transparent rounded-full animate-spin" />润色中…</> : '✨ AI 润色扩写'}
+                  </button>
+                </div>
+              </div>
+              <textarea className="textarea mt-1.5 !min-h-[110px] text-[13px] leading-6" value={theme}
+                onChange={e => { setTheme(e.target.value); setRec(null); }}
+                placeholder={'例：少年被逐出宗门后觉醒隐藏血脉，踏上复仇与守护之路。\n可补充：主角是谁、目标是什么、核心冲突、世界背景、想要的风格…'} />
+              <div className="mt-1 flex items-center justify-between text-[10.5px] text-ink-500">
+                <span>{optimizedInfo ? `AI 一句话：${optimizedInfo.one_line || '—'}${(optimizedInfo.key_elements || []).length ? ` · 关键词：${optimizedInfo.key_elements.join('、')}` : ''}` : '支持换行与多段落，建议写清主角、目标、冲突与风格。'}</span>
+                <span className="tabular-nums">{theme.length} / 4000</span>
+              </div>
             </div>
             <label className="block"><span className="text-[12px] text-ink-600">一级题材</span>
               <select className="input mt-1.5" value={genre}

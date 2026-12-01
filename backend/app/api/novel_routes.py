@@ -202,6 +202,48 @@ class RecommendChaptersReq(BaseModel):
     words_per_chapter: int = Field(default=2500, ge=300)
 
 
+class OptimizeThemeReq(BaseModel):
+    theme: str = Field(default="", max_length=4000)
+    genre: str = Field(default="", max_length=64)
+    subgenre: str = Field(default="", max_length=64)
+    audience: str = Field(default="general", max_length=16)
+    words_per_chapter: int = Field(default=2500, ge=300)
+    target_chapters: int = Field(default=20, ge=1)
+
+
+@router.post("/optimize-theme")
+async def optimize_theme(req: OptimizeThemeReq, user: User = Depends(get_current_user)):
+    """AI 润色扩写主题：保留原意，补全主角/目标/冲突/世界/钩子，便于后续步骤。"""
+    _ensure_enabled()
+    _rate_limit(f"optimize:{user.id}", 20, 60)
+    if not req.theme.strip():
+        raise HTTPException(400, "请先输入主题内容，AI 需要基于你已输入的内容进行优化")
+    prompt = prompts.render(
+        "optimize_theme",
+        theme=req.theme, genre=req.genre, subgenre=req.subgenre,
+        audience=req.audience, words_per_chapter=req.words_per_chapter,
+        target_chapters=req.target_chapters,
+    )
+    try:
+        rec = await get_llm().chat_structured(
+            prompt, schemas.ThemeOptimization,
+            system_prompt="你是资深中文网文策划与编辑，擅长把想法扩写成可执行的故事设定",
+            temperature=0.7, max_tokens=1600,
+        )
+    except Exception as e:  # noqa: BLE001
+        logger.warning(f"[novel] optimize theme failed: {type(e).__name__}: {e}")
+        raise HTTPException(502, "AI 润色失败，请稍后再试") from e
+    optimized = (rec.optimized_theme or "").strip()
+    if not optimized:
+        raise HTTPException(502, "AI 未返回有效内容，请重试")
+    return {
+        "optimized_theme": optimized,
+        "one_line": rec.one_line,
+        "key_elements": rec.key_elements,
+        "reason": rec.reason,
+    }
+
+
 @router.post("/recommend-chapters")
 async def recommend_chapters(req: RecommendChaptersReq, user: User = Depends(get_current_user)):
     """AI 推荐目标章数：基于主题/题材/受众/每章字数分析情节容量与题材惯例。"""
