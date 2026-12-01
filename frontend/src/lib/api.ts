@@ -398,6 +398,34 @@ export const api = {
     const filename = m ? decodeURIComponent(m[1]) : `第${idx + 1}章.lrc`;
     return { filename, content: await r.text() };
   },
+  // 导出整本 SRT 字幕（ZIP，每章一个 .srt；含已完成章节）
+  buildSrtZip: async (
+    projectId: string,
+    buildId: string
+  ): Promise<{ filename: string; blob: Blob }> => {
+    const token = getToken();
+    const r = await fetch(
+      `/api/projects/${projectId}/builds/${buildId}/subtitles.srt.zip`,
+      { headers: token ? { Authorization: `Bearer ${token}` } : undefined }
+    );
+    if (r.status === 401) {
+      clearToken();
+      if (_onAuthFail) _onAuthFail();
+      throw new Error('登录已失效，请重新登录');
+    }
+    if (!r.ok) {
+      let msg = `HTTP ${r.status}`;
+      try {
+        const j = await r.json();
+        if (j?.detail) msg = j.detail;
+      } catch { /* ignore */ }
+      throw new Error(msg);
+    }
+    const dispo = r.headers.get('Content-Disposition') || '';
+    const m = /filename\*=UTF-8''([^;]+)/.exec(dispo);
+    const filename = m ? decodeURIComponent(m[1]) : 'SRT字幕.zip';
+    return { filename, blob: await r.blob() };
+  },
   // 创建 build 任务
   buildCreate: (
     projectId: string,

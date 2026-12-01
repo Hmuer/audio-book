@@ -2010,6 +2010,112 @@ async def api_build_chapter_lrc(
     )
 
 
+@router.get("/projects/{project_id}/builds/{build_id}/chapters/{idx}/srt")
+async def api_build_chapter_srt(
+    project_id: str,
+    build_id: str,
+    idx: int,
+    request: Request,
+    with_speaker: bool = True,
+    current: User = Depends(get_current_user),
+):
+    """下载单章 SRT 字幕（时间轴为该章内相对时间，与章节 MP3 对齐）。"""
+    factory = get_session_factory()
+    async with factory() as s:
+        await get_project_for_user(s, project_id, current)
+        b = await s.get(Build, build_id)
+        if not b or b.project_id != project_id:
+            raise HTTPException(404, "build 不存在")
+        art = (
+            await s.execute(
+                select(BuildArtifact).where(
+                    BuildArtifact.build_id == build_id,
+                    BuildArtifact.chapter_idx == idx,
+                )
+            )
+        ).scalar_one_or_none()
+        if not art or art.status != "done":
+            raise HTTPException(404, f"章节 {idx} 尚未完成合成")
+        art_title = art.title or ""
+    from ..services.subtitles import generate_chapter_srt
+    try:
+        fname, content = await generate_chapter_srt(
+            build_id, idx, title=art_title, with_speaker=with_speaker,
+            require_final=False,
+        )
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    except Exception as e:
+        logger.error(
+            f"[HTTP] 500 srt build_id={build_id[:8]}... ch{idx} -> {type(e).__name__}: {e}",
+            exc_info=True,
+        )
+        raise HTTPException(500, f"字幕生成失败: {type(e).__name__}: {e}")
+    ascii_name = urllib.parse.quote(fname.encode("utf-8"), safe="")
+    return Response(
+        content=content,
+        media_type="text/plain; charset=utf-8",
+        headers={"Content-Disposition": f"attachment; filename*=UTF-8''{ascii_name}"},
+    )
+
+
+@router.get("/projects/{project_id}/builds/{build_id}/subtitles.srt.zip")
+async def api_build_srt_zip(
+    project_id: str,
+    build_id: str,
+    request: Request,
+    current: User = Depends(get_current_user),
+):
+    """导出该构建所有已完成章节的 SRT 字幕（ZIP，每章一个 .srt）。"""
+    import io
+    import zipfile
+    from ..db.models import Project as _Project
+    factory = get_session_factory()
+    async with factory() as s:
+        await get_project_for_user(s, project_id, current)
+        b = await s.get(Build, build_id)
+        if not b or b.project_id != project_id:
+            raise HTTPException(404, "build 不存在")
+        p = await s.get(_Project, project_id)
+        proj_name = (p.name if p else "") or "有声书"
+        arts = list((await s.execute(
+            select(BuildArtifact).where(
+                BuildArtifact.build_id == build_id,
+                BuildArtifact.status == "done",
+            ).order_by(BuildArtifact.chapter_idx)
+        )).scalars().all())
+    if not arts:
+        raise HTTPException(404, "还没有已完成章节，暂无可导出的字幕")
+    from ..services.subtitles import generate_chapters_srt
+    try:
+        srt_by_chapter = await generate_chapters_srt(build_id, require_final=False)
+    except Exception as e:
+        logger.error(f"[HTTP] 500 srt zip build_id={build_id[:8]}... -> {type(e).__name__}: {e}", exc_info=True)
+        raise HTTPException(500, f"字幕生成失败: {type(e).__name__}: {e}")
+    buf = io.BytesIO()
+    book_dir = re.sub(r'[\\/:*?"<>|\r\n\t]+', "_", proj_name).strip() or "有声书"
+    n = 0
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for art in arts:
+            content = srt_by_chapter.get(art.chapter_idx, "")
+            if not (content or "").strip():
+                continue
+            title = re.sub(r'[\\/:*?"<>|\r\n\t]+', "_", strip_chapter_prefix(art.title or "")).strip()
+            name = f"第{art.chapter_idx + 1:03d}章" + (f"_{title}" if title else "") + ".srt"
+            zf.writestr(f"{book_dir}/{name}", content)
+            n += 1
+    if n == 0:
+        raise HTTPException(404, "暂无可导出的 SRT 字幕")
+    payload = buf.getvalue()
+    fname = f"{proj_name}_SRT字幕.zip"
+    ascii_name = urllib.parse.quote(fname.encode("utf-8"), safe="")
+    return Response(
+        content=payload,
+        media_type="application/zip",
+        headers={"Content-Disposition": f"attachment; filename*=UTF-8''{ascii_name}"},
+    )
+
+
 @router.delete("/projects/{project_id}/builds/{build_id}")
 async def api_delete_build(
     project_id: str,

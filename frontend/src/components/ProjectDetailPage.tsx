@@ -2355,6 +2355,7 @@ function BuildRow({
   const [retrying, setRetrying] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const [pausing, setPausing] = useState(false);
+  const [srtBusy, setSrtBusy] = useState(false);
 
   const pct =
     item.total_chapters > 0
@@ -2422,6 +2423,26 @@ function BuildRow({
       alert(`继续失败: ${e?.message || e}`);
     } finally {
       setPausing(false);
+    }
+  };
+
+  // 导出整本 SRT 字幕（ZIP，每章一个 .srt；含已完成章节）
+  const onExportSrt = async () => {
+    setSrtBusy(true);
+    try {
+      const { filename, blob } = await api.buildSrtZip(projectId, item.build_id);
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 10000);
+    } catch (e: any) {
+      alert(`导出 SRT 失败: ${e?.message || e}`);
+    } finally {
+      setSrtBusy(false);
     }
   };
 
@@ -2573,6 +2594,22 @@ function BuildRow({
             ) : (
               <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><polygon points="5 3 19 12 5 21 5 3"/></svg>
             )}
+          </button>
+        )}
+        {item.completed_chapters > 0 && (
+          <button
+            onClick={onExportSrt}
+            disabled={srtBusy}
+            className="inline-flex items-center justify-center shrink-0 rounded-md px-2
+              border border-ink-300/70 bg-ink-200 text-ink-600 text-[11px] font-semibold
+              hover:border-brand-500/30 hover:bg-brand-500/10 hover:text-brand-300
+              transition-all duration-150 disabled:opacity-40"
+            style={{ height: 34 }}
+            title="导出已完成章节的 SRT 字幕（ZIP，每章一个 .srt）"
+          >
+            {srtBusy ? (
+              <span className="inline-block w-3.5 h-3.5 border-2 border-brand-400 border-t-transparent rounded-full animate-spin" />
+            ) : 'SRT'}
           </button>
         )}
         <button

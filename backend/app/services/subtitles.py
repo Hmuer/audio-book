@@ -305,3 +305,107 @@ async def generate_chapter_lrc(
     clean_title = (title or "").strip()
     fname = f"{clean_title or f'第{ch_idx + 1:03d}章'}.lrc"
     return fname, content
+
+
+# =====================================================================
+# SRT 字幕（与 LRC 同一份 timings/sidecar 数据，标准 SubRip 格式）
+# =====================================================================
+
+def _fmt_srt_ts(ms: int) -> str:
+    """SRT 时间戳：HH:MM:SS,mmm"""
+    ms = max(int(ms), 0)
+    h, rem = divmod(ms, 3_600_000)
+    m, rem = divmod(rem, 60_000)
+    s, milli = divmod(rem, 1000)
+    return f"{h:02d}:{m:02d}:{s:02d},{milli:03d}"
+
+
+def _iter_cue_lines_dur(e: dict, *, with_speaker: bool) -> list[tuple[int, int, str]]:
+    """把 cue 拆成 (start_ms, dur_ms, text)，供 SRT 计算起止时间。"""
+    kind = e.get("kind") or "narrator"
+    speaker = e.get("speaker") or ""
+    texts: list[str] = []
+    for raw in _LRC_BREAK.split(e.get("text") or ""):
+        t = _normalize_lrc_line(raw)
+        if t:
+            texts.append(t)
+    if not texts:
+        return []
+    prefix = f"{speaker}：" if (with_speaker and kind == "dialogue" and speaker) else ""
+    start_ms = int(e.get("start_ms") or 0)
+    dur_ms = int(e.get("dur_ms") or 0)
+    if len(texts) == 1:
+        return [(start_ms, dur_ms, prefix + texts[0])]
+    weights = [max(len(t), 1) for t in texts]
+    total_w = sum(weights) or 1
+    out: list[tuple[int, int, str]] = []
+    cursor = start_ms
+    for t, w in zip(texts, weights):
+        d = int(dur_ms * w / total_w)
+        out.append((cursor, d, prefix + t))
+        cursor += d
+    return out
+
+
+def _render_srt(segs: list[dict], *, with_speaker: bool) -> str:
+    """把同一章的 cue 段渲染为 SRT 文本（章内相对时间）。"""
+    raw: list[tuple[int, int, str]] = []
+    last_text = ""
+    dialogue_texts = _dialogue_text_set(segs)
+    for e in segs:
+        is_dialogue = (e.get("kind") or "") == "dialogue"
+        for ms, dur, text in _iter_cue_lines_dur(e, with_speaker=with_speaker):
+            if not is_dialogue and text in dialogue_texts:
+                continue
+            if text == last_text:
+                continue
+            raw.append((ms, max(int(dur), 200), text))
+            last_text = text
+    if not raw:
+        return ""
+    cues: list[str] = []
+    for i, (start, dur, text) in enumerate(raw):
+        end = start + dur
+        # 与下一行衔接，避免估算时长造成的重叠/空洞
+        if i + 1 < len(raw):
+            nxt = raw[i + 1][0]
+            if nxt > start:
+                end = min(end, nxt)
+        if end <= start:
+            end = start + 200
+        cues.append(f"{i + 1}\n{_fmt_srt_ts(start)} --> {_fmt_srt_ts(end)}\n{text}")
+    return "\n\n".join(cues) + "\n"
+
+
+async def generate_chapters_srt(
+    build_id: str, *, require_final: bool = True, with_speaker: bool = True,
+) -> dict[int, str]:
+    """为 build 的全部章节生成 SRT，返回 {chapter_idx: content}。"""
+    segs = await _collect_build_segments(build_id, require_final=require_final)
+    by_chapter: dict[int, list[dict]] = {}
+    for e in segs:
+        by_chapter.setdefault(e["chapter_idx"], []).append(e)
+    out: dict[int, str] = {}
+    for ch_idx, items in by_chapter.items():
+        content = _render_srt(items, with_speaker=with_speaker)
+        if content:
+            out[ch_idx] = content
+    return out
+
+
+async def generate_chapter_srt(
+    build_id: str, ch_idx: int, *, title: str | None = None,
+    with_speaker: bool = True, require_final: bool = True,
+) -> tuple[str, str]:
+    """生成单章 SRT 字幕，返回 (download_filename, content_text)。"""
+    segs = await _collect_build_segments(
+        build_id, ch_idx=ch_idx, require_final=require_final
+    )
+    if not segs:
+        raise ValueError(f"章节 {ch_idx} 没有可用的章节音频…无法生成字幕")
+    content = _render_srt(segs, with_speaker=with_speaker)
+    if not content:
+        raise ValueError(f"章节 {ch_idx} 没有可渲染的字幕文本")
+    clean_title = (title or "").strip()
+    fname = f"{clean_title or f'第{ch_idx + 1:03d}章'}.srt"
+    return fname, content

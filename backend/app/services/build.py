@@ -87,6 +87,7 @@ def _build_book_zip(
     chapter_outputs: list[tuple[str | None, int | None]],
     chapter_titles: list[str],
     chapter_lrcs: list[str] | None = None,
+    chapter_srts: list[str] | None = None,
     start: int = 0,
     end: int | None = None,
 ) -> None:
@@ -118,6 +119,8 @@ def _build_book_zip(
                 zf.writestr(entry_name, make_silent_mp3(100, sample_rate=settings.DOUBAO_AUDIO_SAMPLE_RATE))
             if chapter_lrcs and i < len(chapter_lrcs) and (chapter_lrcs[i] or "").strip():
                 zf.writestr(f"{book_dir}/{base}.lrc", chapter_lrcs[i])
+            if chapter_srts and i < len(chapter_srts) and (chapter_srts[i] or "").strip():
+                zf.writestr(f"{book_dir}/{base}.srt", chapter_srts[i])
 
 
 async def _build_book_zip_remote(
@@ -125,7 +128,8 @@ async def _build_book_zip_remote(
     job_title: str | None,
     chapter_outputs: list[tuple[str | None, int | None]],
     chapter_titles: list[str], chapter_lrcs: list[str],
-    start: int, end: int,
+    chapter_srts: list[str] | None = None,
+    start: int = 0, end: int | None = None,
 ) -> dict[int, int]:
     """从 COS 逐章回源写入 ZIP；流式目标不占用整包临时磁盘。"""
     sizes: dict[int, int] = {}
@@ -157,6 +161,8 @@ async def _build_book_zip_remote(
                 await asyncio.to_thread(zf.write, source, f"{book_dir}/{base}.mp3")
                 if i < len(chapter_lrcs) and chapter_lrcs[i].strip():
                     await asyncio.to_thread(zf.writestr, f"{book_dir}/{base}.lrc", chapter_lrcs[i])
+                if chapter_srts and i < len(chapter_srts) and chapter_srts[i].strip():
+                    await asyncio.to_thread(zf.writestr, f"{book_dir}/{base}.srt", chapter_srts[i])
             finally:
                 if downloaded is not None:
                     downloaded.unlink(missing_ok=True)
@@ -3254,6 +3260,18 @@ async def _run_build_inner(
         lrc_by_chapter = {}
     chapter_lrcs: list[str] = [lrc_by_chapter.get(c.idx, "") for c in chapters]
 
+    # SRT 字幕（同一份 timings 侧车数据；与 LRC 一起作为交付物）
+    from ..services.subtitles import generate_chapters_srt
+    try:
+        srt_by_chapter = await generate_chapters_srt(build_id, require_final=False)
+    except Exception as e:
+        logger.warning(
+            f"[build_worker] build_id={build_id[:8]}... 生成章节 SRT 失败，"
+            f"ZIP 将不含 .srt: {type(e).__name__}: {e}"
+        )
+        srt_by_chapter = {}
+    chapter_srts: list[str] = [srt_by_chapter.get(c.idx, "") for c in chapters]
+
     # G-3：每章 LRC 作为独立交付物归档（决策 4 明确 LRC 属于交付物）。
     # 没有本地文件，直接 put_bytes；失败只告警（ZIP 里仍内嵌同名 .lrc）。
     # 注：单章 LRC 按钮走的是 /chapters/{idx}/lrc 实时生成（依赖 sidecar，不依赖此处），
@@ -3270,6 +3288,15 @@ async def _run_build_inner(
             )
             if remote_cleanup_mode and not archived:
                 raise _RemoteArchiveError(f"第 {_c.idx+1} 章 LRC 上传对象存储失败")
+            _srt_text = srt_by_chapter.get(_c.idx, "")
+            if (_srt_text or "").strip():
+                ok2 = await get_storage().put_bytes(
+                    key=media_key(project_id, build_id, f"ch{_c.idx:04d}.srt"),
+                    data=_srt_text.encode("utf-8"),
+                    content_type="text/plain; charset=utf-8",
+                )
+                if remote_cleanup_mode and not ok2:
+                    raise _RemoteArchiveError(f"第 {_c.idx+1} 章 SRT 上传对象存储失败")
 
     # 新构建只生成一个整书 ZIP；旧版分卷清单仍由下载/删除逻辑兼容。
     # 对象存储省盘模式直接流式上传，避免先在本地生成整包。
@@ -3314,7 +3341,7 @@ async def _run_build_inner(
                         sink, project_id=project_id, build_id=build_id,
                         job_title=job_title, chapter_outputs=chapter_outputs,
                         chapter_titles=chapter_titles, chapter_lrcs=chapter_lrcs,
-                        start=_s, end=_e,
+                        chapter_srts=chapter_srts, start=_s, end=_e,
                     ),
                 )
                 for idx, size in sizes.items():
@@ -3328,6 +3355,7 @@ async def _run_build_inner(
                     chapter_outputs=chapter_outputs,
                     chapter_titles=chapter_titles,
                     chapter_lrcs=chapter_lrcs,
+                    chapter_srts=chapter_srts,
                     start=_s,
                     end=_e,
                 )
