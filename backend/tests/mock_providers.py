@@ -24,6 +24,34 @@ class MockLLMProvider(BaseLLMProvider):
     def __init__(self):
         self.calls: list[dict] = []
 
+    async def chat_text(
+        self,
+        prompt: str,
+        *,
+        system_prompt: str | None = None,
+        temperature: float = 0.8,
+        max_tokens: int = 4000,
+        model: str | None = None,
+        max_retries: int = 3,
+        usage_sink=None,
+    ):
+        """Mock 纯文本生成（小说正文用）。"""
+        from backend.app.ai.base import LLMUsage, LLMTextResult
+
+        self.calls.append({"prompt": prompt, "schema": "text"})
+        if "__EMPTY_TEXT__" in prompt:
+            text = ""
+        else:
+            text = "这是由 MockLLM 生成的章节正文。" * 20
+        usage = LLMUsage(
+            tokens_in=max(1, len(prompt) // 2),
+            tokens_out=max(1, len(text) // 2),
+            model=model or "mock-model",
+        )
+        if usage_sink is not None:
+            usage_sink(usage)
+        return LLMTextResult(text=text, usage=usage, finish_reason="stop")
+
     async def chat_structured(
         self,
         prompt: str,

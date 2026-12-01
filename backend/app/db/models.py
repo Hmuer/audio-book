@@ -1,6 +1,6 @@
 from datetime import datetime, UTC
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
-from sqlalchemy import ForeignKey, Index, Integer, String, Text, Float, DateTime, Boolean
+from sqlalchemy import ForeignKey, Index, Integer, String, Text, Float, DateTime, Boolean, UniqueConstraint
 
 
 def _utcnow() -> datetime:
@@ -513,6 +513,13 @@ class CreationJob(Base):
     )
     title: Mapped[str] = mapped_column(String(256), default="")
 
+    # 创作归属（浏览器多用户鉴权用；DSH 系统任务可为 NULL，按 admin/system 处理）
+    owner_user_id: Mapped[int | None] = mapped_column(
+        Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    # 进度快照（novel 创作编排单写者更新，稳定 schema 供前端轮询）
+    progress_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+
     # 幂等键：插件重试 / 重放时复用同一 job；NULL 表示不参与幂等
     idempotency_key: Mapped[str | None] = mapped_column(
         String(128), unique=True, nullable=True
@@ -587,3 +594,117 @@ class TaskQueueItem(Base):
     started_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     finished_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     updated_at: Mapped[datetime] = mapped_column(DateTime)
+
+
+# =====================================================================
+# AI 小说创作（novel）— P0
+# 说明：以 CreationJob(content_type="novel") 为编排根；以下为小说专用表。
+# 正文落文件/对象存储，novel_chapter_draft 存 body_path + 元数据。
+# =====================================================================
+
+class NovelOutline(Base):
+    """分层大纲：series / volume / arc / chapter 四级（树）。"""
+    __tablename__ = "novel_outline"
+    __table_args__ = (
+        UniqueConstraint("job_id", "level", "parent_id", "idx", name="uq_novel_outline_pos"),
+        Index("ix_novel_outline_job", "job_id"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    job_id: Mapped[str] = mapped_column(String(64), index=True)
+    level: Mapped[str] = mapped_column(String(16), default="chapter")  # series|volume|arc|chapter
+    parent_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    idx: Mapped[int] = mapped_column(Integer, default=0)
+    title: Mapped[str] = mapped_column(String(256), default="")
+    summary: Mapped[str | None] = mapped_column(Text, nullable=True)
+    data_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    status: Mapped[str] = mapped_column(String(16), default="planned")  # planned|frozen|done
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow, onupdate=_utcnow)
+
+
+class NovelChapterDraft(Base):
+    """章节草稿（多版本）。当前版本 = MAX(version) WHERE job_id+chapter_idx。"""
+    __tablename__ = "novel_chapter_draft"
+    __table_args__ = (
+        UniqueConstraint("job_id", "chapter_idx", "version", name="uq_novel_draft_version"),
+        Index("ix_novel_draft_job_ch", "job_id", "chapter_idx"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    job_id: Mapped[str] = mapped_column(String(64), index=True)
+    volume_idx: Mapped[int] = mapped_column(Integer, default=0)
+    chapter_idx: Mapped[int] = mapped_column(Integer, default=0)
+    title: Mapped[str] = mapped_column(String(256), default="")
+    body_path: Mapped[str] = mapped_column(String(512), default="")
+    word_count: Mapped[int] = mapped_column(Integer, default=0)
+    status: Mapped[str] = mapped_column(String(16), default="draft")  # draft|revising|qa_failed|needs_human|final
+    qa_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    summary_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    version: Mapped[int] = mapped_column(Integer, default=1)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow, onupdate=_utcnow)
+
+
+class NovelGenerationTask(Base):
+    """章级/阶段级生成任务（幂等 + checkpoint 聚合）。"""
+    __tablename__ = "novel_generation_task"
+    __table_args__ = (
+        UniqueConstraint("job_id", "chapter_idx", "stage", "params_hash", name="uq_novel_task"),
+        Index("ix_novel_task_job", "job_id"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    job_id: Mapped[str] = mapped_column(String(64), index=True)
+    chapter_idx: Mapped[int] = mapped_column(Integer, default=0)
+    stage: Mapped[str] = mapped_column(String(32), default="")
+    status: Mapped[str] = mapped_column(String(16), default="queued")
+    attempts: Mapped[int] = mapped_column(Integer, default=0)
+    params_hash: Mapped[str] = mapped_column(String(64), default="")
+    tokens_in: Mapped[int] = mapped_column(Integer, default=0)
+    tokens_out: Mapped[int] = mapped_column(Integer, default=0)
+    cost_cny: Mapped[float] = mapped_column(Float, default=0.0)
+    checkpoint_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow, onupdate=_utcnow)
+
+
+class NovelQueueItem(Base):
+    """小说独立队列（串行1）。不复用 TaskQueueItem（其 project_id 非空、车道硬编码）。"""
+    __tablename__ = "novel_queue_items"
+    __table_args__ = (
+        UniqueConstraint("job_id", "chapter_idx", "stage", "params_hash", name="uq_novel_queue"),
+        Index("ix_novel_queue_status", "status"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    job_id: Mapped[str] = mapped_column(String(64), index=True)
+    chapter_idx: Mapped[int] = mapped_column(Integer, default=0)
+    stage: Mapped[str] = mapped_column(String(32), default="")
+    status: Mapped[str] = mapped_column(String(16), default="queued", index=True)
+    attempts: Mapped[int] = mapped_column(Integer, default=0)
+    params_hash: Mapped[str] = mapped_column(String(64), default="")
+    checkpoint_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
+    started_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow, onupdate=_utcnow)
+
+
+class NovelLlmUsage(Base):
+    """小说创作 LLM 用量账本（UsageEvent 无 token/cost 字段，单独记账）。"""
+    __tablename__ = "novel_llm_usage"
+    __table_args__ = (Index("ix_novel_usage_job", "job_id"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    job_id: Mapped[str] = mapped_column(String(64), index=True)
+    chapter_idx: Mapped[int] = mapped_column(Integer, default=0)
+    stage: Mapped[str] = mapped_column(String(32), default="")
+    model: Mapped[str] = mapped_column(String(128), default="")
+    tokens_in: Mapped[int] = mapped_column(Integer, default=0)
+    tokens_out: Mapped[int] = mapped_column(Integer, default=0)
+    cost_cny: Mapped[float] = mapped_column(Float, default=0.0)
+    estimated: Mapped[bool] = mapped_column(Boolean, default=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)

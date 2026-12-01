@@ -1,0 +1,173 @@
+"""小说创作独立队列（串行 1 并发）。
+
+不复用 TaskQueueItem（其 project_id 非空、车道硬编码 prepare/build）。
+- 持久化在 novel_queue_items；启动时 running→queued 续跑；
+- 由 orchestrator.run_stage 执行具体阶段；
+- 失败置 failed 并同步 CreationJob.status=failed（预算熔断除外）。
+"""
+from __future__ import annotations
+
+import asyncio
+import logging
+from datetime import datetime, UTC
+
+from sqlalchemy import select
+
+from ..db.session import get_session_factory
+from ..db.models import NovelQueueItem, CreationJob
+from ..core.config import settings
+from .novel import orchestrator
+from .novel.usage import NovelBudgetExceeded
+
+logger = logging.getLogger("novel.queue")
+
+_STARTED = False
+_TASK: asyncio.Task | None = None
+_EVENT: asyncio.Event | None = None
+
+
+def _utcnow() -> datetime:
+    return datetime.now(UTC).replace(tzinfo=None)
+
+
+def _wf() -> asyncio.Event:
+    global _EVENT
+    if _EVENT is None:
+        _EVENT = asyncio.Event()
+    return _EVENT
+
+
+def _wake() -> None:
+    try:
+        _wf().set()
+    except Exception:
+        pass
+
+
+async def submit(job_id: str, stage: str, chapter_idx: int = 0, params_hash: str = "") -> dict:
+    """入队（幂等：同 (job_id, chapter_idx, stage, params_hash) 已有 queued/running 复用）。"""
+    factory = get_session_factory()
+    async with factory() as s:
+        existing = (await s.execute(
+            select(NovelQueueItem).where(
+                NovelQueueItem.job_id == job_id,
+                NovelQueueItem.chapter_idx == int(chapter_idx or 0),
+                NovelQueueItem.stage == stage,
+                NovelQueueItem.params_hash == (params_hash or ""),
+                NovelQueueItem.status.in_(("queued", "running")),
+            )
+        )).scalar_one_or_none()
+        if existing:
+            return {"id": existing.id, "status": existing.status}
+        item = NovelQueueItem(
+            job_id=job_id, chapter_idx=int(chapter_idx or 0), stage=stage,
+            status="queued", params_hash=params_hash or "",
+            created_at=_utcnow(), updated_at=_utcnow(),
+        )
+        s.add(item)
+        await s.commit()
+        await s.refresh(item)
+        item_id = item.id
+    _wake()
+    logger.info(f"[novel.queue] enqueue job={job_id[:8]} stage={stage} ch={chapter_idx}")
+    return {"id": item_id, "status": "queued"}
+
+
+async def _claim_next() -> NovelQueueItem | None:
+    factory = get_session_factory()
+    async with factory() as s:
+        item = (await s.execute(
+            select(NovelQueueItem).where(NovelQueueItem.status == "queued")
+            .order_by(NovelQueueItem.id).limit(1)
+        )).scalar_one_or_none()
+        if not item:
+            return None
+        item.status = "running"
+        item.started_at = _utcnow()
+        item.updated_at = _utcnow()
+        await s.commit()
+        await s.refresh(item)
+        return item
+
+
+async def _finish(item_id: int, status: str, error: str | None = None) -> None:
+    factory = get_session_factory()
+    async with factory() as s:
+        item = await s.get(NovelQueueItem, item_id)
+        if item:
+            item.status = status
+            item.error = error
+            item.finished_at = _utcnow()
+            item.updated_at = _utcnow()
+            await s.commit()
+
+
+async def _mark_job_failed(job_id: str, error: str) -> None:
+    factory = get_session_factory()
+    async with factory() as s:
+        job = await s.get(CreationJob, job_id)
+        if job and job.status not in ("blocked", "ready", "published"):
+            job.status = "failed"
+            job.error = error[:2000]
+            await s.commit()
+
+
+async def _loop() -> None:
+    logger.info("[novel.queue] lane started")
+    ev = _wf()
+    while True:
+        try:
+            item = await _claim_next()
+            if item is None:
+                try:
+                    await asyncio.wait_for(ev.wait(), timeout=10)
+                except asyncio.TimeoutError:
+                    pass
+                ev.clear()
+                continue
+            try:
+                await orchestrator.run_stage(item.job_id, item.stage, item.chapter_idx)
+                await _finish(item.id, "success")
+            except NovelBudgetExceeded as e:
+                await _finish(item.id, "failed", str(e))
+                # job 已由 check_budget 置 blocked
+            except Exception as e:  # noqa: BLE001
+                logger.error(f"[novel.queue] item={item.id} stage={item.stage} failed: {type(e).__name__}: {e}", exc_info=True)
+                await _finish(item.id, "failed", f"{type(e).__name__}: {e}")
+                await _mark_job_failed(item.job_id, f"{type(e).__name__}: {e}")
+            ev.set()
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:  # noqa: BLE001
+            logger.error(f"[novel.queue] loop error: {e}", exc_info=True)
+            await asyncio.sleep(3)
+
+
+async def ensure_novel_queue_started() -> None:
+    global _STARTED, _TASK
+    if _STARTED:
+        return
+    _STARTED = True
+    # 启动恢复：残留 running → queued
+    factory = get_session_factory()
+    async with factory() as s:
+        rows = (await s.execute(
+            select(NovelQueueItem).where(NovelQueueItem.status == "running")
+        )).scalars().all()
+        for r in rows:
+            r.status = "queued"
+            r.started_at = None
+            r.updated_at = _utcnow()
+        if rows:
+            await s.commit()
+            logger.info(f"[novel.queue] 启动恢复：{len(rows)} 个 running → queued")
+    _wf()
+    _TASK = asyncio.create_task(_loop(), name="novel_queue")
+    logger.info("[novel.queue] dispatcher started")
+
+
+async def stop_novel_queue() -> None:
+    global _TASK
+    if _TASK is not None:
+        _TASK.cancel()
+        _TASK = None

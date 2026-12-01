@@ -406,6 +406,31 @@ class Settings(BaseSettings):
     DAILY_ALERT_WEBHOOK: str = ""
 
 
+    # =====================================================================
+    # AI 小说创作（novel）— P0
+    # =====================================================================
+    NOVEL_ENABLED: bool = True  # 功能开关（灰度/回滚；关闭时路由各端点返回 404、队列不启动）
+    NOVEL_DEFAULT_ROLE_MODELS: str = ""  # JSON 字符串（P1 按角色路由用；P0 用当前激活模型）
+    NOVEL_LLM_CONCURRENCY: int = 1  # P0 不生效（受全局 LLM_MAX_CONCURRENCY 约束）
+    NOVEL_CONTEXT_TOKEN_BUDGET: int = 24000
+    NOVEL_CHAPTER_WORDS: int = 2500
+    NOVEL_MAX_CHAPTERS: int = 400
+    NOVEL_CHAPTER_MAX_TOKENS: int = 6000
+    NOVEL_MAX_REVISIONS: int = 3
+    NOVEL_QUALITY_THRESHOLD: float = 75.0
+    NOVEL_AI_FLAVOR_THRESHOLD: float = 0.3
+    NOVEL_SUMMARY_LAST_K: int = 8
+    NOVEL_RAG_TOP_K: int = 6
+    NOVEL_BUDGET_CNY_PER_BOOK: float = 50.0
+    NOVEL_JOB_MAX_HOURS: int = 24
+    NOVEL_LLM_TIMEOUT: int = 600
+    NOVEL_VOLUME_RULES_JSON: str = '{"lt100":0,"100_999":50,"gte1000":100}'
+    NOVEL_AUTO_APPROVE_STAGES: str = ""  # 逗号分隔的阶段名（批量自动过闸门）
+    NOVEL_RETENTION_DAYS: int = 30
+    # 模型单价（元/千 token）JSON：{"model": {"in":0.001,"out":0.002}}；空=不折算成本
+    NOVEL_MODEL_PRICES: str = ""
+
+
     # Build running 超时（小时）：如果 start_build 命中的 running build
     # started_at 距离现在超过该值，认为是被 kill 的孤儿，直接改 status 回 queued
     # 并起新 worker。避免"重启后端后 Build 永远合成中"。

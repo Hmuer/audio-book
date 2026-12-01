@@ -3,12 +3,18 @@ import asyncio
 import logging
 import time
 from pathlib import Path
-from typing import Type, TypeVar, Optional, Any
+from typing import Type, TypeVar, Optional, Any, Callable
 import httpx
 from pydantic import BaseModel, ValidationError
 
 from ....core.config import settings
-from ...base import BaseLLMProvider, LLMQuotaExhaustedError, LLMContentRejectedError
+from ...base import (
+    BaseLLMProvider,
+    LLMQuotaExhaustedError,
+    LLMContentRejectedError,
+    LLMUsage,
+    LLMTextResult,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -375,6 +381,27 @@ def _salvage_from_unparseable(
         return None
 
 
+def _strip_thinking_tags(text: str) -> str:
+    """剥离 thinking / RichMediaReference 等非正文内容块（chat_text 用）。"""
+    import re as _re
+
+    if not text:
+        return text
+    for _open, _close in (
+        (r"<think\b[^>]*>", r"</think\s*>"),
+        (r"<thinking\b[^>]*>", r"</thinking\s*>"),
+        (r"<RichMediaReference\b[^>]*>", r"</RichMediaReference\s*>"),
+    ):
+        text = _re.sub(f"{_open}.*?{_close}", "", text, flags=_re.DOTALL | _re.IGNORECASE)
+    text = _re.sub(
+        r"</?(?:t(?:hink|hinking)|RichMediaReference)\b[^>]*>",
+        "",
+        text,
+        flags=_re.IGNORECASE,
+    )
+    return text.strip()
+
+
 class MiniMaxLLMProvider(BaseLLMProvider):
     name = "minimax"
 
@@ -425,6 +452,7 @@ class MiniMaxLLMProvider(BaseLLMProvider):
         max_tokens: int = 8000,
         use_fast_model: bool = False,
         max_retries: int = 3,
+        usage_sink: Optional[Callable[[LLMUsage], None]] = None,
     ) -> T:
         import time as _time
         # H-22 熔断快速失败：402 配额窗口内的调用不发 HTTP、瞬间失败。
@@ -721,6 +749,15 @@ class MiniMaxLLMProvider(BaseLLMProvider):
                                     f"kept={_kept_n} items（响应整体不可解析，已按完整条目抢救，"
                                     f"截断的尾巴条目丢弃）"
                                 )
+                                if usage_sink is not None:
+                                    try:
+                                        usage_sink(LLMUsage(
+                                            tokens_in=int(prompt_tokens or 0),
+                                            tokens_out=int(completion_tokens or 0),
+                                            model=use_model,
+                                        ))
+                                    except Exception:
+                                        pass
                                 return _model
                             logger.error(
                                 f"[LLM] JSON parse failed, raw content (first 1000 chars): {raw_content[:1000]}"
@@ -769,6 +806,15 @@ class MiniMaxLLMProvider(BaseLLMProvider):
                         f"resp_chars={resp_chars} this_ms={int(elapsed*1000)} total_ms={int(total_elapsed*1000)}"
                     )
                     _note_llm_success()
+                    if usage_sink is not None:
+                        try:
+                            usage_sink(LLMUsage(
+                                tokens_in=int(prompt_tokens or 0),
+                                tokens_out=int(completion_tokens or 0),
+                                model=use_model,
+                            ))
+                        except Exception:
+                            pass
                     return validated
             except (LLMQuotaExhaustedError, LLMContentRejectedError):
                 # H-22：配额耗尽 / H-24：内容审核拒绝 —— 都直接穿透：不重试
@@ -837,5 +883,138 @@ class MiniMaxLLMProvider(BaseLLMProvider):
             f"[LLM] all {max_retries} attempts exhausted model={use_model} schema={schema_name} "
             f"prompt_chars={prompt_chars} total_ms={int(total_elapsed*1000)}"
         )
+        assert last_err is not None
+        raise last_err
+
+    async def chat_text(
+        self,
+        prompt: str,
+        *,
+        system_prompt: Optional[str] = None,
+        temperature: float = 0.8,
+        max_tokens: int = 4000,
+        model: Optional[str] = None,
+        max_retries: int = 3,
+        usage_sink: Optional[Callable[[LLMUsage], None]] = None,
+    ) -> LLMTextResult:
+        """纯文本生成（不要求 JSON）。用于章节正文。
+
+        复用 chat_structured 的并发限流、402 熔断、422 跳过、429/2062 退避策略；
+        但直接返回文本 + 用量，不做 JSON 解析（从根上避免「正文进 JSON」的引号故障）。
+        """
+        if time.monotonic() < _quota_blocked_until:
+            raise LLMQuotaExhaustedError(
+                "LLM 配额已耗尽（HTTP 402 熔断中，本周期内调用直接快速失败）。"
+                "请等待配额周期重置后重试；已完成部分有 checkpoint，重跑将断点续跑。"
+            )
+        model_name = model or self.model_pro
+        sys_prompt = system_prompt or (
+            "你是一位专业的中文小说作家。直接输出正文，"
+            "不要输出解释、前言、markdown 代码块或 JSON。"
+        )
+        last_err: Optional[Exception] = None
+        for attempt in range(1, max_retries + 1):
+            is_rate_limited = False
+            token_plan_limited = False
+            prompt_tokens: Optional[int] = None
+            completion_tokens: Optional[int] = None
+            finish_reason: Optional[str] = None
+            req_json = {
+                "model": model_name,
+                "temperature": min(max(temperature, 0.0), 1.0),
+                "max_tokens": max_tokens,
+                "messages": [
+                    {"role": "system", "content": sys_prompt},
+                    {"role": "user", "content": prompt},
+                ],
+            }
+            if self.provider_id == "minimax":
+                req_json["reasoning_split"] = True
+            if not self.thinking_enabled:
+                req_json["thinking"] = {"type": "disabled"}
+            try:
+                async with _get_llm_sem():
+                    async with httpx.AsyncClient(timeout=self.timeout) as client:
+                        resp = await client.post(
+                            f"{self.base_url}/chat/completions",
+                            headers={
+                                "Authorization": f"Bearer {self.api_key}",
+                                "Content-Type": "application/json",
+                            },
+                            json=req_json,
+                        )
+                if resp.status_code >= 400:
+                    body_preview = resp.text[:500]
+                    try:
+                        err_data = resp.json()
+                        err_obj = err_data.get("error") or {}
+                        base_resp = err_data.get("base_resp") or {}
+                        err_msg = (
+                            err_obj.get("message")
+                            or err_obj.get("status_msg")
+                            or base_resp.get("status_msg")
+                            or body_preview
+                        )
+                        err_code = err_obj.get("code") or base_resp.get("status_code")
+                        if err_code is not None:
+                            err_msg = f"{err_msg} ({err_code})"
+                    except Exception:
+                        err_msg = body_preview
+                    if resp.status_code == 402:
+                        _open_quota_breaker()
+                        logger.warning(
+                            f"[LLM/text] 402 配额耗尽：熔断 {_quota_breaker_secs()}s。err={err_msg}"
+                        )
+                        raise LLMQuotaExhaustedError(f"LLM HTTP 402: {err_msg}")
+                    if resp.status_code == 422:
+                        logger.warning(f"[LLM/text] 422 内容审核拒绝：不重试。err={err_msg}")
+                        raise LLMContentRejectedError(f"LLM HTTP 422: {err_msg}")
+                    if resp.status_code == 429:
+                        if _is_token_plan_rate_limit(429, err_msg):
+                            _reduce_rate_cap()
+                            token_plan_limited = True
+                        is_rate_limited = True
+                        raise RuntimeError(f"LLM HTTP 429: {err_msg}")
+                    raise RuntimeError(f"LLM HTTP {resp.status_code}: {err_msg}")
+                data = resp.json()
+                usage = data.get("usage") or {}
+                prompt_tokens = usage.get("prompt_tokens")
+                completion_tokens = usage.get("completion_tokens")
+                choice = (data.get("choices") or [{}])[0]
+                msg_obj = choice.get("message", {}) or {}
+                finish_reason = choice.get("finish_reason")
+                content = msg_obj.get("content", "") or ""
+                content = _strip_thinking_tags(content)
+                if not content.strip():
+                    reasoning = msg_obj.get("reasoning_content")
+                    if reasoning:
+                        content = reasoning.strip()
+                if not content.strip():
+                    raise ValueError("Empty LLM text response")
+                usage_obj = LLMUsage(
+                    tokens_in=int(prompt_tokens or 0),
+                    tokens_out=int(completion_tokens or 0),
+                    model=model_name,
+                )
+                if usage_sink is not None:
+                    try:
+                        usage_sink(usage_obj)
+                    except Exception:
+                        pass
+                _note_llm_success()
+                return LLMTextResult(text=content, usage=usage_obj, finish_reason=finish_reason)
+            except (LLMQuotaExhaustedError, LLMContentRejectedError):
+                raise
+            except (ValueError, RuntimeError, httpx.HTTPError, json.JSONDecodeError) as e:
+                last_err = e
+                if attempt < max_retries:
+                    if is_rate_limited:
+                        if token_plan_limited:
+                            backoff = min(60.0, 8.0 * (2 ** (attempt - 1)))
+                        else:
+                            backoff = 2.0 * (2 ** (attempt - 1))
+                        await asyncio.sleep(backoff)
+                    else:
+                        await asyncio.sleep(1.0 * attempt)
         assert last_err is not None
         raise last_err

@@ -123,6 +123,12 @@ _PROJECT_DIALOGUES_NEW_COLUMNS = {
     "emotion": "VARCHAR(16) DEFAULT ''",
 }
 
+# CreationJob 扩展（novel 创作归属 / 进度）——create_all 不会给旧表加列，需显式补列
+_CREATION_JOB_NEW_COLUMNS = {
+    "owner_user_id": "INTEGER REFERENCES users(id) ON DELETE SET NULL",
+    "progress_json": "TEXT",
+}
+
 # 需要在旧库上补建的索引（SQLAlchemy 的 create_all 只对「新建的表」建索引，
 # 已存在的表不会补建 → 必须显式 CREATE INDEX IF NOT EXISTS）。
 # 命名与 models.py 的 Index(...) 保持一致，便于对照。
@@ -250,6 +256,12 @@ def _migrate_existing_sync(conn) -> None:
         for col, ddl in _PROJECT_DIALOGUES_NEW_COLUMNS.items():
             if col not in existing_cols:
                 conn.execute(text(f"ALTER TABLE project_dialogues ADD COLUMN {col} {ddl}"))
+
+    if "creation_jobs" in tables:
+        existing_cols = {c["name"] for c in insp.get_columns("creation_jobs")}
+        for col, ddl in _CREATION_JOB_NEW_COLUMNS.items():
+            if col not in existing_cols:
+                conn.execute(text(f"ALTER TABLE creation_jobs ADD COLUMN {col} {ddl}"))
 
     # F-2：补建缺失索引。CREATE INDEX IF NOT EXISTS 本身幂等，重复启动无副作用；
     # 仍先确认表存在，避免在极老/残缺库上报错中断整个迁移。

@@ -395,6 +395,30 @@ P1 待做：建项目 / 导入书库 / 启动构建 / 保存文案 / 质检 / �
 
 ---
 
+## AI 小说创作（novel，P0）
+
+一级菜单「AI小说创作」（`#/novel`）：从一句主题出发，分阶段（立意 → 设定圣经 → 角色 → 分层大纲 →
+逐章写作 → 质检 → 定稿）产出中文小说，定稿后可**一键转有声书**（复用现有 `Project → prepare → Build → TTS`），
+或导出 md/txt。设计见 `/opt/audio-book/docs/ai-novel-creation/`。
+
+**启用开关**：`NOVEL_ENABLED`（settings，默认 `true`）。关闭时 `/api/novel/*` 返回 404、队列不启动（回滚开关）。
+
+**P0 数据表**（`backend/app/db/models.py`）：`novel_outline`、`novel_chapter_draft`、`novel_generation_task`、
+`novel_queue_items`、`novel_llm_usage`；`CreationJob` 增加 `owner_user_id`、`progress_json`（旧库启动自动补列）。
+
+**接口**（`backend/app/api/novel_routes.py`，浏览器 JWT）：
+- `POST /api/novel/jobs` 新建；`GET /api/novel/jobs`；`GET /api/novel/jobs/{id}`
+- `GET /api/novel/jobs/{id}/chapters`、`GET /api/novel/jobs/{id}/chapters/{idx}`
+- `POST /api/novel/jobs/{id}/stage/{stage}`（stage: concept/bible/characters/outline/freeze/write/qa/finalize，异步入队）
+- `POST /api/novel/jobs/{id}/to-audiobook`、`GET /api/novel/jobs/{id}/export?format=md|txt`
+- `POST /api/novel/jobs/{id}/cancel|pause|resume`、`DELETE /api/novel/jobs/{id}`
+
+**P0 边界**：正文纯文本生成（新增 `get_llm().chat_text()`），元数据单独结构化；硬规则质检 + 质量分；
+最近 K 章摘要记忆；RAG 双轨台账、分卷、按角色模型路由、epub/docx、DSH novel 工具均为 P1。
+**队列**：`services/novel_queue.py` 独立串行车道（不复用 prepare/build 的 `TaskQueueItem`），支持重启续跑。
+
+---
+
 ## 科技前沿日报（每日播客）
 
 一级菜单「科技前沿日报」（`#/daily`）：每天把科技资讯（AI、芯片、机器人、航天、生物科技等）

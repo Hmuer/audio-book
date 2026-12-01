@@ -1,0 +1,95 @@
+"""小说创作结构化输出模型（Pydantic v2）。
+
+所有结构化步通过 get_llm().chat_structured(prompt, schema) 获取这些对象。
+字段尽量给默认值，配合 provider 的抢救逻辑，降低解析失败率。
+"""
+from __future__ import annotations
+
+from pydantic import BaseModel, Field
+
+
+class ConceptCard(BaseModel):
+    title: str = ""
+    title_candidates: list[str] = Field(default_factory=list)
+    premise: str = ""
+    genre: str = ""
+    subgenre: str = ""
+    audience: str = "general"  # male|female|general
+    target_chapters: int = 20
+    words_per_chapter: int = 2500
+    selling_points: list[str] = Field(default_factory=list)
+    cover_seed: dict = Field(default_factory=dict)
+
+
+class StoryBible(BaseModel):
+    world: str = ""
+    power_system: list[dict] = Field(default_factory=list)
+    timeline: list[dict] = Field(default_factory=list)
+    factions: list[dict] = Field(default_factory=list)
+    locations: list[str] = Field(default_factory=list)
+    glossary: list[dict] = Field(default_factory=list)
+
+
+class Character(BaseModel):
+    name: str = ""
+    role: str = "supporting"  # protagonist|antagonist|supporting|volume
+    appearance: str = ""
+    personality: str = ""
+    goal: str = ""
+    arc: str = ""
+    relationships: list[dict] = Field(default_factory=list)
+    speech_style: str = ""
+    knowledge_boundary: list[str] = Field(default_factory=list)
+
+
+class CharacterRoster(BaseModel):
+    characters: list[Character] = Field(default_factory=list)
+
+
+class ChapterPlan(BaseModel):
+    idx: int = 0
+    title: str = ""
+    goal: str = ""
+    conflict: str = ""
+    key_events: list[str] = Field(default_factory=list)
+    cast: list[str] = Field(default_factory=list)
+    foreshadow_plant: list[str] = Field(default_factory=list)
+    foreshadow_payoff: list[str] = Field(default_factory=list)
+    hooks: list[str] = Field(default_factory=list)
+    word_target: int = 2500
+    status: str = "planned"
+
+
+class VolumePlan(BaseModel):
+    idx: int = 0
+    title: str = ""
+    summary: str = ""
+    chapter_count: int = 0
+
+
+class OutlineTree(BaseModel):
+    """P0 采用「主线 + 扁平章纲列表」；volumes 预留，可空。"""
+    main_line: str = ""
+    volumes: list[VolumePlan] = Field(default_factory=list)
+    chapters: list[ChapterPlan] = Field(default_factory=list)
+
+
+class ChapterMeta(BaseModel):
+    title: str = ""
+    summary: dict = Field(default_factory=dict)
+    continuity_notes: list[str] = Field(default_factory=list)
+    hook_type: str = ""
+
+
+class QAIssue(BaseModel):
+    dimension: str = ""
+    severity: str = "low"  # high|medium|low
+    location: str = ""
+    evidence: str = ""
+    suggestion: str = ""
+
+
+class QAReport(BaseModel):
+    scores: dict = Field(default_factory=dict)
+    issues: list[QAIssue] = Field(default_factory=list)
+    verdict: str = "pass"  # pass|revise|needs_human

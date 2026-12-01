@@ -1,8 +1,31 @@
 from abc import ABC, abstractmethod
-from typing import Any, TypeVar, Type, Optional
+from dataclasses import dataclass, field
+from typing import Any, Callable, TypeVar, Type, Optional
 from pydantic import BaseModel
 
 T = TypeVar("T", bound=BaseModel)
+
+
+@dataclass
+class LLMUsage:
+    """一次 LLM 调用的用量与成本（供小说创作预算/审计使用）。
+
+    P0：`chat_text` 精确回传；`chat_structured` 通过可选 `usage_sink` 回调回传。
+    `cost_cny` 由调用方按 `NOVEL_MODEL_PRICES` 折算（provider 不持有定价）。
+    """
+    tokens_in: int = 0
+    tokens_out: int = 0
+    model: str = ""
+    cost_cny: float = 0.0
+    estimated: bool = False
+
+
+@dataclass
+class LLMTextResult:
+    """纯文本生成结果（正文生成用）。"""
+    text: str
+    usage: LLMUsage = field(default_factory=LLMUsage)
+    finish_reason: Optional[str] = None
 
 
 class LLMQuotaExhaustedError(RuntimeError):
@@ -42,12 +65,32 @@ class BaseLLMProvider(ABC):
         max_tokens: int = 8000,
         use_fast_model: bool = False,
         max_retries: int = 3,
+        usage_sink: Optional[Callable[["LLMUsage"], None]] = None,
     ) -> T:
         """
         调用 LLM 并返回 Pydantic 结构化对象。
         校验失败自动重试（默认3次），温度逐次 +0.1。
+        usage_sink：可选回调，成功时回传一次调用用量（tokens/model），供成本核算。
         """
         ...
+
+    async def chat_text(
+        self,
+        prompt: str,
+        *,
+        system_prompt: Optional[str] = None,
+        temperature: float = 0.8,
+        max_tokens: int = 4000,
+        model: Optional[str] = None,
+        max_retries: int = 3,
+        usage_sink: Optional[Callable[["LLMUsage"], None]] = None,
+    ) -> "LLMTextResult":
+        """纯文本生成（不要求 JSON）。正文写作使用。
+
+        默认实现抛 NotImplementedError；具体 provider 必须实现。设计为非抽象方法，
+        以保证既有的测试 Mock（只实现 chat_structured）仍可实例化。
+        """
+        raise NotImplementedError(f"{type(self).__name__} 未实现 chat_text()")
 
 
 class BaseTTSProvider(ABC):

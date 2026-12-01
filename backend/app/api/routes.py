@@ -2283,6 +2283,25 @@ async def api_retry_failed_build(
 
 # 可通过 API 修改的字段白名单（不含 JWT_SECRET、DISABLE_AUTH 等安全敏感项）
 _EDITABLE_SETTINGS = {
+    # ---- AI 小说创作（novel）----
+    "NOVEL_ENABLED": ("bool", "AI小说创作", "启用 AI 小说创作功能"),
+    "NOVEL_CHAPTER_WORDS": ("int", "AI小说创作", "每章目标字数"),
+    "NOVEL_MAX_CHAPTERS": ("int", "AI小说创作", "单本最大章节数"),
+    "NOVEL_CHAPTER_MAX_TOKENS": ("int", "AI小说创作", "单次正文生成 max_tokens"),
+    "NOVEL_MAX_REVISIONS": ("int", "AI小说创作", "单章质检返修硬上限"),
+    "NOVEL_QUALITY_THRESHOLD": ("float", "AI小说创作", "质检通过分（0-100）"),
+    "NOVEL_AI_FLAVOR_THRESHOLD": ("float", "AI小说创作", "去 AI 味阈值（0-1）"),
+    "NOVEL_SUMMARY_LAST_K": ("int", "AI小说创作", "记忆最近 K 章摘要"),
+    "NOVEL_RAG_TOP_K": ("int", "AI小说创作", "RAG 事实锚点命中数"),
+    "NOVEL_CONTEXT_TOKEN_BUDGET": ("int", "AI小说创作", "每次生成上下文 token 预算"),
+    "NOVEL_BUDGET_CNY_PER_BOOK": ("float", "AI小说创作", "单书预算（元，熔断）"),
+    "NOVEL_JOB_MAX_HOURS": ("int", "AI小说创作", "单书最大时长（小时）"),
+    "NOVEL_LLM_TIMEOUT": ("int", "AI小说创作", "单次 LLM 超时（秒）"),
+    "NOVEL_RETENTION_DAYS": ("int", "AI小说创作", "失败/旧版本数据保留天数"),
+    "NOVEL_VOLUME_RULES_JSON": ("str", "AI小说创作", "分卷规则 JSON"),
+    "NOVEL_AUTO_APPROVE_STAGES": ("str", "AI小说创作", "批量自动过闸门阶段（逗号分隔）"),
+    "NOVEL_DEFAULT_ROLE_MODELS": ("str", "AI小说创作", "按角色模型映射 JSON（P1）"),
+    "NOVEL_MODEL_PRICES": ("str", "AI小说创作", "模型单价 JSON（元/千token）"),
     # ---- 多厂商模型配置（新结构；前端按厂商卡片编辑）----
     "PROVIDERS_CONFIG": ("json", "模型配置", "厂商配置 JSON（前端按卡片管理）"),
     "ACTIVE_TTS_PROVIDER": ("str", "模型配置", "激活的 TTS 厂商"),

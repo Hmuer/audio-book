@@ -17,6 +17,7 @@ from .db.session import init_db
 from .api.routes import router as api_router, auth_router, public_router
 from .api.agent_routes import router as agent_router
 from .api.daily_routes import router as daily_router, public_router as daily_public_router
+from .api.novel_routes import router as novel_router
 from .services.auth import seed_admin_user
 
 # ---------------------------------------------------------------------------
@@ -234,12 +235,25 @@ async def lifespan(app: FastAPI):
         await ensure_task_queue_started()
     except Exception as e:
         logger.error(f"[task_queue] 启动调度器失败: {type(e).__name__}: {e}")
+    # AI 小说创作：独立串行队列（仅 NOVEL_ENABLED 时启动；空表轮询开销可忽略）
+    try:
+        from .core.config import settings as _settings
+        if getattr(_settings, "NOVEL_ENABLED", False):
+            from .services.novel_queue import ensure_novel_queue_started
+            await ensure_novel_queue_started()
+    except Exception as e:
+        logger.error(f"[novel_queue] 启动失败: {type(e).__name__}: {e}")
     try:
         yield
     finally:
         try:
             from .services.task_queue import stop_task_queue
             await stop_task_queue()
+        except Exception:
+            pass
+        try:
+            from .services.novel_queue import stop_novel_queue
+            await stop_novel_queue()
         except Exception:
             pass
 
@@ -318,6 +332,8 @@ app.include_router(agent_router)
 # 科技前沿日报：feed.xml 公开（?key=），其余走用户 JWT（见 daily_routes.py）
 app.include_router(daily_public_router)
 app.include_router(daily_router)
+# AI 小说创作（浏览器 JWT；NOVEL_ENABLED=false 时各端点返回 404）
+app.include_router(novel_router)
 app.include_router(api_router)
 
 # /media -> audio files（鉴权 + Range 支持）
