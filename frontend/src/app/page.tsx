@@ -287,6 +287,42 @@ function beijingNowParts(d: Date): { date: string; time: string; peak: boolean }
   };
 }
 
+// 距下一次「峰→谷」或「谷→峰」切换的秒数（北京时间）。
+// 峰时：工作日 09–12、14–18；谷时：其余（含周末全天）。
+function beijingCountdown(d: Date): { seconds: number; nextLabel: '峰时' | '谷时' } {
+  const b = new Date(d.getTime() + 8 * 3600_000);
+  const day = b.getUTCDay(); // 0=周日
+  const cur = b.getUTCHours() * 3600 + b.getUTCMinutes() * 60 + b.getUTCSeconds();
+  const weekday = day >= 1 && day <= 5;
+  const inPeak = weekday && ((cur >= 9 * 3600 && cur < 12 * 3600) || (cur >= 14 * 3600 && cur < 18 * 3600));
+  if (inPeak) {
+    const end = cur < 12 * 3600 ? 12 * 3600 : 18 * 3600;
+    return { seconds: end - cur, nextLabel: '谷时' };
+  }
+  if (weekday && cur < 9 * 3600) return { seconds: 9 * 3600 - cur, nextLabel: '峰时' };
+  if (weekday && cur >= 12 * 3600 && cur < 14 * 3600) return { seconds: 14 * 3600 - cur, nextLabel: '峰时' };
+  // 其余：下一个工作日 09:00（跳过周末）
+  let add = weekday && cur >= 18 * 3600 ? 1 : 0;
+  if (day === 0) add = 1;
+  else if (day === 6) add = 2;
+  while (true) {
+    const nd = (day + add) % 7;
+    if (nd >= 1 && nd <= 5) break;
+    add += 1;
+  }
+  return { seconds: add * 86400 + 9 * 3600 - cur, nextLabel: '峰时' };
+}
+
+function fmtCountdown(sec: number): string {
+  const s = Math.max(0, Math.floor(sec));
+  const pad = (n: number) => String(n).padStart(2, '0');
+  const days = Math.floor(s / 86400);
+  const h = Math.floor((s % 86400) / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const ss = s % 60;
+  return days > 0 ? `${days}天${pad(h)}:${pad(m)}:${pad(ss)}` : `${pad(h)}:${pad(m)}:${pad(ss)}`;
+}
+
 function BeijingTimeBar() {
   const [now, setNow] = useState<Date | null>(null);
 
@@ -302,6 +338,8 @@ function BeijingTimeBar() {
     return (
       <div className="flex items-center gap-3 shrink-0 opacity-60">
         <span className="text-[11px] text-ink-500">谷时/峰时</span>
+        <span className="text-[11px] text-ink-500 tabular-nums">距--:--:--</span>
+        <span className="hidden sm:inline text-ink-300/80 select-none">|</span>
         <span className="text-[11px] text-ink-500 tabular-nums">----/--/--</span>
         <span className="text-[11px] text-ink-700 tabular-nums">--:--:--</span>
       </div>
@@ -309,6 +347,7 @@ function BeijingTimeBar() {
   }
 
   const { date, time, peak } = beijingNowParts(now);
+  const cd = beijingCountdown(now);
   const fg = peak ? 'rgb(var(--status-error-fg))' : 'rgb(var(--status-success-fg))';
 
   return (
@@ -317,6 +356,9 @@ function BeijingTimeBar() {
         <span className="w-1.5 h-1.5 rounded-full" style={{ background: fg }} />
         <span className="text-[11px] font-semibold" style={{ color: fg }}>
           {peak ? '峰时' : '谷时'}
+        </span>
+        <span className="text-[11px] text-ink-500 tabular-nums" title={`距离下一次切换到${cd.nextLabel}`}>
+          距{cd.nextLabel} {fmtCountdown(cd.seconds)}
         </span>
         <span className="pointer-events-none absolute right-0 top-full z-[100] mt-2 hidden w-72 group-hover:block">
           <span
@@ -342,6 +384,7 @@ function BeijingTimeBar() {
           </span>
         </span>
       </span>
+      <span className="hidden sm:inline text-ink-300/80 select-none">|</span>
       <span className="hidden sm:inline text-[11px] text-ink-500 tabular-nums" title="北京时间 UTC+8">{date}</span>
       <span className="text-[11px] font-medium text-ink-700 tabular-nums" title="北京时间 UTC+8">{time}</span>
     </div>
