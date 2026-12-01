@@ -261,3 +261,10 @@ async def test_outline_chunked_for_large_book(db_session, monkeypatch):
     assert len(payload["outline"]["chapters"]) == 120
     assert payload["outline"]["chapters"][-1]["idx"] == 120
     assert fake.structured.count("OutlineTree") == 3  # 120 / 50 → 3 块
+
+
+def test_truncation_end_markers_not_false_positive():
+    from backend.app.services.novel.qa import _truncated
+    assert _truncated("这是一个完整的结尾。\n\n（本章完）") is False
+    assert _truncated("剧情还没结束，突然") is True
+    assert _truncated("“你来了。”") is False

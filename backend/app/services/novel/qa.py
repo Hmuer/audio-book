@@ -22,7 +22,9 @@ AI_PATTERNS = (
     "眼中闪过一抹", "心中暗道", "空气仿佛凝固",
 )
 
-_TERMINAL_PUNCT = "。！？…”』」\"'"
+_TERMINAL_PUNCT = "。！？….!?;；"
+_END_MARKERS = ("（本章完）", "(本章完)", "—本章完—", "-本章完-", "【本章完】", "本章完")
+_CLOSERS = "”’\"'」』）】》"
 
 
 def count_chinese_words(text: str) -> int:
@@ -35,17 +37,26 @@ def count_chinese_words(text: str) -> int:
 
 
 def _truncated(text: str) -> bool:
-    t = (text or "").strip()
+    orig = (text or "").strip()
+    if not orig:
+        return True
+    # 引号不配对（用原始文本判断，避免剥除结尾引号造成误判）
+    if orig.count("「") != orig.count("」"):
+        return True
+    if orig.count("“") != orig.count("”"):
+        return True
+    t = orig
+    # 去掉模型常见的完结标记，再判断真正的正文结尾
+    for marker in _END_MARKERS:
+        if t.endswith(marker):
+            t = t[:-len(marker)].rstrip()
+            break
+    # 允许正文以引号/括号收尾（如对话结尾 “……”）
+    while t and t[-1] in _CLOSERS:
+        t = t[:-1].rstrip()
     if not t:
         return True
-    if t[-1] not in _TERMINAL_PUNCT:
-        return True
-    # 引号不配对
-    if t.count("「") != t.count("」"):
-        return True
-    if t.count("“") != t.count("”"):
-        return True
-    return False
+    return t[-1] not in _TERMINAL_PUNCT
 
 
 def hard_scan(text: str, word_target: int) -> dict:
