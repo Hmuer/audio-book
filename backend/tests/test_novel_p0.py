@@ -115,6 +115,7 @@ async def test_pipeline_end_to_end(db_session, monkeypatch):
     await orchestrator.run_stage("job_e2e", "write", 2)
     r = await orchestrator.run_stage("job_e2e", "qa", 1)
     assert r["verdict"] == "pass"
+    await orchestrator.run_stage("job_e2e", "qa", 2)
     fin = await orchestrator.run_stage("job_e2e", "finalize")
     assert fin["status"] == "ready" and fin["chapters"] == 2
 
@@ -129,7 +130,7 @@ async def test_pipeline_end_to_end(db_session, monkeypatch):
     summ = (await db_session.execute(select(NovelChapterSummary).where(NovelChapterSummary.job_id == "job_e2e"))).scalars().all()
     assert len(summ) == 2
     led = (await db_session.execute(select(NovelFactLedger).where(NovelFactLedger.job_id == "job_e2e"))).scalars().all()
-    assert len(led) >= 2  # 每章埋伏笔
+    assert len(led) >= 1  # 伏笔台账（同 key 去重）
     qa_rows = (await db_session.execute(select(NovelQaReport).where(NovelQaReport.job_id == "job_e2e"))).scalars().all()
     assert len(qa_rows) >= 1
 
@@ -186,3 +187,30 @@ async def test_queue_submit_idempotent(db_session):
     a = await novel_queue.submit("job_q", "write", chapter_idx=1)
     b = await novel_queue.submit("job_q", "write", chapter_idx=1)
     assert a["id"] == b["id"]
+
+
+async def test_queue_resubmit_after_success(db_session):
+    from backend.app.services import novel_queue
+    a = await novel_queue.submit("job_rq", "write", chapter_idx=1)
+    await novel_queue._finish(a["id"], "success")
+    b = await novel_queue.submit("job_rq", "write", chapter_idx=1)  # 终态重跑不应 500
+    assert b["id"] == a["id"] and b["status"] == "queued"
+
+
+async def test_finalize_blocks_unchecked(db_session, monkeypatch):
+    fake = FakeNovelLLM(); monkeypatch.setattr(orchestrator, "get_llm", lambda: fake)
+    db_session.add(_new_job("job_gate", target=1)); await db_session.commit()
+    for st in ("concept", "bible", "characters", "outline", "freeze"):
+        await orchestrator.run_stage("job_gate", st)
+    await orchestrator.run_stage("job_gate", "write", 1)  # 有稿但未质检
+    fin = await orchestrator.run_stage("job_gate", "finalize")
+    assert fin["status"] == "in_review" and 1 in fin.get("blocking_chapters", [])
+
+
+async def test_cancel_skips_generation(db_session, monkeypatch):
+    fake = FakeNovelLLM(); monkeypatch.setattr(orchestrator, "get_llm", lambda: fake)
+    db_session.add(_new_job("job_cancel", target=1)); await db_session.commit()
+    from backend.app.db.models import CreationJob
+    j = await db_session.get(CreationJob, "job_cancel"); j.status = "cancelled"; await db_session.commit()
+    r = await orchestrator.run_stage("job_cancel", "write", 1)
+    assert r.get("skipped") and r.get("status") == "cancelled"

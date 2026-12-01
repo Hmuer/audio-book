@@ -623,6 +623,27 @@ export const api = {
     _fetch<any>(`/api/novel/jobs/${id}/pause`, { method: 'POST' }),
   novelResume: (id: string) =>
     _fetch<any>(`/api/novel/jobs/${id}/resume`, { method: 'POST' }),
+  novelPayload: (id: string) => _fetch<any>(`/api/novel/jobs/${id}/payload`),
+  novelStats: () => _fetch<any>('/api/novel/stats'),
+  novelBatch: (body: Record<string, any>) =>
+    _fetch<any>('/api/novel/batch', { method: 'POST', body: JSON.stringify(body) }),
+  novelRunAll: (id: string) => _fetch<any>(`/api/novel/jobs/${id}/run-all`, { method: 'POST' }),
+  novelPatchBible: (id: string, data: any) =>
+    _fetch<any>(`/api/novel/jobs/${id}/bible`, { method: 'PATCH', body: JSON.stringify({ data }) }),
+  novelPatchCharacters: (id: string, characters: any[]) =>
+    _fetch<any>(`/api/novel/jobs/${id}/characters`, { method: 'PATCH', body: JSON.stringify({ characters }) }),
+  novelPatchOutline: (id: string, chapters: any[]) =>
+    _fetch<any>(`/api/novel/jobs/${id}/outline`, { method: 'PATCH', body: JSON.stringify({ chapters }) }),
+  novelPatchChapter: (id: string, idx: number, content: string, expected_version?: number) =>
+    _fetch<any>(`/api/novel/jobs/${id}/chapters/${idx}`, { method: 'PATCH', body: JSON.stringify({ content, expected_version }) }),
+  novelChapterVersions: (id: string, idx: number) =>
+    _fetch<any>(`/api/novel/jobs/${id}/chapters/${idx}/versions`),
+  novelPublishUrl: (id: string): string => {
+    const token = getToken();
+    const base = `/api/novel/jobs/${id}/publish-package`;
+    return token ? `${base}?token=${encodeURIComponent(token)}` : base;
+  },
+  novelDelete: (id: string) => _fetch<any>(`/api/novel/jobs/${id}`, { method: 'DELETE' }),
   novelExportUrl: (id: string, format = 'md'): string => {
     const token = getToken();
     const base = `/api/novel/jobs/${id}/export?format=${format}`;
@@ -1326,4 +1347,28 @@ export interface DailyRunStatusResp {
 export interface DailyRunResp {
   run_id: string;
   started_at: string;
+}
+
+/** 带鉴权头的文件下载（不再把 token 放 URL）。 */
+export async function downloadAuthed(path: string, fallbackName: string): Promise<void> {
+  const token = getToken();
+  const headers: Record<string, string> = {};
+  if (token) headers['Authorization'] = `Bearer ${token}`;
+  const res = await fetch(`${BASE}${path}`, { headers });
+  if (res.status === 401) {
+    clearToken();
+    if (_onAuthFail) _onAuthFail();
+    throw new Error('登录已失效，请重新登录');
+  }
+  if (!res.ok) throw new Error(`下载失败 HTTP ${res.status}`);
+  const blob = await res.blob();
+  const cd = res.headers.get('Content-Disposition') || '';
+  let name = fallbackName;
+  const m = /filename\*=UTF-8''([^;]+)/i.exec(cd);
+  if (m) { try { name = decodeURIComponent(m[1]); } catch { /* ignore */ } }
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url; a.download = name;
+  document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
 }

@@ -10,6 +10,7 @@ import logging
 from pathlib import Path
 
 from sqlalchemy import select, delete
+from sqlalchemy.exc import IntegrityError
 
 from ...db.session import get_session_factory
 from ...db.models import (
@@ -71,6 +72,31 @@ async def _set_job(job_id: str, **fields) -> None:
             return
         for k, v in fields.items():
             setattr(job, k, v)
+        await s.commit()
+
+
+async def _active_state(job_id: str) -> str:
+    job = await _get_job(job_id)
+    return job.status if job else "failed"
+
+
+async def _update_character_states(job_id: str, meta: "schemas.ChapterMeta") -> None:
+    changes = (meta.summary or {}).get("character_changes") or []
+    if not changes:
+        return
+    factory = get_session_factory()
+    async with factory() as s:
+        for ch in changes:
+            if not isinstance(ch, dict):
+                continue
+            name = ch.get("name")
+            if not name:
+                continue
+            row = (await s.execute(
+                select(NovelCharacter).where(NovelCharacter.job_id == job_id, NovelCharacter.name == str(name))
+            )).scalar_one_or_none()
+            if row is not None:
+                row.state_json = json.dumps({"current_state": ch.get("change", "")}, ensure_ascii=False)
         await s.commit()
 
 
@@ -158,6 +184,13 @@ async def _persist_ledger(job_id: str, idx: int, meta: schemas.ChapterMeta) -> N
     factory = get_session_factory()
     async with factory() as s:
         for key in planted:
+            _exists = (await s.execute(
+                select(NovelFactLedger).where(
+                    NovelFactLedger.job_id == job_id, NovelFactLedger.kind == "foreshadow",
+                    NovelFactLedger.key == str(key)[:256], NovelFactLedger.status == "open")
+            )).scalar_one_or_none()
+            if _exists is not None:
+                continue
             s.add(NovelFactLedger(job_id=job_id, kind="foreshadow", key=str(key)[:256],
                                  value_json=json.dumps({"text": key}, ensure_ascii=False),
                                  opened_idx=idx, status="open"))
@@ -406,28 +439,36 @@ def _read_body(path: str) -> str:
 
 async def _save_draft(job_id: str, idx: int, prose: str, meta: schemas.ChapterMeta,
                       status: str = "draft") -> int:
-    factory = get_session_factory()
-    async with factory() as s:
-        versions = (await s.execute(
-            select(NovelChapterDraft.version).where(
-                NovelChapterDraft.job_id == job_id, NovelChapterDraft.chapter_idx == idx)
-        )).scalars().all()
-        version = (max(versions) + 1) if versions else 1
-    body_path = _body_path(job_id, idx, version)
-    body_path.write_text(prose, encoding="utf-8")
-    factory = get_session_factory()
-    async with factory() as s:
-        s.add(NovelChapterDraft(
-            job_id=job_id, chapter_idx=idx, volume_idx=0,
-            title=meta.title or "", body_path=str(body_path),
-            word_count=qa.count_chinese_words(prose), status=status,
-            summary_json=json.dumps(meta.model_dump(), ensure_ascii=False), version=version,
-        ))
-        await s.commit()
-    return version
+    """单事务内取版本+写入，冲突自动重算重试，避免并发版本竞态。"""
+    for _attempt in range(5):
+        factory = get_session_factory()
+        async with factory() as s:
+            versions = (await s.execute(
+                select(NovelChapterDraft.version).where(
+                    NovelChapterDraft.job_id == job_id, NovelChapterDraft.chapter_idx == idx)
+            )).scalars().all()
+            version = (max(versions) + 1) if versions else 1
+            body_path = _body_path(job_id, idx, version)
+            body_path.write_text(prose, encoding="utf-8")
+            s.add(NovelChapterDraft(
+                job_id=job_id, chapter_idx=idx, volume_idx=0,
+                title=meta.title or "", body_path=str(body_path),
+                word_count=qa.count_chinese_words(prose), status=status,
+                summary_json=json.dumps(meta.model_dump(), ensure_ascii=False), version=version,
+            ))
+            try:
+                await s.commit()
+                return version
+            except IntegrityError:
+                await s.rollback()
+                continue
+    raise RuntimeError("保存草稿版本冲突重试失败")
 
 
 async def gen_chapter(job_id: str, chapter_idx: int) -> dict:
+    _st = await _active_state(job_id)
+    if _st in ("cancelled", "paused", "blocked"):
+        return {"stage": "writing", "chapter_idx": chapter_idx, "status": _st, "skipped": True}
     payload = await _get_payload(job_id)
     outline = payload.get("outline", {})
     plan = _find_plan(outline, chapter_idx)
@@ -453,12 +494,17 @@ async def gen_chapter(job_id: str, chapter_idx: int) -> dict:
     version = await _save_draft(job_id, chapter_idx, prose, meta)
     await _persist_summary(job_id, chapter_idx, meta)
     await _persist_ledger(job_id, chapter_idx, meta)
-    await _set_job(job_id, stage="writing", status="running")
+    await _update_character_states(job_id, meta)
+    if (await _active_state(job_id)) not in ("cancelled", "paused", "blocked"):
+        await _set_job(job_id, stage="writing", status="running")
     return {"stage": "writing", "chapter_idx": chapter_idx,
             "word_count": qa.count_chinese_words(prose), "version": version}
 
 
 async def run_qa(job_id: str, chapter_idx: int) -> dict:
+    _st = await _active_state(job_id)
+    if _st in ("cancelled", "paused", "blocked"):
+        return {"stage": "qa", "chapter_idx": chapter_idx, "verdict": "skipped", "status": _st}
     draft = await _current_draft(job_id, chapter_idx)
     if draft is None:
         return {"stage": "qa", "chapter_idx": chapter_idx, "verdict": "missing"}
@@ -471,6 +517,7 @@ async def run_qa(job_id: str, chapter_idx: int) -> dict:
     final_report = None
     for attempt in range(0, max_rev + 1):
         llm_scores = None
+        qa_failed = False
         try:
             check_prompt = prompts.render("chapter_check",
                                           bible=memory.format_bible(payload.get("bible")), prose=prose[:8000])
@@ -480,7 +527,12 @@ async def run_qa(job_id: str, chapter_idx: int) -> dict:
             llm_scores = rep.scores
         except Exception as e:
             logger.warning(f"[novel] LLM qa failed job={job_id[:8]} ch={chapter_idx}: {type(e).__name__}: {e}")
+            qa_failed = True
         final_report = qa.evaluate(prose, word_target, llm_scores=llm_scores)
+        if qa_failed:
+            final_report.verdict = "needs_human"
+            final_report.issues.append(schemas.QAIssue(dimension="qa_error", severity="high",
+                                                        evidence="质检模型调用失败", suggestion="人工复核该章"))
         await _persist_qa(job_id, chapter_idx, final_report)
         if final_report.verdict != "revise" or attempt >= max_rev:
             break
@@ -541,18 +593,50 @@ async def finalize_job(job_id: str) -> dict:
         out_dir.mkdir(parents=True, exist_ok=True)
         md = exporter.assemble_markdown(title, chapters, metadata)
         (out_dir / "final.md").write_text(md, encoding="utf-8")
+        blocking = sorted(int(i) for i, r in latest.items() if r.status != "final")
+        final_status = "ready" if not blocking else "in_review"
         if job:
             job.title = title
             job.result_json = json.dumps({"chapter_count": len(chapters),
-                                          "final_md": str(out_dir / "final.md")}, ensure_ascii=False)
+                                          "final_md": str(out_dir / "final.md"), "prompt_version": prompts.PROMPT_VERSION,
+                                          "workflow_version": (job.workflow_version if job else ""),
+                                          "blocking_chapters": blocking}, ensure_ascii=False)
             job.stage = "finalize"
-            job.status = "ready"
+            if blocking:
+                job.status = "in_review"
+                job.error = f"{len(blocking)} 章未通过质检，需人工复核：{blocking[:20]}"
+            else:
+                job.status = "ready"
+                job.error = None
             await s.commit()
-    return {"stage": "finalize", "chapters": len(chapters), "status": "ready"}
+    return {"stage": "finalize", "chapters": len(chapters), "status": final_status,
+            "blocking_chapters": blocking}
+
+
+async def _job_status(job_id: str) -> str:
+    job = await _get_job(job_id)
+    return job.status if job else "failed"
+
+
+async def _set_progress(job_id: str, done: int, total: int, stage: str = "run_all") -> None:
+    progress = {"stage": stage, "chapter_done": done, "chapter_total": total,
+                "percent": round(done * 100.0 / max(1, total), 1)}
+    await _set_job(job_id, progress_json=json.dumps(progress, ensure_ascii=False))
 
 
 async def run_full_pipeline(job_id: str) -> dict:
-    """一键成书：concept→bible→characters→outline→freeze→write→qa→finalize。"""
+    """一键成书：concept→bible→characters→outline→freeze→write→qa→finalize。
+
+    支持取消/暂停（章节间检查状态）与断点续跑（已有 final 章节跳过）。
+    """
+    async def aborted() -> str | None:
+        st = await _job_status(job_id)
+        if st == "cancelled":
+            return "cancelled"
+        if st == "paused":
+            return "paused"
+        return None
+
     await gen_concept(job_id)
     await gen_bible(job_id)
     await gen_characters(job_id)
@@ -560,9 +644,19 @@ async def run_full_pipeline(job_id: str) -> dict:
     await freeze_outline(job_id)
     payload = await _get_payload(job_id)
     target = int(payload.get("params", {}).get("target_chapters") or 10)
+    done = 0
     for idx in range(1, target + 1):
+        a = await aborted()
+        if a:
+            return {"stage": "run_all", "status": a, "chapter_done": done, "chapter_total": target}
+        d = await _current_draft(job_id, idx)
+        if d and d.status == "final":
+            done += 1
+            continue
         await gen_chapter(job_id, idx)
         await run_qa(job_id, idx)
+        done += 1
+        await _set_progress(job_id, done, target)
     return await finalize_job(job_id)
 
 

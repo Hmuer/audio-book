@@ -10,6 +10,7 @@ from __future__ import annotations
 from pathlib import Path
 
 _PROMPT_DIR = Path(__file__).parent / "prompts"
+PROMPT_VERSION = "2026-12-01"
 
 
 DEFAULT_PROMPTS: dict[str, str] = {

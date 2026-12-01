@@ -427,8 +427,9 @@ class Settings(BaseSettings):
     NOVEL_VOLUME_RULES_JSON: str = '{"lt100":0,"100_999":50,"gte1000":100}'
     NOVEL_AUTO_APPROVE_STAGES: str = ""  # 逗号分隔的阶段名（批量自动过闸门）
     NOVEL_RETENTION_DAYS: int = 30
+    NOVEL_TASK_TIMEOUT_SECONDS: int = 7200
     # 模型单价（元/千 token）JSON：{"model": {"in":0.001,"out":0.002}}；空=不折算成本
-    NOVEL_MODEL_PRICES: str = ""
+    NOVEL_MODEL_PRICES: str = '{"default": {"in": 0.002, "out": 0.006}}'
 
 
     # Build running 超时（小时）：如果 start_build 命中的 running build

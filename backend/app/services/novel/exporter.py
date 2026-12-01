@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import html
 import re
+import uuid
 
 AI_LABEL = "本作品由 AI 辅助生成，发布/传播请遵守平台关于 AI 生成内容标识的相关规定。"
 
@@ -52,7 +53,7 @@ def _assemble_epub(title: str, chapters, metadata: dict | None = None) -> bytes:
 
     meta = metadata or {}
     book = epub.EpubBook()
-    book.set_identifier(f"novel-{abs(hash(title)) & 0xffffffff:x}")
+    book.set_identifier("urn:uuid:" + str(uuid.uuid5(uuid.NAMESPACE_URL, "novel:" + (title or "untitled"))))
     book.set_title(title or "未命名")
     book.set_language("zh")
     desc = (meta.get("description") or "") + "\n" + AI_LABEL

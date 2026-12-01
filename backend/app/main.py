@@ -17,7 +17,7 @@ from .db.session import init_db
 from .api.routes import router as api_router, auth_router, public_router
 from .api.agent_routes import router as agent_router
 from .api.daily_routes import router as daily_router, public_router as daily_public_router
-from .api.novel_routes import router as novel_router
+from .api.novel_routes import router as novel_router, public_router as novel_public_router
 from .services.auth import seed_admin_user
 
 # ---------------------------------------------------------------------------
@@ -333,6 +333,7 @@ app.include_router(agent_router)
 app.include_router(daily_public_router)
 app.include_router(daily_router)
 # AI 小说创作（浏览器 JWT；NOVEL_ENABLED=false 时各端点返回 404）
+app.include_router(novel_public_router)
 app.include_router(novel_router)
 app.include_router(api_router)
 

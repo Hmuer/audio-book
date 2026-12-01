@@ -45,29 +45,39 @@ def _wake() -> None:
 
 
 async def submit(job_id: str, stage: str, chapter_idx: int = 0, params_hash: str = "") -> dict:
-    """入队（幂等：同 (job_id, chapter_idx, stage, params_hash) 已有 queued/running 复用）。"""
+    """入队（幂等）：同键 queued/running 复用；已终态则重置该行为 queued 重新执行，
+    避免唯一约束冲突（重跑 / 失败重试不再 500）。"""
     factory = get_session_factory()
     async with factory() as s:
-        existing = (await s.execute(
+        row = (await s.execute(
             select(NovelQueueItem).where(
                 NovelQueueItem.job_id == job_id,
                 NovelQueueItem.chapter_idx == int(chapter_idx or 0),
                 NovelQueueItem.stage == stage,
                 NovelQueueItem.params_hash == (params_hash or ""),
-                NovelQueueItem.status.in_(("queued", "running")),
-            )
+            ).order_by(NovelQueueItem.id.desc()).limit(1)
         )).scalar_one_or_none()
-        if existing:
-            return {"id": existing.id, "status": existing.status}
-        item = NovelQueueItem(
-            job_id=job_id, chapter_idx=int(chapter_idx or 0), stage=stage,
-            status="queued", params_hash=params_hash or "",
-            created_at=_utcnow(), updated_at=_utcnow(),
-        )
-        s.add(item)
-        await s.commit()
-        await s.refresh(item)
-        item_id = item.id
+        if row is not None:
+            if row.status in ("queued", "running"):
+                return {"id": row.id, "status": row.status}
+            row.status = "queued"
+            row.error = None
+            row.attempts = int(row.attempts or 0) + 1
+            row.started_at = None
+            row.finished_at = None
+            row.updated_at = _utcnow()
+            await s.commit()
+            item_id = row.id
+        else:
+            item = NovelQueueItem(
+                job_id=job_id, chapter_idx=int(chapter_idx or 0), stage=stage,
+                status="queued", params_hash=params_hash or "",
+                created_at=_utcnow(), updated_at=_utcnow(),
+            )
+            s.add(item)
+            await s.commit()
+            await s.refresh(item)
+            item_id = item.id
     _wake()
     logger.info(f"[novel.queue] enqueue job={job_id[:8]} stage={stage} ch={chapter_idx}")
     return {"id": item_id, "status": "queued"}
@@ -106,7 +116,7 @@ async def _mark_job_failed(job_id: str, error: str) -> None:
     factory = get_session_factory()
     async with factory() as s:
         job = await s.get(CreationJob, job_id)
-        if job and job.status not in ("blocked", "ready", "published"):
+        if job and job.status not in ("blocked", "ready", "published", "cancelled", "paused"):
             job.status = "failed"
             job.error = error[:2000]
             await s.commit()
@@ -126,7 +136,11 @@ async def _loop() -> None:
                 ev.clear()
                 continue
             try:
-                await orchestrator.run_stage(item.job_id, item.stage, item.chapter_idx)
+                _timeout = int(getattr(settings, "NOVEL_TASK_TIMEOUT_SECONDS", 7200) or 7200)
+                await asyncio.wait_for(
+                    orchestrator.run_stage(item.job_id, item.stage, item.chapter_idx),
+                    timeout=_timeout,
+                )
                 await _finish(item.id, "success")
             except NovelBudgetExceeded as e:
                 await _finish(item.id, "failed", str(e))
