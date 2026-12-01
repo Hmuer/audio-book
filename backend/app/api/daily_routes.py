@@ -107,6 +107,7 @@ async def _config_payload() -> dict[str, Any]:
         "target_minutes": settings.DAILY_TARGET_MINUTES,
         "sources": prefs.effective_sources(prefs_doc),
         "llm_enabled": bool(settings.DAILY_LLM_ENABLED),
+        "auto_publish": bool(settings.DAILY_AUTO_PUBLISH),
         # 配置默认值（可为空）与"最终生效"分开暴露：前端下拉直接绑 voice_id
         "tts_voice_id": settings.DAILY_TTS_VOICE_ID,
         "voice_id": voice_id,

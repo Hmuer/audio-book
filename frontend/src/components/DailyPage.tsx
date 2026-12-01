@@ -52,7 +52,7 @@ const TONES: Record<Tone, { bg: string; border: string; fg: string }> = {
 /** 期数状态：draft=待审 / approved=已通过 / rejected=已退回 / failed=生成失败 */
 const ISSUE_STATUS: Record<string, { label: string; tone: Tone }> = {
   draft:    { label: '待审',     tone: 'warn' },
-  approved: { label: '已通过',   tone: 'ok' },
+  approved: { label: '已发布',   tone: 'ok' },
   rejected: { label: '已退回',   tone: 'purple' },
   failed:   { label: '生成失败', tone: 'error' },
 };
@@ -1420,7 +1420,7 @@ function DailyDetail({ date }: { date: string }) {
           ) : (
             <span
               className="text-[11px] text-ink-500 shrink-0"
-              title="审核通过后可导出上架包"
+              title="生成完成后可导出上架包"
             >
               审核后可导出上架包
             </span>
@@ -1466,13 +1466,13 @@ function DailyDetail({ date }: { date: string }) {
               </span>
               {issue.reviewed_at && (
                 <span title={formatDateTime(issue.reviewed_at)}>
-                  审核 <span className="text-ink-700 tabular-nums">{fmtShortDateTime(issue.reviewed_at)}</span>
+                  发布 <span className="text-ink-700 tabular-nums">{fmtShortDateTime(issue.reviewed_at)}</span>
                 </span>
               )}
             </div>
             {issue.review_note && (
               <div className="mt-2 text-[11px] text-ink-500">
-                审核备注：<span className="text-ink-700">{issue.review_note}</span>
+                发布备注：<span className="text-ink-700">{issue.review_note}</span>
               </div>
             )}
           </div>
@@ -1600,14 +1600,25 @@ function DailyDetail({ date }: { date: string }) {
         </div>
       </div>
 
-      {/* ============ 人工审核 ============ */}
+      {/* ============ 人工审核（自动发布时隐藏） ============ */}
+      {config?.auto_publish ? (
+        <div className="glass-panel !p-4 sm:!p-5 space-y-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="text-sm font-semibold text-ink-800">发布</span>
+            <StatusChip status={issue.status} />
+          </div>
+          <Notice tone="ok">
+            生成完成即自动发布，无需人工确认；音频、字幕（LRC/SRT）与上架包可直接下载。
+          </Notice>
+        </div>
+      ) : (
       <div className="glass-panel !p-4 sm:!p-5 space-y-3">
         <div className="flex flex-wrap items-center gap-2">
           <span className="text-sm font-semibold text-ink-800">人工审核</span>
           <StatusChip status={issue.status} />
           {issue.reviewed_at && (
             <span className="ml-auto text-[11px] text-ink-500 tabular-nums">
-              审核于 {fmtShortDateTime(issue.reviewed_at)}
+              发布于 {fmtShortDateTime(issue.reviewed_at)}
             </span>
           )}
         </div>
@@ -1670,6 +1681,7 @@ function DailyDetail({ date }: { date: string }) {
         )}
         {reviewErr && <Notice tone="error">审核提交失败：{reviewErr}</Notice>}
       </div>
+      )}
 
       {/* ============ RSS 订阅 ============ */}
       <div className="glass-panel !p-4 sm:!p-5 space-y-2.5">

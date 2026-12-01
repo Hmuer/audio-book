@@ -318,6 +318,16 @@ async def run_pipeline(*, date: str | None = None, max_items: int | None = None)
         subtitles_lrc=lrc,
     )
 
+    if settings.DAILY_AUTO_PUBLISH:
+        try:
+            store.update_review(
+                date, decision="approve",
+                note="自动发布（生成成功，无需人工确认）", reviewed_by="auto",
+            )
+            store.append_run_log("[publish] 已自动发布（无需人工确认），可直接下载/推送到平台")
+        except Exception as e:
+            logger.warning("[daily] 自动发布失败: %s: %s", type(e).__name__, e)
+
     store.write_run_status(
         status="success",
         stage="done",

@@ -1265,6 +1265,8 @@ export interface DailyConfig {
   voices: DailyVoiceOption[];
   /** 熔断状态：连续失败 N 期后自动停更 */
   circuit: { open: boolean; failures: number };
+  /** 生成后自动发布（无人工审核） */
+  auto_publish?: boolean;
 }
 
 export type DailyRunState = 'idle' | 'running' | 'success' | 'failed';

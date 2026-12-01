@@ -399,6 +399,8 @@ class Settings(BaseSettings):
     # 跨期去重窗口（天）：同一事件在多天内重复出现时，n 天内讲过的选题会被
     # 排除（URL 相同或标题相似度 ≥0.45），相似度 0.3–0.45 的降权。
     DAILY_DEDUPE_DAYS: int = 7
+    # 生成成功即自动发布（无人工审核）；关闭则回到人工审核流程
+    DAILY_AUTO_PUBLISH: bool = True
     # 失败/熔断告警 webhook（可选）：POST JSON，兼容企业微信/飞书/Slack 的 text 格式。
     # 留空 = 只写日志。定时任务无人值守时建议配置。
     DAILY_ALERT_WEBHOOK: str = ""
