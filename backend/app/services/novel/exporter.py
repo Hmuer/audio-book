@@ -12,14 +12,36 @@ import uuid
 
 AI_LABEL = "本作品由 AI 辅助生成，发布/传播请遵守平台关于 AI 生成内容标识的相关规定。"
 
+_CHAPTER_PREFIX_RE = re.compile(r"^\s*#{0,3}\s*第[0-9零〇一二三四五六七八九十百千两]+章[\s:：、，,.-]*")
+_END_MARKERS = ("（本章完）", "(本章完)", "—本章完—", "-本章完-", "【本章完】")
+
+
+def clean_title(title: str) -> str:
+    """去掉标题里自带的“第X章”前缀，避免与导出章号重复/错号。"""
+    return _CHAPTER_PREFIX_RE.sub("", (title or "").strip()).strip()
+
+
+def clean_body(content: str) -> str:
+    """去掉正文开头的章节标题行与结尾的“本章完”标记，避免导出重复。"""
+    lines = (content or "").replace("\r\n", "\n").split("\n")
+    while lines:
+        s = lines[0].strip()
+        if not s:
+            lines.pop(0); continue
+        if _CHAPTER_PREFIX_RE.match(s):
+            lines.pop(0); continue
+        break
+    text = "\n".join(lines).strip()
+    for m in _END_MARKERS:
+        if text.endswith(m):
+            text = text[:-len(m)].rstrip()
+            break
+    return text
+
 
 def chapter_heading(idx: int, title: str) -> str:
-    title = (title or "").strip()
-    if not title:
-        return f"第{idx}章"
-    if re.match(r"^第[0-9零〇一二三四五六七八九十百千两]+[章回节]", title):
-        return title
-    return f"第{idx}章 {title}"
+    clean = clean_title(title)
+    return f"第{idx}章 {clean}".strip()
 
 
 def _sorted(chapters):
@@ -34,7 +56,7 @@ def assemble_markdown(title: str, chapters, metadata: dict | None = None) -> str
     if meta.get("selling_points"):
         lines += ["## 卖点", "", str(meta["selling_points"]), ""]
     for idx, ch_title, content in _sorted(chapters):
-        lines += [f"## {chapter_heading(idx, ch_title)}", "", (content or "").strip(), ""]
+        lines += [f"## {chapter_heading(idx, ch_title)}", "", clean_body(content), ""]
     return "\n".join(lines)
 
 
@@ -44,7 +66,7 @@ def assemble_txt(title: str, chapters, metadata: dict | None = None) -> str:
     if meta.get("description"):
         lines += ["【简介】", str(meta["description"]), ""]
     for idx, ch_title, content in _sorted(chapters):
-        lines += [chapter_heading(idx, ch_title), "", (content or "").strip(), ""]
+        lines += [chapter_heading(idx, ch_title), "", clean_body(content), ""]
     return "\n".join(lines)
 
 
@@ -64,7 +86,7 @@ def _assemble_epub(title: str, chapters, metadata: dict | None = None) -> bytes:
     for idx, ch_title, content in _sorted(chapters):
         heading = chapter_heading(idx, ch_title)
         paras = "".join(
-            f"<p>{html.escape(p)}</p>" for p in (content or "").split("\n") if p.strip()
+            f"<p>{html.escape(p)}</p>" for p in clean_body(content).split("\n") if p.strip()
         )
         item = epub.EpubHtml(title=heading, file_name=f"chap_{int(idx):04d}.xhtml", lang="zh")
         item.content = f"<h1>{html.escape(heading)}</h1>{paras}"
@@ -99,7 +121,7 @@ def _assemble_docx(title: str, chapters, metadata: dict | None = None) -> bytes:
         doc.add_paragraph(str(meta["description"]))
     for idx, ch_title, content in _sorted(chapters):
         doc.add_heading(chapter_heading(idx, ch_title), level=1)
-        for para in (content or "").split("\n"):
+        for para in clean_body(content).split("\n"):
             if para.strip():
                 doc.add_paragraph(para)
     buf = io.BytesIO()

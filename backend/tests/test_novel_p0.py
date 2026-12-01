@@ -268,3 +268,12 @@ def test_truncation_end_markers_not_false_positive():
     assert _truncated("这是一个完整的结尾。\n\n（本章完）") is False
     assert _truncated("剧情还没结束，突然") is True
     assert _truncated("“你来了。”") is False
+
+
+def test_exporter_cleans_titles_and_body():
+    from backend.app.services.novel.exporter import chapter_heading, clean_body
+    assert chapter_heading(9, "第七章 北坡之下") == "第9章 北坡之下"
+    assert chapter_heading(1, "第一章") == "第1章"
+    body = "## 第一章\n\n正文开始。\n\n（本章完）"
+    cleaned = clean_body(body)
+    assert cleaned == "正文开始。"

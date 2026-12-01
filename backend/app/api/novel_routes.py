@@ -385,7 +385,7 @@ async def list_chapters(job_id: str, user: User = Depends(get_current_user)):
         if r.chapter_idx not in latest or r.version > latest[r.chapter_idx].version:
             latest[r.chapter_idx] = r
     return {"items": [
-        {"chapter_idx": r.chapter_idx, "title": r.title, "word_count": r.word_count,
+        {"chapter_idx": r.chapter_idx, "title": exporter.clean_title(r.title), "word_count": r.word_count,
          "status": r.status, "version": r.version}
         for _, r in sorted(latest.items())
     ]}
@@ -408,7 +408,7 @@ async def get_chapter(job_id: str, chapter_idx: int, user: User = Depends(get_cu
         body = Path(row.body_path).read_text(encoding="utf-8")
     except Exception:
         body = ""
-    return {"chapter_idx": chapter_idx, "title": row.title, "content": body,
+    return {"chapter_idx": chapter_idx, "title": exporter.clean_title(row.title), "content": body,
             "word_count": row.word_count, "status": row.status, "version": row.version,
             "qa": json.loads(row.qa_json) if row.qa_json else None}
 
@@ -750,7 +750,7 @@ async def job_status_detail(job_id: str, user: User = Depends(get_current_user))
                     issue_count = len(_q.get("issues") or [])
                 except Exception:
                     pass
-            chapters.append({"chapter_idx": idx, "title": d.title, "status": d.status,
+            chapters.append({"chapter_idx": idx, "title": exporter.clean_title(d.title), "status": d.status,
                              "word_count": d.word_count, "version": d.version, "verdict": verdict,
                              "overall": overall, "issue_count": issue_count})
         try:
