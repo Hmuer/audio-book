@@ -637,6 +637,10 @@ async def run_full_pipeline(job_id: str) -> dict:
             return "paused"
         return None
 
+    _pre = await aborted()
+    if _pre:
+        return {"stage": "run_all", "status": _pre, "chapter_done": 0, "chapter_total": 0}
+
     await gen_concept(job_id)
     await gen_bible(job_id)
     await gen_characters(job_id)
