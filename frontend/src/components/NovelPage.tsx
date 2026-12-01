@@ -460,7 +460,13 @@ function stageGate(stage: string, st: any): { ok: boolean; why?: string } {
   if (stage === 'characters') return steps.bible ? { ok: true } : { ok: false, why: '请先完成「② 设定圣经」' };
   if (stage === 'outline') return steps.characters ? { ok: true } : { ok: false, why: '请先完成「③ 角色」' };
   if (stage === 'freeze') return steps.outline ? { ok: true } : { ok: false, why: '请先生成「④ 分卷大纲」' };
-  if (stage === 'write') return steps.freeze ? { ok: true } : { ok: false, why: '请先「⑤ 锁定大纲」' };
+  if (stage === 'write') {
+    if (!steps.freeze) return { ok: false, why: '请先「⑤ 锁定大纲」' };
+    if ((st?.target_chapters || 0) > 0 && (steps.writing?.done || 0) >= st.target_chapters) {
+      return { ok: false, why: '全部章节已生成；如需重写请到「章节」里单章重生成' };
+    }
+    return { ok: true };
+  }
   if (stage === 'qa' || stage === 'finalize') return (steps.writing?.done || 0) > 0 ? { ok: true } : { ok: false, why: '请先生成章节' };
   return { ok: true };
 }
@@ -636,7 +642,7 @@ function NovelStudio({ jobId }: { jobId: string }) {
             </div>
           </div>
           <div className="flex items-center gap-2 shrink-0">
-            <button className="btn-primary" disabled={busy} onClick={runAll}>一键成书</button>
+            <button className="btn-primary" disabled={busy || ready} onClick={runAll} title={ready ? '已定稿：如需重做请新建或删除任务' : ''}>一键成书</button>
             <button className="btn-ghost" disabled={!ready || busy} onClick={toAudio} title={!ready ? '定稿后可转有声书' : ''}>转有声书</button>
           </div>
         </div>
