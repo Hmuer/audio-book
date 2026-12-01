@@ -664,6 +664,27 @@ async def run_full_pipeline(job_id: str) -> dict:
     return await finalize_job(job_id)
 
 
+EARLY_LOCK_STAGES = {"concept", "bible", "characters", "outline", "freeze", "write", "run_all"}
+
+
+def stage_precondition(job_status: str | None, payload: dict | None, stage: str) -> str | None:
+    """返回不可执行原因（None 表示允许）。用于接口层做顺序与定稿锁定校验。"""
+    payload = payload or {}
+    if job_status in ("ready", "published") and stage in EARLY_LOCK_STAGES:
+        return "已定稿：不能再执行前置创作流程。如需重做，请新建任务或删除后重来。"
+    if stage == "bible" and not payload.get("concept"):
+        return "请先完成「① 立意」。"
+    if stage == "characters" and not payload.get("bible"):
+        return "请先完成「② 设定圣经」。"
+    if stage == "outline" and not payload.get("characters"):
+        return "请先完成「③ 角色」。"
+    if stage == "freeze" and not (payload.get("outline") or {}).get("chapters"):
+        return "请先生成「④ 分卷大纲」。"
+    if stage == "write" and not (payload.get("outline") or {}).get("frozen"):
+        return "请先「⑤ 锁定大纲」。"
+    return None
+
+
 STAGE_HANDLERS = {
     "concept": lambda jid, idx: gen_concept(jid),
     "bible": lambda jid, idx: gen_bible(jid),

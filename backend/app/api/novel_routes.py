@@ -117,8 +117,11 @@ def _job_public(job: CreationJob) -> dict:
     except Exception:
         progress = {}
     concept = payload.get("concept", {})
+    params = payload.get("params", {}) or {}
     return {
         "job_id": job.job_id, "content_type": job.content_type, "title": job.title,
+        "genre": params.get("genre") or concept.get("genre") or "",
+        "subgenre": params.get("subgenre") or "",
         "stage": job.stage, "status": job.status, "project_id": job.project_id,
         "cost_cny": round(float(job.spent_cny or 0.0), 4),
         "budget_cny": float(job.budget_cny or 0.0),
@@ -333,7 +336,12 @@ async def run_stage(job_id: str, stage: str, req: StageReq = Body(default=StageR
     factory = get_session_factory()
     async with factory() as s:
         job = await _get_job_checked(s, job_id, user, writable=True)
+        job_status = job.status
         target = int((json.loads(job.payload_json or "{}").get("params", {}) or {}).get("target_chapters") or 10)
+    payload = await orchestrator._get_payload(job_id)
+    _block = orchestrator.stage_precondition(job_status, payload, stage)
+    if _block:
+        raise HTTPException(409, _block)
     queued = 0
     if stage == "write":
         _hi = min(int(req.to_chapter or target), target, int(getattr(settings, "NOVEL_MAX_CHAPTERS", 400) or 400))
@@ -360,7 +368,12 @@ async def run_all(job_id: str, user: User = Depends(get_current_user)):
     _ensure_enabled()
     factory = get_session_factory()
     async with factory() as s:
-        await _get_job_checked(s, job_id, user, writable=True)
+        job = await _get_job_checked(s, job_id, user, writable=True)
+        job_status = job.status
+    payload = await orchestrator._get_payload(job_id)
+    _block = orchestrator.stage_precondition(job_status, payload, "run_all")
+    if _block:
+        raise HTTPException(409, _block)
     await novel_queue.submit(job_id, "run_all")
     return {"queued": 1, "stage": "run_all"}
 
@@ -621,8 +634,17 @@ async def job_status_detail(job_id: str, user: User = Depends(get_current_user))
                     verdict = (json.loads(d.qa_json) or {}).get("verdict")
                 except Exception:
                     verdict = None
+            overall = None; issue_count = 0
+            if d.qa_json:
+                try:
+                    _q = json.loads(d.qa_json) or {}
+                    overall = (_q.get("scores") or {}).get("overall")
+                    issue_count = len(_q.get("issues") or [])
+                except Exception:
+                    pass
             chapters.append({"chapter_idx": idx, "title": d.title, "status": d.status,
-                             "word_count": d.word_count, "version": d.version, "verdict": verdict})
+                             "word_count": d.word_count, "version": d.version, "verdict": verdict,
+                             "overall": overall, "issue_count": issue_count})
         try:
             payload = json.loads(job.payload_json or "{}")
         except Exception:

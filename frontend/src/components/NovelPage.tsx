@@ -3,11 +3,10 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { api, errToLog, downloadAuthed } from '@/lib/api';
 import { relativeTime } from '@/lib/time';
+import { NOVEL_GENRES, subsOf } from '@/lib/novelGenres';
 
 /* ============================================================
    AI 小说创作 · 工作台（对齐平台设计体系）
-   - 设计：glass-panel / card / btn-* / chip / progress / step-dot
-   - 交互：点击即提交 → 实时进度 → 过程日志 → 结果反馈（Toast）
    ============================================================ */
 
 function goto(hash: string) {
@@ -27,6 +26,9 @@ const NOVEL_STATUS: Record<string, { label: string; bg: string; color: string; p
   blocked: { label: '已熔断', bg: 'rgba(var(--status-error-bg),0.12)', color: 'rgb(var(--status-error-fg))' },
   cancelled: { label: '已取消', bg: 'rgba(var(--status-muted-bg),0.12)', color: 'rgb(var(--status-muted-fg))' },
   paused: { label: '已暂停', bg: 'rgba(var(--status-warn-bg),0.14)', color: 'rgb(var(--status-warn-fg))' },
+  final: { label: '已定稿', bg: 'rgba(var(--status-ready-bg),0.12)', color: 'rgb(var(--status-ready-fg))' },
+  revising: { label: '返修中', bg: 'rgba(var(--status-synth-bg),0.14)', color: 'rgb(var(--status-synth-fg))', pulse: true },
+  needs_human: { label: '需人工', bg: 'rgba(var(--status-warn-bg),0.14)', color: 'rgb(var(--status-warn-fg))' },
 };
 
 function NovelStatusBadge({ status }: { status: string }) {
@@ -37,6 +39,25 @@ function NovelStatusBadge({ status }: { status: string }) {
       {d.label}
     </span>
   );
+}
+
+// 质检维度中文化
+const DIM_LABEL: Record<string, string> = {
+  overall: '综合', consistency: '一致性', character: '人设一致性', plot: '情节推进',
+  world: '世界观', readability: '可读性', hook: '章末钩子', logic: '逻辑', style: '文风', pacing: '节奏',
+};
+const ISSUE_LABEL: Record<string, string> = {
+  placeholder: '占位符/未完成', truncation: '章节截断', ai_flavor: 'AI 味过重',
+  qa_error: '质检异常', consistency: '一致性', character: '人设', plot: '情节', world: '世界观',
+  readability: '可读性', hook: '章末钩子', logic: '逻辑', repetition: '重复', pacing: '节奏',
+};
+function dimLabel(k: string) { return DIM_LABEL[k] || k; }
+function issueLabel(k: string) { return ISSUE_LABEL[k] || k; }
+function verdictMeta(v?: string | null) {
+  if (v === 'pass') return { label: '通过', bg: 'rgba(var(--status-success-bg),0.12)', color: 'rgb(var(--status-success-fg))' };
+  if (v === 'revise') return { label: '需返修', bg: 'rgba(var(--status-warn-bg),0.14)', color: 'rgb(var(--status-warn-fg))' };
+  if (v === 'needs_human') return { label: '需人工', bg: 'rgba(var(--status-error-bg),0.12)', color: 'rgb(var(--status-error-fg))' };
+  return { label: '未质检', bg: 'rgba(var(--status-muted-bg),0.12)', color: 'rgb(var(--status-muted-fg))' };
 }
 
 type Toast = { id: number; type: 'success' | 'error' | 'info'; title: string; desc?: string };
@@ -96,9 +117,18 @@ function Bar({ percent, indeterminate }: { percent: number; indeterminate?: bool
   );
 }
 
+// ---------------- 创作流程定义（含人话说明） ----------------
+const STAGE_DEFS = [
+  { key: 'concept', label: '① 立意', desc: '生成书名、一句话卖点、题材定位（整本书的起点）' },
+  { key: 'bible', label: '② 设定圣经', desc: '生成世界观、力量体系、势力、时间线、术语表' },
+  { key: 'characters', label: '③ 角色', desc: '生成主角与重要配角的小传、目标、成长弧线' },
+  { key: 'outline', label: '④ 分卷大纲', desc: '按目标章数拆分每一章的剧情目标与章末钩子' },
+  { key: 'freeze', label: '⑤ 锁定大纲', desc: '确认并冻结大纲，之后的写作严格按它执行' },
+] as const;
+
 const FLOW: { key: string; label: string }[] = [
   { key: 'concept', label: '立意' }, { key: 'bible', label: '设定圣经' }, { key: 'characters', label: '角色' },
-  { key: 'outline', label: '分卷大纲' }, { key: 'freeze', label: '冻结章纲' }, { key: 'writing', label: '写作' },
+  { key: 'outline', label: '分卷大纲' }, { key: 'freeze', label: '锁定大纲' }, { key: 'writing', label: '写作' },
   { key: 'qa', label: '质检' }, { key: 'finalize', label: '定稿' },
 ];
 const STAGE_TO_STEP: Record<string, string> = {
@@ -106,9 +136,8 @@ const STAGE_TO_STEP: Record<string, string> = {
   freeze: 'freeze', writing: 'writing', write: 'writing', qa: 'qa', finalize: 'finalize',
 };
 const STAGE_LABEL: Record<string, string> = {
-  concept: '立意', bible: '设定圣经', characters: '角色', outline: '分卷大纲',
-  freeze: '冻结章纲', writing: '写作', write: '写作', qa: '质检', finalize: '定稿',
-  run_all: '一键成书', chapter_plan: '章纲',
+  concept: '立意', bible: '设定圣经', characters: '角色', outline: '分卷大纲', freeze: '锁定大纲',
+  writing: '写作', write: '写作', qa: '质检', finalize: '定稿', run_all: '一键成书', chapter_plan: '章纲',
 };
 function stageLabel(s?: string) { return s ? (STAGE_LABEL[s] ?? s) : '—'; }
 
@@ -231,7 +260,7 @@ function RunPanel({ st, log }: { st: any; log: { t: string; msg: string }[] }) {
       {!running && st.job?.status === 'in_review' && !st.error && (
         <div className="mt-3 rounded-lg px-3.5 py-2.5 text-[12px] flex items-start gap-2"
           style={{ background: 'rgba(var(--status-warn-bg),0.10)', border: '1px solid rgba(var(--status-warn-bg),0.28)', color: 'rgb(var(--status-warn-fg))' }}>
-          <span className="mt-1 w-1.5 h-1.5 rounded-full shrink-0" style={{ background: 'rgb(var(--status-warn-fg))' }} />定稿已拦截：存在未通过质检的章节，请在「章节/质检」处理后再定稿。
+          <span className="mt-1 w-1.5 h-1.5 rounded-full shrink-0" style={{ background: 'rgb(var(--status-warn-fg))' }} />定稿已拦截：存在未通过质检的章节，请在「质检」页处理后再定稿。
         </div>
       )}
 
@@ -262,13 +291,12 @@ function NovelList() {
   const [stats, setStats] = useState<any>(null);
   const [loading, setLoading] = useState(true);
   const [open, setOpen] = useState(false);
-  const [tab, setTab] = useState<'single' | 'batch'>('single');
   const [theme, setTheme] = useState('');
-  const [genre, setGenre] = useState('玄幻');
+  const [genre, setGenre] = useState(NOVEL_GENRES[0].name);
+  const [subgenre, setSubgenre] = useState(NOVEL_GENRES[0].subs[0]);
   const [audience, setAudience] = useState('male');
   const [target, setTarget] = useState(20);
   const [words, setWords] = useState(2500);
-  const [batchThemes, setBatchThemes] = useState('');
   const [busy, setBusy] = useState(false);
 
   const load = useCallback(async () => {
@@ -284,20 +312,13 @@ function NovelList() {
     if (!theme.trim()) { push('info', '请填写主题'); return; }
     setBusy(true);
     try {
-      const job = await api.novelCreate({ theme, genre, audience, target_chapters: target, words_per_chapter: words, mode: 'collab', goal: 'audiobook' });
+      const job = await api.novelCreate({
+        theme, genre, subgenre, audience, target_chapters: target, words_per_chapter: words,
+        mode: 'collab', goal: 'audiobook',
+      });
       push('success', '创作任务已创建', '已进入工作台，可点击「一键成书」自动生成');
       goto(`#/novel/${job.job_id}`);
     } catch (e) { push('error', '创建失败', errMsg(e)); } finally { setBusy(false); }
-  };
-  const createBatch = async () => {
-    const themes = batchThemes.split('\n').map(t => t.trim()).filter(Boolean);
-    if (!themes.length) { push('info', '请每行填写一个主题'); return; }
-    setBusy(true);
-    try {
-      const r = await api.novelBatch({ themes, genre, audience, target_chapters: target, words_per_chapter: words });
-      push('success', `已创建 ${r.count} 个批量任务`, '将按队列顺序自动生成，可在列表查看进度');
-      setBatchThemes(''); setOpen(false); load();
-    } catch (e) { push('error', '批量创建失败', errMsg(e)); } finally { setBusy(false); }
   };
 
   const toneFg: Record<string, string> = {
@@ -310,6 +331,7 @@ function NovelList() {
     { k: '进行中', v: (stats.by_status?.running || 0) + (stats.by_status?.draft || 0) + (stats.by_status?.in_review || 0), tone: 'warn' },
     { k: '累计成本', v: `¥${stats.total_cost_cny ?? 0}`, tone: 'cold' },
   ] : [];
+  const subs = subsOf(genre);
 
   return (
     <div className="space-y-5">
@@ -337,37 +359,37 @@ function NovelList() {
 
       {open && (
         <div className="glass-panel p-5 animate-fade-in">
-          <div className="flex items-center gap-1 mb-4 p-1 w-fit" style={{ background: 'rgb(var(--ink-200))', borderRadius: 'var(--radius-sm)' }}>
-            {(['single', 'batch'] as const).map(t => (
-              <button key={t} onClick={() => setTab(t)} className={`tab-indicator ${tab === t ? 'text-white' : 'text-ink-500'}`}
-                style={tab === t ? { background: 'rgb(var(--brand-600))' } : undefined}>{t === 'single' ? '单本创作' : '批量创作'}</button>
-            ))}
+          <div className="flex items-center justify-between mb-3">
+            <div className="text-[13px] text-white font-medium">新建一本小说</div>
+            <div className="text-[11px] text-ink-500">一次创建一本 · 创建后可逐步生成</div>
           </div>
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
             <div className="md:col-span-2">
-              {tab === 'single' ? (
-                <label className="block"><span className="text-[12px] text-ink-600">主题（一句话概括故事内核）</span>
-                  <input className="input mt-1.5" value={theme} onChange={e => setTheme(e.target.value)} placeholder="例：少年被逐出宗门后觉醒隐藏血脉，踏上复仇与守护之路" /></label>
-              ) : (
-                <label className="block"><span className="text-[12px] text-ink-600">批量主题（每行一个，最多 50）</span>
-                  <textarea className="textarea mt-1.5" value={batchThemes} onChange={e => setBatchThemes(e.target.value)} placeholder={'少年觉醒血脉复仇\n都市程序员获得时间回溯\n末世幸存者重建家园'} /></label>
-              )}
+              <label className="block"><span className="text-[12px] text-ink-600">主题（一句话概括故事内核）</span>
+                <input className="input mt-1.5" value={theme} onChange={e => setTheme(e.target.value)} placeholder="例：少年被逐出宗门后觉醒隐藏血脉，踏上复仇与守护之路" /></label>
             </div>
-            <label className="block"><span className="text-[12px] text-ink-600">题材</span>
-              <input className="input mt-1.5" value={genre} onChange={e => setGenre(e.target.value)} /></label>
+            <label className="block"><span className="text-[12px] text-ink-600">一级题材</span>
+              <select className="input mt-1.5" value={genre}
+                onChange={e => { const g = e.target.value; setGenre(g); setSubgenre(subsOf(g)[0]); }}>
+                {NOVEL_GENRES.map(g => <option key={g.name} value={g.name}>{g.name}</option>)}
+              </select></label>
+            <label className="block"><span className="text-[12px] text-ink-600">二级细分</span>
+              <select className="input mt-1.5" value={subgenre} onChange={e => setSubgenre(e.target.value)}>
+                {subs.map(s => <option key={s} value={s}>{s}</option>)}
+              </select></label>
             <label className="block"><span className="text-[12px] text-ink-600">受众</span>
               <select className="input mt-1.5" value={audience} onChange={e => setAudience(e.target.value)}>
                 <option value="male">男频</option><option value="female">女频</option><option value="general">通用</option>
               </select></label>
-            <label className="block"><span className="text-[12px] text-ink-600">目标章数</span>
-              <input type="number" className="input mt-1.5" value={target} onChange={e => setTarget(Number(e.target.value) || 1)} /></label>
-            <label className="block"><span className="text-[12px] text-ink-600">每章字数</span>
-              <input type="number" className="input mt-1.5" value={words} onChange={e => setWords(Number(e.target.value) || 2500)} /></label>
+            <div className="grid grid-cols-2 gap-3">
+              <label className="block"><span className="text-[12px] text-ink-600">目标章数</span>
+                <input type="number" className="input mt-1.5" value={target} onChange={e => setTarget(Number(e.target.value) || 1)} /></label>
+              <label className="block"><span className="text-[12px] text-ink-600">每章字数</span>
+                <input type="number" className="input mt-1.5" value={words} onChange={e => setWords(Number(e.target.value) || 2500)} /></label>
+            </div>
           </div>
           <div className="mt-4 flex justify-end">
-            <button className="btn-primary" disabled={busy} onClick={tab === 'single' ? createSingle : createBatch}>
-              {busy ? '提交中…' : (tab === 'single' ? '创建并进入工作台' : '批量创建并自动生成')}
-            </button>
+            <button className="btn-primary" disabled={busy} onClick={createSingle}>{busy ? '创建中…' : '创建并进入工作台'}</button>
           </div>
         </div>
       )}
@@ -385,11 +407,11 @@ function NovelList() {
             <thead>
               <tr className="text-left text-ink-500 border-b border-ink-300/70">
                 <th className="px-4 py-2.5 font-medium">标题</th>
+                <th className="px-4 py-2.5 font-medium">题材</th>
                 <th className="px-4 py-2.5 font-medium">阶段</th>
                 <th className="px-4 py-2.5 font-medium">状态</th>
                 <th className="px-4 py-2.5 font-medium hidden sm:table-cell">进度</th>
                 <th className="px-4 py-2.5 font-medium hidden md:table-cell">成本</th>
-                <th className="px-4 py-2.5 font-medium hidden lg:table-cell">更新</th>
                 <th className="px-4 py-2.5"></th>
               </tr>
             </thead>
@@ -399,6 +421,7 @@ function NovelList() {
                 return (
                   <tr key={j.job_id} className="border-b border-ink-300/40 hover:bg-ink-200/40 transition-colors">
                     <td className="px-4 py-3 text-white truncate max-w-[240px]">{j.title || '(未命名)'}</td>
+                    <td className="px-4 py-3 text-ink-600">{j.genre || '—'}{j.subgenre ? ` · ${j.subgenre}` : ''}</td>
                     <td className="px-4 py-3 text-ink-600">{stageLabel(j.stage)}</td>
                     <td className="px-4 py-3"><NovelStatusBadge status={j.status} /></td>
                     <td className="px-4 py-3 hidden sm:table-cell">
@@ -408,7 +431,6 @@ function NovelList() {
                       </div>
                     </td>
                     <td className="px-4 py-3 text-ink-600 tabular-nums hidden md:table-cell">¥{j.cost_cny ?? 0}</td>
-                    <td className="px-4 py-3 text-ink-500 hidden lg:table-cell">{relativeTime(j.updated_at)}</td>
                     <td className="px-4 py-3 text-right"><a href={`#/novel/${j.job_id}`} className="text-[12px] inline-flex items-center gap-1" style={{ color: 'rgb(var(--brand-300))' }}>打开 →</a></td>
                   </tr>
                 );
@@ -428,6 +450,21 @@ const TABS = [
 ] as const;
 type TabKey = typeof TABS[number]['key'];
 
+function stageGate(stage: string, st: any): { ok: boolean; why?: string } {
+  const steps = st?.steps || {};
+  if (['ready', 'published'].includes(st?.job?.status)) {
+    return { ok: false, why: '已定稿：不能再执行前置创作流程。如需重做，请新建或删除任务。' };
+  }
+  if (stage === 'concept') return { ok: true };
+  if (stage === 'bible') return steps.concept ? { ok: true } : { ok: false, why: '请先完成「① 立意」' };
+  if (stage === 'characters') return steps.bible ? { ok: true } : { ok: false, why: '请先完成「② 设定圣经」' };
+  if (stage === 'outline') return steps.characters ? { ok: true } : { ok: false, why: '请先完成「③ 角色」' };
+  if (stage === 'freeze') return steps.outline ? { ok: true } : { ok: false, why: '请先生成「④ 分卷大纲」' };
+  if (stage === 'write') return steps.freeze ? { ok: true } : { ok: false, why: '请先「⑤ 锁定大纲」' };
+  if (stage === 'qa' || stage === 'finalize') return (steps.writing?.done || 0) > 0 ? { ok: true } : { ok: false, why: '请先生成章节' };
+  return { ok: true };
+}
+
 function NovelStudio({ jobId }: { jobId: string }) {
   const { push, view } = useToasts();
   const [st, setSt] = useState<any>(null);
@@ -444,6 +481,7 @@ function NovelStudio({ jobId }: { jobId: string }) {
   const [content, setContent] = useState(''); const [loadedContent, setLoadedContent] = useState('');
   const [version, setVersion] = useState<number | null>(null);
   const [chapterQa, setChapterQa] = useState<any>(null);
+  const [qaSel, setQaSel] = useState<number | null>(null);
   const [versions, setVersions] = useState<any[]>([]);
 
   const pushLog = useCallback((msg: string) => {
@@ -498,6 +536,11 @@ function NovelStudio({ jobId }: { jobId: string }) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [idx, selChapter?.version]);
 
+  const loadQa = async (i: number) => {
+    try { const d = await api.novelChapter(jobId, i); setChapterQa(d.qa); setQaSel(i); }
+    catch (e) { push('error', '读取质检失败', errMsg(e)); }
+  };
+
   const doAct = async (stage: string, body?: Record<string, any>, label?: string) => {
     setBusy(true);
     const lb = label || stageLabel(stage);
@@ -545,9 +588,9 @@ function NovelStudio({ jobId }: { jobId: string }) {
       catch (e) { push('error', '删除失败', errMsg(e)); }
     },
   });
-  const doPause = async () => { try { await api.novelPause(jobId); push('success', '已暂停'); loadDetail(); } catch (e) { push('error', '暂停失败', errMsg(e)); } };
-  const doResume = async () => { try { await api.novelResume(jobId); push('success', '已恢复'); loadDetail(); } catch (e) { push('error', '恢复失败', errMsg(e)); } };
-  const doCancel = async () => { try { await api.novelCancel(jobId); push('success', '已取消'); loadDetail(); } catch (e) { push('error', '取消失败', errMsg(e)); } };
+  const doPause = async () => { try { await api.novelPause(jobId); push('success', '已暂停', '本书后续任务将不再推进，可随时恢复'); loadDetail(); } catch (e) { push('error', '暂停失败', errMsg(e)); } };
+  const doResume = async () => { try { await api.novelResume(jobId); push('success', '已恢复', '将从已完成章节之后继续'); loadDetail(); } catch (e) { push('error', '恢复失败', errMsg(e)); } };
+  const doCancel = async () => { try { await api.novelCancel(jobId); push('success', '已取消', '本书所有排队任务已终止'); loadDetail(); } catch (e) { push('error', '取消失败', errMsg(e)); } };
   const exportFmt = async (fmt: string) => {
     try { await downloadAuthed(`/api/novel/jobs/${jobId}/export?format=${fmt}`, `book.${fmt}`); push('success', `已导出 ${fmt}`); }
     catch (e) { push('error', '导出失败', errMsg(e)); }
@@ -582,6 +625,7 @@ function NovelStudio({ jobId }: { jobId: string }) {
             <div className="flex items-center gap-2 mt-1.5 flex-wrap">
               <h1 className="headline text-xl sm:text-2xl truncate">{job.title || '(未命名作品)'}</h1>
               <NovelStatusBadge status={job.status} />
+              <span className="chip-soft">{job.genre || ''}{job.subgenre ? ` · ${job.subgenre}` : ''}</span>
               <span className="chip-soft">阶段 · {stageLabel(st.current_stage)}</span>
             </div>
             <div className="text-[11.5px] text-ink-500 mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1">
@@ -602,15 +646,41 @@ function NovelStudio({ jobId }: { jobId: string }) {
 
       <div className="grid lg:grid-cols-[1fr_auto] gap-4">
         <div className="glass-panel p-4">
-          <div className="eyebrow mb-2.5">创作流程（可单步执行或一键完成）</div>
+          <div className="eyebrow mb-2.5">创作流程（按 ①→⑤ 顺序，或直接「一键成书」）</div>
           <div className="flex flex-wrap gap-2">
-            {([['concept', '① 立意'], ['bible', '② 设定圣经'], ['characters', '③ 角色'], ['outline', '④ 分卷大纲'], ['freeze', '⑤ 冻结章纲']] as const).map(([s, l]) => (
-              <button key={s} className="btn-ghost !py-1.5 !px-3 text-[12.5px]" disabled={busy} onClick={() => doAct(s)}>{l}</button>
-            ))}
-            <button className="btn-ghost !py-1.5 !px-3 text-[12.5px]" disabled={busy} onClick={() => doAct('write', undefined, '写全部章节')}>写全部</button>
-            <button className="btn-ghost !py-1.5 !px-3 text-[12.5px]" disabled={busy} onClick={() => doAct('qa', undefined, '全部质检')}>全部质检</button>
-            <button className="btn-ghost !py-1.5 !px-3 text-[12.5px]" disabled={busy} onClick={() => doAct('finalize')}>定稿</button>
+            {STAGE_DEFS.map(s => {
+              const g = stageGate(s.key, st);
+              return (
+                <button key={s.key} className="btn-ghost !py-1.5 !px-3 text-[12.5px]" disabled={busy || !g.ok}
+                  title={g.ok ? s.desc : g.why} onClick={() => doAct(s.key)}>
+                  {s.label}
+                </button>
+              );
+            })}
+            {(() => { const g = stageGate('write', st); return (
+              <button className="btn-ghost !py-1.5 !px-3 text-[12.5px]" disabled={busy || !g.ok}
+                title={g.ok ? '按大纲生成第 1…N 章正文（不含质检）' : g.why} onClick={() => doAct('write', undefined, '生成全部章节')}>生成全部章节</button>
+            ); })()}
+            {(() => { const g = stageGate('qa', st); return (
+              <button className="btn-ghost !py-1.5 !px-3 text-[12.5px]" disabled={busy || !g.ok}
+                title={g.ok ? '对全部章节执行质检并定向返修' : g.why} onClick={() => doAct('qa', undefined, '全章质检')}>全章质检</button>
+            ); })()}
+            {(() => { const g = stageGate('finalize', st); return (
+              <button className="btn-ghost !py-1.5 !px-3 text-[12.5px]" disabled={busy || !g.ok}
+                title={g.ok ? '汇总最新章节生成定稿文件；若存在未通过质检的章节会转入待复核' : g.why} onClick={() => doAct('finalize', undefined, '生成定稿')}>生成定稿</button>
+            ); })()}
           </div>
+          <div className="mt-2 text-[11px] text-ink-500">①→⑤ 依次生成「立意 → 设定 → 角色 → 大纲 → 锁定大纲」；已定稿后前置步骤会自动锁定。</div>
+          <details className="mt-2">
+            <summary className="text-[11px] text-ink-500 cursor-pointer select-none">流程说明与术语</summary>
+            <ul className="mt-1.5 text-[11.5px] text-ink-600 space-y-1 leading-relaxed">
+              {STAGE_DEFS.map(s => <li key={s.key}><b className="text-ink-800">{s.label}</b>：{s.desc}</li>)}
+              <li><b className="text-ink-800">生成全部章节</b>：按锁定后的大纲生成第 1…N 章正文（只写作，不含质检）。</li>
+              <li><b className="text-ink-800">全章质检</b>：逐章检查一致性/人设/情节/世界观/可读性/钩子，未达标自动定向返修（有上限）。</li>
+              <li><b className="text-ink-800">生成定稿</b>：汇总每章最新稿生成定稿文件（final.md）。质量闸门：只有全部章节存在且质检通过才会置为「已就绪」，否则转入「待复核」。</li>
+              <li><b className="text-ink-800">暂停 / 恢复 / 取消</b>：作用于本书的全部任务。暂停=后续步骤不再推进（可恢复）；恢复=从已完成处继续；取消=终止本书所有排队任务。</li>
+            </ul>
+          </details>
         </div>
         <div className="glass-panel p-4">
           <div className="eyebrow mb-2.5">交付与运维</div>
@@ -620,11 +690,12 @@ function NovelStudio({ jobId }: { jobId: string }) {
             ))}
             <button className="btn-ghost !py-1.5 !px-2.5 text-[12px]" onClick={exportPkg}>上架包</button>
             <span className="w-px self-stretch" style={{ background: 'rgb(var(--ink-300))' }} />
-            <button className="btn-ghost !py-1.5 !px-2.5 text-[12px]" onClick={doPause}>暂停</button>
-            <button className="btn-ghost !py-1.5 !px-2.5 text-[12px]" onClick={doResume}>恢复</button>
-            <button className="btn-ghost !py-1.5 !px-2.5 text-[12px]" onClick={doCancel}>取消</button>
+            <button className="btn-ghost !py-1.5 !px-2.5 text-[12px]" title="暂停本书全部任务，可恢复" onClick={doPause}>暂停</button>
+            <button className="btn-ghost !py-1.5 !px-2.5 text-[12px]" title="从已完成进度继续本书" onClick={doResume}>恢复</button>
+            <button className="btn-ghost !py-1.5 !px-2.5 text-[12px]" title="终止本书全部排队任务" onClick={doCancel}>取消</button>
             <button className="btn-outline !py-1.5 !px-2.5 text-[12px]" style={{ color: 'rgb(var(--status-error-fg))', borderColor: 'rgba(var(--status-error-bg),0.4)' }} onClick={del}>删除</button>
           </div>
+          <div className="mt-2 text-[11px] text-ink-500">暂停 / 恢复 / 取消 均作用于本书的全部任务。</div>
         </div>
       </div>
 
@@ -663,7 +734,7 @@ function NovelStudio({ jobId }: { jobId: string }) {
               <span>章节（{st.chapters?.length || 0}）</span>
               <span>共 {st.chapters?.reduce((a: number, c: any) => a + (c.word_count || 0), 0) || 0} 字</span>
             </div>
-            {(!st.chapters || st.chapters.length === 0) && <div className="text-[12px] text-ink-500 px-2 py-3">尚无章节，先「写全部」或「一键成书」。</div>}
+            {(!st.chapters || st.chapters.length === 0) && <div className="text-[12px] text-ink-500 px-2 py-3">尚无章节，先「生成全部章节」或「一键成书」。</div>}
             {st.chapters?.map((c: any) => {
               const active = idx === c.chapter_idx;
               return (
@@ -711,41 +782,87 @@ function NovelStudio({ jobId }: { jobId: string }) {
       )}
 
       {tab === 'qa' && (
-        <div className="glass-panel p-5">
-          {idx == null ? <Empty text="先在「章节」选择一章，再查看质检。" /> : !chapterQa ? <Empty text="本章暂无质检结果，可在「章节」点「质检本章」。" /> : (
-            <div>
+        <div className="space-y-4">
+          <div className="glass-panel !p-0 overflow-hidden">
+            <div className="px-4 py-3 border-b border-ink-300/70 flex items-center justify-between flex-wrap gap-2">
+              <div className="text-[13px] text-white font-medium">全章质检</div>
+              <div className="text-[11px] text-ink-500">共 {st.chapters?.length || 0} 章 · 通过 {st.pass_count || 0} 章 · 平均分 {st.avg_score ?? '—'}</div>
+            </div>
+            {(!st.chapters || st.chapters.length === 0) ? <Empty text="尚无章节，先生成章节后再质检。" /> : (
+              <table className="w-full text-[13px]">
+                <thead>
+                  <tr className="text-left text-ink-500 border-b border-ink-300/60">
+                    <th className="px-4 py-2 font-medium">章节</th>
+                    <th className="px-4 py-2 font-medium hidden sm:table-cell">字数</th>
+                    <th className="px-4 py-2 font-medium">状态</th>
+                    <th className="px-4 py-2 font-medium">综合分</th>
+                    <th className="px-4 py-2 font-medium">判定</th>
+                    <th className="px-4 py-2 font-medium hidden md:table-cell">问题</th>
+                    <th className="px-4 py-2 font-medium text-right">操作</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {st.chapters.map((c: any) => {
+                    const vm = verdictMeta(c.verdict);
+                    return (
+                      <tr key={c.chapter_idx} className="border-b border-ink-300/40 hover:bg-ink-200/40 transition-colors">
+                        <td className="px-4 py-2.5 text-white">第{c.chapter_idx}章 {c.title || ''}</td>
+                        <td className="px-4 py-2.5 text-ink-600 tabular-nums hidden sm:table-cell">{c.word_count}</td>
+                        <td className="px-4 py-2.5"><NovelStatusBadge status={c.status} /></td>
+                        <td className="px-4 py-2.5 tabular-nums" style={{ color: c.overall != null ? 'rgb(var(--ink-800))' : 'rgb(var(--ink-500))' }}>{c.overall ?? '—'}</td>
+                        <td className="px-4 py-2.5"><span className="chip" style={{ background: vm.bg, color: vm.color }}>{vm.label}</span></td>
+                        <td className="px-4 py-2.5 text-ink-600 tabular-nums hidden md:table-cell">{c.issue_count ?? 0}</td>
+                        <td className="px-4 py-2.5 text-right whitespace-nowrap">
+                          <button className="text-[12px] mr-3" style={{ color: 'rgb(var(--brand-300))' }} onClick={() => loadQa(c.chapter_idx)}>查看</button>
+                          <button className="text-[12px]" style={{ color: 'rgb(var(--ink-500))' }} onClick={() => doAct('qa', { chapter_idx: c.chapter_idx }, `质检第${c.chapter_idx}章`)}>质检</button>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            )}
+          </div>
+
+          {qaSel != null && (
+            <div className="glass-panel p-5">
               <div className="flex items-center gap-3 flex-wrap mb-4">
-                <span className="text-[13.5px] text-white">第{idx}章 质检</span>
-                <NovelStatusBadge status={chapterQa.verdict === 'pass' ? 'ready' : 'in_review'} />
-                <span className="text-[12px] text-ink-500">综合分 <b className="text-white tabular-nums text-[14px]">{chapterQa.scores?.overall ?? '-'}</b></span>
+                <span className="text-[13.5px] text-white">第{qaSel}章 质检详情</span>
+                <span className="chip" style={{ background: verdictMeta(chapterQa?.verdict).bg, color: verdictMeta(chapterQa?.verdict).color }}>{verdictMeta(chapterQa?.verdict).label}</span>
+                <span className="text-[12px] text-ink-500">综合分 <b className="text-white tabular-nums text-[14px]">{chapterQa?.scores?.overall ?? '—'}</b></span>
+                <button className="btn-ghost !py-1 !px-2 text-[11px] ml-auto" onClick={() => setQaSel(null)}>收起</button>
               </div>
-              <div className="grid grid-cols-2 sm:grid-cols-3 gap-3 mb-4">
-                {Object.entries(chapterQa.scores || {}).filter(([k]) => k !== 'overall').map(([k, v]) => {
-                  const num = typeof v === 'number' ? v : Number(v) || 0;
-                  return (
-                    <div key={k} className="surface p-2.5">
-                      <div className="flex items-center justify-between text-[11px] text-ink-500 mb-1"><span>{k}</span><span className="tabular-nums">{num}</span></div>
-                      <Bar percent={num} />
+              {!chapterQa ? <Empty text="该章尚未质检。" /> : (
+                <>
+                  <div className="grid grid-cols-2 sm:grid-cols-3 gap-3 mb-4">
+                    {Object.entries(chapterQa.scores || {}).filter(([k]) => k !== 'overall').map(([k, v]) => {
+                      const num = typeof v === 'number' ? v : Number(v) || 0;
+                      return (
+                        <div key={k} className="surface p-2.5">
+                          <div className="flex items-center justify-between text-[11px] text-ink-500 mb-1"><span>{dimLabel(k)}</span><span className="tabular-nums">{num}</span></div>
+                          <Bar percent={num} />
+                        </div>
+                      );
+                    })}
+                  </div>
+                  {(chapterQa.issues || []).length > 0 ? (
+                    <div>
+                      <div className="eyebrow mb-2">问题清单</div>
+                      <ul className="space-y-1.5">
+                        {chapterQa.issues.map((it: any, i: number) => (
+                          <li key={i} className="text-[12.5px] flex items-start gap-2 text-ink-700">
+                            <span className="chip shrink-0" style={{
+                              background: it.severity === 'high' ? 'rgba(var(--status-error-bg),0.12)' : 'rgba(var(--status-warn-bg),0.12)',
+                              color: it.severity === 'high' ? 'rgb(var(--status-error-fg))' : 'rgb(var(--status-warn-fg))',
+                            }}>{it.severity === 'high' ? '严重' : it.severity === 'medium' ? '中等' : '提示'}</span>
+                            <span><b>{issueLabel(it.dimension)}</b>：{it.suggestion || it.evidence}</span>
+                          </li>
+                        ))}
+                      </ul>
                     </div>
-                  );
-                })}
-              </div>
-              {(chapterQa.issues || []).length > 0 ? (
-                <div>
-                  <div className="eyebrow mb-2">问题清单</div>
-                  <ul className="space-y-1.5">
-                    {chapterQa.issues.map((it: any, i: number) => (
-                      <li key={i} className="text-[12.5px] flex items-start gap-2 text-ink-700">
-                        <span className="chip shrink-0" style={{
-                          background: it.severity === 'high' ? 'rgba(var(--status-error-bg),0.12)' : 'rgba(var(--status-warn-bg),0.12)',
-                          color: it.severity === 'high' ? 'rgb(var(--status-error-fg))' : 'rgb(var(--status-warn-fg))',
-                        }}>{it.severity}</span>
-                        <span><b>{it.dimension}</b>：{it.suggestion || it.evidence}</span>
-                      </li>
-                    ))}
-                  </ul>
-                </div>
-              ) : <div className="text-[12.5px] text-ink-500">无问题，质检通过。</div>}
+                  ) : <div className="text-[12.5px] text-ink-500">无问题，质检通过。</div>}
+                </>
+              )}
             </div>
           )}
         </div>

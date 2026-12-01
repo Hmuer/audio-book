@@ -669,7 +669,12 @@ async def agent_novel_stage(job_id: str, stage: str, req: AgentNovelStageReq = B
         job = await s.get(CreationJob, job_id)
         if not job or job.content_type != "novel":
             raise HTTPException(404, "创作任务不存在")
+        job_status = job.status
         target = int((json.loads(job.payload_json or "{}").get("params", {}) or {}).get("target_chapters") or 10)
+    _payload = await orchestrator._get_payload(job_id)
+    _block = orchestrator.stage_precondition(job_status, _payload, stage)
+    if _block:
+        raise HTTPException(409, _block)
     if stage == "write":
         for idx in range(int(req.from_chapter or 1), int(req.to_chapter or target) + 1):
             await novel_queue.submit(job_id, "write", chapter_idx=idx)

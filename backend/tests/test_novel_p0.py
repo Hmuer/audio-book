@@ -214,3 +214,15 @@ async def test_cancel_skips_generation(db_session, monkeypatch):
     j = await db_session.get(CreationJob, "job_cancel"); j.status = "cancelled"; await db_session.commit()
     r = await orchestrator.run_stage("job_cancel", "write", 1)
     assert r.get("skipped") and r.get("status") == "cancelled"
+
+
+def test_stage_precondition_order_and_lock():
+    from backend.app.services.novel.orchestrator import stage_precondition
+    assert stage_precondition("draft", {}, "bible") is not None          # 缺①立意
+    assert stage_precondition("draft", {"concept": {"title": "x"}}, "bible") is None
+    assert stage_precondition("draft", {"concept": {}, "bible": {"world": "x"}}, "characters") is None
+    assert stage_precondition("draft", {}, "write") is not None          # 未锁定大纲
+    assert stage_precondition("ready", {"concept": {}, "bible": {}, "characters": {},
+                                        "outline": {"chapters": [1], "frozen": True}}, "concept") is not None
+    assert stage_precondition("published", {}, "run_all") is not None
+    assert stage_precondition("ready", {}, "qa") is None                 # 定稿后仍可质检
