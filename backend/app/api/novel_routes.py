@@ -591,3 +591,108 @@ async def get_payload(job_id: str, user: User = Depends(get_current_user)):
     async with factory() as s:
         await _get_job_checked(s, job_id, user)
     return await orchestrator._get_payload(job_id)
+
+
+@router.get("/jobs/{job_id}/status")
+async def job_status_detail(job_id: str, user: User = Depends(get_current_user)):
+    """供工作台实时进度：当前在跑/排队的阶段、章节进度、各步骤完成度、质检与成本。"""
+    factory = get_session_factory()
+    async with factory() as s:
+        job = await _get_job_checked(s, job_id, user)
+        qrows = (await s.execute(
+            select(NovelQueueItem).where(
+                NovelQueueItem.job_id == job_id,
+                NovelQueueItem.status.in_(("queued", "running")),
+            )
+        )).scalars().all()
+        drafts = (await s.execute(
+            select(NovelChapterDraft).where(NovelChapterDraft.job_id == job_id)
+        )).scalars().all()
+        latest: dict[int, NovelChapterDraft] = {}
+        for d in drafts:
+            if d.chapter_idx not in latest or d.version > latest[d.chapter_idx].version:
+                latest[d.chapter_idx] = d
+        chapters = []
+        for idx in sorted(latest):
+            d = latest[idx]
+            verdict = None
+            if d.qa_json:
+                try:
+                    verdict = (json.loads(d.qa_json) or {}).get("verdict")
+                except Exception:
+                    verdict = None
+            chapters.append({"chapter_idx": idx, "title": d.title, "status": d.status,
+                             "word_count": d.word_count, "version": d.version, "verdict": verdict})
+        try:
+            payload = json.loads(job.payload_json or "{}")
+        except Exception:
+            payload = {}
+        concept = payload.get("concept")
+        outline = payload.get("outline") or {}
+        target = int((payload.get("params", {}) or {}).get("target_chapters")
+                     or (concept or {}).get("target_chapters") or 0)
+        final_n = sum(1 for d in latest.values() if d.status == "final")
+        pass_n = sum(1 for c in chapters if c.get("verdict") == "pass")
+        running = next((q for q in qrows if q.status == "running"), None)
+        queued = sum(1 for q in qrows if q.status == "queued")
+        elapsed = None
+        if job.created_at:
+            elapsed = int((_utcnow() - job.created_at).total_seconds())
+        avg_score = None
+        scores = []
+        for d in latest.values():
+            if d.qa_json:
+                try:
+                    sc = (json.loads(d.qa_json) or {}).get("scores", {}).get("overall")
+                    if isinstance(sc, (int, float)):
+                        scores.append(float(sc))
+                except Exception:
+                    pass
+        if scores:
+            avg_score = round(sum(scores) / len(scores), 1)
+        return {
+            "job": _job_public(job),
+            "running": bool(running),
+            "queued": queued,
+            "current_stage": running.stage if running else job.stage,
+            "current_chapter": running.chapter_idx if running else None,
+            "steps": {
+                "concept": bool(concept),
+                "bible": bool(payload.get("bible")),
+                "characters": bool(payload.get("characters")),
+                "outline": bool(outline.get("chapters")),
+                "freeze": bool(outline.get("frozen")),
+                "writing": {"done": len(latest), "total": target},
+                "qa": {"done": final_n, "total": target},
+            },
+            "chapters": chapters,
+            "target_chapters": target,
+            "final_count": final_n,
+            "pass_count": pass_n,
+            "avg_score": avg_score,
+            "cost_cny": round(float(job.spent_cny or 0.0), 4),
+            "budget_cny": float(job.budget_cny or 0.0),
+            "elapsed_seconds": elapsed,
+            "error": job.error,
+        }
+
+
+@router.get("/jobs/{job_id}/chapters/{chapter_idx}/versions/{version}")
+async def get_chapter_version(job_id: str, chapter_idx: int, version: int, user: User = Depends(get_current_user)):
+    factory = get_session_factory()
+    async with factory() as s:
+        await _get_job_checked(s, job_id, user)
+        row = (await s.execute(
+            select(NovelChapterDraft).where(
+                NovelChapterDraft.job_id == job_id, NovelChapterDraft.chapter_idx == chapter_idx,
+                NovelChapterDraft.version == version)
+        )).scalar_one_or_none()
+    if row is None:
+        raise HTTPException(404, "版本不存在")
+    from pathlib import Path
+    try:
+        body = Path(row.body_path).read_text(encoding="utf-8")
+    except Exception:
+        body = ""
+    return {"chapter_idx": chapter_idx, "version": version, "title": row.title,
+            "content": body, "word_count": row.word_count, "status": row.status}

@@ -623,6 +623,7 @@ export const api = {
     _fetch<any>(`/api/novel/jobs/${id}/pause`, { method: 'POST' }),
   novelResume: (id: string) =>
     _fetch<any>(`/api/novel/jobs/${id}/resume`, { method: 'POST' }),
+  novelStatus: (id: string) => _fetch<any>(`/api/novel/jobs/${id}/status`),
   novelPayload: (id: string) => _fetch<any>(`/api/novel/jobs/${id}/payload`),
   novelStats: () => _fetch<any>('/api/novel/stats'),
   novelBatch: (body: Record<string, any>) =>
@@ -636,6 +637,8 @@ export const api = {
     _fetch<any>(`/api/novel/jobs/${id}/outline`, { method: 'PATCH', body: JSON.stringify({ chapters }) }),
   novelPatchChapter: (id: string, idx: number, content: string, expected_version?: number) =>
     _fetch<any>(`/api/novel/jobs/${id}/chapters/${idx}`, { method: 'PATCH', body: JSON.stringify({ content, expected_version }) }),
+  novelVersion: (id: string, idx: number, version: number) =>
+    _fetch<any>(`/api/novel/jobs/${id}/chapters/${idx}/versions/${version}`),
   novelChapterVersions: (id: string, idx: number) =>
     _fetch<any>(`/api/novel/jobs/${id}/chapters/${idx}/versions`),
   novelPublishUrl: (id: string): string => {
