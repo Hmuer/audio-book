@@ -282,8 +282,12 @@ async def export_job(job_id: str, format: str = "md", user: User = Depends(get_c
         content, filename, media_type = exporter.export_bytes(title, chapters, format)
     except ValueError as e:
         raise HTTPException(400, str(e))
-    headers = {"Content-Disposition": f'attachment; filename="{filename}"'}
-    return Response(content=content, media_type=media_type, headers=headers)
+    # 中文文件名不能直接放 Content-Disposition（latin-1 编码失败）→ RFC5987
+    from urllib.parse import quote
+    ext = filename.rsplit(".", 1)[-1] if "." in filename else "txt"
+    ascii_name = f"novel.{ext}"
+    cd = f"attachment; filename=\"{ascii_name}\"; filename*=UTF-8''{quote(filename)}"
+    return Response(content=content, media_type=media_type, headers={"Content-Disposition": cd})
 
 
 @router.post("/jobs/{job_id}/cancel")
