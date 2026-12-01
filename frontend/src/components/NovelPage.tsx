@@ -1,6 +1,6 @@
 'use client';
 
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import { api, errToLog, downloadAuthed } from '@/lib/api';
 import { relativeTime } from '@/lib/time';
 import { NOVEL_GENRES, subsOf } from '@/lib/novelGenres';
@@ -106,6 +106,32 @@ function ConfirmDialog({ open, title, desc, confirmText = '确认', danger, onCo
         </div>
       </div>
     </div>
+  );
+}
+
+function HelpTip({ title, align = 'left', width = 380, children }: {
+  title?: string; align?: 'left' | 'right'; width?: number; children: ReactNode;
+}) {
+  const [open, setOpen] = useState(false);
+  return (
+    <span className="relative inline-flex items-center align-middle"
+      onMouseEnter={() => setOpen(true)} onMouseLeave={() => setOpen(false)}>
+      <button type="button" aria-label={title || '查看说明'} onClick={() => setOpen(v => !v)}
+        className="inline-flex items-center justify-center rounded-full border transition-colors hover:opacity-80"
+        style={{ width: 18, height: 18, fontSize: 11, fontWeight: 700, lineHeight: 1,
+                 borderColor: 'rgb(var(--ink-400))', color: 'rgb(var(--ink-600))', background: 'rgb(var(--ink-200))' }}>
+        ?
+      </button>
+      {open && (
+        <div className={`absolute z-[60] top-6 ${align === 'right' ? 'right-0' : 'left-0'} p-3 animate-scale-in`}
+          style={{ width, maxWidth: '85vw', background: 'rgb(var(--ink-100))',
+                   border: '1px solid rgb(var(--ink-300))', borderRadius: 'var(--radius-md)',
+                   boxShadow: '0 20px 50px -20px rgba(0,0,0,0.9)' }}>
+          {title && <div className="text-[12px] font-semibold text-white mb-1.5">{title}</div>}
+          <div className="text-[11.5px] text-ink-600 leading-relaxed space-y-1">{children}</div>
+        </div>
+      )}
+    </span>
   );
 }
 
@@ -667,7 +693,18 @@ function NovelStudio({ jobId }: { jobId: string }) {
 
       <div className="grid lg:grid-cols-[1fr_auto] gap-4">
         <div className="glass-panel p-4">
-          <div className="eyebrow mb-2.5">创作流程（按 ①→⑤ 顺序，或直接「一键成书」）</div>
+          <div className="flex items-center gap-2 mb-2.5">
+            <div className="eyebrow">创作流程（按 ①→⑤ 顺序，或直接「一键成书」）</div>
+            <HelpTip title="创作流程说明" width={430}>
+              <div className="space-y-1">
+                {STAGE_DEFS.map(s => <div key={s.key}><b className="text-ink-800">{s.label}</b>：{s.desc}</div>)}
+                <div><b className="text-ink-800">生成全部章节</b>：按锁定后的大纲补齐第 1…N 章正文（只写作，不含质检；已定稿章节自动跳过）。</div>
+                <div><b className="text-ink-800">全章质检</b>：逐章检查一致性/人设/情节/世界观/可读性/钩子，未达标自动定向返修（有上限）。</div>
+                <div><b className="text-ink-800">生成定稿</b>：汇总每章最新稿生成 final.md；只有全部章节存在且质检通过才置「已就绪」，否则「待复核」。</div>
+                <div className="text-ink-500">已定稿后 ①–⑤ 会自动锁定。</div>
+              </div>
+            </HelpTip>
+          </div>
           <div className="flex flex-wrap gap-2">
             {STAGE_DEFS.map(s => {
               const g = stageGate(s.key, st);
@@ -691,20 +728,18 @@ function NovelStudio({ jobId }: { jobId: string }) {
                 title={g.ok ? '汇总最新章节生成定稿文件；若存在未通过质检的章节会转入待复核' : g.why} onClick={() => doAct('finalize', undefined, '生成定稿')}>生成定稿</button>
             ); })()}
           </div>
-          <div className="mt-2 text-[11px] text-ink-500">①→⑤ 依次生成「立意 → 设定 → 角色 → 大纲 → 锁定大纲」；已定稿后前置步骤会自动锁定。</div>
-          <details className="mt-2">
-            <summary className="text-[11px] text-ink-500 cursor-pointer select-none">流程说明与术语</summary>
-            <ul className="mt-1.5 text-[11.5px] text-ink-600 space-y-1 leading-relaxed">
-              {STAGE_DEFS.map(s => <li key={s.key}><b className="text-ink-800">{s.label}</b>：{s.desc}</li>)}
-              <li><b className="text-ink-800">生成全部章节</b>：按锁定后的大纲补齐第 1…N 章正文（只写作，不含质检；已定稿章节自动跳过）。</li>
-              <li><b className="text-ink-800">全章质检</b>：逐章检查一致性/人设/情节/世界观/可读性/钩子，未达标自动定向返修（有上限）。</li>
-              <li><b className="text-ink-800">生成定稿</b>：汇总每章最新稿生成定稿文件（final.md）。质量闸门：只有全部章节存在且质检通过才会置为「已就绪」，否则转入「待复核」。</li>
-              <li><b className="text-ink-800">暂停 / 恢复 / 取消</b>：作用于本书的全部任务。暂停=后续步骤不再推进（可恢复）；恢复=从已完成处继续；取消=终止本书所有排队任务。</li>
-            </ul>
-          </details>
         </div>
         <div className="glass-panel p-4">
-          <div className="eyebrow mb-2.5">交付与运维</div>
+          <div className="flex items-center gap-2 mb-2.5">
+            <div className="eyebrow">交付与运维</div>
+            <HelpTip title="交付与运维说明" align="right" width={360}>
+              <div><b className="text-ink-800">暂停</b>：当前正在进行的单次生成完成后，不再推进后续阶段/章节，可恢复。</div>
+              <div><b className="text-ink-800">恢复</b>：从已完成章节之后继续。</div>
+              <div><b className="text-ink-800">取消</b>：终止本书所有排队任务。</div>
+              <div className="text-ink-500">以上操作均作用于本书的全部任务。</div>
+              <div><b className="text-ink-800">导出</b>：md / txt / epub / docx；上架包为 zip 素材包（书籍信息、md、分章、AI 标识说明）。</div>
+            </HelpTip>
+          </div>
           <div className="flex flex-wrap gap-2">
             {(['md', 'txt', 'epub', 'docx'] as const).map(f => (
               <button key={f} className="btn-ghost !py-1.5 !px-2.5 text-[12px]" onClick={() => exportFmt(f)}>{f}</button>
@@ -716,7 +751,7 @@ function NovelStudio({ jobId }: { jobId: string }) {
             <button className="btn-ghost !py-1.5 !px-2.5 text-[12px]" title="终止本书全部排队任务" onClick={doCancel}>取消</button>
             <button className="btn-outline !py-1.5 !px-2.5 text-[12px]" style={{ color: 'rgb(var(--status-error-fg))', borderColor: 'rgba(var(--status-error-bg),0.4)' }} onClick={del}>删除</button>
           </div>
-          <div className="mt-2 text-[11px] text-ink-500">暂停 / 恢复 / 取消 均作用于本书的全部任务。</div>
+
         </div>
       </div>
 

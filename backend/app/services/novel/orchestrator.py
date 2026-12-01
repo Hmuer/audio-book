@@ -555,7 +555,7 @@ async def gen_chapter(job_id: str, chapter_idx: int, force: bool = False) -> dic
     await _persist_ledger(job_id, chapter_idx, meta)
     await _update_character_states(job_id, meta)
     if (await _active_state(job_id)) not in ("cancelled", "paused", "blocked"):
-        await _set_job(job_id, stage="writing", status="running")
+        await _set_job(job_id, stage="writing", status="draft")
     return {"stage": "writing", "chapter_idx": chapter_idx,
             "word_count": qa.count_chinese_words(prose), "version": version}
 
@@ -626,6 +626,9 @@ async def run_qa(job_id: str, chapter_idx: int) -> dict:
             d.qa_json = json.dumps(final_report.model_dump(), ensure_ascii=False) if final_report else None
             d.status = status
             await s.commit()
+    _st = await _active_state(job_id)
+    if _st not in ("cancelled", "paused", "blocked", "ready", "published"):
+        await _set_job(job_id, stage="qa", status="in_review")
     return {"stage": "qa", "chapter_idx": chapter_idx,
             "verdict": final_report.verdict if final_report else "unknown",
             "overall": final_report.scores.get("overall") if final_report else None}
@@ -751,17 +754,22 @@ async def gen_all_chapters(job_id: str) -> dict:
     payload = await _get_payload(job_id)
     target = int((payload.get("params", {}) or {}).get("target_chapters") or 10)
     done = 0
+    final_count = 0
     for idx in range(1, target + 1):
         st = await _active_state(job_id)
         if st in ("cancelled", "paused", "blocked"):
             return {"stage": "writing", "status": st, "chapter_done": done, "chapter_total": target}
         d = await _current_draft(job_id, idx)
         if d is not None and d.status == "final":
+            final_count += 1
             done += 1
             continue
         await gen_chapter(job_id, idx, force=False)
         done += 1
         await _set_progress(job_id, done, target, stage="writing")
+    if (await _active_state(job_id)) not in ("cancelled", "paused", "blocked"):
+        await _set_job(job_id, stage="writing",
+                       status="ready" if target > 0 and final_count >= target else "draft")
     return {"stage": "writing", "chapter_done": done, "chapter_total": target}
 
 

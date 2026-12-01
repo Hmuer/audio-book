@@ -8,13 +8,14 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 from datetime import datetime, UTC
 
 from sqlalchemy import select
 
 from ..db.session import get_session_factory
-from ..db.models import NovelQueueItem, CreationJob
+from ..db.models import NovelQueueItem, CreationJob, NovelChapterDraft
 from ..core.config import settings
 from .novel import orchestrator
 from .novel.usage import NovelBudgetExceeded
@@ -175,6 +176,36 @@ async def ensure_novel_queue_started() -> None:
         if rows:
             await s.commit()
             logger.info(f"[novel.queue] 启动恢复：{len(rows)} 个 running → queued")
+        # 归一化「任务 status=running 但已无任何队列项」的僵尸状态
+        jobs = (await s.execute(
+            select(CreationJob).where(CreationJob.content_type == "novel", CreationJob.status == "running")
+        )).scalars().all()
+        for j in jobs:
+            active = (await s.execute(
+                select(NovelQueueItem.id).where(
+                    NovelQueueItem.job_id == j.job_id,
+                    NovelQueueItem.status.in_(("queued", "running")),
+                ).limit(1)
+            )).scalar_one_or_none()
+            if active is not None:
+                continue
+            drafts = (await s.execute(
+                select(NovelChapterDraft).where(NovelChapterDraft.job_id == j.job_id)
+            )).scalars().all()
+            latest = {}
+            for d in drafts:
+                if d.chapter_idx not in latest or d.version > latest[d.chapter_idx].version:
+                    latest[d.chapter_idx] = d
+            try:
+                payload = json.loads(j.payload_json or "{}")
+            except Exception:
+                payload = {}
+            target = int((payload.get("params", {}) or {}).get("target_chapters") or 0)
+            finals = [d for d in latest.values() if d.status == "final"]
+            j.status = "ready" if target > 0 and len(latest) >= target and len(finals) >= target else "draft"
+            j.updated_at = _utcnow()
+            logger.info(f"[novel.queue] 僵尸任务归一化 job={j.job_id[:8]} → {j.status}")
+        await s.commit()
     _wf()
     _TASK = asyncio.create_task(_loop(), name="novel_queue")
     logger.info("[novel.queue] dispatcher started")
