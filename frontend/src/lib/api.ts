@@ -640,6 +640,8 @@ export const api = {
     _fetch<any>(`/api/novel/jobs/${id}/pause`, { method: 'POST' }),
   novelResume: (id: string) =>
     _fetch<any>(`/api/novel/jobs/${id}/resume`, { method: 'POST' }),
+  novelRecommendChapters: (body: Record<string, any>) =>
+    _fetch<any>('/api/novel/recommend-chapters', { method: 'POST', body: JSON.stringify(body) }),
   novelLimits: () => _fetch<any>('/api/novel/limits'),
   novelStatus: (id: string) => _fetch<any>(`/api/novel/jobs/${id}/status`),
   novelPayload: (id: string) => _fetch<any>(`/api/novel/jobs/${id}/payload`),

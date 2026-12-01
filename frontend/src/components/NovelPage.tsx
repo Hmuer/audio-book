@@ -326,6 +326,8 @@ function NovelList() {
   const [words, setWords] = useState(2500);
   const [busy, setBusy] = useState(false);
   const [limits, setLimits] = useState<any>({ max_chapters: 10000, max_words_per_chapter: 100000, min_words_per_chapter: 300, segment_words: 3500 });
+  const [rec, setRec] = useState<any>(null);
+  const [recLoading, setRecLoading] = useState(false);
 
   const load = useCallback(async () => {
     try {
@@ -336,6 +338,17 @@ function NovelList() {
   }, [push]);
   useEffect(() => { load(); const id = setInterval(load, 8000); return () => clearInterval(id); }, [load]);
   useEffect(() => { api.novelLimits().then(setLimits).catch(() => {}); }, []);
+
+  const recommend = async () => {
+    if (!theme.trim()) { push('info', '请先填写主题', 'AI 需要先了解故事内容，才能推荐合理章数'); return; }
+    setRecLoading(true); setRec(null);
+    try {
+      const r = await api.novelRecommendChapters({ theme, genre, subgenre, audience, words_per_chapter: words });
+      setRec(r); setTarget(r.recommended_chapters);
+      push('success', `AI 推荐：${r.recommended_chapters} 章`, `${r.reason}${r.structure ? `｜${r.structure}` : ''}`);
+    } catch (e) { push('error', 'AI 推荐失败', errMsg(e)); }
+    finally { setRecLoading(false); }
+  };
 
   const createSingle = async () => {
     if (!theme.trim()) { push('info', '请填写主题'); return; }
@@ -403,26 +416,41 @@ function NovelList() {
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
             <div className="md:col-span-2">
               <label className="block"><span className="text-[12px] text-ink-600">主题（一句话概括故事内核）</span>
-                <input className="input mt-1.5" value={theme} onChange={e => setTheme(e.target.value)} placeholder="例：少年被逐出宗门后觉醒隐藏血脉，踏上复仇与守护之路" /></label>
+                <input className="input mt-1.5" value={theme} onChange={e => { setTheme(e.target.value); setRec(null); }} placeholder="例：少年被逐出宗门后觉醒隐藏血脉，踏上复仇与守护之路" /></label>
             </div>
             <label className="block"><span className="text-[12px] text-ink-600">一级题材</span>
               <select className="input mt-1.5" value={genre}
-                onChange={e => { const g = e.target.value; setGenre(g); setSubgenre(subsOf(g)[0]); }}>
+                onChange={e => { const g = e.target.value; setGenre(g); setSubgenre(subsOf(g)[0]); setRec(null); }}>
                 {NOVEL_GENRES.map(g => <option key={g.name} value={g.name}>{g.name}</option>)}
               </select></label>
             <label className="block"><span className="text-[12px] text-ink-600">二级细分</span>
-              <select className="input mt-1.5" value={subgenre} onChange={e => setSubgenre(e.target.value)}>
+              <select className="input mt-1.5" value={subgenre} onChange={e => { setSubgenre(e.target.value); setRec(null); }}>
                 {subs.map(s => <option key={s} value={s}>{s}</option>)}
               </select></label>
             <label className="block"><span className="text-[12px] text-ink-600">受众</span>
-              <select className="input mt-1.5" value={audience} onChange={e => setAudience(e.target.value)}>
+              <select className="input mt-1.5" value={audience} onChange={e => { setAudience(e.target.value); setRec(null); }}>
                 <option value="male">男频</option><option value="female">女频</option><option value="general">通用</option>
               </select></label>
             <div className="grid grid-cols-2 gap-3">
-              <label className="block"><span className="text-[12px] text-ink-600">目标章数</span>
-                <input type="number" min={1} max={limits.max_chapters} className="input mt-1.5" value={target} onChange={e => setTarget(Number(e.target.value) || 1)} /></label>
+              <div className="block">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[12px] text-ink-600">目标章数</span>
+                  <button type="button" className="btn-ghost !py-0.5 !px-2 text-[11px] inline-flex items-center gap-1"
+                    onClick={recommend} disabled={recLoading || busy}
+                    title="根据主题 / 题材 / 受众 / 每章字数，由 AI 分析情节容量并推荐章数">
+                    {recLoading ? <><span className="w-3 h-3 border border-brand-400 border-t-transparent rounded-full animate-spin" />分析中…</> : '✨ AI 推荐'}
+                  </button>
+                </div>
+                <input type="number" min={1} max={limits.max_chapters} className="input mt-1.5" value={target} onChange={e => { setTarget(Number(e.target.value) || 1); setRec(null); }} />
+                {rec && (
+                  <div className="mt-1 text-[10.5px] text-ink-500 leading-snug">
+                    AI 建议 <b className="text-white">{rec.recommended_chapters}</b> 章（{rec.range_min}–{rec.range_max} 章）· 约 {Number(rec.estimated_total_words || 0).toLocaleString()} 字
+                    {rec.reason && <>；{rec.reason}</>}
+                  </div>
+                )}
+              </div>
               <label className="block"><span className="text-[12px] text-ink-600">每章字数</span>
-                <input type="number" min={300} max={limits.max_words_per_chapter} className="input mt-1.5" value={words} onChange={e => setWords(Number(e.target.value) || 2500)} /></label>
+                <input type="number" min={300} max={limits.max_words_per_chapter} className="input mt-1.5" value={words} onChange={e => { setWords(Number(e.target.value) || 2500); setRec(null); }} /></label>
             </div>
           </div>
           <div className="mt-3 text-[11px] text-ink-500 leading-relaxed">

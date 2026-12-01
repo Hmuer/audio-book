@@ -77,3 +77,28 @@ def test_limits_and_large_inputs(client):
     assert r.status_code == 200, r.text
     body = r.json()
     assert body["target_chapters"] == 5000
+
+
+def test_recommend_chapters(client, monkeypatch):
+    from backend.app.api import novel_routes as nr
+    from backend.app.services.novel import schemas
+
+    class FakeLLM:
+        async def chat_structured(self, *args, **kwargs):
+            return schemas.ChapterRecommendation(
+                recommended_chapters=60, range_min=45, range_max=80,
+                reason="主题有复仇与成长双线，适合中长篇", structure="三卷：入宗/崛起/决战",
+            )
+
+    monkeypatch.setattr(nr, "get_llm", lambda: FakeLLM())
+    r = client.post("/api/novel/recommend-chapters", json={
+        "theme": "少年被逐出宗门后觉醒血脉复仇", "genre": "玄幻", "subgenre": "东方玄幻",
+        "audience": "male", "words_per_chapter": 2500,
+    })
+    assert r.status_code == 200, r.text
+    d = r.json()
+    assert d["recommended_chapters"] == 60 and d["range_min"] == 45 and d["estimated_total_words"] == 150000
+    assert "复仇" in d["reason"]
+    # 主题为空 → 友好 400
+    r2 = client.post("/api/novel/recommend-chapters", json={"theme": "   "})
+    assert r2.status_code == 400

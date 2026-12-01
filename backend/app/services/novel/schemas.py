@@ -93,3 +93,11 @@ class QAReport(BaseModel):
     scores: dict = Field(default_factory=dict)
     issues: list[QAIssue] = Field(default_factory=list)
     verdict: str = "pass"  # pass|revise|needs_human
+
+
+class ChapterRecommendation(BaseModel):
+    recommended_chapters: int = 20
+    range_min: int = 10
+    range_max: int = 40
+    reason: str = ""
+    structure: str = ""

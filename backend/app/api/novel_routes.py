@@ -30,7 +30,8 @@ from ..db.models import (
 )
 from ..core.config import settings
 from ..services.ownership import is_admin_user
-from ..services.novel import orchestrator, exporter
+from ..ai.factory import get_llm
+from ..services.novel import orchestrator, exporter, prompts, schemas
 from ..services.novel.audiobook_bridge import to_audiobook
 from ..services import novel_queue
 from .routes import get_current_user
@@ -190,6 +191,52 @@ async def novel_limits(user: User = Depends(get_current_user)):
         "max_words_per_chapter": int(getattr(settings, "NOVEL_MAX_WORDS_PER_CHAPTER", 100000) or 100000),
         "min_words_per_chapter": 300,
         "segment_words": int(getattr(settings, "NOVEL_CHAPTER_SEGMENT_WORDS", 3500) or 3500),
+    }
+
+
+class RecommendChaptersReq(BaseModel):
+    theme: str = Field(default="", max_length=4000)
+    genre: str = Field(default="", max_length=64)
+    subgenre: str = Field(default="", max_length=64)
+    audience: str = Field(default="general", max_length=16)
+    words_per_chapter: int = Field(default=2500, ge=300)
+
+
+@router.post("/recommend-chapters")
+async def recommend_chapters(req: RecommendChaptersReq, user: User = Depends(get_current_user)):
+    """AI 推荐目标章数：基于主题/题材/受众/每章字数分析情节容量与题材惯例。"""
+    _ensure_enabled()
+    _rate_limit(f"recommend:{user.id}", 20, 60)
+    if not req.theme.strip():
+        raise HTTPException(400, "请先填写主题后再让 AI 推荐")
+    prompt = prompts.render(
+        "recommend_chapters",
+        theme=req.theme, genre=req.genre, subgenre=req.subgenre,
+        audience=req.audience, words_per_chapter=req.words_per_chapter,
+    )
+    try:
+        rec = await get_llm().chat_structured(
+            prompt, schemas.ChapterRecommendation,
+            system_prompt="你是资深中文网文策划，擅长评估作品体量",
+            temperature=0.5, max_tokens=900,
+        )
+    except Exception as e:  # noqa: BLE001
+        logger.warning(f"[novel] recommend chapters failed: {type(e).__name__}: {e}")
+        raise HTTPException(502, "AI 推荐失败，请稍后再试") from e
+    max_ch = int(getattr(settings, "NOVEL_MAX_CHAPTERS", 10000) or 10000)
+    rec_ch = max(1, min(max_ch, int(rec.recommended_chapters or 20)))
+    rmin = max(1, min(rec_ch, int(rec.range_min or rec_ch)))
+    rmax = max(rec_ch, min(max_ch, int(rec.range_max or rec_ch)))
+    if rmin > rmax:
+        rmin, rmax = rmax, rmin
+    return {
+        "recommended_chapters": rec_ch,
+        "range_min": rmin,
+        "range_max": rmax,
+        "reason": rec.reason,
+        "structure": rec.structure,
+        "estimated_total_words": rec_ch * int(req.words_per_chapter or 0),
+        "words_per_chapter": int(req.words_per_chapter or 0),
     }
 
 
