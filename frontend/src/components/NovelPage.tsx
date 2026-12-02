@@ -795,6 +795,8 @@ function NovelStudio({ jobId }: { jobId: string }) {
   }
   const job = st.job || {};
   const ready = job.status === 'ready' || job.status === 'published';
+  const studioStatus = listStatus({ ...job, chapter_count: st.chapters?.length || 0,
+    target_chapters: st.target_chapters, final_count: st.final_count, progress: job.progress });
   const dirtyChapter = content !== loadedContent;
 
   return (
@@ -812,7 +814,7 @@ function NovelStudio({ jobId }: { jobId: string }) {
             </a>
             <div className="flex items-center gap-2 mt-1.5 flex-wrap">
               <h1 className="headline text-xl sm:text-2xl truncate">{job.title || '(未命名作品)'}</h1>
-              <NovelStatusBadge status={job.status} />
+              <NovelStatusBadge status={studioStatus.status} label={studioStatus.label} />
               <span className="chip-soft">{job.genre || ''}{job.subgenre ? ` · ${job.subgenre}` : ''}</span>
               <span className="chip-soft">阶段 · {stageLabel(st.current_stage)}</span>
             </div>
@@ -820,7 +822,6 @@ function NovelStudio({ jobId }: { jobId: string }) {
               <span>目标 {st.target_chapters} 章</span>
               <span>成本 ¥{st.cost_cny} / 预算 ¥{st.budget_cny}</span>
               <span>更新 {relativeTime(job.updated_at)}</span>
-              {job.project_id && <span>有声书项目 {String(job.project_id).slice(0, 8)}…</span>}
             </div>
           </div>
           <div className="flex items-center gap-2 shrink-0">
