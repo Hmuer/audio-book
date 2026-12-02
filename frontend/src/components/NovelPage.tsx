@@ -44,13 +44,13 @@ function NovelStatusBadge({ status }: { status: string }) {
 // 质检维度中文化
 const DIM_LABEL: Record<string, string> = {
   overall: '综合', consistency: '一致性', character: '人设一致性', plot: '情节推进',
-  world: '世界观', readability: '可读性', hook: '章末钩子', logic: '逻辑', style: '文风', pacing: '节奏',
+  world: '世界观', readability: '可读性', hook: '章末钩子', logic: '逻辑', style: '文风', pacing: '节奏', title: '章节标题',
   ai_flavor: 'AI 味', word_count_compliance: '字数达标', word_count: '字数',
 };
 const ISSUE_LABEL: Record<string, string> = {
   placeholder: '占位符/未完成', truncation: '章节截断', ai_flavor: 'AI 味过重',
   qa_error: '质检异常', consistency: '一致性', character: '人设', plot: '情节', world: '世界观',
-  readability: '可读性', hook: '章末钩子', logic: '逻辑', repetition: '重复', pacing: '节奏',
+  readability: '可读性', hook: '章末钩子', logic: '逻辑', repetition: '重复', pacing: '节奏', title: '章节标题',
 };
 function dimLabel(k: string) { return DIM_LABEL[k] || k; }
 function issueLabel(k: string) { return ISSUE_LABEL[k] || k; }
@@ -667,6 +667,20 @@ function NovelStudio({ jobId }: { jobId: string }) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [idx, selChapter?.version]);
 
+  const editTitle = async () => {
+    if (idx == null) return;
+    const cur = selChapter?.title || '';
+    const t = window.prompt('修改本章标题（2–10 字，不要带「第X章」）', cur);
+    if (t == null) return;
+    const val = t.trim();
+    if (!val) { push('info', '标题不能为空'); return; }
+    try {
+      await api.novelPatchTitle(jobId, idx, val, version ?? undefined);
+      push('success', '章节标题已更新');
+      await loadChapter(idx); await loadDetail();
+    } catch (e) { push('error', '修改标题失败', errMsg(e)); }
+  };
+
   const loadQa = async (i: number) => {
     try { const d = await api.novelChapter(jobId, i); setChapterQa(d.qa); setQaSel(i); }
     catch (e) { push('error', '读取质检失败', errMsg(e)); }
@@ -906,6 +920,7 @@ function NovelStudio({ jobId }: { jobId: string }) {
                 <div className="flex items-center justify-between gap-3 flex-wrap mb-2.5">
                   <div className="flex items-center gap-2 flex-wrap">
                     <span className="text-[13.5px] text-white">第{idx}章 {selChapter?.title || ''}</span>
+                    <button className="text-[11px] underline underline-offset-2 text-ink-500 hover:text-ink-800" onClick={editTitle}>改标题</button>
                     {version != null && <span className="chip-soft">v{version}</span>}
                     {selChapter && <NovelStatusBadge status={selChapter.status} />}
                     {dirtyChapter && <span className="chip" style={{ background: 'rgba(var(--status-warn-bg),0.14)', color: 'rgb(var(--status-warn-fg))' }}>未保存</span>}

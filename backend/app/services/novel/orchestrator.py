@@ -492,6 +492,42 @@ async def _save_draft(job_id: str, idx: int, prose: str, meta: schemas.ChapterMe
     raise RuntimeError("保存草稿版本冲突重试失败")
 
 
+_BAD_TITLES = {"无题", "未命名", "标题", "本章", "新章节", "章"}
+
+
+def valid_chapter_title(title: str | None) -> str:
+    clean = exporter.clean_title(title or "")
+    if not clean or clean in _BAD_TITLES or len(clean) < 2:
+        return ""
+    return clean
+
+
+async def _ensure_chapter_title(job_id: str, chapter_idx: int, plan: dict,
+                                prose: str, meta: "schemas.ChapterMeta") -> "schemas.ChapterMeta":
+    """保证章节有可读标题：meta → 大纲标题 → LLM 生成 → 摘要事件兜底。"""
+    title = valid_chapter_title(meta.title)
+    if not title:
+        title = valid_chapter_title(plan.get("title"))
+    if not title:
+        try:
+            r = await _call_structured(
+                job_id, "chapter_title",
+                prompts.render("chapter_title", prose=prose[:3000]),
+                schemas.ChapterTitle,
+                system_prompt="你是小说编辑，擅长起章节标题",
+                temperature=0.3, max_tokens=200, chapter_idx=chapter_idx, role="extract",
+            )
+            title = valid_chapter_title(r.title)
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"[novel] chapter title gen failed ch={chapter_idx}: {e}")
+    if not title:
+        events = (meta.summary or {}).get("events") or []
+        if events:
+            title = valid_chapter_title(str(events[0])[:12])
+    meta.title = title or f"第{chapter_idx}章"
+    return meta
+
+
 def segment_count(word_target: int, segment_words: int) -> int:
     """超长章节按 segment_words 分段生成时的段数。"""
     return max(1, math.ceil(max(1, int(word_target)) / max(1, int(segment_words))))
@@ -550,6 +586,7 @@ async def gen_chapter(job_id: str, chapter_idx: int, force: bool = False) -> dic
     meta = await _call_structured(job_id, "chapter_meta", meta_prompt, schemas.ChapterMeta,
                                   system_prompt="你是小说编辑", temperature=0.2, max_tokens=1500,
                                   chapter_idx=chapter_idx, role="extract")
+    meta = await _ensure_chapter_title(job_id, chapter_idx, plan, prose, meta)
     version = await _save_draft(job_id, chapter_idx, prose, meta)
     await _persist_summary(job_id, chapter_idx, meta)
     await _persist_ledger(job_id, chapter_idx, meta)
@@ -588,6 +625,13 @@ async def run_qa(job_id: str, chapter_idx: int) -> dict:
             logger.warning(f"[novel] LLM qa failed job={job_id[:8]} ch={chapter_idx}: {type(e).__name__}: {e}")
             qa_failed = True
         final_report = qa.evaluate(prose, word_target, llm_scores=llm_scores)
+        if not valid_chapter_title(draft.title):
+            final_report.verdict = "needs_human"
+            final_report.issues.append(schemas.QAIssue(
+                dimension="title", severity="high",
+                evidence="章节标题缺失或空泛",
+                suggestion="补一个 2–10 字、贴合本章内容的标题",
+            ))
         if qa_failed:
             final_report.verdict = "needs_human"
             final_report.issues.append(schemas.QAIssue(dimension="qa_error", severity="high",

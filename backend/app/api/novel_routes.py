@@ -413,6 +413,77 @@ async def get_chapter(job_id: str, chapter_idx: int, user: User = Depends(get_cu
             "qa": json.loads(row.qa_json) if row.qa_json else None}
 
 
+class PatchChapterTitleReq(BaseModel):
+    title: str = Field(min_length=1, max_length=100)
+    expected_version: Optional[int] = None
+
+
+@router.post("/jobs/{job_id}/chapters/{chapter_idx}/auto-title")
+async def auto_chapter_title(job_id: str, chapter_idx: int, user: User = Depends(get_current_user)):
+    """AI 为指定章节起标题（基于正文内容）。"""
+    factory = get_session_factory()
+    async with factory() as s:
+        await _get_job_checked(s, job_id, user, writable=True)
+        row = (await s.execute(
+            select(NovelChapterDraft).where(
+                NovelChapterDraft.job_id == job_id, NovelChapterDraft.chapter_idx == chapter_idx)
+            .order_by(NovelChapterDraft.version.desc()).limit(1)
+        )).scalar_one_or_none()
+        if row is None:
+            raise HTTPException(404, "章节不存在")
+        body_path = row.body_path
+        version = row.version
+    from pathlib import Path as _Path
+    try:
+        prose = _Path(body_path).read_text(encoding="utf-8")
+    except Exception:
+        prose = ""
+    try:
+        rec = await get_llm().chat_structured(
+            prompts.render("chapter_title", prose=prose[:3000]),
+            schemas.ChapterTitle,
+            system_prompt="你是小说编辑，擅长起章节标题",
+            temperature=0.3, max_tokens=200,
+        )
+    except Exception as e:  # noqa: BLE001
+        logger.warning(f"[novel] auto title failed ch={chapter_idx}: {e}")
+        raise HTTPException(502, "AI 起标题失败，请稍后再试") from e
+    title = exporter.clean_title(rec.title or "")
+    if not title:
+        raise HTTPException(502, "AI 未返回有效标题，请重试")
+    factory = get_session_factory()
+    async with factory() as s:
+        row = (await s.execute(
+            select(NovelChapterDraft).where(
+                NovelChapterDraft.job_id == job_id, NovelChapterDraft.chapter_idx == chapter_idx,
+                NovelChapterDraft.version == version)
+        )).scalar_one_or_none()
+        if row:
+            row.title = title
+            await s.commit()
+    return {"ok": True, "title": title, "version": version}
+
+
+@router.patch("/jobs/{job_id}/chapters/{chapter_idx}/title")
+async def patch_chapter_title(job_id: str, chapter_idx: int, req: PatchChapterTitleReq,
+                              user: User = Depends(get_current_user)):
+    factory = get_session_factory()
+    async with factory() as s:
+        await _get_job_checked(s, job_id, user, writable=True)
+        row = (await s.execute(
+            select(NovelChapterDraft).where(
+                NovelChapterDraft.job_id == job_id, NovelChapterDraft.chapter_idx == chapter_idx)
+            .order_by(NovelChapterDraft.version.desc()).limit(1)
+        )).scalar_one_or_none()
+        if row is None:
+            raise HTTPException(404, "章节不存在")
+        if req.expected_version is not None and int(req.expected_version) != int(row.version):
+            raise HTTPException(409, f"版本冲突：当前 v{row.version}")
+        row.title = req.title.strip()
+        await s.commit()
+        return {"ok": True, "title": exporter.clean_title(row.title), "version": row.version}
+
+
 @router.get("/jobs/{job_id}/chapters/{chapter_idx}/versions")
 async def chapter_versions(job_id: str, chapter_idx: int, user: User = Depends(get_current_user)):
     factory = get_session_factory()

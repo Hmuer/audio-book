@@ -657,6 +657,8 @@ export const api = {
     _fetch<any>(`/api/novel/jobs/${id}/characters`, { method: 'PATCH', body: JSON.stringify({ characters }) }),
   novelPatchOutline: (id: string, chapters: any[]) =>
     _fetch<any>(`/api/novel/jobs/${id}/outline`, { method: 'PATCH', body: JSON.stringify({ chapters }) }),
+  novelPatchTitle: (id: string, idx: number, title: string, expected_version?: number) =>
+    _fetch<any>(`/api/novel/jobs/${id}/chapters/${idx}/title`, { method: 'PATCH', body: JSON.stringify({ title, expected_version }) }),
   novelPatchChapter: (id: string, idx: number, content: string, expected_version?: number) =>
     _fetch<any>(`/api/novel/jobs/${id}/chapters/${idx}`, { method: 'PATCH', body: JSON.stringify({ content, expected_version }) }),
   novelVersion: (id: string, idx: number, version: number) =>

@@ -108,3 +108,7 @@ class ThemeOptimization(BaseModel):
     one_line: str = ""
     key_elements: list[str] = Field(default_factory=list)
     reason: str = ""
+
+
+class ChapterTitle(BaseModel):
+    title: str = ""

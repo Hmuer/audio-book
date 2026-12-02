@@ -277,3 +277,11 @@ def test_exporter_cleans_titles_and_body():
     body = "## 第一章\n\n正文开始。\n\n（本章完）"
     cleaned = clean_body(body)
     assert cleaned == "正文开始。"
+
+
+def test_valid_chapter_title():
+    from backend.app.services.novel.orchestrator import valid_chapter_title
+    assert valid_chapter_title("第一章") == ""
+    assert valid_chapter_title("第9章 北坡之下") == "北坡之下"
+    assert valid_chapter_title("无题") == ""
+    assert valid_chapter_title("唤醒者") == "唤醒者"
