@@ -2396,7 +2396,7 @@ _READONLY_SETTINGS = {
 class SettingsResp(BaseModel):
     """设置项：key、值、类型、分组、标签、是否只读"""
     key: str
-    value: str | int | bool | list[str] | None
+    value: str | int | float | bool | list | dict | None
     type: str
     group: str
     label: str
