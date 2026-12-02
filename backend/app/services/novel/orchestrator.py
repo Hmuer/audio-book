@@ -720,6 +720,10 @@ async def run_qa(job_id: str, chapter_idx: int) -> dict:
 
     final_report = None
     for attempt in range(0, max_rev + 1):
+        # 每次质检/返修循环都重新取最新版本，避免返修生成的新标题未被校验
+        draft = await _current_draft(job_id, chapter_idx)
+        if draft is None:
+            return {"stage": "qa", "chapter_idx": chapter_idx, "verdict": "missing"}
         llm_scores = None
         qa_failed = False
         try:
@@ -812,6 +816,14 @@ async def finalize_job(job_id: str) -> dict:
         _target = int((payload.get("params", {}) or {}).get("target_chapters") or len(latest) or 0)
         _missing = [i for i in range(1, _target + 1) if i not in latest]
         blocking = sorted(set(_missing + [int(i) for i, r in latest.items() if r.status != "final"]))
+        _title_map: dict[str, list[int]] = {}
+        for _idx, _r in latest.items():
+            _t = exporter.clean_title(_r.title)
+            _title_map.setdefault(_t, []).append(_idx)
+        _dup_titles = {t_: ids for t_, ids in _title_map.items() if t_ and len(ids) > 1}
+        _dup_ids = sorted({i for ids in _dup_titles.values() for i in ids})
+        if _dup_ids:
+            blocking = sorted(set(blocking + _dup_ids))
         final_status = "ready" if not blocking else "in_review"
         if job:
             job.title = title
