@@ -825,23 +825,18 @@ async def job_status_detail(job_id: str, user: User = Depends(get_current_user))
         chapters = []
         for idx in sorted(latest):
             d = latest[idx]
-            verdict = None
+            qa_obj = None
             if d.qa_json:
                 try:
-                    verdict = (json.loads(d.qa_json) or {}).get("verdict")
+                    qa_obj = json.loads(d.qa_json) or {}
                 except Exception:
-                    verdict = None
-            overall = None; issue_count = 0
-            if d.qa_json:
-                try:
-                    _q = json.loads(d.qa_json) or {}
-                    overall = (_q.get("scores") or {}).get("overall")
-                    issue_count = len(_q.get("issues") or [])
-                except Exception:
-                    pass
+                    qa_obj = None
+            verdict = (qa_obj or {}).get("verdict")
+            overall = ((qa_obj or {}).get("scores") or {}).get("overall")
+            issue_count = len((qa_obj or {}).get("issues") or [])
             chapters.append({"chapter_idx": idx, "title": exporter.clean_title(d.title), "status": d.status,
                              "word_count": d.word_count, "version": d.version, "verdict": verdict,
-                             "overall": overall, "issue_count": issue_count})
+                             "overall": overall, "issue_count": issue_count, "qa": qa_obj})
         try:
             payload = json.loads(job.payload_json or "{}")
         except Exception:

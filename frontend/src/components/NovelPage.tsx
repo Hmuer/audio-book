@@ -61,6 +61,42 @@ function verdictMeta(v?: string | null) {
   return { label: '未质检', bg: 'rgba(var(--status-muted-bg),0.12)', color: 'rgb(var(--status-muted-fg))' };
 }
 
+const QA_DIMS = ['consistency', 'character', 'plot', 'world', 'readability', 'hook', 'ai_flavor', 'word_count_compliance'];
+
+function QAInline({ qa }: { qa: any }) {
+  if (!qa) return <span className="text-[11px] text-ink-500">尚未质检</span>;
+  const vm = verdictMeta(qa.verdict);
+  const scores = qa.scores || {};
+  const issues = qa.issues || [];
+  const sev = (s: string) => s === 'high' ? { label: '严重', bg: 'rgba(var(--status-error-bg),0.12)', color: 'rgb(var(--status-error-fg))' }
+    : s === 'medium' ? { label: '中等', bg: 'rgba(var(--status-warn-bg),0.14)', color: 'rgb(var(--status-warn-fg))' }
+      : { label: '提示', bg: 'rgba(var(--status-muted-bg),0.12)', color: 'rgb(var(--status-muted-fg))' };
+  return (
+    <div className="min-w-[280px] space-y-1.5">
+      <div className="flex items-center gap-2 flex-wrap">
+        <span className="text-[12px] text-white tabular-nums">综合 {scores.overall ?? '—'}</span>
+        <span className="chip" style={{ background: vm.bg, color: vm.color }}>{vm.label}</span>
+        <span className="text-[10.5px] text-ink-500">{issues.length} 个问题</span>
+      </div>
+      <div className="grid grid-cols-2 sm:grid-cols-4 gap-x-3 gap-y-0.5 text-[10.5px] text-ink-500">
+        {QA_DIMS.map((k) => scores[k] != null && <span key={k}>{dimLabel(k)} <b className="text-ink-700 tabular-nums">{scores[k]}</b></span>)}
+      </div>
+      {issues.length > 0 ? (
+        <div className="space-y-1">
+          {issues.slice(0, 2).map((it: any, i: number) => {
+            const sv = sev(it.severity);
+            return <div key={i} className="text-[10.5px] text-ink-600 leading-4" title={it.suggestion || it.evidence || ''}>
+              <span className="chip mr-1" style={{ background: sv.bg, color: sv.color }}>{sv.label}</span>
+              <b>{issueLabel(it.dimension)}</b>：{it.evidence || it.suggestion}
+            </div>;
+          })}
+          {issues.length > 2 && <div className="text-[10px] text-ink-500">+{issues.length - 2} 个问题</div>}
+        </div>
+      ) : <div className="text-[10.5px] text-ink-500">无问题，质检通过</div>}
+    </div>
+  );
+}
+
 type Toast = { id: number; type: 'success' | 'error' | 'info'; title: string; desc?: string };
 function useToasts() {
   const [items, setItems] = useState<Toast[]>([]);
@@ -612,7 +648,6 @@ function NovelStudio({ jobId }: { jobId: string }) {
   const [content, setContent] = useState(''); const [loadedContent, setLoadedContent] = useState('');
   const [version, setVersion] = useState<number | null>(null);
   const [chapterQa, setChapterQa] = useState<any>(null);
-  const [qaSel, setQaSel] = useState<number | null>(null);
   const [versions, setVersions] = useState<any[]>([]);
 
   const pushLog = useCallback((msg: string) => {
@@ -679,11 +714,6 @@ function NovelStudio({ jobId }: { jobId: string }) {
       push('success', '章节标题已更新');
       await loadChapter(idx); await loadDetail();
     } catch (e) { push('error', '修改标题失败', errMsg(e)); }
-  };
-
-  const loadQa = async (i: number) => {
-    try { const d = await api.novelChapter(jobId, i); setChapterQa(d.qa); setQaSel(i); }
-    catch (e) { push('error', '读取质检失败', errMsg(e)); }
   };
 
   const doAct = async (stage: string, body?: Record<string, any>, label?: string) => {
@@ -956,82 +986,33 @@ function NovelStudio({ jobId }: { jobId: string }) {
               <div className="text-[11px] text-ink-500">共 {st.chapters?.length || 0} 章 · 通过 {st.pass_count || 0} 章 · 平均分 {st.avg_score ?? '—'}</div>
             </div>
             {(!st.chapters || st.chapters.length === 0) ? <Empty text="尚无章节，先生成章节后再质检。" /> : (
-              <table className="w-full text-[13px]">
+              <table className="w-full table-fixed text-[13px]">
                 <thead>
                   <tr className="text-left text-ink-500 border-b border-ink-300/60">
-                    <th className="px-4 py-2 font-medium">章节</th>
-                    <th className="px-4 py-2 font-medium hidden sm:table-cell">字数</th>
-                    <th className="px-4 py-2 font-medium">状态</th>
-                    <th className="px-4 py-2 font-medium">综合分</th>
-                    <th className="px-4 py-2 font-medium">判定</th>
-                    <th className="px-4 py-2 font-medium hidden md:table-cell">问题</th>
-                    <th className="px-4 py-2 font-medium text-right">操作</th>
+                    <th className="px-4 py-2 font-medium w-[18%]">章节</th>
+                    <th className="px-4 py-2 font-medium hidden sm:table-cell w-[8%]">字数</th>
+                    <th className="px-4 py-2 font-medium w-[10%]">状态</th>
+                    <th className="px-4 py-2 font-medium">质检</th>
+                    <th className="px-4 py-2 font-medium text-right w-[15%]">操作</th>
                   </tr>
                 </thead>
                 <tbody>
-                  {st.chapters.map((c: any) => {
-                    const vm = verdictMeta(c.verdict);
-                    return (
-                      <tr key={c.chapter_idx} className="border-b border-ink-300/40 hover:bg-ink-200/40 transition-colors">
-                        <td className="px-4 py-2.5 text-white">第{c.chapter_idx}章 {c.title || ''}</td>
-                        <td className="px-4 py-2.5 text-ink-600 tabular-nums hidden sm:table-cell">{c.word_count}</td>
-                        <td className="px-4 py-2.5"><NovelStatusBadge status={c.status} /></td>
-                        <td className="px-4 py-2.5 tabular-nums" style={{ color: c.overall != null ? 'rgb(var(--ink-800))' : 'rgb(var(--ink-500))' }}>{c.overall ?? '—'}</td>
-                        <td className="px-4 py-2.5"><span className="chip" style={{ background: vm.bg, color: vm.color }}>{vm.label}</span></td>
-                        <td className="px-4 py-2.5 text-ink-600 tabular-nums hidden md:table-cell">{c.issue_count ?? 0}</td>
-                        <td className="px-4 py-2.5 text-right whitespace-nowrap">
-                          <button className="text-[12px] mr-3" style={{ color: 'rgb(var(--brand-300))' }} onClick={() => loadQa(c.chapter_idx)}>查看</button>
-                          <button className="text-[12px]" style={{ color: 'rgb(var(--ink-500))' }} onClick={() => doAct('qa', { chapter_idx: c.chapter_idx }, `质检第${c.chapter_idx}章`)}>质检</button>
-                        </td>
-                      </tr>
-                    );
-                  })}
+                  {st.chapters.map((c: any) => (
+                    <tr key={c.chapter_idx} className="border-b border-ink-300/40 hover:bg-ink-200/40 transition-colors">
+                      <td className="px-4 py-2.5 text-white align-top">第{c.chapter_idx}章 {c.title || ''}</td>
+                      <td className="px-4 py-2.5 text-ink-600 tabular-nums hidden sm:table-cell align-top">{c.word_count}</td>
+                      <td className="px-4 py-2.5 align-top"><NovelStatusBadge status={c.status} /></td>
+                      <td className="px-4 py-2.5 align-top"><QAInline qa={c.qa} /></td>
+                      <td className="px-4 py-2.5 text-right align-top whitespace-nowrap">
+                        <button className="btn-ghost !py-1 !px-2 text-[11px]" disabled={busy} onClick={() => doAct('qa', { chapter_idx: c.chapter_idx }, `重新质检第${c.chapter_idx}章`)}>重新质检</button>
+                      </td>
+                    </tr>
+                  ))}
                 </tbody>
               </table>
             )}
           </div>
 
-          {qaSel != null && (
-            <div className="glass-panel p-5">
-              <div className="flex items-center gap-3 flex-wrap mb-4">
-                <span className="text-[13.5px] text-white">第{qaSel}章 质检详情</span>
-                <span className="chip" style={{ background: verdictMeta(chapterQa?.verdict).bg, color: verdictMeta(chapterQa?.verdict).color }}>{verdictMeta(chapterQa?.verdict).label}</span>
-                <span className="text-[12px] text-ink-500">综合分 <b className="text-white tabular-nums text-[14px]">{chapterQa?.scores?.overall ?? '—'}</b></span>
-                <button className="btn-ghost !py-1 !px-2 text-[11px] ml-auto" onClick={() => setQaSel(null)}>收起</button>
-              </div>
-              {!chapterQa ? <Empty text="该章尚未质检。" /> : (
-                <>
-                  <div className="grid grid-cols-2 sm:grid-cols-3 gap-3 mb-4">
-                    {Object.entries(chapterQa.scores || {}).filter(([k]) => k !== 'overall').map(([k, v]) => {
-                      const num = typeof v === 'number' ? v : Number(v) || 0;
-                      return (
-                        <div key={k} className="surface p-2.5">
-                          <div className="flex items-center justify-between text-[11px] text-ink-500 mb-1"><span>{dimLabel(k)}</span><span className="tabular-nums">{num}</span></div>
-                          <Bar percent={num} />
-                        </div>
-                      );
-                    })}
-                  </div>
-                  {(chapterQa.issues || []).length > 0 ? (
-                    <div>
-                      <div className="eyebrow mb-2">问题清单</div>
-                      <ul className="space-y-1.5">
-                        {chapterQa.issues.map((it: any, i: number) => (
-                          <li key={i} className="text-[12.5px] flex items-start gap-2 text-ink-700">
-                            <span className="chip shrink-0" style={{
-                              background: it.severity === 'high' ? 'rgba(var(--status-error-bg),0.12)' : 'rgba(var(--status-warn-bg),0.12)',
-                              color: it.severity === 'high' ? 'rgb(var(--status-error-fg))' : 'rgb(var(--status-warn-fg))',
-                            }}>{it.severity === 'high' ? '严重' : it.severity === 'medium' ? '中等' : '提示'}</span>
-                            <span><b>{issueLabel(it.dimension)}</b>：{it.suggestion || it.evidence}</span>
-                          </li>
-                        ))}
-                      </ul>
-                    </div>
-                  ) : <div className="text-[12.5px] text-ink-500">无问题，质检通过。</div>}
-                </>
-              )}
-            </div>
-          )}
         </div>
       )}
     </div>
