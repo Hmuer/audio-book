@@ -78,9 +78,8 @@ async def to_audiobook(job_id: str, trigger_build: bool = False) -> dict:
     async with factory() as s:
         job2 = await s.get(CreationJob, job_id)
         if job2:
+            # 小说本身已完成；有声书构建是独立项目，不回写小说状态，也不在小说列表显示
             job2.project_id = project_id
-            job2.stage = "build"
-            job2.status = "building"
             await s.commit()
     logger.info(f"[novel] to_audiobook job={job_id[:8]} project={str(project_id)[:8]} status=preparing")
     return {"project_id": project_id, "status": "preparing", "trigger_build": bool(trigger_build)}

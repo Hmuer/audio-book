@@ -21,7 +21,7 @@ const NOVEL_STATUS: Record<string, { label: string; bg: string; color: string; p
   running: { label: '生成中', bg: 'rgba(var(--status-synth-bg),0.14)', color: 'rgb(var(--status-synth-fg))', pulse: true },
   in_review: { label: '待复核', bg: 'rgba(var(--status-warn-bg),0.14)', color: 'rgb(var(--status-warn-fg))' },
   ready: { label: '已就绪', bg: 'rgba(var(--status-ready-bg),0.12)', color: 'rgb(var(--status-ready-fg))' },
-  building: { label: '有声书构建中', bg: 'rgba(var(--status-synth-bg),0.14)', color: 'rgb(var(--status-synth-fg))', pulse: true },
+  building: { label: '已完成', bg: 'rgba(var(--status-ready-bg),0.12)', color: 'rgb(var(--status-ready-fg))' },
   published: { label: '已发布', bg: 'rgba(var(--status-success-bg),0.12)', color: 'rgb(var(--status-success-fg))' },
   failed: { label: '失败', bg: 'rgba(var(--status-error-bg),0.12)', color: 'rgb(var(--status-error-fg))' },
   blocked: { label: '已熔断', bg: 'rgba(var(--status-error-bg),0.12)', color: 'rgb(var(--status-error-fg))' },
@@ -32,12 +32,12 @@ const NOVEL_STATUS: Record<string, { label: string; bg: string; color: string; p
   needs_human: { label: '需人工', bg: 'rgba(var(--status-warn-bg),0.14)', color: 'rgb(var(--status-warn-fg))' },
 };
 
-function NovelStatusBadge({ status }: { status: string }) {
+function NovelStatusBadge({ status, label }: { status: string; label?: string }) {
   const d = NOVEL_STATUS[status] ?? NOVEL_STATUS.draft;
   return (
-    <span className={`chip ${d.pulse ? 'animate-pulse-soft' : ''}`} style={{ background: d.bg, color: d.color }} title={d.label}>
+    <span className={`chip ${d.pulse ? 'animate-pulse-soft' : ''}`} style={{ background: d.bg, color: d.color }} title={label || d.label}>
       <span className="badge-dot" style={{ backgroundColor: d.color }} />
-      {d.label}
+      {label || d.label}
     </span>
   );
 }
@@ -172,17 +172,41 @@ const STAGE_SHORT: Record<string, string> = {
 const FLOW: { key: string; label: string }[] = [
   { key: 'concept', label: '立意' }, { key: 'bible', label: '设定圣经' }, { key: 'characters', label: '角色' },
   { key: 'outline', label: '分卷大纲' }, { key: 'freeze', label: '锁定大纲' }, { key: 'writing', label: '写作' },
-  { key: 'qa', label: '质检' }, { key: 'finalize', label: '定稿' },
+  { key: 'finalize', label: '定稿' },
 ];
 const STAGE_TO_STEP: Record<string, string> = {
   concept: 'concept', bible: 'bible', characters: 'characters', outline: 'outline',
-  freeze: 'freeze', writing: 'writing', write: 'writing', qa: 'qa', finalize: 'finalize',
+  freeze: 'freeze', writing: 'writing', write: 'writing', qa: 'writing', finalize: 'finalize',
 };
 const STAGE_LABEL: Record<string, string> = {
   concept: '立意', bible: '设定圣经', characters: '角色', outline: '分卷大纲', freeze: '锁定大纲',
-  writing: '写作', write: '写作', qa: '质检', finalize: '定稿', run_all: '一键成书', chapter_plan: '章纲', build: '有声书构建', building: '有声书构建',
+  writing: '写作', write: '写作', qa: '写作', finalize: '定稿', run_all: '一键成书', chapter_plan: '章纲', build: '已完成', building: '已完成',
 };
 function stageLabel(s?: string) { return s ? (STAGE_LABEL[s] ?? s) : '—'; }
+
+function listStatus(j: any): { status: string; label: string } {
+  const target = Number(j?.target_chapters || 0);
+  const count = Number(j?.chapter_count || 0);
+  const finals = Number(j?.final_count || 0);
+  const pct = typeof j?.progress?.percent === 'number' ? j.progress.percent : 0;
+  if (j?.status === 'published') return { status: 'published', label: '已发布' };
+  if (j?.status === 'ready' || j?.status === 'building') return { status: 'ready', label: '已完成' };
+  if (j?.status === 'in_review') {
+    if (target > 0 && count >= target && finals >= target) return { status: 'ready', label: '已完成' };
+    return pct > 0 && pct < 100 ? { status: 'running', label: '创作中' } : { status: 'in_review', label: '待复核' };
+  }
+  if (j?.status === 'draft') {
+    if (count === 0) return { status: 'draft', label: '未开始' };
+    if (target > 0 && count >= target && finals >= target) return { status: 'ready', label: '已完成' };
+    if (target > 0 && count >= target) return { status: 'in_review', label: '待复核' };
+    return { status: 'running', label: '创作中' };
+  }
+  if (j?.status === 'failed') return { status: 'failed', label: '失败' };
+  if (j?.status === 'blocked') return { status: 'blocked', label: '已熔断' };
+  if (j?.status === 'cancelled') return { status: 'cancelled', label: '已取消' };
+  if (j?.status === 'paused') return { status: 'paused', label: '已暂停' };
+  return { status: j?.status || 'draft', label: NOVEL_STATUS[j?.status]?.label || '未开始' };
+}
 
 function audienceLabel(a?: string) {
   if (a === 'male') return '男频';
@@ -200,15 +224,13 @@ function stepState(key: string, st: any): '' | 'active' | 'done' {
   const doneMap: Record<string, boolean> = {
     concept: !!steps.concept, bible: !!steps.bible, characters: !!steps.characters,
     outline: !!steps.outline, freeze: !!steps.freeze,
-    writing: total > 0 && (steps.writing?.done || 0) >= total,
-    qa: total > 0 && (steps.qa?.done || 0) >= total,
+    writing: total > 0 && (steps.qa?.done || 0) >= total,
     finalize: st?.job?.status === 'ready' || st?.job?.status === 'published',
   };
   if (doneMap[key]) return 'done';
   const activeKey = STAGE_TO_STEP[st?.current_stage] || null;
   if (st?.running && activeKey === key) return 'active';
   if (key === 'writing' && (steps.writing?.done || 0) > 0) return 'active';
-  if (key === 'qa' && (steps.qa?.done || 0) > 0) return 'active';
   return '';
 }
 
@@ -253,8 +275,8 @@ function RunPanel({ st, log }: { st: any; log: { t: string; msg: string }[] }) {
   let percent = st.job?.progress?.percent;
   if (typeof percent !== 'number') {
     const doneUnits = ['concept', 'bible', 'characters', 'outline', 'freeze'].filter(k => steps[k]).length
-      + (steps.writing?.done || 0) + (steps.qa?.done || 0);
-    const allUnits = 5 + total * 2;
+      + Math.max(steps.writing?.done || 0, steps.qa?.done || 0);
+    const allUnits = 5 + total;
     percent = allUnits ? Math.round(doneUnits * 100 / allUnits) : 0;
   }
   const running = st.running || st.queued > 0;
@@ -556,12 +578,13 @@ function NovelList() {
             <tbody>
               {items.map(j => {
                 const pct = typeof (j.progress || {}).percent === 'number' ? j.progress.percent : null;
+                const statusView = listStatus(j);
                 return (
                   <tr key={j.job_id} className="border-b border-ink-300/40 hover:bg-ink-200/40 transition-colors">
                     <td className="px-4 py-3 text-white truncate max-w-[240px]">{j.title || '(未命名)'}</td>
                     <td className="px-4 py-3 text-ink-600">{j.genre || '—'}{j.subgenre ? ` · ${j.subgenre}` : ''}</td>
                     <td className="px-4 py-3 text-ink-600">{stageLabel(j.stage)}</td>
-                    <td className="px-4 py-3"><NovelStatusBadge status={j.status} /></td>
+                    <td className="px-4 py-3"><NovelStatusBadge status={statusView.status} label={statusView.label} /></td>
                     <td className="px-4 py-3 hidden sm:table-cell">
                       <div className="flex items-center gap-2 w-[120px]">
                         <div className="flex-1"><Bar percent={pct ?? 0} /></div>
