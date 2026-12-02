@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import logging
 import math
+import re
 from pathlib import Path
 
 from sqlalchemy import select, delete
@@ -399,7 +400,7 @@ async def gen_outline(job_id: str) -> dict:
     concept_s = json.dumps(concept, ensure_ascii=False)
     bible_s = json.dumps(payload.get("bible", {}), ensure_ascii=False)
     chars_s = json.dumps(payload.get("characters", []), ensure_ascii=False)
-    chunk = max(5, min(20, int(getattr(settings, "NOVEL_OUTLINE_CHUNK", 10) or 10)))
+    chunk = max(3, min(10, int(getattr(settings, "NOVEL_OUTLINE_CHUNK", 10) or 10)))
     main_line = ""
     chapters: list[schemas.ChapterPlan] = []
     existing: list[str] = []
@@ -440,13 +441,15 @@ async def gen_outline(job_id: str) -> dict:
         if got is None:
             # 分块失败则逐章补，绝不塞「第N章/推进主线」占位
             got = []
+            local_existing = list(existing)
             for idx in range(start, end + 1):
                 prev = "\n".join(f"第{c.idx}章 {c.title}：{c.goal}" for c in chapters[-8:]) or "（开篇）"
                 c = await _outline_single(job_id, idx, target, concept_s, bible_s, chars_s,
-                                          prev, existing, theme=(params.get("theme") or concept.get("premise", "")))
+                                          prev, local_existing, theme=(params.get("theme") or concept.get("premise", "")))
                 if c is None:
                     raise RuntimeError(f"大纲第 {idx} 章生成质量不合格，已中止（不会用占位章纲）")
                 got.append(c)
+                local_existing.append(valid_chapter_title(c.title))
         for c in got:
             existing.append(valid_chapter_title(c.title))
             chapters.append(c)
@@ -599,7 +602,7 @@ def _bad_title_style(title: str) -> bool:
         return True
     if "·" in title and ("轮" in title or "循环" in title):
         return True
-    return bool(__import__("re").match(r"^第[0-9零〇一二三四五六七八九十百千两]+(?:轮|次循环|次|章)", title))
+    return bool(re.match(r"^第[0-9零〇一二三四五六七八九十百千两]+(?:轮|次循环|次|章)", title))
 
 
 async def _ensure_chapter_title(job_id: str, chapter_idx: int, plan: dict,

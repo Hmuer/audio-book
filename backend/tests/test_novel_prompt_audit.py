@@ -36,8 +36,14 @@ def test_render_raises_on_missing_variable():
         prompts.render("bible", concept="只有立意卡")
 
 
-def test_default_prompts_have_no_story_hardcoding():
-    from backend.app.services.novel.prompts import DEFAULT_PROMPTS
-    text = "\n".join(DEFAULT_PROMPTS.values())
-    for term in BANNED_STORY_TERMS:
-        assert term not in text, f"DEFAULT_PROMPTS 含作品专属词：{term}"
+def test_no_dead_default_prompt_copy():
+    """提示词只保留 prompts/*.md 单一来源，避免旧内置副本再次污染新书。"""
+    import backend.app.services.novel.prompts as p
+    assert not hasattr(p, "DEFAULT_PROMPTS")
+
+
+def test_bible_prompt_uses_current_theme():
+    text = prompts.render("bible", concept="临时立意卡", theme="少年剑修在雪山得到一柄断剑")
+    assert "少年剑修在雪山得到一柄断剑" in text
+    for term in ("静默日", "囤货", "陈默"):
+        assert term not in text

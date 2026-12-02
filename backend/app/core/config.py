@@ -418,7 +418,7 @@ class Settings(BaseSettings):
     NOVEL_CHAPTER_MAX_TOKENS: int = 6000
     NOVEL_MAX_WORDS_PER_CHAPTER: int = 100000
     NOVEL_CHAPTER_SEGMENT_WORDS: int = 3500
-    NOVEL_OUTLINE_CHUNK: int = 50
+    NOVEL_OUTLINE_CHUNK: int = 10
     NOVEL_MAX_REVISIONS: int = 3
     NOVEL_QUALITY_THRESHOLD: float = 75.0
     NOVEL_AI_FLAVOR_THRESHOLD: float = 0.3
@@ -430,7 +430,7 @@ class Settings(BaseSettings):
     NOVEL_VOLUME_RULES_JSON: str = '{"lt100":0,"100_999":50,"gte1000":100}'
     NOVEL_AUTO_APPROVE_STAGES: str = ""  # 逗号分隔的阶段名（批量自动过闸门）
     NOVEL_RETENTION_DAYS: int = 30
-    NOVEL_TASK_TIMEOUT_SECONDS: int = 7200
+    NOVEL_TASK_TIMEOUT_SECONDS: int = 86400
     # 模型单价（元/千 token）JSON：{"model": {"in":0.001,"out":0.002}}；空=不折算成本
     NOVEL_MODEL_PRICES: str = '{"default": {"in": 0.002, "out": 0.006}}'
 
