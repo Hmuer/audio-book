@@ -172,6 +172,16 @@ const STAGE_LABEL: Record<string, string> = {
 };
 function stageLabel(s?: string) { return s ? (STAGE_LABEL[s] ?? s) : '—'; }
 
+function audienceLabel(a?: string) {
+  if (a === 'male') return '男频';
+  if (a === 'female') return '女频';
+  if (a === 'general') return '通用';
+  return a || '—';
+}
+function cleanItem(v: unknown) {
+  return String(v ?? '').replace(/^[、，,。；;：:\s]+/, '').replace(/[、，,；;：:\s]+$/, '').trim();
+}
+
 function stepState(key: string, st: any): '' | 'active' | 'done' {
   const steps = st?.steps || {};
   const total = st?.target_chapters || 0;
@@ -848,9 +858,18 @@ function NovelStudio({ jobId }: { jobId: string }) {
             <div className="space-y-3 text-[13.5px] text-ink-700">
               <div><span className="text-ink-500 text-[11px] block mb-0.5">书名</span><span className="text-white font-medium text-[15px]">{payload.concept.title}</span></div>
               <div><span className="text-ink-500 text-[11px] block mb-0.5">一句话</span>{payload.concept.premise}</div>
-              <div className="flex flex-wrap gap-x-6 gap-y-2">
-                <div><span className="text-ink-500 text-[11px] block mb-0.5">题材 / 受众</span>{payload.concept.genre} / {payload.concept.audience}</div>
-                <div><span className="text-ink-500 text-[11px] block mb-0.5">卖点</span>{(payload.concept.selling_points || []).join('、')}</div>
+              <div className="flex flex-wrap gap-x-8 gap-y-2">
+                <div><span className="text-ink-500 text-[11px] block mb-0.5">题材 / 受众</span>
+                  {payload.concept.genre}{payload.concept.subgenre ? ` · ${payload.concept.subgenre}` : ''} / {audienceLabel(payload.concept.audience)}
+                </div>
+                <div className="min-w-0">
+                  <span className="text-ink-500 text-[11px] block mb-0.5">卖点</span>
+                  <ul className="space-y-1">
+                    {(Array.isArray(payload.concept.selling_points) ? payload.concept.selling_points : []).map((sp: any, i: number) => (
+                      <li key={i} className="flex gap-2"><span style={{ color: 'rgb(var(--brand-300))' }}>·</span><span>{cleanItem(sp)}</span></li>
+                    ))}
+                  </ul>
+                </div>
               </div>
             </div>
           ) : <Empty text="尚未生成立意，点击上方「① 立意」。" />}
