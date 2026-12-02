@@ -582,6 +582,8 @@ async def gen_chapter(job_id: str, chapter_idx: int, force: bool = False) -> dic
                                     max_tokens=max_tokens)
             parts.append((part or "").strip())
         prose = "\n\n".join([p for p in parts if p])
+    # 去掉模型可能在正文开头写的「## 第X章 标题」和结尾「本章完」标记
+    prose = exporter.clean_body(prose)
     meta_prompt = prompts.render("chapter_meta", prose=prose[:8000])
     meta = await _call_structured(job_id, "chapter_meta", meta_prompt, schemas.ChapterMeta,
                                   system_prompt="你是小说编辑", temperature=0.2, max_tokens=1500,

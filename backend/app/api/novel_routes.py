@@ -408,7 +408,7 @@ async def get_chapter(job_id: str, chapter_idx: int, user: User = Depends(get_cu
         body = Path(row.body_path).read_text(encoding="utf-8")
     except Exception:
         body = ""
-    return {"chapter_idx": chapter_idx, "title": exporter.clean_title(row.title), "content": body,
+    return {"chapter_idx": chapter_idx, "title": exporter.clean_title(row.title), "content": exporter.clean_body(body),
             "word_count": row.word_count, "status": row.status, "version": row.version,
             "qa": json.loads(row.qa_json) if row.qa_json else None}
 
@@ -895,5 +895,5 @@ async def get_chapter_version(job_id: str, chapter_idx: int, version: int, user:
         body = Path(row.body_path).read_text(encoding="utf-8")
     except Exception:
         body = ""
-    return {"chapter_idx": chapter_idx, "version": version, "title": row.title,
-            "content": body, "word_count": row.word_count, "status": row.status}
+    return {"chapter_idx": chapter_idx, "version": version, "title": exporter.clean_title(row.title),
+            "content": exporter.clean_body(body), "word_count": row.word_count, "status": row.status}
