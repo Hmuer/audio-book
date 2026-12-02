@@ -302,7 +302,8 @@ async def gen_concept(job_id: str) -> dict:
 
 async def gen_bible(job_id: str) -> dict:
     payload = await _get_payload(job_id)
-    prompt = prompts.render("bible", concept=json.dumps(payload.get("concept", {}), ensure_ascii=False))
+    prompt = prompts.render("bible", concept=json.dumps(payload.get("concept", {}), ensure_ascii=False),
+                            theme=(payload.get("params", {}) or {}).get("theme", ""))
     bible = await _call_structured(job_id, "bible", prompt, schemas.StoryBible,
                                    system_prompt="你是小说世界观架构师", temperature=0.8, max_tokens=3000,
                                    role="bible")
@@ -318,6 +319,7 @@ async def gen_characters(job_id: str) -> dict:
     payload = await _get_payload(job_id)
     prompt = prompts.render(
         "characters",
+        theme=(payload.get("params", {}) or {}).get("theme", ""),
         concept=json.dumps(payload.get("concept", {}), ensure_ascii=False),
         bible=json.dumps(payload.get("bible", {}), ensure_ascii=False),
     )
@@ -348,55 +350,94 @@ def _chapters_per_volume(total: int) -> int:
     return int(rules.get("100_999", 50) or 50)
 
 
+def _plan_good(c: "schemas.ChapterPlan") -> bool:
+    title = valid_chapter_title(c.title)
+    goal = (c.goal or "").strip()
+    return bool(title) and goal not in ("", "推进主线") and len(goal) >= 6
+
+
+async def _outline_single(job_id: str, idx: int, target: int, concept_s: str, bible_s: str,
+                          chars_s: str, previous: str, existing: list[str]) -> "schemas.ChapterPlan | None":
+    for _ in range(2):
+        prompt = prompts.render("outline_single", idx=idx, target_chapters=target,
+                                concept=concept_s, bible=bible_s, characters=chars_s,
+                                previous=previous or "（开篇）",
+                                existing_titles="、".join(existing) or "（无）")
+        c = await _call_structured(job_id, "outline", prompt, schemas.ChapterPlan,
+                                   system_prompt="你是小说大纲策划", temperature=0.8,
+                                   max_tokens=1200, role="outline")
+        c.idx = idx
+        title = valid_chapter_title(c.title)
+        if title and title not in existing and _plan_good(c):
+            c.title = title
+            return c
+    return None
+
+
 async def gen_outline(job_id: str) -> dict:
     payload = await _get_payload(job_id)
     concept = payload.get("concept", {})
-    target = int(payload.get("params", {}).get("target_chapters")
-                 or concept.get("target_chapters") or 20)
+    params = payload.get("params", {}) or {}
+    target = int(params.get("target_chapters") or concept.get("target_chapters") or 20)
     concept_s = json.dumps(concept, ensure_ascii=False)
     bible_s = json.dumps(payload.get("bible", {}), ensure_ascii=False)
     chars_s = json.dumps(payload.get("characters", []), ensure_ascii=False)
-    chunk = int(getattr(settings, "NOVEL_OUTLINE_CHUNK", 50) or 50)
+    chunk = max(5, min(20, int(getattr(settings, "NOVEL_OUTLINE_CHUNK", 10) or 10)))
     main_line = ""
     chapters: list[schemas.ChapterPlan] = []
-    if target <= chunk * 2:
-        prompt = prompts.render("outline", target_chapters=target, concept=concept_s,
-                                bible=bible_s, characters=chars_s)
-        tree = await _call_structured(job_id, "outline", prompt, schemas.OutlineTree,
-                                      system_prompt="你是小说大纲策划", temperature=0.8, max_tokens=6000,
-                                      role="outline")
-        main_line = tree.main_line
-        chapters = list(tree.chapters)
-    else:
-        # 超长书：分块生成大纲（每块 chunk 章），避免单次输出爆炸
-        for start in range(1, target + 1, chunk):
-            end = min(target, start + chunk - 1)
-            previous = "\n".join(f"第{c.idx}章 {c.title}：{c.goal}" for c in chapters[-10:]) or "（开篇）"
-            cp = prompts.render("outline_chunk", start=start, end=end, count=end - start + 1,
-                                concept=concept_s, bible=bible_s, characters=chars_s, previous=previous)
-            tchunk = await _call_structured(job_id, "outline", cp, schemas.OutlineTree,
-                                            system_prompt="你是小说大纲策划", temperature=0.8,
-                                            max_tokens=6000, role="outline")
-            if not main_line:
-                main_line = tchunk.main_line
-            got = list(tchunk.chapters)
-            for j in range(end - start + 1):
-                idx = start + j
-                if j < len(got):
-                    c = got[j]
-                    c.idx = idx
-                else:
-                    c = schemas.ChapterPlan(idx=idx, title=f"第{idx}章", goal="推进主线",
-                                            word_target=int(concept.get("words_per_chapter") or settings.NOVEL_CHAPTER_WORDS))
-                chapters.append(c)
-    if len(chapters) < target:
-        for i in range(len(chapters) + 1, target + 1):
-            chapters.append(schemas.ChapterPlan(idx=i, title=f"第{i}章", goal="推进主线",
-                                                word_target=int(concept.get("words_per_chapter") or settings.NOVEL_CHAPTER_WORDS)))
+    existing: list[str] = []
+    for start in range(1, target + 1, chunk):
+        end = min(target, start + chunk - 1)
+        count = end - start + 1
+        previous = "\n".join(f"第{c.idx}章 {c.title}：{c.goal}" for c in chapters[-8:]) or "（开篇）"
+        got: list[schemas.ChapterPlan] | None = None
+        for _attempt in range(2):
+            cp = prompts.render("outline_chunk", start=start, end=end, count=count,
+                                target_chapters=target, concept=concept_s, bible=bible_s,
+                                characters=chars_s, previous=previous,
+                                existing_titles="、".join(existing) or "（无）")
+            tree = await _call_structured(job_id, "outline", cp, schemas.OutlineTree,
+                                          system_prompt="你是小说大纲策划", temperature=0.85,
+                                          max_tokens=6000, role="outline")
+            if tree.main_line and not main_line:
+                main_line = tree.main_line
+            cand = list(tree.chapters)
+            if len(cand) >= count:
+                ok = True
+                seen = set(existing)
+                for j in range(count):
+                    c = cand[j]
+                    c.idx = start + j
+                    title = valid_chapter_title(c.title)
+                    if not title or title in seen or not _plan_good(c):
+                        ok = False
+                        break
+                    seen.add(title)
+                if ok:
+                    got = [cand[j] for j in range(count)]
+                    for c in got:
+                        c.title = valid_chapter_title(c.title)
+                    break
+        if got is None:
+            # 分块失败则逐章补，绝不塞「第N章/推进主线」占位
+            got = []
+            for idx in range(start, end + 1):
+                prev = "\n".join(f"第{c.idx}章 {c.title}：{c.goal}" for c in chapters[-8:]) or "（开篇）"
+                c = await _outline_single(job_id, idx, target, concept_s, bible_s, chars_s,
+                                          prev, existing)
+                if c is None:
+                    raise RuntimeError(f"大纲第 {idx} 章生成质量不合格，已中止（不会用占位章纲）")
+                got.append(c)
+        for c in got:
+            existing.append(valid_chapter_title(c.title))
+            chapters.append(c)
+    if not main_line:
+        main_line = concept.get("premise", "") or ""
     chapters = chapters[:target]
     for i, c in enumerate(chapters, start=1):
         c.idx = i
-    # 分卷
+        if not c.word_target:
+            c.word_target = int(concept.get("words_per_chapter") or settings.NOVEL_CHAPTER_WORDS)
     per_vol = _chapters_per_volume(target)
     volumes = []
     if per_vol > 0:
@@ -405,8 +446,7 @@ async def gen_outline(job_id: str) -> dict:
             volumes.append({"idx": vi, "title": f"第{vi}卷", "summary": "", "start": start, "end": end})
     else:
         volumes.append({"idx": 1, "title": "第一卷", "summary": "", "start": 1, "end": target})
-    payload["outline"] = {"main_line": main_line,
-                          "volumes": volumes,
+    payload["outline"] = {"main_line": main_line, "volumes": volumes,
                           "chapters": [c.model_dump() for c in chapters], "frozen": False}
     await _set_payload(job_id, payload)
     factory = get_session_factory()
@@ -427,6 +467,12 @@ async def gen_outline(job_id: str) -> dict:
 
 async def freeze_outline(job_id: str) -> dict:
     payload = await _get_payload(job_id)
+    outline = payload.get("outline") or {}
+    chapters = outline.get("chapters") or []
+    if not chapters:
+        raise RuntimeError("大纲为空，不能锁定")
+    if any(not valid_chapter_title(c.get("title")) or (c.get("goal") or "") in ("", "推进主线") for c in chapters):
+        raise RuntimeError("大纲存在空标题/占位章纲，不能锁定")
     if payload.get("outline"):
         payload["outline"]["frozen"] = True
     await _set_payload(job_id, payload)
@@ -588,6 +634,10 @@ async def gen_chapter(job_id: str, chapter_idx: int, force: bool = False) -> dic
     if total_segments <= 1:
         prompt = prompts.render(
             "chapter_prose",
+            story_premise=(payload.get("params", {}) or {}).get("theme") or (payload.get("concept", {}) or {}).get("premise", ""),
+            main_line=(payload.get("outline", {}) or {}).get("main_line", ""),
+            chapter_index=chapter_idx,
+            target_chapters=int((payload.get("params", {}) or {}).get("target_chapters") or 40),
             bible=memory.format_bible(payload.get("bible")),
             characters=memory.format_characters(payload.get("characters")),
             recent_summaries=memory.format_recent_summaries(recent, k),
@@ -605,6 +655,10 @@ async def gen_chapter(job_id: str, chapter_idx: int, force: bool = False) -> dic
                 return {"stage": "writing", "chapter_idx": chapter_idx, "status": _st, "skipped": True}
             seg_prompt = prompts.render(
                 "chapter_segment",
+                story_premise=(payload.get("params", {}) or {}).get("theme") or (payload.get("concept", {}) or {}).get("premise", ""),
+                main_line=(payload.get("outline", {}) or {}).get("main_line", ""),
+                chapter_index=chapter_idx,
+                target_chapters=int((payload.get("params", {}) or {}).get("target_chapters") or 40),
                 bible=memory.format_bible(payload.get("bible")),
                 characters=memory.format_characters(payload.get("characters")),
                 recent_summaries=memory.format_recent_summaries(recent, k),

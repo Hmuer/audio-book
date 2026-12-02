@@ -1,5 +1,8 @@
 你是专业中文小说作家。请写本章的第 ${segment_no}/${segment_total} 段，目标约 ${segment_words} 字。
 
+【本书核心主题（必须严格遵循，不能偏离）】${story_premise}
+【全书主线】${main_line}
+【当前进度】第 ${chapter_index} 章 / 共 ${target_chapters} 章
 【设定圣经】${bible}
 【角色】${characters}
 【前情摘要】${recent_summaries}

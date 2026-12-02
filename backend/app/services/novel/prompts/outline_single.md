@@ -1,0 +1,13 @@
+你是小说大纲策划。请只为全书第 ${idx} 章（共 ${target_chapters} 章）写一条章纲，必须符合整本书主线与当前所处阶段。
+
+【立意卡】${concept}
+【设定圣经】${bible}
+【角色】${characters}
+【前情（上一章）】${previous}
+【已有标题（不能重复）】${existing_titles}
+
+要求：
+- title：2–10 字，具体、有吸引力，不能是「第X章」，不能重复已有标题；
+- goal：具体剧情目标，不能写「推进主线」；
+- conflict/key_events/hooks：都要具体，hooks 至少 1 条章末钩子；
+- 严格按 ChapterPlan JSON Schema 输出。

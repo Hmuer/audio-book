@@ -37,6 +37,11 @@ class FakeNovelLLM:
         if name == "ChapterMeta":
             return schema(title="初入江湖", summary={"events": ["入宗"], "foreshadow_planted": ["神秘玉佩"]},
                           hook_type="悬念")
+        if name == "ChapterPlan":
+            import re as _re
+            m = _re.search(r"第\s*(\d+)\s*章", prompt)
+            idx = int(m.group(1)) if m else len(self.structured)
+            return schema(idx=idx, title=f"章节{idx}", goal="推进具体剧情冲突", conflict="测试冲突", word_target=1200)
         if name == "QAReport":
             return schema(scores={"consistency": 82, "character": 82, "plot": 82,
                                   "world": 82, "readability": 82, "hook": 82}, issues=[], verdict="pass")
@@ -260,7 +265,7 @@ async def test_outline_chunked_for_large_book(db_session, monkeypatch):
     payload = await orchestrator._get_payload("job_big")
     assert len(payload["outline"]["chapters"]) == 120
     assert payload["outline"]["chapters"][-1]["idx"] == 120
-    assert fake.structured.count("OutlineTree") == 3  # 120 / 50 → 3 块
+    assert fake.structured.count("OutlineTree") >= 12  # 120 / 10 → 至少 12 块
 
 
 def test_truncation_end_markers_not_false_positive():

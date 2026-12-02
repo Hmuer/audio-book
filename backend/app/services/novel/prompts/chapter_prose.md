@@ -1,4 +1,7 @@
 你是中文小说作家，请直接输出本章正文（纯文本，不要 JSON、不要解释、不要 markdown 代码块）。
+【本书核心主题（必须严格遵循，不能偏离）】${story_premise}
+【全书主线】${main_line}
+【当前进度】第 ${chapter_index} 章 / 共 ${target_chapters} 章（必须按大纲所处阶段写，不能提前跳到后期/结局）
 【设定圣经】${bible}
 【角色】${characters}
 【前情摘要】${recent_summaries}
