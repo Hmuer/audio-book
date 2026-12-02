@@ -519,7 +519,7 @@ function NovelList() {
                 <th className="px-4 py-2.5 font-medium">状态</th>
                 <th className="px-4 py-2.5 font-medium hidden sm:table-cell">进度</th>
                 <th className="px-4 py-2.5 font-medium hidden md:table-cell">成本</th>
-                <th className="px-4 py-2.5"></th>
+                <th className="px-4 py-2.5 font-medium text-right">操作</th>
               </tr>
             </thead>
             <tbody>
@@ -538,7 +538,7 @@ function NovelList() {
                       </div>
                     </td>
                     <td className="px-4 py-3 text-ink-600 tabular-nums hidden md:table-cell">¥{j.cost_cny ?? 0}</td>
-                    <td className="px-4 py-3 text-right"><a href={`#/novel/${j.job_id}`} className="text-[12px] inline-flex items-center gap-1" style={{ color: 'rgb(var(--brand-300))' }}>打开 →</a></td>
+                    <td className="px-4 py-3 text-right"><a href={`#/novel/${j.job_id}`} className="text-[12px] inline-flex items-center gap-1" style={{ color: 'rgb(var(--brand-300))' }}>进入工作台</a></td>
                   </tr>
                 );
               })}
