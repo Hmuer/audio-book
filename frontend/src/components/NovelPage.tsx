@@ -841,7 +841,6 @@ function NovelStudio({ jobId }: { jobId: string }) {
               <div className="space-y-1">
                 {STAGE_DEFS.map(s => <div key={s.key}><b className="text-ink-800">{s.label}</b>：{s.desc}</div>)}
                 <div><b className="text-ink-800">生成全部章节</b>：按锁定后的大纲补齐第 1…N 章正文（只写作，不含质检；已定稿章节自动跳过）。</div>
-                <div><b className="text-ink-800">全章质检</b>：逐章检查一致性/人设/情节/世界观/可读性/钩子，未达标自动定向返修（有上限）。</div>
                 <div><b className="text-ink-800">生成定稿</b>：汇总每章最新稿生成 final.md；只有全部章节存在且质检通过才置「已就绪」，否则「待复核」。</div>
                 <div className="text-ink-500">已定稿后 ①–⑤ 会自动锁定。</div>
               </div>
@@ -860,10 +859,6 @@ function NovelStudio({ jobId }: { jobId: string }) {
             {(() => { const g = stageGate('write', st); return (
               <button className="btn-ghost !py-1 !px-2 text-[11.5px] whitespace-nowrap shrink-0" disabled={busy || !g.ok}
                 title={g.ok ? '补齐未完成章节：按大纲生成第 1…N 章正文，已定稿章节自动跳过（不含质检）' : g.why} onClick={() => doAct('write', undefined, '生成全部章节')}>生成章节</button>
-            ); })()}
-            {(() => { const g = stageGate('qa', st); return (
-              <button className="btn-ghost !py-1 !px-2 text-[11.5px] whitespace-nowrap shrink-0" disabled={busy || !g.ok}
-                title={g.ok ? '对全部章节执行质检并定向返修' : g.why} onClick={() => doAct('qa', undefined, '全章质检')}>全章质检</button>
             ); })()}
             {(() => { const g = stageGate('finalize', st); return (
               <button className="btn-ghost !py-1 !px-2 text-[11.5px] whitespace-nowrap shrink-0" disabled={busy || !g.ok}
