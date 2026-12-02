@@ -184,6 +184,15 @@ const STAGE_LABEL: Record<string, string> = {
 };
 function stageLabel(s?: string) { return s ? (STAGE_LABEL[s] ?? s) : '—'; }
 
+function listStage(j: any): string {
+  const target = Number(j?.target_chapters || 0);
+  const count = Number(j?.chapter_count || 0);
+  const finals = Number(j?.final_count || 0);
+  if (target > 0 && count >= target && finals >= target) return '定稿';
+  if (count > 0) return '写作';
+  return stageLabel(j?.stage);
+}
+
 function listStatus(j: any): { status: string; label: string } {
   const target = Number(j?.target_chapters || 0);
   const count = Number(j?.chapter_count || 0);
@@ -583,7 +592,7 @@ function NovelList() {
                   <tr key={j.job_id} className="border-b border-ink-300/40 hover:bg-ink-200/40 transition-colors">
                     <td className="px-4 py-3 text-white truncate max-w-[240px]">{j.title || '(未命名)'}</td>
                     <td className="px-4 py-3 text-ink-600">{j.genre || '—'}{j.subgenre ? ` · ${j.subgenre}` : ''}</td>
-                    <td className="px-4 py-3 text-ink-600">{stageLabel(j.stage)}</td>
+                    <td className="px-4 py-3 text-ink-600">{listStage(j)}</td>
                     <td className="px-4 py-3"><NovelStatusBadge status={statusView.status} label={statusView.label} /></td>
                     <td className="px-4 py-3 hidden sm:table-cell">
                       <div className="flex items-center gap-2 w-[120px]">
