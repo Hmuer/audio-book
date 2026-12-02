@@ -21,6 +21,7 @@ const NOVEL_STATUS: Record<string, { label: string; bg: string; color: string; p
   running: { label: '生成中', bg: 'rgba(var(--status-synth-bg),0.14)', color: 'rgb(var(--status-synth-fg))', pulse: true },
   in_review: { label: '待复核', bg: 'rgba(var(--status-warn-bg),0.14)', color: 'rgb(var(--status-warn-fg))' },
   ready: { label: '已就绪', bg: 'rgba(var(--status-ready-bg),0.12)', color: 'rgb(var(--status-ready-fg))' },
+  building: { label: '有声书构建中', bg: 'rgba(var(--status-synth-bg),0.14)', color: 'rgb(var(--status-synth-fg))', pulse: true },
   published: { label: '已发布', bg: 'rgba(var(--status-success-bg),0.12)', color: 'rgb(var(--status-success-fg))' },
   failed: { label: '失败', bg: 'rgba(var(--status-error-bg),0.12)', color: 'rgb(var(--status-error-fg))' },
   blocked: { label: '已熔断', bg: 'rgba(var(--status-error-bg),0.12)', color: 'rgb(var(--status-error-fg))' },
@@ -179,7 +180,7 @@ const STAGE_TO_STEP: Record<string, string> = {
 };
 const STAGE_LABEL: Record<string, string> = {
   concept: '立意', bible: '设定圣经', characters: '角色', outline: '分卷大纲', freeze: '锁定大纲',
-  writing: '写作', write: '写作', qa: '质检', finalize: '定稿', run_all: '一键成书', chapter_plan: '章纲',
+  writing: '写作', write: '写作', qa: '质检', finalize: '定稿', run_all: '一键成书', chapter_plan: '章纲', build: '有声书构建', building: '有声书构建',
 };
 function stageLabel(s?: string) { return s ? (STAGE_LABEL[s] ?? s) : '—'; }
 
@@ -547,7 +548,8 @@ function NovelList() {
                 <th className="px-4 py-2.5 font-medium">阶段</th>
                 <th className="px-4 py-2.5 font-medium">状态</th>
                 <th className="px-4 py-2.5 font-medium hidden sm:table-cell">进度</th>
-                <th className="px-4 py-2.5 font-medium hidden md:table-cell">成本</th>
+                <th className="px-4 py-2.5 font-medium hidden md:table-cell">章节</th>
+                <th className="px-4 py-2.5 font-medium hidden lg:table-cell">总字数</th>
                 <th className="px-4 py-2.5 font-medium text-right">操作</th>
               </tr>
             </thead>
@@ -566,7 +568,8 @@ function NovelList() {
                         <span className="text-[11px] text-ink-500 tabular-nums w-8">{pct != null ? `${Math.round(pct)}%` : '—'}</span>
                       </div>
                     </td>
-                    <td className="px-4 py-3 text-ink-600 tabular-nums hidden md:table-cell">¥{j.cost_cny ?? 0}</td>
+                    <td className="px-4 py-3 text-ink-600 tabular-nums hidden md:table-cell">{j.chapter_count ?? 0}{j.target_chapters ? ` / ${j.target_chapters}` : ''} 章</td>
+                    <td className="px-4 py-3 text-ink-600 tabular-nums hidden lg:table-cell">{Number(j.total_words || 0).toLocaleString()} 字</td>
                     <td className="px-4 py-3 text-right"><a href={`#/novel/${j.job_id}`} className="text-[12px] inline-flex items-center gap-1" style={{ color: 'rgb(var(--brand-300))' }}>进入工作台</a></td>
                   </tr>
                 );

@@ -108,6 +108,27 @@ def _rate_limit(key: str, limit: int, window: float) -> None:
     q.append(now)
 
 
+async def _job_stats(session, job_ids: list[str]) -> dict[str, dict]:
+    """列表页统计：按每章最新版本汇总章节数与总字数。"""
+    stats = {jid: {"chapter_count": 0, "total_words": 0, "final_count": 0} for jid in job_ids}
+    if not job_ids:
+        return stats
+    rows = (await session.execute(
+        select(NovelChapterDraft).where(NovelChapterDraft.job_id.in_(job_ids))
+    )).scalars().all()
+    latest: dict[tuple[str, int], NovelChapterDraft] = {}
+    for r in rows:
+        key = (r.job_id, r.chapter_idx)
+        if key not in latest or r.version > latest[key].version:
+            latest[key] = r
+    for (jid, _idx), r in latest.items():
+        stats[jid]["chapter_count"] += 1
+        stats[jid]["total_words"] += int(r.word_count or 0)
+        if r.status == "final":
+            stats[jid]["final_count"] += 1
+    return stats
+
+
 def _job_public(job: CreationJob) -> dict:
     try:
         payload = json.loads(job.payload_json or "{}")
@@ -132,6 +153,7 @@ def _job_public(job: CreationJob) -> dict:
         "has_outline": bool(payload.get("outline")),
         "target_chapters": int(payload.get("params", {}).get("target_chapters")
                                or concept.get("target_chapters") or 0),
+        "chapter_count": 0, "total_words": 0, "final_count": 0,
         "progress": progress, "error": job.error,
         "created_at": job.created_at.isoformat(sep=" ", timespec="seconds") if job.created_at else None,
         "updated_at": job.updated_at.isoformat(sep=" ", timespec="seconds") if job.updated_at else None,
@@ -344,7 +366,13 @@ async def list_jobs(status: Optional[str] = None, limit: int = 20, offset: int =
             stmt = stmt.where(CreationJob.status == status)
         rows = (await s.execute(stmt.order_by(CreationJob.created_at.desc())
                                 .offset(max(0, offset)).limit(max(1, min(100, limit))))).scalars().all()
-        return {"items": [_job_public(j) for j in rows], "limit": limit, "offset": offset}
+        stats = await _job_stats(s, [j.job_id for j in rows])
+        items = []
+        for j in rows:
+            item = _job_public(j)
+            item.update(stats.get(j.job_id) or {})
+            items.append(item)
+        return {"items": items, "limit": limit, "offset": offset}
 
 
 @router.get("/stats")
