@@ -153,6 +153,10 @@ const STAGE_DEFS = [
   { key: 'freeze', label: '⑤ 锁定大纲', desc: '确认并冻结大纲，之后的写作严格按它执行' },
 ] as const;
 
+const STAGE_SHORT: Record<string, string> = {
+  concept: '① 立意', bible: '② 设定', characters: '③ 角色', outline: '④ 大纲', freeze: '⑤ 锁定',
+};
+
 const FLOW: { key: string; label: string }[] = [
   { key: 'concept', label: '立意' }, { key: 'bible', label: '设定圣经' }, { key: 'characters', label: '角色' },
   { key: 'outline', label: '分卷大纲' }, { key: 'freeze', label: '锁定大纲' }, { key: 'writing', label: '写作' },
@@ -778,27 +782,27 @@ function NovelStudio({ jobId }: { jobId: string }) {
               </div>
             </HelpTip>
           </div>
-          <div className="flex flex-wrap gap-2">
+          <div className="flex flex-nowrap items-center gap-1.5 overflow-x-auto pb-0.5">
             {STAGE_DEFS.map(s => {
               const g = stageGate(s.key, st);
               return (
-                <button key={s.key} className="btn-ghost !py-1.5 !px-3 text-[12.5px]" disabled={busy || !g.ok}
+                <button key={s.key} className="btn-ghost !py-1 !px-2 text-[11.5px] whitespace-nowrap shrink-0" disabled={busy || !g.ok}
                   title={g.ok ? s.desc : g.why} onClick={() => doAct(s.key)}>
-                  {s.label}
+                  {STAGE_SHORT[s.key] || s.label}
                 </button>
               );
             })}
             {(() => { const g = stageGate('write', st); return (
-              <button className="btn-ghost !py-1.5 !px-3 text-[12.5px]" disabled={busy || !g.ok}
-                title={g.ok ? '补齐未完成章节：按大纲生成第 1…N 章正文，已定稿章节自动跳过（不含质检）' : g.why} onClick={() => doAct('write', undefined, '生成全部章节')}>生成全部章节</button>
+              <button className="btn-ghost !py-1 !px-2 text-[11.5px] whitespace-nowrap shrink-0" disabled={busy || !g.ok}
+                title={g.ok ? '补齐未完成章节：按大纲生成第 1…N 章正文，已定稿章节自动跳过（不含质检）' : g.why} onClick={() => doAct('write', undefined, '生成全部章节')}>生成章节</button>
             ); })()}
             {(() => { const g = stageGate('qa', st); return (
-              <button className="btn-ghost !py-1.5 !px-3 text-[12.5px]" disabled={busy || !g.ok}
+              <button className="btn-ghost !py-1 !px-2 text-[11.5px] whitespace-nowrap shrink-0" disabled={busy || !g.ok}
                 title={g.ok ? '对全部章节执行质检并定向返修' : g.why} onClick={() => doAct('qa', undefined, '全章质检')}>全章质检</button>
             ); })()}
             {(() => { const g = stageGate('finalize', st); return (
-              <button className="btn-ghost !py-1.5 !px-3 text-[12.5px]" disabled={busy || !g.ok}
-                title={g.ok ? '汇总最新章节生成定稿文件；若存在未通过质检的章节会转入待复核' : g.why} onClick={() => doAct('finalize', undefined, '生成定稿')}>生成定稿</button>
+              <button className="btn-ghost !py-1 !px-2 text-[11.5px] whitespace-nowrap shrink-0" disabled={busy || !g.ok}
+                title={g.ok ? '汇总最新章节生成定稿文件；若存在未通过质检的章节会转入待复核' : g.why} onClick={() => doAct('finalize', undefined, '生成定稿')}>定稿</button>
             ); })()}
           </div>
         </div>
