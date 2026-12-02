@@ -880,6 +880,8 @@ async def run_full_pipeline(job_id: str) -> dict:
 
     支持取消/暂停（章节间检查状态）与断点续跑（已有 final 章节跳过）。
     """
+    await _set_job(job_id, error=None)
+
     async def aborted() -> str | None:
         st = await _job_status(job_id)
         if st == "cancelled":
@@ -974,6 +976,10 @@ STAGE_HANDLERS = {
 
 
 async def run_stage(job_id: str, stage: str, chapter_idx: int = 0) -> dict:
+    # 重试失败任务时清掉旧的错误信息，避免界面一直显示上一次失败原因
+    _job = await _get_job(job_id)
+    if _job is not None and _job.status == "failed":
+        await _set_job(job_id, status="draft", error=None)
     handler = STAGE_HANDLERS.get(stage)
     if handler is None:
         raise ValueError(f"未知阶段: {stage}")
