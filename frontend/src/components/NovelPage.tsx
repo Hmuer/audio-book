@@ -734,7 +734,10 @@ function NovelStudio({ jobId }: { jobId: string }) {
       <div className="glass-panel p-5 sm:p-6">
         <div className="flex items-start justify-between gap-4 flex-wrap">
           <div className="min-w-0">
-            <a href="#/novel" className="text-[11px] text-ink-500 hover:text-ink-800 inline-flex items-center gap-1">← 返回列表</a>
+            <a href="#/novel" className="btn-ghost !py-1.5 !px-3 text-[12.5px] inline-flex items-center gap-2 mb-2" title="返回作品列表">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M19 12H5" /><path d="m12 19-7-7 7-7" /></svg>
+              返回作品列表
+            </a>
             <div className="flex items-center gap-2 mt-1.5 flex-wrap">
               <h1 className="headline text-xl sm:text-2xl truncate">{job.title || '(未命名作品)'}</h1>
               <NovelStatusBadge status={job.status} />
