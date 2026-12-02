@@ -502,22 +502,56 @@ def valid_chapter_title(title: str | None) -> str:
     return clean
 
 
+async def _latest_titles(job_id: str, exclude_idx: int | None = None) -> list[str]:
+    factory = get_session_factory()
+    async with factory() as s:
+        rows = (await s.execute(
+            select(NovelChapterDraft).where(NovelChapterDraft.job_id == job_id)
+        )).scalars().all()
+    latest: dict[int, NovelChapterDraft] = {}
+    for r in rows:
+        if r.chapter_idx not in latest or r.version > latest[r.chapter_idx].version:
+            latest[r.chapter_idx] = r
+    out = []
+    for idx, r in latest.items():
+        if exclude_idx is not None and idx == exclude_idx:
+            continue
+        title = exporter.clean_title(r.title)
+        if title:
+            out.append(title)
+    return out
+
+
+async def _title_is_duplicate(job_id: str, chapter_idx: int, title: str) -> bool:
+    return bool(title) and title in await _latest_titles(job_id, chapter_idx)
+
+
 async def _ensure_chapter_title(job_id: str, chapter_idx: int, plan: dict,
                                 prose: str, meta: "schemas.ChapterMeta") -> "schemas.ChapterMeta":
-    """保证章节有可读标题：meta → 大纲标题 → LLM 生成 → 摘要事件兜底。"""
+    """保证章节有可读且全书唯一的标题：meta → 大纲 → LLM 生成 → 摘要兜底。"""
+    existing = await _latest_titles(job_id, chapter_idx)
     title = valid_chapter_title(meta.title)
+    if title in existing:
+        title = ""
     if not title:
         title = valid_chapter_title(plan.get("title"))
+        if title in existing:
+            title = ""
     if not title:
         try:
-            r = await _call_structured(
-                job_id, "chapter_title",
-                prompts.render("chapter_title", prose=prose[:3000]),
-                schemas.ChapterTitle,
-                system_prompt="你是小说编辑，擅长起章节标题",
-                temperature=0.3, max_tokens=200, chapter_idx=chapter_idx, role="extract",
-            )
-            title = valid_chapter_title(r.title)
+            for _attempt in range(3):
+                r = await _call_structured(
+                    job_id, "chapter_title",
+                    prompts.render("chapter_title", prose=prose[:3000],
+                                   existing_titles="、".join(existing) or "（无）"),
+                    schemas.ChapterTitle,
+                    system_prompt="你是小说编辑，擅长起章节标题",
+                    temperature=0.3, max_tokens=200, chapter_idx=chapter_idx, role="extract",
+                )
+                candidate = valid_chapter_title(r.title)
+                if candidate and candidate not in existing:
+                    title = candidate
+                    break
         except Exception as e:  # noqa: BLE001
             logger.warning(f"[novel] chapter title gen failed ch={chapter_idx}: {e}")
     if not title:
@@ -627,12 +661,14 @@ async def run_qa(job_id: str, chapter_idx: int) -> dict:
             logger.warning(f"[novel] LLM qa failed job={job_id[:8]} ch={chapter_idx}: {type(e).__name__}: {e}")
             qa_failed = True
         final_report = qa.evaluate(prose, word_target, llm_scores=llm_scores)
-        if not valid_chapter_title(draft.title):
+        _title_clean = valid_chapter_title(draft.title)
+        _title_dup = await _title_is_duplicate(job_id, chapter_idx, _title_clean)
+        if not _title_clean or _title_dup:
             final_report.verdict = "needs_human"
             final_report.issues.append(schemas.QAIssue(
                 dimension="title", severity="high",
-                evidence="章节标题缺失或空泛",
-                suggestion="补一个 2–10 字、贴合本章内容的标题",
+                evidence="章节标题缺失、空泛或与其他章重复",
+                suggestion="补一个 2–10 字、贴合本章内容且全书唯一的标题",
             ))
         if qa_failed:
             final_report.verdict = "needs_human"

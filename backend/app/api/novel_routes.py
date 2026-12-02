@@ -438,19 +438,37 @@ async def auto_chapter_title(job_id: str, chapter_idx: int, user: User = Depends
         prose = _Path(body_path).read_text(encoding="utf-8")
     except Exception:
         prose = ""
+    # 同书已有标题（用于去重）
+    factory = get_session_factory()
+    async with factory() as s:
+        rows = (await s.execute(
+            select(NovelChapterDraft).where(NovelChapterDraft.job_id == job_id)
+        )).scalars().all()
+    latest: dict[int, NovelChapterDraft] = {}
+    for r in rows:
+        if r.chapter_idx not in latest or r.version > latest[r.chapter_idx].version:
+            latest[r.chapter_idx] = r
+    existing_titles = [exporter.clean_title(r.title) for i, r in latest.items()
+                       if i != chapter_idx and exporter.clean_title(r.title)]
+    title = ""
     try:
-        rec = await get_llm().chat_structured(
-            prompts.render("chapter_title", prose=prose[:3000]),
-            schemas.ChapterTitle,
-            system_prompt="你是小说编辑，擅长起章节标题",
-            temperature=0.3, max_tokens=200,
-        )
+        for _attempt in range(3):
+            rec = await get_llm().chat_structured(
+                prompts.render("chapter_title", prose=prose[:3000],
+                               existing_titles="、".join(existing_titles) or "（无）"),
+                schemas.ChapterTitle,
+                system_prompt="你是小说编辑，擅长起章节标题",
+                temperature=0.3, max_tokens=200,
+            )
+            candidate = exporter.clean_title(rec.title or "")
+            if candidate and candidate not in existing_titles:
+                title = candidate
+                break
     except Exception as e:  # noqa: BLE001
         logger.warning(f"[novel] auto title failed ch={chapter_idx}: {e}")
         raise HTTPException(502, "AI 起标题失败，请稍后再试") from e
-    title = exporter.clean_title(rec.title or "")
     if not title:
-        raise HTTPException(502, "AI 未返回有效标题，请重试")
+        raise HTTPException(502, "AI 未返回唯一有效标题，请重试")
     factory = get_session_factory()
     async with factory() as s:
         row = (await s.execute(
