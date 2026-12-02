@@ -1,5 +1,6 @@
 你是小说大纲策划。请只为全书第 ${idx} 章（共 ${target_chapters} 章）写一条章纲，必须符合整本书主线与当前所处阶段。
 
+【主题】${theme}
 【立意卡】${concept}
 【设定圣经】${bible}
 【角色】${characters}

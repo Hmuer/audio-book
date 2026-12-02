@@ -357,10 +357,11 @@ def _plan_good(c: "schemas.ChapterPlan") -> bool:
 
 
 async def _outline_single(job_id: str, idx: int, target: int, concept_s: str, bible_s: str,
-                          chars_s: str, previous: str, existing: list[str]) -> "schemas.ChapterPlan | None":
+                          chars_s: str, previous: str, existing: list[str],
+                          theme: str = "") -> "schemas.ChapterPlan | None":
     for _ in range(2):
         prompt = prompts.render("outline_single", idx=idx, target_chapters=target,
-                                concept=concept_s, bible=bible_s, characters=chars_s,
+                                theme=theme, concept=concept_s, bible=bible_s, characters=chars_s,
                                 previous=previous or "（开篇）",
                                 existing_titles="、".join(existing) or "（无）")
         c = await _call_structured(job_id, "outline", prompt, schemas.ChapterPlan,
@@ -442,7 +443,7 @@ async def gen_outline(job_id: str) -> dict:
             for idx in range(start, end + 1):
                 prev = "\n".join(f"第{c.idx}章 {c.title}：{c.goal}" for c in chapters[-8:]) or "（开篇）"
                 c = await _outline_single(job_id, idx, target, concept_s, bible_s, chars_s,
-                                          prev, existing)
+                                          prev, existing, theme=(params.get("theme") or concept.get("premise", "")))
                 if c is None:
                     raise RuntimeError(f"大纲第 {idx} 章生成质量不合格，已中止（不会用占位章纲）")
                 got.append(c)
@@ -491,6 +492,9 @@ async def freeze_outline(job_id: str) -> dict:
         raise RuntimeError("大纲为空，不能锁定")
     if any(not valid_chapter_title(c.get("title")) or (c.get("goal") or "") in ("", "推进主线") for c in chapters):
         raise RuntimeError("大纲存在空标题/占位章纲，不能锁定")
+    _titles = [valid_chapter_title(c.get("title")) for c in chapters]
+    if len(_titles) != len(set(_titles)):
+        raise RuntimeError("大纲存在重复章节标题，不能锁定")
     if payload.get("outline"):
         payload["outline"]["frozen"] = True
     await _set_payload(job_id, payload)
@@ -593,7 +597,7 @@ async def _title_is_duplicate(job_id: str, chapter_idx: int, title: str) -> bool
 def _bad_title_style(title: str) -> bool:
     if not title:
         return True
-    if "·" in title:
+    if "·" in title and ("轮" in title or "循环" in title):
         return True
     return bool(__import__("re").match(r"^第[0-9零〇一二三四五六七八九十百千两]+(?:轮|次循环|次|章)", title))
 
