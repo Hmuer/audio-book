@@ -290,3 +290,8 @@ def test_valid_chapter_title():
     assert valid_chapter_title("第9章 北坡之下") == "北坡之下"
     assert valid_chapter_title("无题") == ""
     assert valid_chapter_title("唤醒者") == "唤醒者"
+
+
+def test_clean_body_removes_nonstandard_markdown_heading():
+    from backend.app.services.novel.exporter import clean_body
+    assert clean_body("## 第九天：最后采购\n\n正文。\n\n（本章完）") == "正文。"

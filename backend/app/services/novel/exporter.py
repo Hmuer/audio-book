@@ -30,7 +30,8 @@ def clean_body(content: str) -> str:
         s = lines[0].strip()
         if not s:
             lines.pop(0); continue
-        if _CHAPTER_PREFIX_RE.match(s):
+        # 去掉正文开头任何 Markdown 标题行（含「第九天：最后采购」这类非标准章标题）
+        if s.startswith("#") or _CHAPTER_PREFIX_RE.match(s):
             lines.pop(0); continue
         break
     text = "\n".join(lines).strip()
