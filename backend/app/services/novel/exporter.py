@@ -18,7 +18,9 @@ _END_MARKERS = ("（本章完）", "(本章完)", "—本章完—", "-本章完
 
 def clean_title(title: str) -> str:
     """去掉标题里自带的“第X章”前缀，避免与导出章号重复/错号。"""
-    return _CHAPTER_PREFIX_RE.sub("", (title or "").strip()).strip()
+    raw = (title or "").replace("\u200b", "").replace("\u200c", "").replace("\u200d", "").replace("\ufeff", "")
+    raw = re.sub(r"\s+", "", raw).strip()
+    return _CHAPTER_PREFIX_RE.sub("", raw).strip()
 
 
 def clean_body(content: str) -> str:

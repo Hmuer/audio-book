@@ -374,6 +374,22 @@ async def _outline_single(job_id: str, idx: int, target: int, concept_s: str, bi
     return None
 
 
+def _outline_phase_plan(target: int) -> str:
+    def rng(a: int, b: int) -> str:
+        return f"{a}-{b}章"
+    n = max(5, target)
+    seg = max(1, n // 5)
+    bounds = [(1, seg), (seg + 1, 2 * seg), (2 * seg + 1, 3 * seg), (3 * seg + 1, 4 * seg), (4 * seg + 1, n)]
+    labels = [
+        "裁员打击与末日预警：裁员、异常新闻/异象逐条应验、陈默首次警告、女主半信半疑、初次小规模验证；",
+        "秘密囤货与基地建设：列清单、找渠道、隐蔽运输、改造藏身处、应对邻里/前同事窥探，陈默身份成谜；",
+        "静默日降临与初期生存：灾难爆发、秩序崩溃、基地启动、首批幸存者、物资与安全危机；",
+        "势力冲突与成长：教团/掠夺者/联盟登场、女主异能觉醒并付出代价、基地保卫战、陈默秘密逐步暴露；",
+        "真相、决战与情感收束：静默日真相、最终危机与抉择、女主凭智慧毅力守住基地、与陈默的感情确认、希望结局。",
+    ]
+    return "\n".join(f"第{rng(a,b)}：{lab}" for (a,b),lab in zip(bounds,labels) if a <= n)
+
+
 async def gen_outline(job_id: str) -> dict:
     payload = await _get_payload(job_id)
     concept = payload.get("concept", {})
@@ -395,7 +411,9 @@ async def gen_outline(job_id: str) -> dict:
             cp = prompts.render("outline_chunk", start=start, end=end, count=count,
                                 target_chapters=target, concept=concept_s, bible=bible_s,
                                 characters=chars_s, previous=previous,
-                                existing_titles="、".join(existing) or "（无）")
+                                existing_titles="、".join(existing) or "（无）",
+                                phase_plan=_outline_phase_plan(target),
+                                theme=(params.get("theme") or concept.get("premise", "")))
             tree = await _call_structured(job_id, "outline", cp, schemas.OutlineTree,
                                           system_prompt="你是小说大纲策划", temperature=0.85,
                                           max_tokens=6000, role="outline")
