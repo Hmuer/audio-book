@@ -23,8 +23,10 @@ from .novel.usage import NovelBudgetExceeded
 logger = logging.getLogger("novel.queue")
 
 _STARTED = False
-_TASK: asyncio.Task | None = None
+_TASKS: list[asyncio.Task] = []
 _EVENT: asyncio.Event | None = None
+_CLAIM_LOCK: asyncio.Lock | None = None
+_RUNNING_JOBS: set[str] = set()
 
 
 def _utcnow() -> datetime:
@@ -84,21 +86,32 @@ async def submit(job_id: str, stage: str, chapter_idx: int = 0, params_hash: str
     return {"id": item_id, "status": "queued"}
 
 
+def _claim_guard() -> asyncio.Lock:
+    global _CLAIM_LOCK
+    if _CLAIM_LOCK is None:
+        _CLAIM_LOCK = asyncio.Lock()
+    return _CLAIM_LOCK
+
+
 async def _claim_next() -> NovelQueueItem | None:
-    factory = get_session_factory()
-    async with factory() as s:
-        item = (await s.execute(
-            select(NovelQueueItem).where(NovelQueueItem.status == "queued")
-            .order_by(NovelQueueItem.id).limit(1)
-        )).scalar_one_or_none()
-        if not item:
-            return None
-        item.status = "running"
-        item.started_at = _utcnow()
-        item.updated_at = _utcnow()
-        await s.commit()
-        await s.refresh(item)
-        return item
+    """取一个可执行队列项：同一本书同一时刻只允许一个队列项运行，不同书可并行。"""
+    async with _claim_guard():
+        factory = get_session_factory()
+        async with factory() as s:
+            rows = (await s.execute(
+                select(NovelQueueItem).where(NovelQueueItem.status == "queued")
+                .order_by(NovelQueueItem.id)
+            )).scalars().all()
+            item = next((x for x in rows if x.job_id not in _RUNNING_JOBS), None)
+            if not item:
+                return None
+            item.status = "running"
+            item.started_at = _utcnow()
+            item.updated_at = _utcnow()
+            _RUNNING_JOBS.add(item.job_id)
+            await s.commit()
+            await s.refresh(item)
+            return item
 
 
 async def _finish(item_id: int, status: str, error: str | None = None) -> None:
@@ -137,7 +150,7 @@ async def _loop() -> None:
                 ev.clear()
                 continue
             try:
-                _timeout = int(getattr(settings, "NOVEL_TASK_TIMEOUT_SECONDS", 7200) or 7200)
+                _timeout = int(getattr(settings, "NOVEL_TASK_TIMEOUT_SECONDS", 86400) or 86400)
                 await asyncio.wait_for(
                     orchestrator.run_stage(item.job_id, item.stage, item.chapter_idx),
                     timeout=_timeout,
@@ -150,6 +163,8 @@ async def _loop() -> None:
                 logger.error(f"[novel.queue] item={item.id} stage={item.stage} failed: {type(e).__name__}: {e}", exc_info=True)
                 await _finish(item.id, "failed", f"{type(e).__name__}: {e}")
                 await _mark_job_failed(item.job_id, f"{type(e).__name__}: {e}")
+            finally:
+                _RUNNING_JOBS.discard(item.job_id)
             ev.set()
         except asyncio.CancelledError:
             raise
@@ -159,7 +174,7 @@ async def _loop() -> None:
 
 
 async def ensure_novel_queue_started() -> None:
-    global _STARTED, _TASK
+    global _STARTED, _TASKS
     if _STARTED:
         return
     _STARTED = True
@@ -207,12 +222,13 @@ async def ensure_novel_queue_started() -> None:
             logger.info(f"[novel.queue] 僵尸任务归一化 job={j.job_id[:8]} → {j.status}")
         await s.commit()
     _wf()
-    _TASK = asyncio.create_task(_loop(), name="novel_queue")
-    logger.info("[novel.queue] dispatcher started")
+    n = max(1, min(16, int(getattr(settings, "NOVEL_QUEUE_CONCURRENCY", 3) or 3)))
+    _TASKS = [asyncio.create_task(_loop(), name=f"novel_queue:{i}") for i in range(n)]
+    logger.info(f"[novel.queue] dispatcher started workers={n}")
 
 
 async def stop_novel_queue() -> None:
-    global _TASK
-    if _TASK is not None:
-        _TASK.cancel()
-        _TASK = None
+    global _TASKS
+    for task in _TASKS:
+        task.cancel()
+    _TASKS.clear()

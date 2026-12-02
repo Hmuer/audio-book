@@ -303,3 +303,22 @@ def test_bad_title_style_numbered_cycle():
     assert _bad_title_style("第七次循环") is True
     assert _bad_title_style("第七轮·共生") is True
     assert _bad_title_style("反向追踪") is False
+
+
+async def test_queue_allows_different_jobs_concurrently_but_not_same_job(db_session):
+    from backend.app.db.models import NovelQueueItem
+    from backend.app.services import novel_queue
+    now = novel_queue._utcnow()
+    rows = [
+        NovelQueueItem(job_id="job_qa", chapter_idx=0, stage="write", status="queued", params_hash="", created_at=now, updated_at=now),
+        NovelQueueItem(job_id="job_qa", chapter_idx=1, stage="qa", status="queued", params_hash="", created_at=now, updated_at=now),
+        NovelQueueItem(job_id="job_qb", chapter_idx=0, stage="write", status="queued", params_hash="", created_at=now, updated_at=now),
+    ]
+    db_session.add_all(rows)
+    await db_session.commit()
+    a = await novel_queue._claim_next()
+    b = await novel_queue._claim_next()
+    assert a is not None and b is not None
+    assert a.job_id == "job_qa" and b.job_id == "job_qb"
+    assert await novel_queue._claim_next() is None  # 同一本书的剩余项不会并行抢占
+    novel_queue._RUNNING_JOBS.clear()
