@@ -2,12 +2,13 @@
 
 约定（见 docs/ai-novel-creation/04）：
 - 模板外置在 `prompts/{name}.md`，用 `${var}` 占位；
-- 渲染时只替换显式传入的变量；缺失变量保留占位符文本（便于排查，不抛错）。
+- 渲染时严格检查模板所需变量；缺失变量直接报错，避免静默把「${var}」送进模型。
 - 文件不存在时回退到内置 DEFAULT_PROMPTS（保证 P0 可运行、易迭代）。
 """
 from __future__ import annotations
 
 from pathlib import Path
+import re
 
 _PROMPT_DIR = Path(__file__).parent / "prompts"
 PROMPT_VERSION = "2026-12-01"
@@ -75,6 +76,10 @@ def render(name: str, **kwargs: object) -> str:
         text = DEFAULT_PROMPTS.get(name)
     if text is None:
         raise KeyError(f"未知提示词模板: {name}")
+    required = set(re.findall(r"\$\{([A-Za-z0-9_]+)\}", text))
+    missing = sorted(required - set(kwargs))
+    if missing:
+        raise ValueError(f"提示词模板「{name}」缺少变量：{', '.join(missing)}")
     for key, value in kwargs.items():
         text = text.replace("${" + key + "}", str(value))
     return text

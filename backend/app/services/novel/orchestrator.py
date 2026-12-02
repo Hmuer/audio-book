@@ -508,7 +508,7 @@ def _find_plan(outline: dict, idx: int) -> dict:
     for c in outline.get("chapters", []):
         if int(c.get("idx", 0)) == int(idx):
             return c
-    return {"idx": idx, "title": f"第{idx}章", "goal": "推进主线"}
+    raise RuntimeError(f"章节 {idx} 不在大纲中；请先重新生成/修复大纲，不能用占位章纲继续创作")
 
 
 async def _current_draft(job_id: str, idx: int) -> NovelChapterDraft | None:
