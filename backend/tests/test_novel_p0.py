@@ -295,3 +295,11 @@ def test_valid_chapter_title():
 def test_clean_body_removes_nonstandard_markdown_heading():
     from backend.app.services.novel.exporter import clean_body
     assert clean_body("## 第九天：最后采购\n\n正文。\n\n（本章完）") == "正文。"
+
+
+def test_bad_title_style_numbered_cycle():
+    from backend.app.services.novel.orchestrator import _bad_title_style
+    assert _bad_title_style("第七轮") is True
+    assert _bad_title_style("第七次循环") is True
+    assert _bad_title_style("第七轮·共生") is True
+    assert _bad_title_style("反向追踪") is False

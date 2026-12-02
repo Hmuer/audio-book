@@ -590,17 +590,28 @@ async def _title_is_duplicate(job_id: str, chapter_idx: int, title: str) -> bool
     return bool(title) and title in await _latest_titles(job_id, chapter_idx)
 
 
+def _bad_title_style(title: str) -> bool:
+    if not title:
+        return True
+    if "·" in title:
+        return True
+    return bool(__import__("re").match(r"^第[0-9零〇一二三四五六七八九十百千两]+(?:轮|次循环|次|章)", title))
+
+
 async def _ensure_chapter_title(job_id: str, chapter_idx: int, plan: dict,
                                 prose: str, meta: "schemas.ChapterMeta") -> "schemas.ChapterMeta":
     """保证章节有可读且全书唯一的标题：meta → 大纲 → LLM 生成 → 摘要兜底。"""
     existing = await _latest_titles(job_id, chapter_idx)
-    title = valid_chapter_title(meta.title)
-    if title in existing:
-        title = ""
-    if not title:
-        title = valid_chapter_title(plan.get("title"))
-        if title in existing:
-            title = ""
+    plan_title = valid_chapter_title(plan.get("title"))
+    meta_title = valid_chapter_title(meta.title)
+    title = ""
+    # 大纲标题优先（当 meta 标题只是「第七轮/第七次循环」等编号式时尤其如此）
+    if plan_title and plan_title not in existing and (not meta_title or _bad_title_style(meta_title)):
+        title = plan_title
+    elif meta_title and meta_title not in existing:
+        title = meta_title
+    if not title and plan_title and plan_title not in existing:
+        title = plan_title
     if not title:
         try:
             for _attempt in range(3):
@@ -690,7 +701,10 @@ async def gen_chapter(job_id: str, chapter_idx: int, force: bool = False) -> dic
         prose = "\n\n".join([p for p in parts if p])
     # 去掉模型可能在正文开头写的「## 第X章 标题」和结尾「本章完」标记
     prose = exporter.clean_body(prose)
-    meta_prompt = prompts.render("chapter_meta", prose=prose[:8000])
+    _existing_titles = await _latest_titles(job_id, chapter_idx)
+    meta_prompt = prompts.render("chapter_meta", prose=prose[:8000],
+                                 plan_title=plan.get("title", ""),
+                                 existing_titles="、".join(_existing_titles) or "（无）")
     meta = await _call_structured(job_id, "chapter_meta", meta_prompt, schemas.ChapterMeta,
                                   system_prompt="你是小说编辑", temperature=0.2, max_tokens=1500,
                                   chapter_idx=chapter_idx, role="extract")
@@ -761,8 +775,11 @@ async def run_qa(job_id: str, chapter_idx: int) -> dict:
         try:
             prose = await _chat_text(job_id, "revise", revise_prompt, role="prose",
                                      chapter_idx=chapter_idx, max_tokens=int(settings.NOVEL_CHAPTER_MAX_TOKENS or 6000))
+            _existing_titles2 = await _latest_titles(job_id, chapter_idx)
             meta = await _call_structured(job_id, "chapter_meta",
-                                          prompts.render("chapter_meta", prose=prose[:8000]),
+                                          prompts.render("chapter_meta", prose=prose[:8000],
+                                                         plan_title=plan.get("title", ""),
+                                                         existing_titles="、".join(_existing_titles2) or "（无）"),
                                           schemas.ChapterMeta, system_prompt="你是小说编辑",
                                           temperature=0.2, max_tokens=1500, chapter_idx=chapter_idx, role="extract")
             await _save_draft(job_id, chapter_idx, prose, meta, status="revising")
