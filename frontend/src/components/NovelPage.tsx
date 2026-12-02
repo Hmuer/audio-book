@@ -187,24 +187,28 @@ function stepState(key: string, st: any): '' | 'active' | 'done' {
 }
 
 function StepTimeline({ st }: { st: any }) {
+  const gapPct = 50 / FLOW.length;
   return (
-    <div className="flex items-center gap-0 overflow-x-auto pb-1">
-      {FLOW.map((f, i) => {
-        const state = stepState(f.key, st);
-        return (
-          <div key={f.key} className="flex items-center shrink-0">
-            <div className="flex flex-col items-center gap-1.5 px-2 min-w-[62px]">
-              <div className={`step-dot ${state} ${state === 'active' ? 'animate-pulse-soft' : ''}`}>
-                {state === 'done' ? (
-                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="3" strokeLinecap="round" strokeLinejoin="round"><polyline points="20 6 9 17 4 12" /></svg>
-                ) : String(i + 1)}
+    <div className="w-full overflow-x-auto pb-1">
+      <div className="relative w-full min-w-[680px] pt-1">
+        {/* 贯穿全宽的连接线（从第一个圆点到最后一个圆点） */}
+        <div className="absolute top-[17px] h-px" style={{ left: `${gapPct}%`, right: `${gapPct}%`, background: 'rgb(var(--ink-300))' }} />
+        <div className="relative grid" style={{ gridTemplateColumns: `repeat(${FLOW.length}, minmax(0, 1fr))` }}>
+          {FLOW.map((f, i) => {
+            const state = stepState(f.key, st);
+            return (
+              <div key={f.key} className="flex flex-col items-center gap-1.5 px-1">
+                <div className={`step-dot ${state} ${state === 'active' ? 'animate-pulse-soft' : ''}`} style={{ background: state === '' ? 'rgb(var(--ink-100))' : undefined }}>
+                  {state === 'done' ? (
+                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="3" strokeLinecap="round" strokeLinejoin="round"><polyline points="20 6 9 17 4 12" /></svg>
+                  ) : String(i + 1)}
+                </div>
+                <div className={`text-[10.5px] whitespace-nowrap ${state === 'active' ? 'text-white font-medium' : 'text-ink-500'}`}>{f.label}</div>
               </div>
-              <div className={`text-[10.5px] ${state === 'active' ? 'text-white font-medium' : 'text-ink-500'}`}>{f.label}</div>
-            </div>
-            {i < FLOW.length - 1 && <div className="w-5 sm:w-8 h-px shrink-0" style={{ background: 'rgb(var(--ink-300))' }} />}
-          </div>
-        );
-      })}
+            );
+          })}
+        </div>
+      </div>
     </div>
   );
 }
