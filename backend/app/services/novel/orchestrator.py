@@ -361,6 +361,60 @@ def _plan_good(c: "schemas.ChapterPlan") -> bool:
     return bool(title) and goal not in ("", "推进主线") and len(goal) >= 6
 
 
+def _plan_failure_reason(c: "schemas.ChapterPlan", existing: list[str]) -> str:
+    title = valid_chapter_title(c.title)
+    goal = (c.goal or "").strip()
+    if not title:
+        return "标题为空、过短或格式不合规"
+    if title in existing:
+        return "标题与已有章节重复"
+    if not goal or goal == "推进主线":
+        return "剧情目标为空或空泛"
+    if len(goal) < 6:
+        return "剧情目标过短"
+    return "章节信息不完整"
+
+
+async def _repair_outline_title(job_id: str, idx: int, target: int, last: "schemas.ChapterPlan",
+                                existing: list[str], main_line: str, theme: str) -> str:
+    prompt = prompts.render("outline_title_fix", idx=idx, goal=last.goal or "",
+                            conflict=last.conflict or "", main_line=main_line or "（见立意卡）",
+                            existing_titles="、".join(existing) or "（无）")
+    for _ in range(2):
+        r = await _call_structured(job_id, "outline_title", prompt, schemas.ChapterTitle,
+                                   system_prompt="你是小说编辑", temperature=0.7,
+                                   max_tokens=300, role="outline")
+        title = valid_chapter_title(r.title)
+        if title and title not in existing:
+            return title
+    return ""
+
+
+async def _repair_outline_plan(job_id: str, idx: int, target: int, concept_s: str, bible_s: str,
+                               chars_s: str, previous: str, existing: list[str], last: "schemas.ChapterPlan",
+                               reason: str, main_line: str, theme: str) -> "schemas.ChapterPlan | None":
+    prompt = prompts.render(
+        "outline_repair", idx=idx, target_chapters=target, theme=theme,
+        concept=concept_s, bible=bible_s, characters=chars_s,
+        main_line=main_line or "（见立意卡）",
+        existing_titles="、".join(existing) or "（无）", previous=previous or "（开篇）",
+        reason=reason, bad_title=last.title or "", bad_goal=last.goal or "",
+        bad_conflict=last.conflict or "",
+        bad_events="、".join(str(x) for x in (last.key_events or [])),
+        bad_hooks="、".join(str(x) for x in (last.hooks or [])),
+    )
+    for _ in range(2):
+        c = await _call_structured(job_id, "outline_repair", prompt, schemas.ChapterPlan,
+                                   system_prompt="你是小说大纲策划", temperature=0.75,
+                                   max_tokens=1600, role="outline")
+        c.idx = idx
+        title = valid_chapter_title(c.title)
+        if title and title not in existing and _plan_good(c):
+            c.title = title
+            return c
+    return None
+
+
 async def _outline_single(job_id: str, idx: int, target: int, concept_s: str, bible_s: str,
                           chars_s: str, previous: str, existing: list[str],
                           theme: str = "", main_line: str = "") -> "schemas.ChapterPlan":
@@ -380,11 +434,25 @@ async def _outline_single(job_id: str, idx: int, target: int, concept_s: str, bi
         if title and title not in existing and _plan_good(c):
             c.title = title
             return c
-    # 质量优先：连续 3 次不合格必须停止，不能用低质量内容假装完整
-    logger.warning(f"[novel] outline quality failed ch={idx} last={last!r}")
+    # 自动修复：先尝试只修标题，再尝试重写整章章纲；不允许停下来让人补
+    if last is not None:
+        reason = _plan_failure_reason(last, existing)
+        logger.warning(f"[novel] outline candidate rejected ch={idx} reason={reason} candidate={last.model_dump()}")
+        goal_ok = bool((last.goal or "").strip()) and (last.goal or "").strip() not in ("", "推进主线") and len((last.goal or "").strip()) >= 6
+        if goal_ok:
+            fixed_title = await _repair_outline_title(job_id, idx, target, last, existing, main_line, theme)
+            if fixed_title:
+                last.title = fixed_title
+                logger.info(f"[novel] outline title repaired ch={idx} title={fixed_title}")
+                return last
+        repaired = await _repair_outline_plan(job_id, idx, target, concept_s, bible_s, chars_s,
+                                              previous, existing, last, reason, main_line, theme)
+        if repaired is not None:
+            logger.info(f"[novel] outline plan repaired ch={idx} title={repaired.title}")
+            return repaired
+    logger.warning(f"[novel] outline auto-repair exhausted ch={idx} last={last!r}")
     raise OutlineQualityError(
-        f"大纲第 {idx} 章连续 3 次生成质量不合格，任务已停止，不会继续生成正文；"
-        "请重试或人工补完该章大纲"
+        f"大纲第 {idx} 章自动修复仍未通过质量校验，系统将继续自动重试优化"
     )
 
 
@@ -421,6 +489,7 @@ async def gen_outline(job_id: str) -> dict:
         count = end - start + 1
         previous = "\n".join(f"第{c.idx}章 {c.title}：{c.goal}" for c in chapters[-8:]) or "（开篇）"
         got: list[schemas.ChapterPlan] | None = None
+        chunk_failure = ""
         for _attempt in range(2):
             cp = prompts.render("outline_chunk", start=start, end=end, count=count,
                                 target_chapters=target, concept=concept_s, bible=bible_s,
@@ -443,6 +512,7 @@ async def gen_outline(job_id: str) -> dict:
                     c.idx = start + j
                     title = valid_chapter_title(c.title)
                     if not title or title in seen or not _plan_good(c):
+                        chunk_failure = f"ch={start+j} title={c.title!r} goal={c.goal!r}"
                         ok = False
                         break
                     seen.add(title)
@@ -452,6 +522,7 @@ async def gen_outline(job_id: str) -> dict:
                         c.title = valid_chapter_title(c.title)
                     break
         if got is None:
+            logger.warning(f"[novel] outline chunk fallback start={start} end={end} last_invalid={chunk_failure or 'count/schema'}")
             # 分块失败则逐章补，绝不塞「第N章/推进主线」占位
             got = []
             local_existing = list(existing)
@@ -463,7 +534,7 @@ async def gen_outline(job_id: str) -> dict:
                                           main_line=main_line or concept.get("premise", ""))
                 if c is None:
                     raise OutlineQualityError(
-                        f"大纲第 {idx} 章生成质量不合格，任务已停止，不会继续生成正文；请重试或人工补完该章大纲"
+                        f"大纲第 {idx} 章自动修复后仍未通过质量校验，系统将继续自动重试优化"
                     )
                 got.append(c)
                 local_existing.append(valid_chapter_title(c.title))

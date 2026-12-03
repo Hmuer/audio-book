@@ -147,6 +147,37 @@ async def _mark_job_failed(job_id: str, error: str) -> None:
             await s.commit()
 
 
+async def _requeue_outline_quality(item_id: int, job_id: str, error: str) -> bool:
+    """大纲质量未达标：自动重排同一任务，最多 N 次；不要求人工补大纲。"""
+    factory = get_session_factory()
+    async with factory() as s:
+        item = await s.get(NovelQueueItem, item_id)
+        job = await s.get(CreationJob, job_id)
+        if item is None or job is None:
+            return False
+        item.attempts = int(item.attempts or 0) + 1
+        limit = max(1, int(getattr(settings, "NOVEL_OUTLINE_AUTO_RETRIES", 5) or 5))
+        if item.attempts > limit:
+            item.status = "failed"
+            item.error = f"{error}（自动优化 {limit} 次仍未通过）"
+            item.finished_at = _utcnow()
+            item.updated_at = _utcnow()
+            job.status = "failed"
+            job.error = f"{error}（自动优化 {limit} 次仍未通过，可再次继续）"
+            await s.commit()
+            return False
+        item.status = "queued"
+        item.error = error
+        item.started_at = None
+        item.finished_at = None
+        item.updated_at = _utcnow()
+        job.status = "running"
+        job.error = f"大纲质量未达标，正在自动优化（第 {item.attempts}/{limit} 次）"
+        await s.commit()
+        logger.warning(f"[novel.queue] outline auto-retry job={job_id[:8]} attempt={item.attempts}/{limit}")
+        return True
+
+
 async def _loop() -> None:
     logger.info("[novel.queue] lane started")
     ev = _wf()
@@ -173,7 +204,7 @@ async def _loop() -> None:
             except orchestrator.OutlineQualityError as e:
                 logger.warning(f"[novel.queue] outline quality gate job={item.job_id[:8]} stage={item.stage}: {e}")
                 await _finish(item.id, "failed", str(e))
-                await _mark_job_needs_human(item.job_id, str(e))
+                await _requeue_outline_quality(item.id, item.job_id, str(e))
             except Exception as e:  # noqa: BLE001
                 logger.error(f"[novel.queue] item={item.id} stage={item.stage} failed: {type(e).__name__}: {e}", exc_info=True)
                 await _finish(item.id, "failed", f"{type(e).__name__}: {e}")

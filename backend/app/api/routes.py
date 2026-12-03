@@ -2292,6 +2292,7 @@ _EDITABLE_SETTINGS = {
     "NOVEL_OUTLINE_CHUNK": ("int", "AI小说创作", "超长书大纲分块生成的每块章数"),
     "NOVEL_TASK_TIMEOUT_SECONDS": ("int", "AI小说创作", "单个队列任务超时（秒）"),
     "NOVEL_QUEUE_CONCURRENCY": ("int", "AI小说创作", "小说任务并发数（不同书并行，同一本书内部串行）"),
+    "NOVEL_OUTLINE_AUTO_RETRIES": ("int", "AI小说创作", "大纲质量未达标自动重试次数"),
     "NOVEL_CHAPTER_MAX_TOKENS": ("int", "AI小说创作", "单次正文生成 max_tokens"),
     "NOVEL_MAX_REVISIONS": ("int", "AI小说创作", "单章质检返修硬上限"),
     "NOVEL_QUALITY_THRESHOLD": ("float", "AI小说创作", "质检通过分（0-100）"),

@@ -385,3 +385,21 @@ async def test_run_full_pipeline_resumes_existing_outline_without_regenerating(d
     r = await orchestrator.run_full_pipeline("job_resume")
     assert r.get("status") in ("ready", "published")
     assert len(fake.structured) > 0
+
+
+async def test_outline_single_auto_repairs_invalid_title(monkeypatch):
+    calls = []
+
+    async def fake_call(job_id, stage, prompt, schema, **kwargs):
+        calls.append(schema.__name__)
+        if schema.__name__ == "ChapterTitle":
+            return schema(title="新生的火光")
+        return schema(idx=57, title="第57章", goal="林动在绝境中发现新的线索并作出选择",
+                       conflict="旧势力追杀", key_events=["发现线索"], hooks=["黑影出现"])
+    monkeypatch.setattr(orchestrator, "_call_structured", fake_call)
+    c = await orchestrator._outline_single(
+        "job_repair", 57, 120, concept_s='{"words_per_chapter": 2500}',
+        bible_s="{}", chars_s="[]", previous="（开篇）", existing=[], theme="测试主题",
+    )
+    assert c.title == "新生的火光"
+    assert "ChapterTitle" in calls

@@ -433,6 +433,8 @@ class Settings(BaseSettings):
     NOVEL_TASK_TIMEOUT_SECONDS: int = 86400
     # 小说队列并发：不同书可并行，同一本书内部仍串行（受全局 LLM_MAX_CONCURRENCY 约束）
     NOVEL_QUEUE_CONCURRENCY: int = 3
+    # 大纲质量未达标时自动重试次数（不要求人工补大纲）
+    NOVEL_OUTLINE_AUTO_RETRIES: int = 5
     # 模型单价（元/千 token）JSON：{"model": {"in":0.001,"out":0.002}}；空=不折算成本
     NOVEL_MODEL_PRICES: str = '{"default": {"in": 0.002, "out": 0.006}}'
 
