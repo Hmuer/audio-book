@@ -414,3 +414,10 @@ def test_character_name_diversity_gate():
     assert "林动" in text or "林尘" in text
     assert "苏婉" in text or "模板" in text
     assert "大祭司" in text
+
+
+def test_chapter_meta_normalizes_list_shape():
+    from backend.app.services.novel.schemas import ChapterMeta
+    meta = ChapterMeta.model_validate(["矿道中林尘继续追踪，凶兽可能苏醒。"])
+    assert meta.summary["events"] == ["矿道中林尘继续追踪，凶兽可能苏醒。"]
+    assert meta.title == ""

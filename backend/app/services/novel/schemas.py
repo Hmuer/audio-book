@@ -5,7 +5,7 @@
 """
 from __future__ import annotations
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 
 class ConceptCard(BaseModel):
@@ -79,6 +79,23 @@ class ChapterMeta(BaseModel):
     summary: dict = Field(default_factory=dict)
     continuity_notes: list[str] = Field(default_factory=list)
     hook_type: str = ""
+
+    @model_validator(mode="before")
+    @classmethod
+    def _coerce_shape(cls, value):
+        """模型偶尔把元信息返回成数组/摘要字符串列表，归一化成 summary.events。"""
+        if isinstance(value, list):
+            events = [str(x) for x in value if x is not None and not isinstance(x, dict)]
+            dict_events = [x for x in value if isinstance(x, dict)]
+            summary = {"events": events} if events else {"events": dict_events}
+            return {"summary": summary}
+        if isinstance(value, dict):
+            summary = value.get("summary")
+            if isinstance(summary, list):
+                return {**value, "summary": {"events": [str(x) for x in summary]}}
+            if isinstance(summary, str):
+                return {**value, "summary": {"events": [summary]}}
+        return value
 
 
 class QAIssue(BaseModel):

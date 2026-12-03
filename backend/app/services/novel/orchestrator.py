@@ -925,7 +925,8 @@ async def gen_chapter(job_id: str, chapter_idx: int, force: bool = False) -> dic
                                  plan_title=plan.get("title", ""),
                                  existing_titles="、".join(_existing_titles) or "（无）")
     meta = await _call_structured(job_id, "chapter_meta", meta_prompt, schemas.ChapterMeta,
-                                  system_prompt="你是小说编辑", temperature=0.2, max_tokens=1500,
+                                  system_prompt="你是小说编辑", temperature=0.2,
+                                  max_tokens=int(getattr(settings, "NOVEL_CHAPTER_META_MAX_TOKENS", 3000) or 3000),
                                   chapter_idx=chapter_idx, role="extract")
     meta = await _ensure_chapter_title(job_id, chapter_idx, plan, prose, meta)
     version = await _save_draft(job_id, chapter_idx, prose, meta)
