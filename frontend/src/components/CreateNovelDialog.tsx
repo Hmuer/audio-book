@@ -147,7 +147,6 @@ export default function CreateNovelDialog({ open, onClose, onCreated }: Props) {
           style={{ borderBottom: '1px solid rgb(var(--ink-300))', background: 'rgb(var(--ink-50))' }}>
           <div>
             <h3 className="text-[16px] font-semibold text-white leading-tight">新建小说</h3>
-            <div className="text-[11px] text-ink-500 mt-0.5">先选受众，再选题材；主题可以多轮和 AI 一起打磨。</div>
           </div>
           <button type="button" onClick={onClose} disabled={busy || aiBusy} aria-label="关闭"
             className="w-7 h-7 grid place-items-center transition-all text-ink-600 hover:text-ink-900 hover:bg-ink-200"
@@ -214,23 +213,19 @@ export default function CreateNovelDialog({ open, onClose, onCreated }: Props) {
             <textarea className="textarea w-full !min-h-[150px] text-[13px] leading-6" value={theme} maxLength={4000}
               onChange={e => { setTheme(e.target.value); setRec(null); }}
               placeholder="例：少女被公司辞退后，被邻居中的隐世神秘人提醒末日将至，她开始囤货、隐居、保护自己……" />
-            <div className="flex items-center justify-between text-[10.5px] text-ink-500 mt-1">
-              <span>建议写清：主角是谁、目标、核心冲突、世界背景和想要的风格。</span>
-              <span>支持多段落</span>
-            </div>
           </section>
 
-          <section>
-            <div className="text-[13px] font-medium text-white mb-1.5">补充意见 <span className="text-[11px] font-normal text-ink-500">AI 优化会引用这里的意见，可多轮打磨</span></div>
-            <div className="flex flex-col sm:flex-row gap-2">
-              <textarea className="textarea flex-1 !min-h-[76px] text-[12.5px] leading-5" value={suggestion} maxLength={2000}
-                onChange={e => setSuggestion(e.target.value)}
-                placeholder="例如：女主不要恋爱脑；前任必须追悔莫及；希望前三章就有末日危机；保留‘囤货’和‘隐居’关键词……" />
-              <button type="button" className="btn-ghost shrink-0 self-stretch sm:self-auto !px-4 text-[12px] inline-flex items-center justify-center gap-1.5"
+          <section className="rounded-lg px-3.5 py-3" style={{ background: 'rgb(var(--ink-50))', border: '1px solid rgb(var(--ink-300))' }}>
+            <div className="flex items-center justify-between gap-2 mb-2">
+              <div className="text-[12px] font-medium text-white">补充意见 <span className="text-[10.5px] font-normal text-ink-500">AI 优化会引用，可多轮打磨</span></div>
+              <button type="button" className="btn-ghost shrink-0 !py-1 !px-3 text-[11.5px] inline-flex items-center justify-center gap-1.5"
                 disabled={aiBusy || busy} onClick={optimizeTheme}>
                 {aiBusy ? <><span className="w-3 h-3 border border-brand-400 border-t-transparent rounded-full animate-spin" />优化中…</> : '✨ AI 优化主题'}
               </button>
             </div>
+            <textarea className="textarea w-full !min-h-[52px] !h-[52px] text-[12px] leading-5" value={suggestion} maxLength={2000}
+              onChange={e => setSuggestion(e.target.value)}
+              placeholder="例如：女主不要恋爱脑；前任必须追悔莫及；希望前三章就有末日危机；保留‘囤货’和‘隐居’关键词……" />
             {(round > 0 || lastInfo) && (
               <div className="mt-2 rounded-lg px-3 py-2 text-[11px] leading-relaxed flex items-start gap-2"
                 style={{ background: 'rgba(var(--brand-600),0.08)', border: '1px solid rgba(var(--brand-400),0.25)', color: 'rgb(var(--ink-600))' }}>
