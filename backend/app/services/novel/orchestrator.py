@@ -1108,6 +1108,8 @@ async def run_stage(job_id: str, stage: str, chapter_idx: int = 0) -> dict:
     _job = await _get_job(job_id)
     if _job is not None and _job.status in ("failed", "needs_human"):
         await _set_job(job_id, status="draft", error=None)
+    # 队列已真正开始执行：立即同步为 running，避免界面仍显示“未开始/草稿”
+    await _set_job(job_id, status="running", error=None)
     handler = STAGE_HANDLERS.get(stage)
     if handler is None:
         raise ValueError(f"未知阶段: {stage}")

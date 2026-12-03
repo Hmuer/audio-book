@@ -194,6 +194,8 @@ function listStage(j: any): string {
 }
 
 function listStatus(j: any): { status: string; label: string } {
+  if (j?.running) return { status: 'running', label: '创作中' };
+  if (Number(j?.queued || 0) > 0) return { status: 'running', label: '排队中' };
   const target = Number(j?.target_chapters || 0);
   const count = Number(j?.chapter_count || 0);
   const finals = Number(j?.final_count || 0);
@@ -797,8 +799,10 @@ function NovelStudio({ jobId }: { jobId: string }) {
   }
   const job = st.job || {};
   const ready = job.status === 'ready' || job.status === 'published';
-  const studioStatus = listStatus({ ...job, chapter_count: st.chapters?.length || 0,
-    target_chapters: st.target_chapters, final_count: st.final_count, progress: job.progress });
+  const studioStatus = st.running
+    ? { status: 'running', label: '生成中' }
+    : listStatus({ ...job, chapter_count: st.chapters?.length || 0,
+        target_chapters: st.target_chapters, final_count: st.final_count, progress: job.progress, running: st.running });
   const dirtyChapter = content !== loadedContent;
 
   return (
@@ -827,9 +831,9 @@ function NovelStudio({ jobId }: { jobId: string }) {
             </div>
           </div>
           <div className="flex items-center gap-2 shrink-0">
-            <button className="btn-primary" disabled={busy || ready} onClick={runAll}
-              title={ready ? '已定稿：如需重做请新建或删除任务' : ((job.status === 'failed' || job.status === 'needs_human') ? '从已有进度继续，不重写已完成阶段和章节' : '')}>
-              {(job.status === 'failed' || job.status === 'needs_human') ? '继续成书' : '一键成书'}
+            <button className="btn-primary" disabled={busy || ready || st.running || (st.queued || 0) > 0} onClick={runAll}
+              title={ready ? '已定稿：如需重做请新建或删除任务' : (st.running || (st.queued || 0) > 0 ? '任务正在生成中' : ((job.status === 'failed' || job.status === 'needs_human') ? '从已有进度继续，不重写已完成阶段和章节' : ''))}>
+              {(st.running || (st.queued || 0) > 0) ? '生成中…' : ((job.status === 'failed' || job.status === 'needs_human') ? '继续成书' : '一键成书')}
             </button>
             <button className="btn-ghost" disabled={!ready || busy} onClick={toAudio} title={!ready ? '定稿后可转有声书' : ''}>转有声书</button>
           </div>

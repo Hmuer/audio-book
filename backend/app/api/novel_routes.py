@@ -154,6 +154,7 @@ def _job_public(job: CreationJob) -> dict:
         "target_chapters": int(payload.get("params", {}).get("target_chapters")
                                or concept.get("target_chapters") or 0),
         "chapter_count": 0, "total_words": 0, "final_count": 0,
+        "running": False, "queued": 0,
         "progress": progress, "error": job.error,
         "created_at": job.created_at.isoformat(sep=" ", timespec="seconds") if job.created_at else None,
         "updated_at": job.updated_at.isoformat(sep=" ", timespec="seconds") if job.updated_at else None,
@@ -367,10 +368,21 @@ async def list_jobs(status: Optional[str] = None, limit: int = 20, offset: int =
         rows = (await s.execute(stmt.order_by(CreationJob.created_at.desc())
                                 .offset(max(0, offset)).limit(max(1, min(100, limit))))).scalars().all()
         stats = await _job_stats(s, [j.job_id for j in rows])
+        active_rows = (await s.execute(
+            select(NovelQueueItem.job_id, NovelQueueItem.status).where(
+                NovelQueueItem.job_id.in_([j.job_id for j in rows]),
+                NovelQueueItem.status.in_(("queued", "running")),
+            )
+        )).all() if rows else []
+        active = {}
+        for jid, qstatus in active_rows:
+            active.setdefault(jid, set()).add(qstatus)
         items = []
         for j in rows:
             item = _job_public(j)
             item.update(stats.get(j.job_id) or {})
+            item["running"] = "running" in active.get(j.job_id, set())
+            item["queued"] = sum(1 for x in active.get(j.job_id, set()) if x == "queued")
             items.append(item)
         return {"items": items, "limit": limit, "offset": offset}
 
