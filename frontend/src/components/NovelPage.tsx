@@ -1,6 +1,7 @@
 'use client';
 
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
+import { createPortal } from 'react-dom';
 import { api, errToLog, downloadAuthed } from '@/lib/api';
 import { relativeTime } from '@/lib/time';
 import CreateNovelDialog from '@/components/CreateNovelDialog';
@@ -851,11 +852,11 @@ function NovelStudio({ jobId }: { jobId: string }) {
         </div>
       )}
 
-      {idx != null && (
+      {idx != null && typeof document !== 'undefined' && createPortal(
         <div className="fixed inset-0 z-[70] grid place-items-center p-4"
           style={{ background: 'rgba(0,0,0,0.72)' }}
           onClick={closeChapter}>
-          <div className="bg-ink-100 border border-ink-300/70 w-full max-w-4xl max-h-[92vh] flex flex-col"
+          <div className="bg-ink-100 border border-ink-300/70 w-full max-w-3xl max-h-[90vh] flex flex-col"
             style={{ borderRadius: 'var(--radius-md)' }}
             onClick={e => e.stopPropagation()}>
             <div className="px-5 py-3.5 border-b border-ink-300/70 flex items-start justify-between gap-3">
@@ -881,35 +882,30 @@ function NovelStudio({ jobId }: { jobId: string }) {
                 <span className="text-[11px] text-ink-500 ml-auto">点击遮罩关闭</span>
               </div>
 
-              <div className="surface p-3">
-                <div className="flex items-center justify-between gap-2 flex-wrap mb-2">
-                  <div className="text-[12px] text-white font-medium">本章质检</div>
-                  <span className="chip" style={{ background: verdictMeta(chapterQa?.verdict ?? selChapter?.verdict).bg, color: verdictMeta(chapterQa?.verdict ?? selChapter?.verdict).color }}>
+              <div className="surface px-3 py-2.5">
+                <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
+                  <span className="text-[11px] text-ink-500">本章质检</span>
+                  <span className="chip !text-[10.5px]" style={{ background: verdictMeta(chapterQa?.verdict ?? selChapter?.verdict).bg, color: verdictMeta(chapterQa?.verdict ?? selChapter?.verdict).color }}>
                     {verdictMeta(chapterQa?.verdict ?? selChapter?.verdict).label}
                   </span>
-                </div>
-                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
-                  <div className="px-2.5 py-2" style={{ background: 'rgba(var(--ink-300),0.18)', borderRadius: 'var(--radius-sm)' }}>
-                    <div className="text-[10.5px] text-ink-500">综合分</div>
-                    <div className="text-[14px] text-ink-800 tabular-nums">{chapterQa?.scores?.overall ?? selChapter?.overall ?? '—'}</div>
-                  </div>
+                  <span className="text-[10.5px] text-ink-500">综合 <b className="text-[11px] text-ink-800 tabular-nums">{chapterQa?.scores?.overall ?? selChapter?.overall ?? '—'}</b></span>
+                  <span className="text-ink-400">·</span>
                   {QA_DIMS.map(k => (
-                    <div key={k} className="px-2.5 py-2" style={{ background: 'rgba(var(--ink-300),0.18)', borderRadius: 'var(--radius-sm)' }}>
-                      <div className="text-[10.5px] text-ink-500">{dimLabel(k)}</div>
-                      <div className="text-[12px] text-ink-800 tabular-nums">{qaScore(chapterQa, k)}</div>
-                    </div>
+                    <span key={k} className="inline-flex items-center gap-1 text-[10.5px] text-ink-500">
+                      {dimLabel(k)} <b className="text-[11px] text-ink-700 tabular-nums">{qaScore(chapterQa, k)}</b>
+                    </span>
                   ))}
                 </div>
                 {chapterQa?.issues?.length ? (
-                  <div className="mt-3 space-y-1.5">
+                  <div className="mt-1.5 pt-1.5 border-t border-ink-300/60 max-h-16 overflow-y-auto space-y-1">
                     {chapterQa.issues.map((issue: any, i: number) => (
-                      <div key={i} className="text-[11px] text-ink-600 leading-relaxed">
+                      <div key={i} className="text-[10.5px] text-ink-600 leading-relaxed">
                         <span style={{ color: 'rgb(var(--status-warn-fg))' }}>{issue.severity === 'high' ? '严重' : issue.severity === 'medium' ? '中等' : '提示'} · {issueLabel(issue.dimension)}</span>
-                        <span className="ml-2">{issue.suggestion || issue.evidence || ''}</span>
+                        <span className="ml-1.5">{issue.suggestion || issue.evidence || ''}</span>
                       </div>
                     ))}
                   </div>
-                ) : <div className="text-[11px] text-ink-500 mt-2">暂无质检问题。</div>}
+                ) : null}
               </div>
 
               {versions.length > 1 && (
@@ -935,7 +931,8 @@ function NovelStudio({ jobId }: { jobId: string }) {
               </div>
             </div>
           </div>
-        </div>
+        </div>,
+        document.body
       )}
 
     </div>
