@@ -19,4 +19,5 @@ ${notes}
 3. 要具体、可执行，避免空话套话；为主角设置明确目标与阻力；
 4. one_line：一句话卖点（≤40 字）；key_elements：3–6 个关键词；
 5. reason：说明你做了哪些优化（≤80 字）；
-6. 严格按 ThemeOptimization JSON Schema 输出。
+6. 角色姓名规则：如果作者原始主题中已经有明确姓名，保留原名；否则不要在 optimized_theme 中自行给角色取名，统一使用「主角」「核心反派」「主要配角」等角色位代称。角色姓名由后续「角色设计」阶段统一生成，避免主题与角色表不一致；
+7. 严格按 ThemeOptimization JSON Schema 输出。
