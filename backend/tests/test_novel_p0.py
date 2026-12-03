@@ -322,3 +322,18 @@ async def test_queue_allows_different_jobs_concurrently_but_not_same_job(db_sess
     assert a.job_id == "job_qa" and b.job_id == "job_qb"
     assert await novel_queue._claim_next() is None  # 同一本书的剩余项不会并行抢占
     novel_queue._RUNNING_JOBS.clear()
+
+
+async def test_outline_single_has_nonfatal_fallback(monkeypatch):
+    async def bad_call(*args, **kwargs):
+        return orchestrator.schemas.ChapterPlan(idx=83, title="第八十三章", goal="推进主线")
+    monkeypatch.setattr(orchestrator, "_call_structured", bad_call)
+    c = await orchestrator._outline_single(
+        "job_fallback", 83, 120,
+        concept_s='{"words_per_chapter": 2500}',
+        bible_s="{}", chars_s="[]", previous="（开篇）", existing=[],
+        theme="测试主题",
+    )
+    assert c is not None
+    assert c.idx == 83 and c.title and c.title != "第八十三章"
+    assert c.goal and c.goal != "推进主线"

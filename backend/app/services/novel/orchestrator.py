@@ -360,20 +360,50 @@ def _plan_good(c: "schemas.ChapterPlan") -> bool:
 async def _outline_single(job_id: str, idx: int, target: int, concept_s: str, bible_s: str,
                           chars_s: str, previous: str, existing: list[str],
                           theme: str = "") -> "schemas.ChapterPlan | None":
+    last = None
     for _ in range(2):
         prompt = prompts.render("outline_single", idx=idx, target_chapters=target,
                                 theme=theme, concept=concept_s, bible=bible_s, characters=chars_s,
                                 previous=previous or "（开篇）",
-                                existing_titles="、".join(existing) or "（无）")
+                                existing_titles="、".join(existing[-30:]) or "（无）")
         c = await _call_structured(job_id, "outline", prompt, schemas.ChapterPlan,
                                    system_prompt="你是小说大纲策划", temperature=0.8,
                                    max_tokens=1200, role="outline")
+        last = c
         c.idx = idx
         title = valid_chapter_title(c.title)
         if title and title not in existing and _plan_good(c):
             c.title = title
             return c
-    return None
+    # 模型连续两次失败：用已生成的目标/正文派生一个具体章节兜底，绝不让整本书因单章大纲中止
+    try:
+        concept_obj = json.loads(concept_s or "{}")
+    except Exception:
+        concept_obj = {}
+    fallback_title = ""
+    fallback_goal = ""
+    if last is not None:
+        fallback_title = valid_chapter_title(last.title)
+        fallback_goal = (last.goal or "").strip()
+        if fallback_goal in ("", "推进主线"):
+            fallback_goal = ""
+    if not fallback_title:
+        # 从目标中取前 8 个中文字符作为具体标题；再不济用“转折”+章号保证唯一
+        import re as _re
+        chars = _re.sub(r"[^\u4e00-\u9fffA-Za-z0-9]", "", fallback_goal)
+        fallback_title = (chars[:8] or "转折")
+    if fallback_title in existing:
+        fallback_title = f"{fallback_title}{idx}"
+    if not fallback_goal:
+        fallback_goal = f"围绕本书主线推进第{idx}章的核心冲突与转折，承接前章并留下章末钩子"
+    logger.warning(f"[novel] outline fallback used ch={idx} title={fallback_title} reason={last!r}")
+    return schemas.ChapterPlan(
+        idx=idx, title=fallback_title[:20], goal=fallback_goal,
+        conflict=(last.conflict if last is not None else "") or "围绕本章目标推进冲突",
+        key_events=(last.key_events if last is not None else []) or [fallback_goal],
+        hooks=(last.hooks if last is not None else []) or ["章末留下悬念或转折"],
+        word_target=int(concept_obj.get("words_per_chapter") or settings.NOVEL_CHAPTER_WORDS),
+    )
 
 
 def _outline_phase_plan(target: int) -> str:
@@ -413,7 +443,7 @@ async def gen_outline(job_id: str) -> dict:
             cp = prompts.render("outline_chunk", start=start, end=end, count=count,
                                 target_chapters=target, concept=concept_s, bible=bible_s,
                                 characters=chars_s, previous=previous,
-                                existing_titles="、".join(existing) or "（无）",
+                                existing_titles="、".join(existing[-30:]) or "（无）",
                                 phase_plan=_outline_phase_plan(target),
                                 theme=(params.get("theme") or concept.get("premise", "")))
             tree = await _call_structured(job_id, "outline", cp, schemas.OutlineTree,
