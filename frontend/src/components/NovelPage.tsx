@@ -739,7 +739,9 @@ function NovelStudio({ jobId }: { jobId: string }) {
     finally { setBusy(false); }
   };
   const runAll = async () => {
-    setBusy(true); pushLog('已提交：一键成书'); push('info', '一键成书已启动', '将自动完成全流程，实时进度见下方');
+    setBusy(true); const resume = job.status === 'failed' && (st.chapters?.length || 0) > 0;
+    const label = resume ? '继续成书' : '一键成书';
+    pushLog(`已提交：${label}`); push('info', `${label}已启动`, resume ? '将从已有大纲和章节继续，不会重写已完成章节' : '将自动完成全流程，实时进度见下方');
     try { await api.novelRunAll(jobId); setTimeout(loadDetail, 700); }
     catch (e) { push('error', '启动失败', errMsg(e)); } finally { setBusy(false); }
   };
@@ -825,7 +827,10 @@ function NovelStudio({ jobId }: { jobId: string }) {
             </div>
           </div>
           <div className="flex items-center gap-2 shrink-0">
-            <button className="btn-primary" disabled={busy || ready} onClick={runAll} title={ready ? '已定稿：如需重做请新建或删除任务' : ''}>一键成书</button>
+            <button className="btn-primary" disabled={busy || ready} onClick={runAll}
+              title={ready ? '已定稿：如需重做请新建或删除任务' : (job.status === 'failed' && (st.chapters?.length || 0) > 0 ? '从已有大纲和章节继续，不会重写已完成章节' : '')}>
+              {job.status === 'failed' && (st.chapters?.length || 0) > 0 ? '继续成书' : '一键成书'}
+            </button>
             <button className="btn-ghost" disabled={!ready || busy} onClick={toAudio} title={!ready ? '定稿后可转有声书' : ''}>转有声书</button>
           </div>
         </div>

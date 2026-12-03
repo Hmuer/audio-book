@@ -355,3 +355,33 @@ async def test_outline_single_passes_full_title_registry(monkeypatch):
         previous="（开篇）", existing=existing, theme="测试主题", main_line="测试主线",
     )
     assert captured and "旧标题0" in captured[0] and "旧标题79" in captured[0]
+
+
+async def test_run_full_pipeline_resumes_existing_outline_without_regenerating(db_session, monkeypatch):
+    fake = FakeNovelLLM()
+    monkeypatch.setattr(orchestrator, "get_llm", lambda: fake)
+    job = _new_job("job_resume", target=2)
+    payload = {
+        "params": {"target_chapters": 2, "words_per_chapter": 1200},
+        "concept": {"title": "试炼之路", "premise": "少年踏入险境", "target_chapters": 2,
+                    "words_per_chapter": 1200},
+        "bible": {"world": "九州"},
+        "characters": [{"name": "陆子虞", "role": "主角"}],
+        "outline": {"main_line": "成长", "frozen": True, "chapters": [
+            {"idx": 1, "title": "初入江湖", "goal": "入宗", "conflict": "门规冲突",
+             "key_events": ["入宗"], "hooks": ["神秘玉佩"], "word_target": 1200},
+            {"idx": 2, "title": "初战", "goal": "试炼", "conflict": "对手挑衅",
+             "key_events": ["试炼"], "hooks": ["暗处目光"], "word_target": 1200},
+        ]},
+    }
+    job.payload_json = json.dumps(payload, ensure_ascii=False)
+    db_session.add(job); await db_session.commit()
+
+    async def should_not_call(*args, **kwargs):
+        raise AssertionError("已有完整基础资料时不应重新生成前置阶段")
+    for name in ("gen_concept", "gen_bible", "gen_characters", "gen_outline", "freeze_outline"):
+        monkeypatch.setattr(orchestrator, name, should_not_call)
+
+    r = await orchestrator.run_full_pipeline("job_resume")
+    assert r.get("status") in ("ready", "published")
+    assert len(fake.structured) > 0

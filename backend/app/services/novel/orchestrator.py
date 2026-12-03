@@ -914,13 +914,33 @@ async def run_full_pipeline(job_id: str) -> dict:
     if _pre:
         return {"stage": "run_all", "status": _pre, "chapter_done": 0, "chapter_total": 0}
 
-    for _step in (gen_concept, gen_bible, gen_characters, gen_outline, freeze_outline):
+    # 断点续跑：已有立意/设定/角色/完整大纲时不要从头重生成，否则会覆盖
+    # 已写好的章节与已有大纲；只补缺失的阶段，再从缺失章节继续。
+    payload = await _get_payload(job_id)
+    if not payload.get("concept"):
+        await gen_concept(job_id)
+        payload = await _get_payload(job_id)
+    if not payload.get("bible"):
+        await gen_bible(job_id)
+        payload = await _get_payload(job_id)
+    if not payload.get("characters"):
+        await gen_characters(job_id)
+        payload = await _get_payload(job_id)
+    target = int((payload.get("params", {}) or {}).get("target_chapters")
+                 or (payload.get("concept", {}) or {}).get("target_chapters") or 10)
+    outline = payload.get("outline") or {}
+    if len(outline.get("chapters") or []) < target:
         _a = await aborted()
         if _a:
-            return {"stage": "run_all", "status": _a, "chapter_done": 0, "chapter_total": 0}
-        await _step(job_id)
-    payload = await _get_payload(job_id)
-    target = int(payload.get("params", {}).get("target_chapters") or 10)
+            return {"stage": "run_all", "status": _a, "chapter_done": 0, "chapter_total": target}
+        await gen_outline(job_id)
+        payload = await _get_payload(job_id)
+    if not (payload.get("outline") or {}).get("frozen"):
+        _a = await aborted()
+        if _a:
+            return {"stage": "run_all", "status": _a, "chapter_done": 0, "chapter_total": target}
+        await freeze_outline(job_id)
+        payload = await _get_payload(job_id)
     done = 0
     for idx in range(1, target + 1):
         a = await aborted()
