@@ -378,7 +378,6 @@ export default function NovelPage({ jobId }: { jobId?: string }) {
 function NovelList() {
   const { push, view } = useToasts();
   const [items, setItems] = useState<any[]>([]);
-  const [stats, setStats] = useState<any>(null);
   const [loading, setLoading] = useState(true);
   const [open, setOpen] = useState(false);
   const [theme, setTheme] = useState('');
@@ -397,8 +396,8 @@ function NovelList() {
 
   const load = useCallback(async () => {
     try {
-      const [d, s] = await Promise.all([api.novelList(), api.novelStats()]);
-      setItems(d.items || []); setStats(s);
+      const d = await api.novelList();
+      setItems(d.items || []);
     } catch (e) { push('error', '加载失败', errMsg(e)); }
     finally { setLoading(false); }
   }, [push]);
@@ -453,16 +452,6 @@ function NovelList() {
     } catch (e) { push('error', '创建失败', errMsg(e)); } finally { setBusy(false); }
   };
 
-  const toneFg: Record<string, string> = {
-    brand: 'rgb(var(--brand-300))', ok: 'rgb(var(--status-success-fg))',
-    warn: 'rgb(var(--status-warn-fg))', cold: 'rgb(var(--status-info-fg))',
-  };
-  const statCards = stats ? [
-    { k: '任务总数', v: stats.total, tone: 'brand' },
-    { k: '已就绪', v: stats.by_status?.ready || 0, tone: 'ok' },
-    { k: '进行中', v: (stats.by_status?.running || 0) + (stats.by_status?.draft || 0) + (stats.by_status?.in_review || 0), tone: 'warn' },
-    { k: '累计成本', v: `¥${stats.total_cost_cny ?? 0}`, tone: 'cold' },
-  ] : [];
   const subs = subsOf(genre);
 
   return (
@@ -474,19 +463,6 @@ function NovelList() {
           <p className="text-sm text-ink-500 mt-1">主题 → 分阶段创作 → 质检返修 → 成书 / 有声书。每一步都有进度与结果。</p>
         </div>
         <button className="btn-primary" onClick={() => setOpen(v => !v)}>{open ? '收起' : '＋ 新建创作'}</button>
-      </div>
-
-      <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
-        {(loading ? [{}, {}, {}, {}] : statCards).map((c: any, i) => (
-          <div key={i} className="glass-panel !p-4">
-            {loading ? <><div className="skeleton h-3 w-16 mb-2" /><div className="skeleton h-6 w-10" /></> : (
-              <>
-                <div className="text-[11px] text-ink-500">{c.k}</div>
-                <div className="text-[22px] font-semibold mt-1 tabular-nums" style={{ color: toneFg[c.tone] }}>{String(c.v)}</div>
-              </>
-            )}
-          </div>
-        ))}
       </div>
 
       {open && (
