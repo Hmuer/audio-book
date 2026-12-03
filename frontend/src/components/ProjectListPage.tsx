@@ -383,7 +383,6 @@ function StepperIcon({ name }: { name: 'upload' | 'assign' | 'render' }) {
 export default function ProjectListPage() {
   const [items, setItems] = useState<ProjectListItem[] | null>(null);
   const [err, setErr] = useState<string | null>(null);
-  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [showCreateDialog, setShowCreateDialog] = useState(false);
   const pollTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
 
@@ -413,17 +412,6 @@ export default function ProjectListPage() {
       window.removeEventListener('app:open-create-dialog', onOpen);
     };
   }, []);
-
-  const onDelete = async (id: string) => {
-    try {
-      await api.projectDelete(id);
-      setConfirmDeleteId(null);
-      await reload();
-    } catch (e: any) {
-      setErr(`删除失败: ${e?.message || e}`);
-      setConfirmDeleteId(null);
-    }
-  };
 
   const loading = items === null;
 
@@ -545,8 +533,7 @@ export default function ProjectListPage() {
                 <th className="px-4 py-3 font-medium w-[100px]">状态</th>
                 <th className="px-4 py-3 font-medium w-[200px]">进度</th>
                 <th className="px-4 py-3 font-medium w-[80px] text-right tabular-nums">章节</th>
-                <th className="px-4 py-3 font-medium w-[140px]">更新时间</th>
-                <th className="px-5 py-3 font-medium w-[140px] text-right">操作</th>
+                <th className="px-5 py-3 font-medium w-[140px]">更新时间</th>
               </tr>
             </thead>
             <tbody>
@@ -661,80 +648,11 @@ export default function ProjectListPage() {
                       )}
                     </td>
 
-                    {/* 操作 */}
-                    <td className="px-5 py-4 text-right">
-                      <div className="inline-flex items-center gap-1" onClick={e => e.stopPropagation()}>
-                        <a href={detailHref} className="btn-ghost !px-2.5 !py-1 text-xs" title="进入工作台">
-                          详情
-                        </a>
-                        {['ready', 'done', 'success', 'partial_success'].includes(p.status) && (
-                          <a href={detailHref} className="btn-ghost !px-2.5 !py-1 text-xs" title="构建有声书">
-                            构建
-                          </a>
-                        )}
-                        {p.status === 'failed' && (
-                          <a href={detailHref} className="btn-ghost !px-2.5 !py-1 text-xs" title="重试">
-                            重试
-                          </a>
-                        )}
-                        <button
-                          className="btn-ghost !px-2.5 !py-1 text-xs"
-                          style={{ color: 'rgba(var(--status-error-fg), 0.85)' }}
-                          onClick={() => setConfirmDeleteId(p.project_id)}
-                          title="删除"
-                        >
-                          删除
-                        </button>
-                      </div>
-                    </td>
                   </tr>
                 );
               })}
             </tbody>
           </table>
-        </div>
-      )}
-
-      {/* 删除确认 Modal */}
-      {confirmDeleteId && (
-        <div
-          className="fixed inset-0 z-50 grid place-items-center"
-          style={{ background: 'rgba(0,0,0,0.72)' }}
-          onClick={() => setConfirmDeleteId(null)}
-        >
-          <div
-            className="bg-ink-50 border border-ink-300/70 rounded-lg p-6 w-full max-w-sm mx-4 text-center animate-scale-in"
-            onClick={e => e.stopPropagation()}
-          >
-            <div className="mx-auto w-11 h-11 rounded-lg grid place-items-center mb-3"
-              style={{ background: 'rgba(var(--status-error-bg), 0.12)' }}>
-              <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="rgb(var(--status-error-fg))" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
-                <path d="M10.29 3.86L1.82 18a2 2 0 001.71 3h16.94a2 2 0 001.71-3L13.71 3.86a2 2 0 00-3.42 0z"/>
-                <line x1="12" y1="9" x2="12" y2="13"/>
-                <line x1="12" y1="17" x2="12.01" y2="17"/>
-              </svg>
-            </div>
-            <div className="font-semibold text-white mb-1.5">确认删除？</div>
-            <div className="text-xs text-ink-500 mb-5 leading-relaxed">
-              删除后无法恢复，所有章节、角色识别、音色配置与构建历史都会丢失。
-            </div>
-            <div className="flex gap-2">
-              <button className="btn-ghost flex-1" onClick={() => setConfirmDeleteId(null)}>
-                取消
-              </button>
-              <button
-                className="flex-1 rounded-lg text-sm font-medium transition-all"
-                style={{
-                  background: 'rgba(var(--status-error-bg), 0.15)',
-                  color: 'rgb(var(--status-error-fg))',
-                  border: '1px solid rgba(var(--status-error-bg), 0.3)',
-                }}
-                onClick={() => onDelete(confirmDeleteId)}
-              >
-                确认删除
-              </button>
-            </div>
-          </div>
         </div>
       )}
 

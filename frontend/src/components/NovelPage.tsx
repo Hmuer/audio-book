@@ -392,12 +392,14 @@ function NovelList() {
   return (
     <div className="space-y-5">
       {view}
-      <div className="flex items-start justify-between gap-3 flex-wrap">
-        <div>
-          <h1 className="headline text-xl sm:text-2xl">AI 小说创作</h1>
+      <div className="flex items-end justify-between gap-4 flex-wrap animate-fade-in">
+        <div className="min-w-0">
+          <h1 className="headline-lg text-[22px] sm:text-[24px]">AI 小说创作</h1>
           <p className="text-sm text-ink-500 mt-1">主题 → 分阶段创作 → 质检返修 → 成书 / 有声书。每一步都有进度与结果。</p>
         </div>
-        <button className="btn-primary" onClick={() => setOpen(true)}>＋ 新建创作</button>
+        <div className="flex items-center gap-2 shrink-0">
+          <button className="btn-primary" onClick={() => setOpen(true)}>＋ 新建创作</button>
+        </div>
       </div>
 
       <CreateNovelDialog
@@ -429,7 +431,6 @@ function NovelList() {
                 <th className="px-4 py-2.5 font-medium hidden sm:table-cell">进度</th>
                 <th className="px-4 py-2.5 font-medium hidden md:table-cell">章节</th>
                 <th className="px-4 py-2.5 font-medium hidden lg:table-cell">总字数</th>
-                <th className="px-4 py-2.5 font-medium text-right">操作</th>
               </tr>
             </thead>
             <tbody>
@@ -437,7 +438,8 @@ function NovelList() {
                 const pct = typeof (j.progress || {}).percent === 'number' ? j.progress.percent : null;
                 const statusView = listStatus(j);
                 return (
-                  <tr key={j.job_id} className="border-b border-ink-300/40 hover:bg-ink-200/40 transition-colors">
+                  <tr key={j.job_id} onClick={() => goto(`#/novel/${j.job_id}`)}
+                    className="border-b border-ink-300/40 hover:bg-ink-200/40 transition-colors cursor-pointer">
                     <td className="px-4 py-3 text-white truncate max-w-[240px]">{j.title || '(未命名)'}</td>
                     <td className="px-4 py-3 text-ink-600">{j.genre || '—'}{j.subgenre ? ` · ${j.subgenre}` : ''}</td>
                     <td className="px-4 py-3 text-ink-600">{listStage(j)}</td>
@@ -450,7 +452,6 @@ function NovelList() {
                     </td>
                     <td className="px-4 py-3 text-ink-600 tabular-nums hidden md:table-cell">{j.chapter_count ?? 0}{j.target_chapters ? ` / ${j.target_chapters}` : ''} 章</td>
                     <td className="px-4 py-3 text-ink-600 tabular-nums hidden lg:table-cell">{Number(j.total_words || 0).toLocaleString()} 字</td>
-                    <td className="px-4 py-3 text-right"><a href={`#/novel/${j.job_id}`} className="text-[12px] inline-flex items-center gap-1" style={{ color: 'rgb(var(--brand-300))' }}>进入工作台</a></td>
                   </tr>
                 );
               })}
