@@ -381,9 +381,13 @@ async def _repair_outline_title(job_id: str, idx: int, target: int, last: "schem
                             conflict=last.conflict or "", main_line=main_line or "（见立意卡）",
                             existing_titles="、".join(existing) or "（无）")
     for _ in range(2):
-        r = await _call_structured(job_id, "outline_title", prompt, schemas.ChapterTitle,
-                                   system_prompt="你是小说编辑", temperature=0.7,
-                                   max_tokens=300, role="outline")
+        try:
+            r = await _call_structured(job_id, "outline_title", prompt, schemas.ChapterTitle,
+                                       system_prompt="你是小说编辑", temperature=0.7,
+                                       max_tokens=500, role="outline")
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"[novel] outline title repair model error ch={idx}: {type(e).__name__}: {e}")
+            continue
         title = valid_chapter_title(r.title)
         if title and title not in existing:
             return title
@@ -404,9 +408,13 @@ async def _repair_outline_plan(job_id: str, idx: int, target: int, concept_s: st
         bad_hooks="、".join(str(x) for x in (last.hooks or [])),
     )
     for _ in range(2):
-        c = await _call_structured(job_id, "outline_repair", prompt, schemas.ChapterPlan,
-                                   system_prompt="你是小说大纲策划", temperature=0.75,
-                                   max_tokens=1600, role="outline")
+        try:
+            c = await _call_structured(job_id, "outline_repair", prompt, schemas.ChapterPlan,
+                                       system_prompt="你是小说大纲策划", temperature=0.75,
+                                       max_tokens=2000, role="outline")
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"[novel] outline plan repair model error ch={idx}: {type(e).__name__}: {e}")
+            continue
         c.idx = idx
         title = valid_chapter_title(c.title)
         if title and title not in existing and _plan_good(c):
@@ -425,9 +433,13 @@ async def _outline_single(job_id: str, idx: int, target: int, concept_s: str, bi
                                 previous=previous or "（开篇）",
                                 existing_titles="、".join(existing) or "（无）",
                                 main_line=main_line or "（见立意卡）")
-        c = await _call_structured(job_id, "outline", prompt, schemas.ChapterPlan,
-                                   system_prompt="你是小说大纲策划", temperature=0.8,
-                                   max_tokens=1200, role="outline")
+        try:
+            c = await _call_structured(job_id, "outline", prompt, schemas.ChapterPlan,
+                                       system_prompt="你是小说大纲策划", temperature=0.8,
+                                       max_tokens=1600, role="outline")
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"[novel] outline single model error ch={idx}: {type(e).__name__}: {e}")
+            continue
         last = c
         c.idx = idx
         title = valid_chapter_title(c.title)
@@ -498,9 +510,14 @@ async def gen_outline(job_id: str) -> dict:
                                 main_line=main_line or concept.get("premise", "") or "（见立意卡）",
                                 phase_plan=_outline_phase_plan(target),
                                 theme=(params.get("theme") or concept.get("premise", "")))
-            tree = await _call_structured(job_id, "outline", cp, schemas.OutlineTree,
-                                          system_prompt="你是小说大纲策划", temperature=0.85,
-                                          max_tokens=6000, role="outline")
+            try:
+                tree = await _call_structured(job_id, "outline", cp, schemas.OutlineTree,
+                                              system_prompt="你是小说大纲策划", temperature=0.85,
+                                              max_tokens=6000, role="outline")
+            except Exception as e:  # noqa: BLE001
+                chunk_failure = f"model error: {type(e).__name__}: {e}"
+                logger.warning(f"[novel] outline chunk model error start={start} end={end}: {chunk_failure}")
+                continue
             if tree.main_line and not main_line:
                 main_line = tree.main_line
             cand = list(tree.chapters)
