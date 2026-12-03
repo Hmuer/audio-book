@@ -2429,7 +2429,7 @@ def _write_chapter_timings(
     dur_list: list[int],
     *,
     seg_text_override: dict[int, str] | None = None,
-) -> None:
+) -> list[dict] | None:
     """写章节时间轴 sidecar JSON（SRT/LRC 生成数据源）。
 
     dur_list 为每段真实合成时长，start_ms 顺序累加。
@@ -2459,11 +2459,13 @@ def _write_chapter_timings(
                 f, ensure_ascii=False,
             )
         os.replace(tmp, sidecar)
+        return entries
     except Exception as e:
         logger.warning(
             f"[build_worker] 写章节时间轴失败 build_id={build_id[:8]}... ch={ch_idx}: "
             f"{type(e).__name__}: {e}"
         )
+        return None
 
 
 class _BuildCancelledWhileWaiting(Exception):
@@ -3037,10 +3039,48 @@ async def _run_build_inner(
                 raise _RemoteArchiveError(f"第 {ch_idx+1} 章 MP3 上传对象存储失败")
 
             # 章内时间轴 sidecar（SRT/LRC 用）：gather 保序 → results[i] 对应 segs[i]
-            _write_chapter_timings(
+            _timing_entries = _write_chapter_timings(
                 build_id, ch_idx, segs,
                 [r[2] for r in results],
             )
+            # 每章合成完立即生成 LRC/SRT（不再等整本打包）：写本地 + 归档对象存储。
+            # 字幕属附加交付物，生成失败只告警，不影响本章合成。
+            if _timing_entries:
+                try:
+                    from ..services.subtitles import _render_lrc, _render_srt
+                    _lrc_text = _render_lrc(_timing_entries, with_speaker=True)
+                    _srt_text = _render_srt(_timing_entries, with_speaker=True)
+                    for _ext, _text in ((".lrc", _lrc_text), (".srt", _srt_text)):
+                        if not (_text or "").strip():
+                            continue
+                        _sub_name = Path(ch_fname).stem + _ext
+                        _sub_path = audio_dir / _sub_name
+                        try:
+                            _sub_path.write_text(_text, encoding="utf-8")
+                        except Exception as _we:
+                            logger.warning(
+                                f"[build_worker] 写章节字幕失败 {_sub_name}: {_we}"
+                            )
+                        if get_storage().archives_remotely:
+                            try:
+                                _ok = await get_storage().put_bytes(
+                                    key=media_key(project_id, build_id, f"ch{ch_idx:04d}{_ext}"),
+                                    data=_text.encode("utf-8"),
+                                    content_type="text/plain; charset=utf-8",
+                                )
+                                if not _ok:
+                                    logger.warning(
+                                        f"[build_worker] 章节字幕归档失败 {_sub_name}"
+                                    )
+                            except Exception as _ae:
+                                logger.warning(
+                                    f"[build_worker] 章节字幕归档异常 {_sub_name}: {_ae}"
+                                )
+                except Exception as _se:
+                    logger.warning(
+                        f"[build_worker] 生成章节字幕失败 ch {ch_idx+1}: "
+                        f"{type(_se).__name__}: {_se}"
+                    )
 
             async with factory() as s:
                 stmt_art = select(BuildArtifact).where(

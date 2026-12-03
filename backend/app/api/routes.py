@@ -1991,6 +1991,7 @@ async def api_build_chapter_lrc(
     try:
         fname, content = await generate_chapter_lrc(
             build_id, idx, title=art_title, with_speaker=with_speaker,
+            require_final=False,
         )
     except ValueError as e:
         raise HTTPException(400, str(e))

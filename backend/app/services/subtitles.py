@@ -281,6 +281,16 @@ async def generate_chapters_lrc(
     return out
 
 
+async def _assert_build_final(build_id: str) -> None:
+    factory = get_session_factory()
+    async with factory() as s:
+        b = await s.get(Build, build_id)
+        if not b:
+            raise ValueError(f"Build 不存在: {build_id}")
+        if b.status not in ("success", "partial_success"):
+            raise ValueError(f"Build 尚未完成（status={b.status}），无法生成歌词")
+
+
 async def generate_chapter_lrc(
     build_id: str,
     ch_idx: int,
@@ -294,9 +304,15 @@ async def generate_chapter_lrc(
     时间轴用章内相对时间（与章节 MP3 对齐），不做整本书章间偏移。
     require_final：对外 API 兜底校验 build 是否终态（worker 打包 ZIP 时传 False）。
     """
-    segs = await _collect_build_segments(
-        build_id, ch_idx=ch_idx, require_final=require_final
-    )
+    sidecar = _load_sidecar(build_id, ch_idx)
+    if sidecar and sidecar.get("segs"):
+        if require_final:
+            await _assert_build_final(build_id)
+        segs = sidecar["segs"]
+    else:
+        segs = await _collect_build_segments(
+            build_id, ch_idx=ch_idx, require_final=require_final
+        )
     if not segs:
         raise ValueError(f"章节 {ch_idx} 没有可用的章节音频…无法生成歌词")
 
@@ -398,9 +414,15 @@ async def generate_chapter_srt(
     with_speaker: bool = True, require_final: bool = True,
 ) -> tuple[str, str]:
     """生成单章 SRT 字幕，返回 (download_filename, content_text)。"""
-    segs = await _collect_build_segments(
-        build_id, ch_idx=ch_idx, require_final=require_final
-    )
+    sidecar = _load_sidecar(build_id, ch_idx)
+    if sidecar and sidecar.get("segs"):
+        if require_final:
+            await _assert_build_final(build_id)
+        segs = sidecar["segs"]
+    else:
+        segs = await _collect_build_segments(
+            build_id, ch_idx=ch_idx, require_final=require_final
+        )
     if not segs:
         raise ValueError(f"章节 {ch_idx} 没有可用的章节音频…无法生成字幕")
     content = _render_srt(segs, with_speaker=with_speaker)
