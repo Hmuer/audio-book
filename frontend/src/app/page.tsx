@@ -80,6 +80,7 @@ export default function HomePage() {
   const [routeInfo, setRouteInfo] = useState(() => parseHash());
   const [voices, setVoices] = useState<Voice[]>([]);
   const [projects, setProjects] = useState<ProjectListItem[]>([]);
+  const [novelJobs, setNovelJobs] = useState<any[]>([]);
 
   // hash 监听
   useEffect(() => {
@@ -104,6 +105,18 @@ export default function HomePage() {
     if (!user) { setVoices([]); setProjects([]); return; }
     api.voices().then(setVoices).catch(e => console.error('voices 加载失败:', errToLog(e)));
     api.projectList().then(setProjects).catch(e => console.error('projects(header) 加载失败:', errToLog(e)));
+  }, [user]);
+
+  // 小说列表同步给顶栏状态胶囊
+  useEffect(() => {
+    if (!user) { setNovelJobs([]); return; }
+    let alive = true;
+    const loadNovel = () => api.novelList()
+      .then(d => { if (alive) setNovelJobs(d.items || []); })
+      .catch(e => console.error('novel(header) 加载失败:', errToLog(e)));
+    loadNovel();
+    const id = setInterval(loadNovel, 8000);
+    return () => { alive = false; clearInterval(id); };
   }, [user]);
 
   // 自定义事件：ProjectListPage 刷新项目时，通知 header 同步
@@ -159,6 +172,24 @@ export default function HomePage() {
         ] : []),
       ];
     }
+    if (R.name === 'novel-list' || R.name === 'novel-detail') {
+      const isDone = (j: any) => {
+        const target = Number(j.target_chapters || 0);
+        return j.status === 'ready' || j.status === 'published' ||
+          (target > 0 && Number(j.chapter_count || 0) >= target && Number(j.final_count || 0) >= target);
+      };
+      const total = novelJobs.length;
+      const done = novelJobs.filter(isDone).length;
+      const failed = novelJobs.filter(j => ['failed', 'blocked', 'cancelled'].includes(j.status)).length;
+      const running = Math.max(0, total - done - failed);
+      return [
+        { label: '作品',   value: String(total).padStart(2, '0'), tone: 'brand' as const },
+        ...(total > 0 ? [
+          { label: '进行中', value: String(running).padStart(2, '0'), tone: 'cold' as const },
+          { label: '已完成', value: String(done).padStart(2, '0'),     tone: 'ok' as const },
+        ] : []),
+      ];
+    }
     if (R.name === 'voices') {
       const activeProvider = voices[0] ? voiceProvider(voices[0]) : null;
       return [
@@ -190,7 +221,7 @@ export default function HomePage() {
               {R.name === 'daily-list' && '日报 · 科技前沿日报'}
               {R.name === 'daily-detail' && '日报 · 当日详情'}
               {R.name === 'settings' && '系统 · 设置'}
-              {R.name === 'novel-list' && '创作 · AI 小说创作'}
+              {R.name === 'novel-list' && '创作 · 我的作品库'}
               {R.name === 'novel-detail' && '创作 · 小说工作台'}
             </div>
             {/* 状态胶囊组 */}
