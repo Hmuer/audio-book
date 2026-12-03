@@ -435,7 +435,10 @@ function NovelList() {
             </thead>
             <tbody>
               {items.map(j => {
-                const pct = typeof (j.progress || {}).percent === 'number' ? j.progress.percent : null;
+                const rawPct = typeof (j.progress || {}).percent === 'number' ? j.progress.percent : null;
+                const chapterPct = Number(j.target_chapters || 0) > 0
+                  ? (Number(j.chapter_count || 0) * 100 / Number(j.target_chapters)) : null;
+                const pct = rawPct == null && chapterPct == null ? null : Math.max(rawPct || 0, chapterPct || 0);
                 const statusView = listStatus(j);
                 return (
                   <tr key={j.job_id} onClick={() => goto(`#/novel/${j.job_id}`)}

@@ -1086,8 +1086,17 @@ async def _job_status(job_id: str) -> str:
 
 
 async def _set_progress(job_id: str, done: int, total: int, stage: str = "run_all") -> None:
+    """进度只允许前进，避免重启/断点续跑时用新的局部计数覆盖旧进度。"""
     progress = {"stage": stage, "chapter_done": done, "chapter_total": total,
                 "percent": round(done * 100.0 / max(1, total), 1)}
+    job = await _get_job(job_id)
+    try:
+        previous = json.loads((job.progress_json if job else "") or "{}") or {}
+    except Exception:
+        previous = {}
+    if previous.get("chapter_total") == total and float(previous.get("percent") or 0) > progress["percent"]:
+        previous["stage"] = previous.get("stage") or stage
+        progress = previous
     await _set_job(job_id, progress_json=json.dumps(progress, ensure_ascii=False))
 
 
