@@ -1,8 +1,12 @@
 你是资深网文策划。请根据以下信息，评估这本书合理的「目标章数」：
 
 【主题/故事内核】${theme}
-【一级题材】${genre}
-【二级题材】${subgenre}
+【作者补充意见】
+${suggestion}
+【其他信息】
+${notes}
+【题材大类】${genre}
+【细分题材】${subgenre}
 【目标受众】${audience}
 【每章计划字数】${words_per_chapter}
 

@@ -4,6 +4,7 @@ export type GenreGroup = { name: string; subs: string[] };
 
 export const NOVEL_GENRES: GenreGroup[] = [
   { name: '玄幻', subs: ['东方玄幻', '异世大陆', '王朝争霸', '高武世界', '神话修真', '领主种田', '剑与魔法', '热血升级', '无敌流', '系统流'] },
+  { name: '奇幻', subs: ['剑与魔法', '史诗奇幻', '黑暗奇幻', '异世界', '低魔奇幻'] },
   { name: '仙侠', subs: ['修真文明', '幻想修仙', '现代修真', '古典仙侠', '洪荒封神', '凡人流', '剑修', '丹道', '宗门养成'] },
   { name: '武侠', subs: ['传统武侠', '武侠幻想', '国术无双', '江湖恩怨', '朝廷江湖', '古武未来'] },
   { name: '都市', subs: ['都市异能', '都市生活', '都市商战', '校园青春', '娱乐明星', '神豪流', '系统流', '神医', '兵王', '娱乐圈'] },
@@ -23,11 +24,26 @@ export const NOVEL_GENRES: GenreGroup[] = [
   { name: '年代种田', subs: ['年代文', '种田文', '六零七零', '知青', '乡村生活'] },
   { name: '耽美', subs: ['现代耽美', '古代耽美', '幻想耽美', 'ABO', '无限流'] },
   { name: '百合', subs: ['现代百合', '古代百合', '幻想百合'] },
-  { name: '二次元', subs: ['轻小说', '同人', '综漫', '搞笑吐槽', '次元幻想', '变身'] },
+  { name: 'N次元', subs: ['轻小说', '同人', '综漫', '搞笑吐槽', '次元幻想', '变身'] },
   { name: '无限流', subs: ['无限流', '诸天万界', '快穿', '轮回乐园'] },
   { name: '短篇其他', subs: ['短篇小说', '微小说', '脑洞', '规则怪谈', '群像', '单元剧'] },
 ];
 
 export function subsOf(primary: string): string[] {
   return (NOVEL_GENRES.find(g => g.name === primary) || NOVEL_GENRES[0]).subs;
+}
+
+
+export type Audience = 'male' | 'female';
+
+/** 喜马拉雅式受众 → 题材大类映射；切换受众时前端重新生成题材标签。 */
+export const AUDIENCE_GENRES: Record<Audience, string[]> = {
+  male: ['玄幻', '奇幻', '武侠', '仙侠', '科幻', '军事', '历史', '都市', '游戏', '体育', '悬疑', '灵异恐怖', 'N次元', '无限流', '现实', '职场', '校园', '短篇其他'],
+  female: ['现代言情', '古代言情', '幻想言情', '年代种田', '仙侠', '玄幻', '都市', '校园', '职场', '现实', '悬疑', '耽美', '百合', 'N次元', '短篇其他'],
+};
+
+export function genresForAudience(audience: Audience): GenreGroup[] {
+  const names = AUDIENCE_GENRES[audience] || AUDIENCE_GENRES.male;
+  const picked = names.map(name => NOVEL_GENRES.find(g => g.name === name)).filter(Boolean) as GenreGroup[];
+  return picked.length ? picked : NOVEL_GENRES;
 }

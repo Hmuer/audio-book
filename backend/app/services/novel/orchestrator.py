@@ -299,6 +299,7 @@ async def gen_concept(job_id: str) -> dict:
         target_chapters=p.get("target_chapters", 20),
         words_per_chapter=p.get("words_per_chapter", settings.NOVEL_CHAPTER_WORDS),
         theme=p.get("theme", ""),
+        notes=p.get("notes", ""),
     )
     card = await _call_structured(job_id, "concept", prompt, schemas.ConceptCard,
                                   system_prompt="你是资深中文网文策划", temperature=0.9, max_tokens=2000,

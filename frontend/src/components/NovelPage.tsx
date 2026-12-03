@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import { api, errToLog, downloadAuthed } from '@/lib/api';
 import { relativeTime } from '@/lib/time';
-import { NOVEL_GENRES, subsOf } from '@/lib/novelGenres';
+import CreateNovelDialog from '@/components/CreateNovelDialog';
 
 /* ============================================================
    AI 小说创作 · 工作台（对齐平台设计体系）
@@ -380,20 +380,6 @@ function NovelList() {
   const [items, setItems] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
   const [open, setOpen] = useState(false);
-  const [theme, setTheme] = useState('');
-  const [genre, setGenre] = useState(NOVEL_GENRES[0].name);
-  const [subgenre, setSubgenre] = useState(NOVEL_GENRES[0].subs[0]);
-  const [audience, setAudience] = useState('male');
-  const [target, setTarget] = useState(20);
-  const [words, setWords] = useState(2500);
-  const [busy, setBusy] = useState(false);
-  const [limits, setLimits] = useState<any>({ max_chapters: 10000, max_words_per_chapter: 100000, min_words_per_chapter: 300, segment_words: 3500 });
-  const [rec, setRec] = useState<any>(null);
-  const [recLoading, setRecLoading] = useState(false);
-  const [themeBackup, setThemeBackup] = useState('');
-  const [optLoading, setOptLoading] = useState(false);
-  const [optimizedInfo, setOptimizedInfo] = useState<any>(null);
-
   const load = useCallback(async () => {
     try {
       const d = await api.novelList();
@@ -402,57 +388,6 @@ function NovelList() {
     finally { setLoading(false); }
   }, [push]);
   useEffect(() => { load(); const id = setInterval(load, 8000); return () => clearInterval(id); }, [load]);
-  useEffect(() => { api.novelLimits().then(setLimits).catch(() => {}); }, []);
-
-  const optimizeTheme = async () => {
-    if (!theme.trim()) { push('info', '请先输入主题', 'AI 会基于你已输入的内容做优化扩写'); return; }
-    setOptLoading(true);
-    try {
-      const r = await api.novelOptimizeTheme({
-        theme, genre, subgenre, audience, words_per_chapter: words, target_chapters: target,
-      });
-      setThemeBackup(theme);
-      setTheme(r.optimized_theme || theme);
-      setOptimizedInfo(r);
-      setRec(null);
-      push('success', '主题已润色扩写', r.reason || '已保留原意并补全设定，可继续编辑');
-    } catch (e) { push('error', 'AI 润色失败', errMsg(e)); }
-    finally { setOptLoading(false); }
-  };
-
-  const recommend = async () => {
-    if (!theme.trim()) { push('info', '请先填写主题', 'AI 需要先了解故事内容，才能推荐合理章数'); return; }
-    setRecLoading(true); setRec(null);
-    try {
-      const r = await api.novelRecommendChapters({ theme, genre, subgenre, audience, words_per_chapter: words });
-      setRec(r); setTarget(r.recommended_chapters);
-      push('success', `AI 推荐：${r.recommended_chapters} 章`, `${r.reason}${r.structure ? `｜${r.structure}` : ''}`);
-    } catch (e) { push('error', 'AI 推荐失败', errMsg(e)); }
-    finally { setRecLoading(false); }
-  };
-
-  const createSingle = async () => {
-    if (!theme.trim()) { push('info', '请填写主题'); return; }
-    const maxCh = Number(limits.max_chapters || 10000);
-    const maxW = Number(limits.max_words_per_chapter || 100000);
-    if (!Number.isFinite(target) || target < 1 || target > maxCh) {
-      push('info', '目标章数不合法', `需在 1–${maxCh.toLocaleString()} 之间（你输入了 ${target}）`); return;
-    }
-    if (!Number.isFinite(words) || words < 300 || words > maxW) {
-      push('info', '每章字数不合法', `需在 300–${maxW.toLocaleString()} 之间（你输入了 ${words}）`); return;
-    }
-    setBusy(true);
-    try {
-      const job = await api.novelCreate({
-        theme, genre, subgenre, audience, target_chapters: target, words_per_chapter: words,
-        mode: 'collab', goal: 'audiobook',
-      });
-      push('success', '创作任务已创建', '已进入工作台，可点击「一键成书」自动生成');
-      goto(`#/novel/${job.job_id}`);
-    } catch (e) { push('error', '创建失败', errMsg(e)); } finally { setBusy(false); }
-  };
-
-  const subs = subsOf(genre);
 
   return (
     <div className="space-y-5">
@@ -462,83 +397,18 @@ function NovelList() {
           <h1 className="headline text-xl sm:text-2xl">AI 小说创作</h1>
           <p className="text-sm text-ink-500 mt-1">主题 → 分阶段创作 → 质检返修 → 成书 / 有声书。每一步都有进度与结果。</p>
         </div>
-        <button className="btn-primary" onClick={() => setOpen(v => !v)}>{open ? '收起' : '＋ 新建创作'}</button>
+        <button className="btn-primary" onClick={() => setOpen(true)}>＋ 新建创作</button>
       </div>
 
-      {open && (
-        <div className="glass-panel p-5 animate-fade-in">
-          <div className="flex items-center justify-between mb-3">
-            <div className="text-[13px] text-white font-medium">新建一本小说</div>
-            <div className="text-[11px] text-ink-500">一次创建一本 · 创建后可逐步生成</div>
-          </div>
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-            <div className="md:col-span-2">
-              <div className="flex items-center justify-between gap-2 flex-wrap">
-                <span className="text-[12px] text-ink-600">主题 / 故事梗概（TXT 多行，越具体越好）</span>
-                <div className="flex items-center gap-2">
-                  {themeBackup && (
-                    <button type="button" className="text-[11px] text-ink-500 underline underline-offset-2 hover:text-ink-800"
-                      onClick={() => { setTheme(themeBackup); setThemeBackup(''); setOptimizedInfo(null); }}>撤销润色</button>
-                  )}
-                  <button type="button" className="btn-ghost !py-1 !px-2.5 text-[11.5px] inline-flex items-center gap-1"
-                    onClick={optimizeTheme} disabled={optLoading || busy}
-                    title="保留原意，补全主角/目标/冲突/世界/钩子，扩写成可直接创作的主题稿">
-                    {optLoading ? <><span className="w-3 h-3 border border-brand-400 border-t-transparent rounded-full animate-spin" />润色中…</> : '✨ AI 润色扩写'}
-                  </button>
-                </div>
-              </div>
-              <textarea className="textarea mt-1.5 !min-h-[110px] text-[13px] leading-6" value={theme}
-                onChange={e => { setTheme(e.target.value); setRec(null); }}
-                placeholder={'例：少年被逐出宗门后觉醒隐藏血脉，踏上复仇与守护之路。\n可补充：主角是谁、目标是什么、核心冲突、世界背景、想要的风格…'} />
-              <div className="mt-1 flex items-center justify-between text-[10.5px] text-ink-500">
-                <span>{optimizedInfo ? `AI 一句话：${optimizedInfo.one_line || '—'}${(optimizedInfo.key_elements || []).length ? ` · 关键词：${optimizedInfo.key_elements.join('、')}` : ''}` : '支持换行与多段落，建议写清主角、目标、冲突与风格。'}</span>
-                <span className="tabular-nums">{theme.length} / 4000</span>
-              </div>
-            </div>
-            <label className="block"><span className="text-[12px] text-ink-600">一级题材</span>
-              <select className="input mt-1.5" value={genre}
-                onChange={e => { const g = e.target.value; setGenre(g); setSubgenre(subsOf(g)[0]); setRec(null); }}>
-                {NOVEL_GENRES.map(g => <option key={g.name} value={g.name}>{g.name}</option>)}
-              </select></label>
-            <label className="block"><span className="text-[12px] text-ink-600">二级细分</span>
-              <select className="input mt-1.5" value={subgenre} onChange={e => { setSubgenre(e.target.value); setRec(null); }}>
-                {subs.map(s => <option key={s} value={s}>{s}</option>)}
-              </select></label>
-            <label className="block"><span className="text-[12px] text-ink-600">受众</span>
-              <select className="input mt-1.5" value={audience} onChange={e => { setAudience(e.target.value); setRec(null); }}>
-                <option value="male">男频</option><option value="female">女频</option><option value="general">通用</option>
-              </select></label>
-            <div className="grid grid-cols-2 gap-3">
-              <div className="block">
-                <div className="flex items-center justify-between gap-2">
-                  <span className="text-[12px] text-ink-600">目标章数</span>
-                  <button type="button" className="btn-ghost !py-0.5 !px-2 text-[11px] inline-flex items-center gap-1"
-                    onClick={recommend} disabled={recLoading || busy}
-                    title="根据主题 / 题材 / 受众 / 每章字数，由 AI 分析情节容量并推荐章数">
-                    {recLoading ? <><span className="w-3 h-3 border border-brand-400 border-t-transparent rounded-full animate-spin" />分析中…</> : '✨ AI 推荐'}
-                  </button>
-                </div>
-                <input type="number" min={1} max={limits.max_chapters} className="input mt-1.5" value={target} onChange={e => { setTarget(Number(e.target.value) || 1); setRec(null); }} />
-                {rec && (
-                  <div className="mt-1 text-[10.5px] text-ink-500 leading-snug">
-                    AI 建议 <b className="text-white">{rec.recommended_chapters}</b> 章（{rec.range_min}–{rec.range_max} 章）· 约 {Number(rec.estimated_total_words || 0).toLocaleString()} 字
-                    {rec.reason && <>；{rec.reason}</>}
-                  </div>
-                )}
-              </div>
-              <label className="block"><span className="text-[12px] text-ink-600">每章字数</span>
-                <input type="number" min={300} max={limits.max_words_per_chapter} className="input mt-1.5" value={words} onChange={e => { setWords(Number(e.target.value) || 2500); setRec(null); }} /></label>
-            </div>
-          </div>
-          <div className="mt-3 text-[11px] text-ink-500 leading-relaxed">
-            目标章数 1–{Number(limits.max_chapters || 10000).toLocaleString()}；每章字数 300–{Number(limits.max_words_per_chapter || 100000).toLocaleString()}
-            （超过 {Number(limits.segment_words || 3500).toLocaleString()} 字将自动分段生成）｜预计总字数约 {(Math.max(0, target) * Math.max(0, words)).toLocaleString()} 字。
-          </div>
-          <div className="mt-3 flex justify-end">
-            <button className="btn-primary" disabled={busy} onClick={createSingle}>{busy ? '创建中…' : '创建并进入工作台'}</button>
-          </div>
-        </div>
-      )}
+      <CreateNovelDialog
+        open={open}
+        onClose={() => setOpen(false)}
+        onCreated={(job) => {
+          setOpen(false);
+          push('success', '创作任务已创建', '已进入工作台，可点击「一键成书」自动生成');
+          goto(`#/novel/${job.job_id}`);
+        }}
+      />
 
       <div className="glass-panel !p-0 overflow-hidden">
         {loading ? (

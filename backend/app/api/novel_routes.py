@@ -44,6 +44,7 @@ public_router = APIRouter(prefix="/api/novel", tags=["novel-public"])
 
 class CreateNovelReq(BaseModel):
     theme: str = Field(default="", max_length=4000)
+    notes: str = Field(default="", max_length=2000)
     genre: str = Field(default="", max_length=64)
     subgenre: str = Field(default="", max_length=64)
     audience: str = Field(default="general", max_length=16)
@@ -185,7 +186,7 @@ def _ensure_enabled() -> None:
 def _create_job_row(session, user_id: int | None, req: CreateNovelReq, mode: str | None = None) -> CreationJob:
     job_id = uuid.uuid4().hex
     params = {
-        "theme": req.theme, "genre": req.genre, "subgenre": req.subgenre,
+        "theme": req.theme, "notes": req.notes, "genre": req.genre, "subgenre": req.subgenre,
         "audience": req.audience, "target_chapters": int(req.target_chapters),
         "words_per_chapter": int(req.words_per_chapter),
         "mode": mode or req.mode, "goal": req.goal, "auto_approve": bool(req.auto_approve),
@@ -219,6 +220,8 @@ async def novel_limits(user: User = Depends(get_current_user)):
 
 class RecommendChaptersReq(BaseModel):
     theme: str = Field(default="", max_length=4000)
+    suggestion: str = Field(default="", max_length=2000)
+    notes: str = Field(default="", max_length=2000)
     genre: str = Field(default="", max_length=64)
     subgenre: str = Field(default="", max_length=64)
     audience: str = Field(default="general", max_length=16)
@@ -227,6 +230,8 @@ class RecommendChaptersReq(BaseModel):
 
 class OptimizeThemeReq(BaseModel):
     theme: str = Field(default="", max_length=4000)
+    suggestion: str = Field(default="", max_length=2000)
+    notes: str = Field(default="", max_length=2000)
     genre: str = Field(default="", max_length=64)
     subgenre: str = Field(default="", max_length=64)
     audience: str = Field(default="general", max_length=16)
@@ -243,7 +248,8 @@ async def optimize_theme(req: OptimizeThemeReq, user: User = Depends(get_current
         raise HTTPException(400, "请先输入主题内容，AI 需要基于你已输入的内容进行优化")
     prompt = prompts.render(
         "optimize_theme",
-        theme=req.theme, genre=req.genre, subgenre=req.subgenre,
+        theme=req.theme, suggestion=req.suggestion, notes=req.notes,
+        genre=req.genre, subgenre=req.subgenre,
         audience=req.audience, words_per_chapter=req.words_per_chapter,
         target_chapters=req.target_chapters,
     )
@@ -276,7 +282,8 @@ async def recommend_chapters(req: RecommendChaptersReq, user: User = Depends(get
         raise HTTPException(400, "请先填写主题后再让 AI 推荐")
     prompt = prompts.render(
         "recommend_chapters",
-        theme=req.theme, genre=req.genre, subgenre=req.subgenre,
+        theme=req.theme, suggestion=req.suggestion, notes=req.notes,
+        genre=req.genre, subgenre=req.subgenre,
         audience=req.audience, words_per_chapter=req.words_per_chapter,
     )
     try:

@@ -2,6 +2,10 @@
 
 【作者原始主题】
 ${theme}
+【作者补充意见（必须引用并融入）】
+${suggestion}
+【其他信息】
+${notes}
 
 【题材】${genre} / ${subgenre}
 【受众】${audience}
