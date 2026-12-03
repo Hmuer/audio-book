@@ -221,8 +221,8 @@ export default function HomePage() {
               {R.name === 'daily-list' && '日报 · 科技前沿日报'}
               {R.name === 'daily-detail' && '日报 · 当日详情'}
               {R.name === 'settings' && '系统 · 设置'}
-              {R.name === 'novel-list' && '创作 · 我的作品库'}
-              {R.name === 'novel-detail' && '创作 · 小说工作台'}
+              {R.name === 'novel-list' && 'AI 小说创作 · 我的作品库'}
+              {R.name === 'novel-detail' && 'AI 小说创作 · 工作台'}
             </div>
             {/* 状态胶囊组 */}
             <div className="hidden sm:flex items-center gap-1.5 pl-3 ml-1 border-l border-ink-300/60">
