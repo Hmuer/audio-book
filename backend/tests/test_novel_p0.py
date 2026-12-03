@@ -403,3 +403,14 @@ async def test_outline_single_auto_repairs_invalid_title(monkeypatch):
     )
     assert c.title == "新生的火光"
     assert "ChapterTitle" in calls
+
+
+def test_character_name_diversity_gate():
+    chars = [
+        {"name": "林动"}, {"name": "林尘"}, {"name": "苏婉"}, {"name": "大祭司"},
+    ]
+    issues = orchestrator._character_name_issues(chars, ["林尘"])
+    text = "；".join(issues)
+    assert "林动" in text or "林尘" in text
+    assert "苏婉" in text or "模板" in text
+    assert "大祭司" in text

@@ -32,6 +32,10 @@ class OutlineQualityError(RuntimeError):
     """大纲质量未达标：停止任务，绝不伪造章纲继续写正文。"""
 
 
+class CharacterQualityError(OutlineQualityError):
+    """角色命名/角色配置质量未达标：自动修复，不进入后续大纲。"""
+
+
 # ---------------------------------------------------------------------------
 # 存取辅助
 # ---------------------------------------------------------------------------
@@ -320,18 +324,91 @@ async def gen_bible(job_id: str) -> dict:
     return {"stage": "bible"}
 
 
+CLICHED_CHARACTER_NAMES = {
+    "林动", "林尘", "林轩", "林天", "林拓", "苏婉", "苏雪", "苏小冉",
+    "叶辰", "叶凡", "萧炎", "顾清寒", "沈清歌", "楚风", "陆沉", "江辰",
+    "秦墨", "白浅", "云澈", "夜玄", "龙傲天", "慕容雪", "上官婉儿",
+    "血煞老祖", "血魔老祖",
+}
+_CHARACTER_TITLE_WORDS = {"主角", "男主", "女主", "反派", "角色a", "角色A", "大祭司", "宗主", "老祖", "长老", "掌门", "师父"}
+_COMPOUND_SURNAMES = ("慕容", "上官", "欧阳", "司马", "诸葛", "东方", "南宫", "西门", "公孙", "夏侯", "皇甫", "尉迟", "令狐", "长孙", "宇文", "司徒", "司空", "端木", "独孤")
+
+
+async def _existing_character_names(job_id: str, limit: int = 200) -> list[str]:
+    """同用户小说已用角色名（含当前任务历史），用于跨书/重生成去重。"""
+    job = await _get_job(job_id)
+    if job is None:
+        return []
+    factory = get_session_factory()
+    async with factory() as s:
+        rows = (await s.execute(
+            select(NovelCharacter.name)
+            .join(CreationJob, CreationJob.job_id == NovelCharacter.job_id)
+            .where(CreationJob.owner_user_id == job.owner_user_id)
+            .order_by(NovelCharacter.id.desc()).limit(limit)
+        )).scalars().all()
+    out: list[str] = []
+    for name in rows:
+        clean = str(name or "").strip()
+        if clean and clean not in out:
+            out.append(clean)
+    return out
+
+
+def _character_surname(name: str) -> str:
+    for surname in _COMPOUND_SURNAMES:
+        if name.startswith(surname):
+            return surname
+    return name[:1]
+
+
+def _character_name_issues(chars: list[dict], existing_names: list[str]) -> list[str]:
+    issues: list[str] = []
+    names = [str(c.get("name") or "").strip() for c in chars]
+    for name in names:
+        if not name:
+            issues.append("存在空角色名")
+        elif name in _CHARACTER_TITLE_WORDS:
+            issues.append(f"角色名是称号/占位词：{name}")
+        elif name in CLICHED_CHARACTER_NAMES:
+            issues.append(f"使用了高频模板名：{name}")
+        elif name in existing_names:
+            issues.append(f"角色名与近期作品重复：{name}")
+    duplicates = sorted({n for n in names if n and names.count(n) > 1})
+    if duplicates:
+        issues.append("本书角色名重复：" + "、".join(duplicates))
+    surnames = [_character_surname(n) for n in names if n]
+    if len(names) >= 3 and len(set(surnames)) < 3:
+        issues.append("主要角色姓氏过于集中，至少需要 3 个不同姓氏")
+    return issues
+
+
 async def gen_characters(job_id: str) -> dict:
     payload = await _get_payload(job_id)
-    prompt = prompts.render(
-        "characters",
-        theme=(payload.get("params", {}) or {}).get("theme", ""),
-        concept=json.dumps(payload.get("concept", {}), ensure_ascii=False),
-        bible=json.dumps(payload.get("bible", {}), ensure_ascii=False),
-    )
-    roster = await _call_structured(job_id, "characters", prompt, schemas.CharacterRoster,
-                                    system_prompt="你是小说角色设计师", temperature=0.8, max_tokens=3000,
-                                    role="characters")
-    chars = [c.model_dump() for c in roster.characters]
+    existing_names = await _existing_character_names(job_id)
+    feedback = "（无，按命名要求生成）"
+    chars: list[dict] = []
+    issues: list[str] = []
+    for attempt in range(3):
+        prompt = prompts.render(
+            "characters",
+            theme=(payload.get("params", {}) or {}).get("theme", ""),
+            concept=json.dumps(payload.get("concept", {}), ensure_ascii=False),
+            bible=json.dumps(payload.get("bible", {}), ensure_ascii=False),
+            existing_names="、".join(existing_names) or "（无）",
+            name_feedback=feedback,
+        )
+        roster = await _call_structured(job_id, "characters", prompt, schemas.CharacterRoster,
+                                        system_prompt="你是小说角色设计师", temperature=0.8, max_tokens=3000,
+                                        role="characters")
+        chars = [c.model_dump() for c in roster.characters]
+        issues = _character_name_issues(chars, existing_names)
+        if not issues:
+            break
+        feedback = "上次命名不合格：" + "；".join(issues[:8]) + "。请重新设计所有角色姓名，避免重复和模板化。"
+        logger.warning(f"[novel] character naming rejected attempt={attempt+1} issues={issues}")
+    if issues:
+        raise CharacterQualityError("角色命名自动优化未通过：" + "；".join(issues[:8]))
     payload["characters"] = chars
     await _set_payload(job_id, payload)
     await _persist_characters(job_id, chars)
