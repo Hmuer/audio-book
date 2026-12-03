@@ -4,6 +4,8 @@
 
 一条命令启动，单进程、单端口、默认只监听 127.0.0.1。
 
+> **UI 设计规范：** 所有页面、弹窗、列表、状态和文案必须遵循 [docs/design-language.md](docs/design-language.md)。
+
 ---
 
 ## 环境要求
