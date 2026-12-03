@@ -421,3 +421,13 @@ def test_chapter_meta_normalizes_list_shape():
     meta = ChapterMeta.model_validate(["矿道中林尘继续追踪，凶兽可能苏醒。"])
     assert meta.summary["events"] == ["矿道中林尘继续追踪，凶兽可能苏醒。"]
     assert meta.title == ""
+
+
+def test_structured_schema_shape_normalization():
+    from backend.app.services.novel.schemas import ChapterPlan, OutlineTree, QAReport
+    plan = ChapterPlan.model_validate(["事件一", "事件二"])
+    assert plan.key_events == ["事件一", "事件二"]
+    tree = OutlineTree.model_validate([{"idx": 1, "title": "开端", "goal": "主角出发"}])
+    assert len(tree.chapters) == 1 and tree.chapters[0].title == "开端"
+    report = QAReport.model_validate([{"dimension": "plot", "severity": "low", "evidence": "ok"}])
+    assert len(report.issues) == 1

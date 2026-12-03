@@ -59,6 +59,19 @@ class ChapterPlan(BaseModel):
     word_target: int = 2500
     status: str = "planned"
 
+    @model_validator(mode="before")
+    @classmethod
+    def _coerce_shape(cls, value):
+        """兼容模型把单章返回成字符串数组/单元素对象数组。"""
+        if isinstance(value, list):
+            if len(value) == 1 and isinstance(value[0], dict):
+                return value[0]
+            if all(not isinstance(x, dict) for x in value):
+                return {"key_events": [str(x) for x in value if x is not None]}
+            if all(isinstance(x, dict) for x in value):
+                return value[0] if value else {}
+        return value
+
 
 class VolumePlan(BaseModel):
     idx: int = 0
@@ -72,6 +85,16 @@ class OutlineTree(BaseModel):
     main_line: str = ""
     volumes: list[VolumePlan] = Field(default_factory=list)
     chapters: list[ChapterPlan] = Field(default_factory=list)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _coerce_shape(cls, value):
+        """兼容模型直接返回章节数组而不是 OutlineTree 对象。"""
+        if isinstance(value, list):
+            if all(isinstance(x, dict) for x in value):
+                return {"chapters": value}
+            return {"chapters": []}
+        return value
 
 
 class ChapterMeta(BaseModel):
@@ -110,6 +133,14 @@ class QAReport(BaseModel):
     scores: dict = Field(default_factory=dict)
     issues: list[QAIssue] = Field(default_factory=list)
     verdict: str = "pass"  # pass|revise|needs_human
+
+    @model_validator(mode="before")
+    @classmethod
+    def _coerce_shape(cls, value):
+        """兼容模型直接返回问题数组。"""
+        if isinstance(value, list):
+            return {"issues": [x for x in value if isinstance(x, dict)]}
+        return value
 
 
 class ChapterRecommendation(BaseModel):
