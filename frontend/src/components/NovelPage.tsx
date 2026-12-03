@@ -29,7 +29,7 @@ const NOVEL_STATUS: Record<string, { label: string; bg: string; color: string; p
   paused: { label: '已暂停', bg: 'rgba(var(--status-warn-bg),0.14)', color: 'rgb(var(--status-warn-fg))' },
   final: { label: '已定稿', bg: 'rgba(var(--status-ready-bg),0.12)', color: 'rgb(var(--status-ready-fg))' },
   revising: { label: '返修中', bg: 'rgba(var(--status-synth-bg),0.14)', color: 'rgb(var(--status-synth-fg))', pulse: true },
-  needs_human: { label: '需人工', bg: 'rgba(var(--status-warn-bg),0.14)', color: 'rgb(var(--status-warn-fg))' },
+  needs_human: { label: '自动返修中', bg: 'rgba(var(--status-warn-bg),0.14)', color: 'rgb(var(--status-warn-fg))' },
 };
 
 function NovelStatusBadge({ status, label }: { status: string; label?: string }) {
@@ -58,7 +58,7 @@ function issueLabel(k: string) { return ISSUE_LABEL[k] || k; }
 function verdictMeta(v?: string | null) {
   if (v === 'pass') return { label: '通过', bg: 'rgba(var(--status-success-bg),0.12)', color: 'rgb(var(--status-success-fg))' };
   if (v === 'revise') return { label: '需返修', bg: 'rgba(var(--status-warn-bg),0.14)', color: 'rgb(var(--status-warn-fg))' };
-  if (v === 'needs_human') return { label: '需人工', bg: 'rgba(var(--status-error-bg),0.12)', color: 'rgb(var(--status-error-fg))' };
+  if (v === 'needs_human') return { label: '自动返修', bg: 'rgba(var(--status-warn-bg),0.14)', color: 'rgb(var(--status-warn-fg))' };
   return { label: '未质检', bg: 'rgba(var(--status-muted-bg),0.12)', color: 'rgb(var(--status-muted-fg))' };
 }
 

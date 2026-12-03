@@ -421,6 +421,8 @@ class Settings(BaseSettings):
     NOVEL_CHAPTER_SEGMENT_WORDS: int = 3500
     NOVEL_OUTLINE_CHUNK: int = 10
     NOVEL_MAX_REVISIONS: int = 3
+    # 质检不通过后的自动重生成轮数；不要求人工复核
+    NOVEL_QA_AUTO_RETRIES: int = 3
     NOVEL_QUALITY_THRESHOLD: float = 75.0
     NOVEL_AI_FLAVOR_THRESHOLD: float = 0.3
     NOVEL_SUMMARY_LAST_K: int = 8

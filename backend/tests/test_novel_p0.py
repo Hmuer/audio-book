@@ -202,14 +202,14 @@ async def test_queue_resubmit_after_success(db_session):
     assert b["id"] == a["id"] and b["status"] == "queued"
 
 
-async def test_finalize_blocks_unchecked(db_session, monkeypatch):
+async def test_finalize_auto_rechecks_unchecked_chapter(db_session, monkeypatch):
     fake = FakeNovelLLM(); monkeypatch.setattr(orchestrator, "get_llm", lambda: fake)
     db_session.add(_new_job("job_gate", target=1)); await db_session.commit()
     for st in ("concept", "bible", "characters", "outline", "freeze"):
         await orchestrator.run_stage("job_gate", st)
     await orchestrator.run_stage("job_gate", "write", 1)  # 有稿但未质检
     fin = await orchestrator.run_stage("job_gate", "finalize")
-    assert fin["status"] == "in_review" and 1 in fin.get("blocking_chapters", [])
+    assert fin["status"] == "ready" and not fin.get("blocking_chapters")
 
 
 async def test_cancel_skips_generation(db_session, monkeypatch):

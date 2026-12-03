@@ -2296,6 +2296,7 @@ _EDITABLE_SETTINGS = {
     "NOVEL_CHAPTER_MAX_TOKENS": ("int", "AI小说创作", "单次正文生成 max_tokens"),
     "NOVEL_CHAPTER_META_MAX_TOKENS": ("int", "AI小说创作", "章节元信息提取 max_tokens"),
     "NOVEL_MAX_REVISIONS": ("int", "AI小说创作", "单章质检返修硬上限"),
+    "NOVEL_QA_AUTO_RETRIES": ("int", "AI小说创作", "质检不通过自动重生成轮数"),
     "NOVEL_QUALITY_THRESHOLD": ("float", "AI小说创作", "质检通过分（0-100）"),
     "NOVEL_AI_FLAVOR_THRESHOLD": ("float", "AI小说创作", "去 AI 味阈值（0-1）"),
     "NOVEL_SUMMARY_LAST_K": ("int", "AI小说创作", "记忆最近 K 章摘要"),

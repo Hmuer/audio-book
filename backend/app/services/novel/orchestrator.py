@@ -974,16 +974,19 @@ async def run_qa(job_id: str, chapter_idx: int) -> dict:
         _title_clean = valid_chapter_title(draft.title)
         _title_dup = await _title_is_duplicate(job_id, chapter_idx, _title_clean)
         if not _title_clean or _title_dup:
-            final_report.verdict = "needs_human"
+            final_report.verdict = "revise"
             final_report.issues.append(schemas.QAIssue(
                 dimension="title", severity="high",
                 evidence="章节标题缺失、空泛或与其他章重复",
-                suggestion="补一个 2–10 字、贴合本章内容且全书唯一的标题",
+                suggestion="系统自动生成一个 2–10 字、贴合本章内容且全书唯一的标题",
             ))
         if qa_failed:
-            final_report.verdict = "needs_human"
+            final_report.verdict = "revise"
             final_report.issues.append(schemas.QAIssue(dimension="qa_error", severity="high",
-                                                        evidence="质检模型调用失败", suggestion="人工复核该章"))
+                                                        evidence="质检模型调用失败", suggestion="系统自动重试质检"))
+        # 质检失败一律进入自动返修，不产生「需人工」状态
+        if final_report.verdict == "needs_human":
+            final_report.verdict = "revise"
         await _persist_qa(job_id, chapter_idx, final_report)
         if final_report.verdict != "revise" or attempt >= max_rev:
             break
@@ -1008,8 +1011,7 @@ async def run_qa(job_id: str, chapter_idx: int) -> dict:
             logger.warning(f"[novel] revise failed job={job_id[:8]} ch={chapter_idx}: {e}")
             break
 
-    status = "final" if final_report and final_report.verdict == "pass" else (
-        "needs_human" if final_report and final_report.verdict == "needs_human" else "revising")
+    status = "final" if final_report and final_report.verdict == "pass" else "revising"
     factory = get_session_factory()
     async with factory() as s:
         d = (await s.execute(
@@ -1027,6 +1029,25 @@ async def run_qa(job_id: str, chapter_idx: int) -> dict:
     return {"stage": "qa", "chapter_idx": chapter_idx,
             "verdict": final_report.verdict if final_report else "unknown",
             "overall": final_report.scores.get("overall") if final_report else None}
+
+
+async def _auto_finalize(job_id: str, _chapter_idx: int = 0) -> dict:
+    """定稿前自动返修：不合格章节强制重生成+重新质检，不要求人工参与。"""
+    retries = max(1, int(getattr(settings, "NOVEL_QA_AUTO_RETRIES", 3) or 3))
+    result = await finalize_job(job_id)
+    for attempt in range(1, retries + 1):
+        blocking = list(result.get("blocking_chapters") or [])
+        if not blocking:
+            return result
+        logger.warning(f"[novel] auto QA repair job={job_id[:8]} attempt={attempt}/{retries} blocking={blocking[:20]}")
+        for idx in blocking:
+            st = await _active_state(job_id)
+            if st in ("cancelled", "paused", "blocked"):
+                return result
+            await gen_chapter(job_id, int(idx), force=True)
+            await run_qa(job_id, int(idx))
+        result = await finalize_job(job_id)
+    return result
 
 
 async def finalize_job(job_id: str) -> dict:
@@ -1071,7 +1092,7 @@ async def finalize_job(job_id: str) -> dict:
             job.stage = "finalize"
             if blocking:
                 job.status = "in_review"
-                job.error = f"{len(blocking)} 章未通过质检，需人工复核：{blocking[:20]}"
+                job.error = f"{len(blocking)} 章未通过自动质检，系统可继续自动返修：{blocking[:20]}"
             else:
                 job.status = "ready"
                 job.error = None
@@ -1159,7 +1180,7 @@ async def run_full_pipeline(job_id: str) -> dict:
         await run_qa(job_id, idx)
         done += 1
         await _set_progress(job_id, done, target)
-    return await finalize_job(job_id)
+    return await _auto_finalize(job_id)
 
 
 EARLY_LOCK_STAGES = {"concept", "bible", "characters", "outline", "freeze", "write", "run_all"}
@@ -1215,7 +1236,7 @@ STAGE_HANDLERS = {
     "freeze": lambda jid, idx: freeze_outline(jid),
     "write": lambda jid, idx: (gen_chapter(jid, idx, force=True) if int(idx or 0) > 0 else gen_all_chapters(jid)),
     "qa": lambda jid, idx: run_qa(jid, idx),
-    "finalize": lambda jid, idx: finalize_job(jid),
+    "finalize": lambda jid, idx: _auto_finalize(jid, idx),
     "run_all": lambda jid, idx: run_full_pipeline(jid),
 }
 
