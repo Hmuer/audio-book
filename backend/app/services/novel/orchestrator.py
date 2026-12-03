@@ -433,13 +433,25 @@ def _chapters_per_volume(total: int) -> int:
     return int(rules.get("100_999", 50) or 50)
 
 
-def _plan_good(c: "schemas.ChapterPlan") -> bool:
+def _normalized_cast_name(value) -> str:
+    return str(value or "").strip().split("（")[0].split("(")[0].strip()
+
+
+def _plan_good(c: "schemas.ChapterPlan", character_names: set[str] | None = None) -> bool:
     title = valid_chapter_title(c.title)
     goal = (c.goal or "").strip()
-    return bool(title) and goal not in ("", "推进主线") and len(goal) >= 6
+    if not title or goal in ("", "推进主线") or len(goal) < 6:
+        return False
+    if character_names:
+        for raw in (c.cast or []):
+            name = _normalized_cast_name(raw)
+            if name and name not in character_names:
+                return False
+    return True
 
 
-def _plan_failure_reason(c: "schemas.ChapterPlan", existing: list[str]) -> str:
+def _plan_failure_reason(c: "schemas.ChapterPlan", existing: list[str],
+                         character_names: set[str] | None = None) -> str:
     title = valid_chapter_title(c.title)
     goal = (c.goal or "").strip()
     if not title:
@@ -450,6 +462,11 @@ def _plan_failure_reason(c: "schemas.ChapterPlan", existing: list[str]) -> str:
         return "剧情目标为空或空泛"
     if len(goal) < 6:
         return "剧情目标过短"
+    if character_names:
+        for raw in (c.cast or []):
+            name = _normalized_cast_name(raw)
+            if name and name not in character_names:
+                return f"cast 中出现角色表外姓名：{name}"
     return "章节信息不完整"
 
 
@@ -474,7 +491,8 @@ async def _repair_outline_title(job_id: str, idx: int, target: int, last: "schem
 
 async def _repair_outline_plan(job_id: str, idx: int, target: int, concept_s: str, bible_s: str,
                                chars_s: str, previous: str, existing: list[str], last: "schemas.ChapterPlan",
-                               reason: str, main_line: str, theme: str) -> "schemas.ChapterPlan | None":
+                               reason: str, main_line: str, theme: str,
+                               character_names: set[str] | None = None) -> "schemas.ChapterPlan | None":
     prompt = prompts.render(
         "outline_repair", idx=idx, target_chapters=target, theme=theme,
         concept=concept_s, bible=bible_s, characters=chars_s,
@@ -495,7 +513,7 @@ async def _repair_outline_plan(job_id: str, idx: int, target: int, concept_s: st
             continue
         c.idx = idx
         title = valid_chapter_title(c.title)
-        if title and title not in existing and _plan_good(c):
+        if title and title not in existing and _plan_good(c, character_names):
             c.title = title
             return c
     return None
@@ -503,7 +521,8 @@ async def _repair_outline_plan(job_id: str, idx: int, target: int, concept_s: st
 
 async def _outline_single(job_id: str, idx: int, target: int, concept_s: str, bible_s: str,
                           chars_s: str, previous: str, existing: list[str],
-                          theme: str = "", main_line: str = "") -> "schemas.ChapterPlan":
+                          theme: str = "", main_line: str = "",
+                          character_names: set[str] | None = None) -> "schemas.ChapterPlan":
     last = None
     for _ in range(3):
         prompt = prompts.render("outline_single", idx=idx, target_chapters=target,
@@ -521,22 +540,27 @@ async def _outline_single(job_id: str, idx: int, target: int, concept_s: str, bi
         last = c
         c.idx = idx
         title = valid_chapter_title(c.title)
-        if title and title not in existing and _plan_good(c):
+        if title and title not in existing and _plan_good(c, character_names):
             c.title = title
             return c
     # 自动修复：先尝试只修标题，再尝试重写整章章纲；不允许停下来让人补
     if last is not None:
-        reason = _plan_failure_reason(last, existing)
+        reason = _plan_failure_reason(last, existing, character_names)
         logger.warning(f"[novel] outline candidate rejected ch={idx} reason={reason} candidate={last.model_dump()}")
         goal_ok = bool((last.goal or "").strip()) and (last.goal or "").strip() not in ("", "推进主线") and len((last.goal or "").strip()) >= 6
-        if goal_ok:
+        cast_ok = not character_names or all(
+            (not _normalized_cast_name(raw)) or _normalized_cast_name(raw) in character_names
+            for raw in (last.cast or [])
+        )
+        if goal_ok and cast_ok:
             fixed_title = await _repair_outline_title(job_id, idx, target, last, existing, main_line, theme)
             if fixed_title:
                 last.title = fixed_title
                 logger.info(f"[novel] outline title repaired ch={idx} title={fixed_title}")
                 return last
         repaired = await _repair_outline_plan(job_id, idx, target, concept_s, bible_s, chars_s,
-                                              previous, existing, last, reason, main_line, theme)
+                                              previous, existing, last, reason, main_line, theme,
+                                              character_names)
         if repaired is not None:
             logger.info(f"[novel] outline plan repaired ch={idx} title={repaired.title}")
             return repaired
@@ -570,6 +594,10 @@ async def gen_outline(job_id: str) -> dict:
     concept_s = json.dumps(concept, ensure_ascii=False)
     bible_s = json.dumps(payload.get("bible", {}), ensure_ascii=False)
     chars_s = json.dumps(payload.get("characters", []), ensure_ascii=False)
+    character_names = {
+        _normalized_cast_name(c.get("name"))
+        for c in (payload.get("characters") or []) if isinstance(c, dict) and c.get("name")
+    }
     chunk = max(3, min(10, int(getattr(settings, "NOVEL_OUTLINE_CHUNK", 10) or 10)))
     main_line = ""
     chapters: list[schemas.ChapterPlan] = []
@@ -606,7 +634,7 @@ async def gen_outline(job_id: str) -> dict:
                     c = cand[j]
                     c.idx = start + j
                     title = valid_chapter_title(c.title)
-                    if not title or title in seen or not _plan_good(c):
+                    if not title or title in seen or not _plan_good(c, character_names):
                         chunk_failure = f"ch={start+j} title={c.title!r} goal={c.goal!r}"
                         ok = False
                         break
@@ -626,7 +654,8 @@ async def gen_outline(job_id: str) -> dict:
                 c = await _outline_single(job_id, idx, target, concept_s, bible_s, chars_s,
                                           prev, local_existing,
                                           theme=(params.get("theme") or concept.get("premise", "")),
-                                          main_line=main_line or concept.get("premise", ""))
+                                          main_line=main_line or concept.get("premise", ""),
+                                          character_names=character_names)
                 if c is None:
                     raise OutlineQualityError(
                         f"大纲第 {idx} 章自动修复后仍未通过质量校验，系统将继续自动重试优化"
