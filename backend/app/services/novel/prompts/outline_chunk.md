@@ -3,7 +3,8 @@
 【立意卡】${concept}
 【设定圣经】${bible}
 【角色】${characters}
-【全书已有标题（不得重复）】${existing_titles}
+【全书已有标题（不得重复，按全书顺序）】${existing_titles}
+【全书主线（必须贯穿）】${main_line}
 【全书目标章数】${target_chapters}
 【全书阶段规划（必须按阶段安排，不要提前/重复）】
 ${phase_plan}
@@ -18,4 +19,5 @@ ${previous}
 3. 每章包含 title/goal/conflict/key_events/hooks（至少 1 条章末钩子）；
 4. 每章 title 必须是 2–10 字的具体标题，不能是「第X章」，不得与已有标题重复；goal/conflict/key_events/hooks 必须具体，goal 不得写「推进主线」；相邻章节不得重复同一场景、同一冲突或同一事件，每章必须有新事件/新信息/新变化；
 5. 不允许与前文设定/剧情矛盾；前 3 章要有强钩子；
-5. 严格按 OutlineTree JSON Schema 输出。
+6. 必须与前文已有标题共同构成完整、连贯、不重复的全书章节目录；
+7. 严格按 OutlineTree JSON Schema 输出。

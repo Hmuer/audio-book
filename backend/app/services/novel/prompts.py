@@ -11,7 +11,7 @@ from pathlib import Path
 import re
 
 _PROMPT_DIR = Path(__file__).parent / "prompts"
-PROMPT_VERSION = "2026-12-02"
+PROMPT_VERSION = "2026-12-03"
 
 
 

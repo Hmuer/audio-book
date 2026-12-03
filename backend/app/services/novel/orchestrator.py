@@ -28,6 +28,10 @@ from .model_router import role_model
 logger = logging.getLogger("novel.orchestrator")
 
 
+class OutlineQualityError(RuntimeError):
+    """大纲质量未达标：停止任务，绝不伪造章纲继续写正文。"""
+
+
 # ---------------------------------------------------------------------------
 # 存取辅助
 # ---------------------------------------------------------------------------
@@ -359,13 +363,14 @@ def _plan_good(c: "schemas.ChapterPlan") -> bool:
 
 async def _outline_single(job_id: str, idx: int, target: int, concept_s: str, bible_s: str,
                           chars_s: str, previous: str, existing: list[str],
-                          theme: str = "") -> "schemas.ChapterPlan | None":
+                          theme: str = "", main_line: str = "") -> "schemas.ChapterPlan":
     last = None
-    for _ in range(2):
+    for _ in range(3):
         prompt = prompts.render("outline_single", idx=idx, target_chapters=target,
                                 theme=theme, concept=concept_s, bible=bible_s, characters=chars_s,
                                 previous=previous or "（开篇）",
-                                existing_titles="、".join(existing[-30:]) or "（无）")
+                                existing_titles="、".join(existing) or "（无）",
+                                main_line=main_line or "（见立意卡）")
         c = await _call_structured(job_id, "outline", prompt, schemas.ChapterPlan,
                                    system_prompt="你是小说大纲策划", temperature=0.8,
                                    max_tokens=1200, role="outline")
@@ -375,34 +380,11 @@ async def _outline_single(job_id: str, idx: int, target: int, concept_s: str, bi
         if title and title not in existing and _plan_good(c):
             c.title = title
             return c
-    # 模型连续两次失败：用已生成的目标/正文派生一个具体章节兜底，绝不让整本书因单章大纲中止
-    try:
-        concept_obj = json.loads(concept_s or "{}")
-    except Exception:
-        concept_obj = {}
-    fallback_title = ""
-    fallback_goal = ""
-    if last is not None:
-        fallback_title = valid_chapter_title(last.title)
-        fallback_goal = (last.goal or "").strip()
-        if fallback_goal in ("", "推进主线"):
-            fallback_goal = ""
-    if not fallback_title:
-        # 从目标中取前 8 个中文字符作为具体标题；再不济用“转折”+章号保证唯一
-        import re as _re
-        chars = _re.sub(r"[^\u4e00-\u9fffA-Za-z0-9]", "", fallback_goal)
-        fallback_title = (chars[:8] or "转折")
-    if fallback_title in existing:
-        fallback_title = f"{fallback_title}{idx}"
-    if not fallback_goal:
-        fallback_goal = f"围绕本书主线推进第{idx}章的核心冲突与转折，承接前章并留下章末钩子"
-    logger.warning(f"[novel] outline fallback used ch={idx} title={fallback_title} reason={last!r}")
-    return schemas.ChapterPlan(
-        idx=idx, title=fallback_title[:20], goal=fallback_goal,
-        conflict=(last.conflict if last is not None else "") or "围绕本章目标推进冲突",
-        key_events=(last.key_events if last is not None else []) or [fallback_goal],
-        hooks=(last.hooks if last is not None else []) or ["章末留下悬念或转折"],
-        word_target=int(concept_obj.get("words_per_chapter") or settings.NOVEL_CHAPTER_WORDS),
+    # 质量优先：连续 3 次不合格必须停止，不能用低质量内容假装完整
+    logger.warning(f"[novel] outline quality failed ch={idx} last={last!r}")
+    raise OutlineQualityError(
+        f"大纲第 {idx} 章连续 3 次生成质量不合格，任务已停止，不会继续生成正文；"
+        "请重试或人工补完该章大纲"
     )
 
 
@@ -443,7 +425,8 @@ async def gen_outline(job_id: str) -> dict:
             cp = prompts.render("outline_chunk", start=start, end=end, count=count,
                                 target_chapters=target, concept=concept_s, bible=bible_s,
                                 characters=chars_s, previous=previous,
-                                existing_titles="、".join(existing[-30:]) or "（无）",
+                                existing_titles="、".join(existing) or "（无）",
+                                main_line=main_line or concept.get("premise", "") or "（见立意卡）",
                                 phase_plan=_outline_phase_plan(target),
                                 theme=(params.get("theme") or concept.get("premise", "")))
             tree = await _call_structured(job_id, "outline", cp, schemas.OutlineTree,
@@ -475,9 +458,13 @@ async def gen_outline(job_id: str) -> dict:
             for idx in range(start, end + 1):
                 prev = "\n".join(f"第{c.idx}章 {c.title}：{c.goal}" for c in chapters[-8:]) or "（开篇）"
                 c = await _outline_single(job_id, idx, target, concept_s, bible_s, chars_s,
-                                          prev, local_existing, theme=(params.get("theme") or concept.get("premise", "")))
+                                          prev, local_existing,
+                                          theme=(params.get("theme") or concept.get("premise", "")),
+                                          main_line=main_line or concept.get("premise", ""))
                 if c is None:
-                    raise RuntimeError(f"大纲第 {idx} 章生成质量不合格，已中止（不会用占位章纲）")
+                    raise OutlineQualityError(
+                        f"大纲第 {idx} 章生成质量不合格，任务已停止，不会继续生成正文；请重试或人工补完该章大纲"
+                    )
                 got.append(c)
                 local_existing.append(valid_chapter_title(c.title))
         for c in got:
@@ -1011,7 +998,7 @@ STAGE_HANDLERS = {
 async def run_stage(job_id: str, stage: str, chapter_idx: int = 0) -> dict:
     # 重试失败任务时清掉旧的错误信息，避免界面一直显示上一次失败原因
     _job = await _get_job(job_id)
-    if _job is not None and _job.status == "failed":
+    if _job is not None and _job.status in ("failed", "needs_human"):
         await _set_job(job_id, status="draft", error=None)
     handler = STAGE_HANDLERS.get(stage)
     if handler is None:

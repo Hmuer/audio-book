@@ -5,7 +5,8 @@
 【设定圣经】${bible}
 【角色】${characters}
 【前情（上一章）】${previous}
-【已有标题（不能重复）】${existing_titles}
+【全书已有标题（不能重复，按全书顺序）】${existing_titles}
+【全书主线（必须贯穿）】${main_line}
 
 要求：
 - title：2–10 字，具体、有吸引力，不能是「第X章」，不能重复已有标题；

@@ -126,6 +126,17 @@ async def _finish(item_id: int, status: str, error: str | None = None) -> None:
             await s.commit()
 
 
+async def _mark_job_needs_human(job_id: str, error: str) -> None:
+    """大纲/质量门禁失败：停在人工处理，不把任务伪装成可继续。"""
+    factory = get_session_factory()
+    async with factory() as s:
+        job = await s.get(CreationJob, job_id)
+        if job and job.status not in ("blocked", "ready", "published", "cancelled", "paused"):
+            job.status = "needs_human"
+            job.error = error[:2000]
+            await s.commit()
+
+
 async def _mark_job_failed(job_id: str, error: str) -> None:
     factory = get_session_factory()
     async with factory() as s:
@@ -159,6 +170,10 @@ async def _loop() -> None:
             except NovelBudgetExceeded as e:
                 await _finish(item.id, "failed", str(e))
                 # job 已由 check_budget 置 blocked
+            except orchestrator.OutlineQualityError as e:
+                logger.warning(f"[novel.queue] outline quality gate job={item.job_id[:8]} stage={item.stage}: {e}")
+                await _finish(item.id, "failed", str(e))
+                await _mark_job_needs_human(item.job_id, str(e))
             except Exception as e:  # noqa: BLE001
                 logger.error(f"[novel.queue] item={item.id} stage={item.stage} failed: {type(e).__name__}: {e}", exc_info=True)
                 await _finish(item.id, "failed", f"{type(e).__name__}: {e}")

@@ -324,16 +324,34 @@ async def test_queue_allows_different_jobs_concurrently_but_not_same_job(db_sess
     novel_queue._RUNNING_JOBS.clear()
 
 
-async def test_outline_single_has_nonfatal_fallback(monkeypatch):
+async def test_outline_single_quality_failure_stops_without_fake_plan(monkeypatch):
     async def bad_call(*args, **kwargs):
         return orchestrator.schemas.ChapterPlan(idx=83, title="第八十三章", goal="推进主线")
     monkeypatch.setattr(orchestrator, "_call_structured", bad_call)
-    c = await orchestrator._outline_single(
-        "job_fallback", 83, 120,
-        concept_s='{"words_per_chapter": 2500}',
-        bible_s="{}", chars_s="[]", previous="（开篇）", existing=[],
-        theme="测试主题",
+    import pytest
+    with pytest.raises(orchestrator.OutlineQualityError):
+        await orchestrator._outline_single(
+            "job_quality", 83, 120,
+            concept_s='{"words_per_chapter": 2500}',
+            bible_s="{}", chars_s="[]", previous="（开篇）", existing=[],
+            theme="测试主题",
+        )
+
+
+async def test_outline_single_passes_full_title_registry(monkeypatch):
+    captured = []
+
+    async def capture_call(job_id, stage, prompt, *args, **kwargs):
+        captured.append(prompt)
+        return orchestrator.schemas.ChapterPlan(
+            idx=1, title="新的章节", goal="主角发现新的线索并做出选择",
+            conflict="线索与旧线索冲突", key_events=["发现线索"], hooks=["章末出现意外"],
+        )
+    monkeypatch.setattr(orchestrator, "_call_structured", capture_call)
+    existing = [f"旧标题{i}" for i in range(80)]
+    await orchestrator._outline_single(
+        "job_registry", 1, 120,
+        concept_s='{"words_per_chapter": 2500}', bible_s="{}", chars_s="[]",
+        previous="（开篇）", existing=existing, theme="测试主题", main_line="测试主线",
     )
-    assert c is not None
-    assert c.idx == 83 and c.title and c.title != "第八十三章"
-    assert c.goal and c.goal != "推进主线"
+    assert captured and "旧标题0" in captured[0] and "旧标题79" in captured[0]
