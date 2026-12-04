@@ -1,6 +1,7 @@
 'use client';
 
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import {
   api,
   errToLog,
@@ -2893,7 +2894,7 @@ function ZipDownloadDialog({
   shards: ZipShard[];
   urls: Record<number, string>;
 }) {
-  if (!open) return null;
+  if (!open || typeof document === 'undefined') return null;
   const ready = shards.filter(s => urls[s.idx]);
   const downloadAll = () => {
     let i = 0;
@@ -2912,8 +2913,8 @@ function ZipDownloadDialog({
     };
     tick();
   };
-  return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-4" onClick={onClose}>
+  return createPortal(
+    <div className="fixed inset-0 z-[100] flex items-center justify-center p-4" onClick={onClose}>
       <div className="absolute inset-0 bg-black/60 backdrop-blur-sm" />
       <div
         className="relative w-full max-w-lg rounded-xl border border-ink-300 bg-ink-100 shadow-2xl p-5 space-y-3"
@@ -2955,7 +2956,8 @@ function ZipDownloadDialog({
           </button>
         </div>
       </div>
-    </div>
+    </div>,
+    document.body,
   );
 }
 
