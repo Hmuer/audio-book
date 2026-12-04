@@ -2605,11 +2605,11 @@ function BuildRow({
               hover:border-brand-500/30 hover:bg-brand-500/10 hover:text-brand-300
               transition-all duration-150 disabled:opacity-40"
             style={{ height: 34 }}
-            title="导出已完成章节的 SRT 字幕（ZIP，每章一个 .srt）"
+            title="下载全部已完成章节的 SRT 字幕（ZIP，每章一个 .srt）"
           >
             {srtBusy ? (
               <span className="inline-block w-3.5 h-3.5 border-2 border-brand-400 border-t-transparent rounded-full animate-spin" />
-            ) : 'SRT'}
+            ) : '字幕 ZIP'}
           </button>
         )}
         <button
@@ -2686,6 +2686,17 @@ function BuildDetailContent({
   const [rerunning, setRerunning] = useState(false);
   const quality = detail.quality_report ?? null;
   const isDoneState = BUILD_DONE_STATES.includes(detail.status);
+  const qualityReasonLabels: Record<string, string> = {
+    duration_anomaly: '时长/字数比异常',
+    dialogue_missed: '对白漏识别',
+    empty_dialogue: '空对白',
+    many_unknown_speakers: '默认/未知说话人偏多',
+    low_confidence_speakers: '低置信说话人偏多',
+  };
+  const qualityReasonCounts = (quality?.suspicious ?? []).reduce<Record<string, number>>((acc, s) => {
+    for (const r of s.reasons ?? []) acc[r] = (acc[r] || 0) + 1;
+    return acc;
+  }, {});
 
   const onRerunChapters = async (chapters: number[]) => {
     if (!chapters.length) return;
@@ -2791,6 +2802,9 @@ function BuildDetailContent({
                 已检 {quality.checked_n} 章
                 {quality.failed_n > 0 && ` · 失败 ${quality.failed_n} 章（静音占位）`}
                 {quality.suspicious.length > 0 && ` · 可疑 ${quality.suspicious.length} 章`}
+                {Object.entries(qualityReasonCounts).map(([r, n]) => (
+                  <span key={r}> · {qualityReasonLabels[r] ?? r} {n}</span>
+                ))}
               </span>
             </div>
             {quality.suspicious.length > 0 && (
@@ -2812,7 +2826,7 @@ function BuildDetailContent({
           </div>
           {quality.suspicious.length > 0 && (
             <div className="text-[11px] text-amber-200/70">
-              可疑判据：字/秒比异常（正常语速约 4~6 字/秒；占位静音会高达数千字/秒）。
+              可疑判据包括：时长/字数比异常、对白漏识别、默认/未知说话人占比过高、低置信说话人偏多；每行会标注具体原因。点「重跑」只重合成该章，其余章复用。
             </div>
           )}
           {quality.suspicious.slice(0, 50).map(s => (
@@ -2827,6 +2841,13 @@ function BuildDetailContent({
               </span>
               <span className="text-amber-300 tabular-nums font-medium">
                 {s.chars_per_sec != null ? `${s.chars_per_sec} 字/秒` : '比例异常'}
+              </span>
+              <span className="flex items-center gap-1 flex-wrap">
+                {(s.reasons?.length ? s.reasons : ['duration_anomaly']).map(r => (
+                  <span key={r} className="rounded border border-amber-500/30 bg-amber-500/10 px-1.5 py-0.5 text-[10px] text-amber-200/90">
+                    {qualityReasonLabels[r] ?? r}
+                  </span>
+                ))}
               </span>
               <button
                 onClick={() => onRerunChapters([s.chapter_idx])}

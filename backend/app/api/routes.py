@@ -2069,6 +2069,7 @@ async def api_build_srt_zip(
 ):
     """导出该构建所有已完成章节的 SRT 字幕（ZIP，每章一个 .srt）。"""
     import io
+    import re
     import zipfile
     from ..db.models import Project as _Project
     factory = get_session_factory()

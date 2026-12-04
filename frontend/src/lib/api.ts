@@ -991,12 +991,17 @@ export interface BuildProgressMeta {
   server_now_ms?: number | null;
 }
 
-// H-5：可疑章（音频时长与文本长度比例异常：chars_per_sec ∉ [0.8, 25]）
+// H-5：可疑章（时长/字数比、对白漏识别、未知/低置信说话人等）
 export interface SuspiciousChapter {
   chapter_idx: number;
   chars: number;
   duration_ms: number | null;
   chars_per_sec: number | null;
+  reasons?: string[];
+  quote_count?: number | null;
+  dialogue_count?: number | null;
+  low_conf_ratio?: number | null;
+  unknown_ratio?: number | null;
 }
 
 // H-5：build 终态质检摘要

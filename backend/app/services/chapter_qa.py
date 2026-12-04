@@ -25,6 +25,10 @@ CPS_MIN = 0.8
 CPS_MAX = 25.0
 
 _UNKNOWN_SPEAKERS = {"", "unknown", "未知", "旁白", "其他", "narrator"}
+# 默认音色/未知说话人占比阈值：群众对白、呼语等本来就会回退默认音色，
+# 15% 过严会导致大量误报；超过一半才视为「归属可能整体失效」。
+UNKNOWN_RATIO_MAX = 0.5
+LOW_CONF_RATIO_MAX = 0.5
 _SPEAKABLE_RE = re.compile(r"[\u4e00-\u9fffA-Za-z0-9]")
 
 
@@ -97,9 +101,9 @@ def assess_chapter_quality(
                 unk += 1
         low_conf_ratio = low / dlg_count
         unknown_ratio = unk / dlg_count
-        if unknown_ratio > 0.15:
+        if unknown_ratio > UNKNOWN_RATIO_MAX:
             reasons.append("many_unknown_speakers")
-        if low_conf_ratio > 0.30:
+        if low_conf_ratio > LOW_CONF_RATIO_MAX:
             reasons.append("low_confidence_speakers")
 
     return {
