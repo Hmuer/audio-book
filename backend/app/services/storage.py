@@ -206,8 +206,11 @@ class S3Storage(StorageBackend):
                 # 大书整包 ZIP 是 GB 级分片上传：COS 在弱网/大分片下容易超过
                 # botocore 默认 60s read timeout（实测 5GB+ 整书打包在 part 3 超时，
                 # 构建卡在 packaging）。放宽连接/读取超时并提高重试次数。
-                connect_timeout=30,
-                read_timeout=600,
+                # read_timeout 直接拉到 1 小时：4.7GB 单包分片上传时，单个
+                # UploadPart 在慢速网络下可能长时间没有响应，宁可长时间等待，
+                # 也不要中途失败导致整本重新打包。
+                connect_timeout=60,
+                read_timeout=3600,
                 retries={"max_attempts": 5, "mode": "standard"},
                 # botocore 新版本默认给 UploadPart 加可选校验和并改用 aws-chunked。
                 # COS 会拒绝这种不带 Content-Length 的分片请求。
