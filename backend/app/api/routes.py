@@ -606,18 +606,27 @@ class RetryFailedBuildRequest(BaseModel):
     chapters: list[int] | None = None
 
 
-def _direct_object_url(project_id: str, build_id: str, filename: str | None) -> str | None:
+def _direct_object_url(
+    project_id: str, build_id: str, filename: str | None,
+    *, download_name: str | None = None,
+) -> str | None:
     """G-4/G-5：对象存储产物的签名下载链接；local 后端返回 None。
 
     用于「本地副本已按决策 6 清理」的场景：此时本地文件不存在是**正常状态**，
     应把请求重定向到对象存储，而不是报 404。
+    download_name：给 COS 的 ResponseContentDisposition，保证下载文件名是书名/章节区间，
+    而不是内部 build_id 文件名。
     """
     if not filename:
         return None
     st = get_storage()
     if not st.archives_remotely:
         return None
-    return st.url(media_key(project_id, build_id, filename))
+    return st.url(
+        media_key(project_id, build_id, filename),
+        filename=download_name,
+        disposition="attachment" if download_name else "inline",
+    )
 
 
 def _safe_download_name_build(book_title: str | None, build_id: str, ext: str) -> str:
@@ -1393,6 +1402,7 @@ async def api_media_sign(
         if st.archives_remotely:
             # 直链需要产物文件名来拼 key（本地 token 路径不需要，故只在远端时解析）
             filename: str | None = None
+            download_name: str | None = None
             if kind_norm == "chapter_mp3":
                 art = (
                     await s.execute(
@@ -1407,14 +1417,28 @@ async def api_media_sign(
                 shards = _parse_zip_shards(b)
                 if shards:
                     si = 0 if idx is None else max(0, min(int(idx), len(shards) - 1))
-                    filename = shards[si]["filename"]
+                    shard = shards[si]
+                    filename = shard["filename"]
+                    proj = await s.get(Project, b.project_id)
+                    book_title = proj.book_title if proj else None
+                    if len(shards) > 1:
+                        download_name = (
+                            _safe_download_name_build(book_title, b.build_id, "")
+                            + f"_第{int(shard['start']) + 1:03d}-{int(shard['end']) + 1:03d}章.zip"
+                        )
+                    else:
+                        download_name = _safe_download_name_build(book_title, b.build_id, ".zip")
             # 归档失败时本地副本仍在；此时直链可能指向根本不存在的对象。
             # 优先用本地签名下载，仅在本地已清理时返回 COS 直链。
             if filename and not (Path(settings.AUDIO_DIR) / filename).is_file():
                 if kind_norm == "chapter_mp3":
                     await ensure_chapter_seekable(b.project_id, build_id, filename)
             if filename and not (Path(settings.AUDIO_DIR) / filename).is_file():
-                direct = st.url(media_key(b.project_id, build_id, filename))
+                direct = st.url(
+                    media_key(b.project_id, build_id, filename),
+                    filename=download_name,
+                    disposition="attachment" if download_name else "inline",
+                )
                 if direct:
                     # COS 链接已签名，不需要媒体 token 记录。
                     return {"token": None, "expires_at": None, "url": direct, "direct": True}
@@ -1880,14 +1904,6 @@ async def api_build_download_all(
         if proj:
             book_title = proj.book_title
 
-    audio_dir = Path(settings.AUDIO_DIR)
-    zip_path = audio_dir / zip_filename
-    if not zip_path.is_file():
-        # G-5：对象存储 + 本地已清理时，本地文件不存在是正常状态 → 重定向到签名链接。
-        direct = _direct_object_url(project_id, build_id, zip_filename)
-        if direct:
-            return RedirectResponse(url=direct, status_code=307)
-        raise HTTPException(404, "ZIP 文件不存在")
     if shard_total > 1:
         download_name = (
             _safe_download_name_build(book_title, build_id, "")
@@ -1895,6 +1911,16 @@ async def api_build_download_all(
         )
     else:
         download_name = _safe_download_name_build(book_title, build_id, ".zip")
+    audio_dir = Path(settings.AUDIO_DIR)
+    zip_path = audio_dir / zip_filename
+    if not zip_path.is_file():
+        # G-5：对象存储 + 本地已清理时，本地文件不存在是正常状态 → 重定向到签名链接。
+        direct = _direct_object_url(
+            project_id, build_id, zip_filename, download_name=download_name,
+        )
+        if direct:
+            return RedirectResponse(url=direct, status_code=307)
+        raise HTTPException(404, "ZIP 文件不存在")
     ascii_name = urllib.parse.quote(download_name.encode("utf-8"), safe="")
     headers = {
         "Content-Disposition": f"attachment; filename*=UTF-8''{ascii_name}"
