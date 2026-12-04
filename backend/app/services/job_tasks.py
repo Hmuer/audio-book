@@ -570,6 +570,25 @@ async def _recover_build_orphan(job: JobTask) -> bool:
                     )
                     final_error = f"{type(e).__name__}: {e}"
                     final_status = "failed"
+                    # 关键：恢复 runner 失败时也要把 Build 落成 failed，
+                    # 否则 Build 会永远停在 running/packaging（前端一直显示合成中）。
+                    try:
+                        f2 = get_session_factory()
+                        async with f2() as s2:
+                            b2 = await s2.get(Build, build_snapshot["build_id"])
+                            if b2 and b2.status not in (
+                                "success", "partial_success", "failed", "cancelled", "paused"
+                            ):
+                                b2.status = "failed"
+                                b2.progress_msg = (
+                                    f"合成失败: {type(e).__name__}: {e}"
+                                )[:200]
+                                b2.completed_at = datetime.now(UTC).replace(tzinfo=None)
+                                await s2.commit()
+                    except Exception as e2:
+                        logger.error(
+                            f"[job_task][build][runner] 写 Build 失败状态失败: {e2}"
+                        )
         except asyncio.CancelledError:
             final_status = "cancelled"
             final_error = "build recover worker cancelled"

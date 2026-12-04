@@ -203,7 +203,12 @@ class S3Storage(StorageBackend):
             config=_BotoConfig(
                 signature_version="s3v4",
                 s3={"addressing_style": "path" if self._path_style else "virtual"},
-                retries={"max_attempts": 3, "mode": "standard"},
+                # 大书整包 ZIP 是 GB 级分片上传：COS 在弱网/大分片下容易超过
+                # botocore 默认 60s read timeout（实测 5GB+ 整书打包在 part 3 超时，
+                # 构建卡在 packaging）。放宽连接/读取超时并提高重试次数。
+                connect_timeout=30,
+                read_timeout=600,
+                retries={"max_attempts": 5, "mode": "standard"},
                 # botocore 新版本默认给 UploadPart 加可选校验和并改用 aws-chunked。
                 # COS 会拒绝这种不带 Content-Length 的分片请求。
                 request_checksum_calculation="when_required",
