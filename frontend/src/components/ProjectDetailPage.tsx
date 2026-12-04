@@ -17,6 +17,7 @@ import {
   ChapterSummary,
   ChapterDetail,
   QueueSnapshot,
+  ZipShard,
 } from '@/lib/api';
 import { parseTime, relativeTime, fmtElapsed } from '@/lib/time';
 import { normalizeGender } from '@/lib/voiceUtils';
@@ -2355,7 +2356,6 @@ function BuildRow({
   const [retrying, setRetrying] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const [pausing, setPausing] = useState(false);
-  const [srtBusy, setSrtBusy] = useState(false);
 
   const pct =
     item.total_chapters > 0
@@ -2423,26 +2423,6 @@ function BuildRow({
       alert(`继续失败: ${e?.message || e}`);
     } finally {
       setPausing(false);
-    }
-  };
-
-  // 导出整本 SRT 字幕（ZIP，每章一个 .srt；含已完成章节）
-  const onExportSrt = async () => {
-    setSrtBusy(true);
-    try {
-      const { filename, blob } = await api.buildSrtZip(projectId, item.build_id);
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = filename;
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-      setTimeout(() => URL.revokeObjectURL(url), 10000);
-    } catch (e: any) {
-      alert(`导出 SRT 失败: ${e?.message || e}`);
-    } finally {
-      setSrtBusy(false);
     }
   };
 
@@ -2596,22 +2576,6 @@ function BuildRow({
             )}
           </button>
         )}
-        {item.completed_chapters > 0 && (
-          <button
-            onClick={onExportSrt}
-            disabled={srtBusy}
-            className="inline-flex items-center justify-center shrink-0 rounded-md px-2
-              border border-ink-300/70 bg-ink-200 text-ink-600 text-[11px] font-semibold
-              hover:border-brand-500/30 hover:bg-brand-500/10 hover:text-brand-300
-              transition-all duration-150 disabled:opacity-40"
-            style={{ height: 34 }}
-            title="下载全部已完成章节的 SRT 字幕（ZIP，每章一个 .srt）"
-          >
-            {srtBusy ? (
-              <span className="inline-block w-3.5 h-3.5 border-2 border-brand-400 border-t-transparent rounded-full animate-spin" />
-            ) : '字幕 ZIP'}
-          </button>
-        )}
         <button
           onClick={onDelete}
           disabled={deleting}
@@ -2680,6 +2644,7 @@ function BuildDetailContent({
 }) {
   // F-7：ZIP 可能是多分片，按分片下标存放签名 URL
   const [zipUrls, setZipUrls] = useState<Record<number, string>>({});
+  const [zipDialogOpen, setZipDialogOpen] = useState(false);
   const zipShards = detail.zip_shards ?? [];
   // F-5：分批渲染 + 只签发可见区间
   // H-5：质检可疑章重跑（单章 / 全部）
@@ -2745,20 +2710,15 @@ function BuildDetailContent({
             TTS {detail.tts_calls} 次 / {detail.tts_chars?.toLocaleString()} 字
           </span>
         )}
-        {zipShards.length === 1 && zipUrls[0] && (
-          <a
+        {zipShards.length > 0 && (
+          <button
+            onClick={() => setZipDialogOpen(true)}
             className="btn-primary !py-1.5 !px-3 text-xs ml-auto"
-            href={zipUrls[0]}
-            download
+            title={zipShards.length > 1 ? `下载整书 ZIP（共 ${zipShards.length} 卷）` : '下载全部 ZIP'}
           >
             <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round" className="mr-1"><rect x="2" y="7" width="13" height="13" rx="2"/><path d="M8 7V5a2 2 0 0 1 2-2h4.586a1 1 0 0 1 .707.293l5.414 5.414a1 1 0 0 1 .293.707V18a2 2 0 0 1-2 2"/></svg>
-            下载全部 ZIP
-          </a>
-        )}
-        {zipShards.length > 1 && (
-          <span className="chip-soft ml-auto" title="为控制单包体积与下载可靠性，已按章节区间分卷打包">
-            ZIP 共 {zipShards.length} 卷
-          </span>
+            {zipShards.length > 1 ? `下载分卷 ZIP（${zipShards.length}）` : '下载全部 ZIP'}
+          </button>
         )}
       </div>
 
@@ -2911,6 +2871,90 @@ function BuildDetailContent({
         className="max-h-[500px] overflow-y-auto pr-1"
         emptyText="暂无章节产物"
       />
+
+      <ZipDownloadDialog
+        open={zipDialogOpen}
+        onClose={() => setZipDialogOpen(false)}
+        title="整书音频"
+        shards={zipShards}
+        urls={zipUrls}
+      />
+    </div>
+  );
+}
+
+// =================== ZIP 下载弹窗 ===================
+function ZipDownloadDialog({
+  open, onClose, title, shards, urls,
+}: {
+  open: boolean;
+  onClose: () => void;
+  title: string;
+  shards: ZipShard[];
+  urls: Record<number, string>;
+}) {
+  if (!open) return null;
+  const ready = shards.filter(s => urls[s.idx]);
+  const downloadAll = () => {
+    let i = 0;
+    const tick = () => {
+      if (i >= shards.length) return;
+      const s = shards[i++];
+      const url = urls[s.idx];
+      if (!url) { tick(); return; }
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = s.filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(tick, 600);
+    };
+    tick();
+  };
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center p-4" onClick={onClose}>
+      <div className="absolute inset-0 bg-black/60 backdrop-blur-sm" />
+      <div
+        className="relative w-full max-w-lg rounded-xl border border-ink-300 bg-ink-100 shadow-2xl p-5 space-y-3"
+        onClick={e => e.stopPropagation()}
+      >
+        <div className="flex items-start justify-between gap-3">
+          <div>
+            <div className="font-semibold text-ink-800">下载整书 ZIP</div>
+            <div className="text-xs text-ink-500 mt-1">
+              {title} · 共 {shards.length} 卷{shards.length > 1 ? '（受单包体积限制，按章节分卷；每卷自包含 MP3/LRC/SRT）' : '（整书单包）'}
+            </div>
+          </div>
+          <button className="text-ink-500 hover:text-ink-800 text-lg leading-none" onClick={onClose} title="关闭">×</button>
+        </div>
+        <div className="space-y-2 max-h-[45vh] overflow-y-auto pr-1">
+          {shards.map(s => (
+            <div key={s.idx} className="flex items-center gap-2 rounded-lg border border-ink-300/70 bg-ink-200 px-3 py-2">
+              <div className="min-w-0 flex-1">
+                <div className="text-xs text-ink-700 tabular-nums">第 {String(s.start_chapter).padStart(3, '0')}–{String(s.end_chapter).padStart(3, '0')} 章</div>
+                <div className="text-[11px] text-ink-500 truncate">{s.filename}</div>
+              </div>
+              <span className="text-[11px] text-ink-500 tabular-nums">{s.size_kb ? formatSize(s.size_kb * 1024) : ''}</span>
+              <a
+                className="btn-primary !py-1.5 !px-3 text-xs shrink-0"
+                href={urls[s.idx] ?? undefined}
+                download
+                aria-disabled={!urls[s.idx]}
+                onClick={e => { if (!urls[s.idx]) e.preventDefault(); }}
+              >
+                {urls[s.idx] ? '下载' : '签发中…'}
+              </a>
+            </div>
+          ))}
+        </div>
+        <div className="flex justify-end gap-2 pt-1">
+          <button className="btn-ghost" onClick={onClose}>关闭</button>
+          <button className="btn-primary" onClick={downloadAll} disabled={ready.length === 0 || shards.length < 2}>
+            下载全部分卷（{ready.length} 个）
+          </button>
+        </div>
+      </div>
     </div>
   );
 }
