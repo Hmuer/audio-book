@@ -5,10 +5,12 @@
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 
 from sqlalchemy import select
+from sqlalchemy.exc import OperationalError
 
 from ...db.session import get_session_factory
 from ...db.models import CreationJob, NovelLlmUsage
@@ -62,21 +64,33 @@ async def record_usage(
         return 0.0
     cost = cost_of(usage)
     factory = get_session_factory()
-    async with factory() as s:
-        s.add(NovelLlmUsage(
-            job_id=job_id,
-            chapter_idx=int(chapter_idx or 0),
-            stage=stage or "",
-            model=usage.model or "",
-            tokens_in=int(usage.tokens_in or 0),
-            tokens_out=int(usage.tokens_out or 0),
-            cost_cny=cost,
-            estimated=bool(estimated or usage.estimated),
-        ))
-        job = await s.get(CreationJob, job_id)
-        if job is not None:
-            job.spent_cny = float(job.spent_cny or 0.0) + cost
-        await s.commit()
+
+    async def _write_once() -> None:
+        async with factory() as s:
+            s.add(NovelLlmUsage(
+                job_id=job_id,
+                chapter_idx=int(chapter_idx or 0),
+                stage=stage or "",
+                model=usage.model or "",
+                tokens_in=int(usage.tokens_in or 0),
+                tokens_out=int(usage.tokens_out or 0),
+                cost_cny=cost,
+                estimated=bool(estimated or usage.estimated),
+            ))
+            job = await s.get(CreationJob, job_id)
+            if job is not None:
+                job.spent_cny = float(job.spent_cny or 0.0) + cost
+            await s.commit()
+
+    # SQLite 并发写入偶发 locked；记账不能因为瞬时锁把整章写作打断。
+    for attempt in range(5):
+        try:
+            await _write_once()
+            return cost
+        except OperationalError as e:
+            if "database is locked" not in str(e).lower() or attempt == 4:
+                raise
+            await asyncio.sleep(0.2 * (2 ** attempt))
     return cost
 
 

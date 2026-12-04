@@ -2653,7 +2653,7 @@ async def _do_prepare_project_async(project_id: str) -> ProjectPrepareResp:
                         async with factory() as _ps:
                             for _ci, _attrs in out:
                                 await _replace_chapter_dialogues(_ps, project_id, _ci, _attrs)
-                            await _ps.commit()
+                                await _ps.commit()
                     except Exception as _pe:
                         logger.warning(
                             f"[project_prepare] project_id={project_id[:8]}... "
@@ -2941,7 +2941,8 @@ async def _do_prepare_project_async(project_id: str) -> ProjectPrepareResp:
                             _ss, project_id, _ch.idx, _attrs,
                             instruction_map=instruction_map, emotion_map=emotion_map,
                         )
-                    await _ss.commit()
+                        # 逐章提交：避免一次长事务持有 SQLite 写锁，阻塞小说用量等并发写入
+                        await _ss.commit()
                 logger.info(
                     f"[project_prepare] project_id={project_id[:8]}... "
                     f"逐章写回情绪/指令完成 chapters={len(chapters)}"

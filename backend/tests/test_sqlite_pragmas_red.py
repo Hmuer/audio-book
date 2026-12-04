@@ -7,7 +7,7 @@
 
 修复：连接建立时统一设置
   - journal_mode=WAL     读写不互相阻塞
-  - busy_timeout=5000    遇锁最多等 5s 而不是立即失败
+  - busy_timeout=30000    遇锁最多等 30s 而不是立即失败
   - synchronous=NORMAL   WAL 下的推荐搭配
 """
 from __future__ import annotations
@@ -17,7 +17,7 @@ import pytest
 
 @pytest.mark.asyncio
 async def test_b7_sqlite_pragmas_applied(_isolate_data_dir):
-    """init_db 后连接必须处于 WAL + busy_timeout=5000 + synchronous=NORMAL。"""
+    """init_db 后连接必须处于 WAL + busy_timeout=30000 + synchronous=NORMAL。"""
     from sqlalchemy import text
 
     from backend.app.db.session import get_engine, init_db
@@ -32,8 +32,8 @@ async def test_b7_sqlite_pragmas_applied(_isolate_data_dir):
     assert str(journal_mode).lower() == "wal", (
         f"journal_mode 应为 wal（避免读写互相阻塞），实际 {journal_mode!r}"
     )
-    assert int(busy_timeout) == 5000, (
-        f"busy_timeout 应为 5000，实际 {busy_timeout!r}"
+    assert int(busy_timeout) == 30000, (
+        f"busy_timeout 应为 30000，实际 {busy_timeout!r}"
     )
     # synchronous: 0=OFF, 1=NORMAL, 2=FULL
     assert int(synchronous) == 1, (
@@ -54,4 +54,4 @@ async def test_b7_pragmas_survive_multiple_connections(_isolate_data_dir):
     for _ in range(2):
         async with engine.connect() as conn:
             busy_timeout = (await conn.execute(text("PRAGMA busy_timeout"))).scalar()
-            assert int(busy_timeout) == 5000
+            assert int(busy_timeout) == 30000

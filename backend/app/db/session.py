@@ -25,7 +25,8 @@ def _install_sqlite_pragmas(engine: AsyncEngine) -> None:
       build worker 每章多次 commit，会与 prepare 后台、JobTask 看门狗、API 请求
       抢同一把写锁，很容易触发 `database is locked`——而该异常在 worker 内会被
       当作「整章失败」降级成静音占位。
-    - `busy_timeout=5000`：遇到锁时最多等 5s 再报错，避免瞬时争抢即失败。
+    - `busy_timeout=30000`：遇到锁时最多等 30s 再报错；长事务已尽量拆短，
+      但 prepare 写回/构建仍可能与写作记账并发。
     - `synchronous=NORMAL`：WAL 下的推荐搭配，兼顾安全与写入吞吐。
 
     说明：这里**不**开启 `foreign_keys=ON`。本项目的级联删除全部由 ORM 的
@@ -39,7 +40,7 @@ def _install_sqlite_pragmas(engine: AsyncEngine) -> None:
         cursor = dbapi_conn.cursor()
         try:
             cursor.execute("PRAGMA journal_mode=WAL")
-            cursor.execute("PRAGMA busy_timeout=5000")
+            cursor.execute("PRAGMA busy_timeout=30000")
             cursor.execute("PRAGMA synchronous=NORMAL")
         finally:
             cursor.close()
@@ -53,7 +54,7 @@ def get_engine() -> AsyncEngine:
             settings.DATABASE_URL,
             echo=False,
             future=True,
-            connect_args={"check_same_thread": False} if is_sqlite else {},
+            connect_args={"check_same_thread": False, "timeout": 30} if is_sqlite else {},
         )
         if is_sqlite:
             _install_sqlite_pragmas(_engine)
