@@ -314,7 +314,7 @@ class Settings(BaseSettings):
     # 保留且带章节指纹 —— 重跑只补录上次 rejected/failed 的章。
     POLISH_CONCURRENCY: int = 4
 
-    # 旧分卷配置保留解析兼容；新构建始终生成一个整书 ZIP。
+    # 整书 ZIP 分卷大小（章/卷）；0=单整包。大书（>3GB）建议 100，避免单包上传超时。
     ZIP_SHARD_CHAPTERS: int = 0
 
     # ============ 对象存储（腾讯云 COS，走 S3 兼容协议）============

@@ -3338,9 +3338,11 @@ async def _run_build_inner(
                 if remote_cleanup_mode and not ok2:
                     raise _RemoteArchiveError(f"第 {_c.idx+1} 章 SRT 上传对象存储失败")
 
-    # 新构建只生成一个整书 ZIP；旧版分卷清单仍由下载/删除逻辑兼容。
+    # 分卷：ZIP_SHARD_CHAPTERS>0 时按配置分卷（大书单包 4GB+ 上传易超时）；
+    # 0 = 单整包。旧版分卷清单仍由下载/删除逻辑兼容。
     # 对象存储省盘模式直接流式上传，避免先在本地生成整包。
-    shard_ranges = _zip_shard_ranges(total, 0)
+    _shard_size = int(getattr(settings, "ZIP_SHARD_CHAPTERS", 0) or 0)
+    shard_ranges = _zip_shard_ranges(total, _shard_size)
     zip_shards: list[dict] = []
     chapter_titles = [c.title for c in chapters]
 
