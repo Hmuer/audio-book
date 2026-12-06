@@ -25,7 +25,7 @@ from sqlalchemy.exc import IntegrityError
 
 from ...ai.base import BaseLLMProvider
 from ...ai.factory import get_llm
-from ...core.config import settings
+from ...core.config import _parse_providers_config, get_active, settings
 from ...db.models import (
     AppSetting,
     InspirationItem,
@@ -71,10 +71,36 @@ def _new_run_id() -> str:
 
 
 def active_llm_model() -> str:
-    """本次运行使用的模型名：INSPIRATION_LLM_MODEL 为空则用当前激活 LLM。"""
-    return (settings.INSPIRATION_LLM_MODEL or "").strip() or str(
-        getattr(settings, "ACTIVE_LLM_MODEL", "") or ""
-    )
+    """本次运行使用的模型名，写入 inspiration_runs.llm_model 供详情页展示。
+
+    - INSPIRATION_LLM_MODEL 显式配置时优先用它（可覆盖激活模型）；
+    - 否则读真实激活指针 get_active("llm")（PROVIDERS_CONFIG.active），
+      返回「provider label / model_id」格式（如 "Magpie / group/book"）；
+    - 无激活时返回空串。
+
+    注意：不能读 settings.ACTIVE_LLM_MODEL —— 那是历史迁移遗留的扁平字段，
+    与 PROVIDERS_CONFIG 的真实激活状态不同步（会误显示 MiniMax-M3）。
+    """
+    explicit = (settings.INSPIRATION_LLM_MODEL or "").strip()
+    if explicit:
+        return explicit
+    # 真实激活指针：只认 PROVIDERS_CONFIG.active.llm。get_active() 在 active 缺失时
+    # 会回退到废弃的扁平字段 ACTIVE_LLM_PROVIDER/ACTIVE_LLM_MODEL，不能用于判定有无激活。
+    cfg = _parse_providers_config()
+    active = cfg.get("active", {}).get("llm") or {}
+    pid = str(active.get("provider_id") or "").strip()
+    mid = str(active.get("model_id") or "").strip()
+    if not pid and not mid:
+        return ""
+    _pid, _mid, prov = get_active("llm")
+    label = ""
+    if prov is not None:
+        label = str(prov.get("label") or prov.get("id") or pid or "")
+    else:
+        label = pid
+    if label and mid:
+        return f"{label} / {mid}"
+    return mid or label
 
 
 def _llm_kwargs() -> dict[str, Any]:

@@ -323,3 +323,44 @@ async def test_generate_api_returns_409_when_running(_isolate_data_dir, admin_to
         assert r.status_code == 409
         assert r.json()["detail"] == "已有生成任务在运行中，请稍候"
 
+
+
+# ---------------------------------------------------------------------------
+# active_llm_model：读真实激活指针，而非废弃的 ACTIVE_LLM_MODEL
+# ---------------------------------------------------------------------------
+
+def _providers_cfg(active_llm: dict | None = None):
+    return json.dumps({
+        "providers": [
+            {"id": "magpie", "label": "Magpie", "enabled": True,
+             "api_key": "k", "base_url": "https://magpie.ls-lh.cn/v1",
+             "models": [{"id": "group/book", "kind": "llm"}]},
+        ],
+        "active": {"tts": {}, "llm": active_llm or {}, "image": {}},
+    }, ensure_ascii=False)
+
+
+def test_active_llm_model_prefers_explicit_override(monkeypatch):
+    from backend.app.core import config as cfgmod
+    monkeypatch.setattr(cfgmod.settings, "INSPIRATION_LLM_MODEL", "my-custom-model")
+    assert pipeline.active_llm_model() == "my-custom-model"
+
+
+def test_active_llm_model_reads_active_pointer(monkeypatch):
+    from backend.app.core import config as cfgmod
+    monkeypatch.setattr(cfgmod.settings, "INSPIRATION_LLM_MODEL", "")
+    monkeypatch.setattr(
+        cfgmod.settings, "PROVIDERS_CONFIG",
+        _providers_cfg({"provider_id": "magpie", "model_id": "group/book"}),
+    )
+    # 即便废弃的扁平字段仍是 MiniMax-M3，也必须读真实指针
+    monkeypatch.setattr(cfgmod.settings, "ACTIVE_LLM_MODEL", "MiniMax-M3")
+    assert pipeline.active_llm_model() == "Magpie / group/book"
+
+
+def test_active_llm_model_empty_without_active(monkeypatch):
+    from backend.app.core import config as cfgmod
+    monkeypatch.setattr(cfgmod.settings, "INSPIRATION_LLM_MODEL", "")
+    monkeypatch.setattr(cfgmod.settings, "PROVIDERS_CONFIG",
+                        _providers_cfg({"provider_id": None, "model_id": None}))
+    assert pipeline.active_llm_model() == ""
