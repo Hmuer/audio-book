@@ -1,6 +1,7 @@
 'use client';
 
 import { useCallback, useEffect, useState, type ReactNode } from 'react';
+import { createPortal } from 'react-dom';
 import { api, errToLog, InspirationCreateValidationError } from '@/lib/api';
 import { formatDateTime } from '@/lib/time';
 import {
@@ -148,59 +149,57 @@ const PROTAGONIST_FIELDS: [string, string][] = [
   ['identity', '身份'], ['desire', '欲望'], ['obstacle', '阻碍'], ['golden_finger', '金手指'],
 ];
 
-/* -------- 一键创建下拉按钮（桌面右栏 / 移动吸底共用，各自独立菜单状态） -------- */
-function CreateSplitButton({ createdType, createdRedirect, createBusy, primaryLabel, onPick }: {
+/* -------- 一键创建：两个独立按钮（小说 / 漫剧），状态互不影响 --------
+   未创建：小说=primary、漫剧=ghost，均可用；
+   已创建：对应按钮变为「已创建小说/漫剧」，点击跳转原项目，不再重复创建；
+   后端限制一条灵感只能建一个项目，另一种点击会 409 → 调用方给可读提示。 */
+function CreateActions({ createdType, createdRedirect, createBusy, compact, onCreate }: {
   createdType: string | null;
   createdRedirect: string;
   createBusy: 'novel' | 'drama' | null;
-  primaryLabel: string;
-  onPick: (target: 'novel' | 'drama') => void;
+  /** 吸底栏用紧凑尺寸 */
+  compact?: boolean;
+  onCreate: (target: 'novel' | 'drama') => void;
 }) {
-  const [menuOpen, setMenuOpen] = useState(false);
-  const gotoCreated = () => { if (createdType && createdRedirect) goto(createdRedirect); };
+  const novelCreated = createdType === 'novel';
+  const dramaCreated = createdType === 'drama';
+  const pad = compact ? '!py-1.5 !px-2 text-[12px]' : '';
+  const novelLabel = novelCreated ? '已创建小说' : (createBusy === 'novel' ? '创建中…' : '一键创建小说');
+  const dramaLabel = dramaCreated ? '已创建漫剧' : (createBusy === 'drama' ? '创建中…' : '一键创建漫剧');
+  const titleFor = (created: boolean, target: string) =>
+    created ? '点击查看已创建的项目' : `创建${target === 'novel' ? '小说' : '漫剧草稿'}项目`;
 
-  return (
-    <div className="relative w-full min-w-0">
-      <div className="flex">
-        <button type="button" className="btn-primary !rounded-r-none flex-1 min-w-0"
-          disabled={!!createBusy}
-          onClick={() => {
-            if (createdType) gotoCreated();
-            else setMenuOpen(v => !v);
-          }}>
-          {createBusy ? '创建中…' : primaryLabel}
-        </button>
-        <button type="button" className="btn-primary !rounded-l-none !px-2 shrink-0" aria-label="展开创建选项"
-          disabled={!!createBusy}
-          onClick={() => setMenuOpen(v => !v)}>
-          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round"
-            className={`transition-transform ${menuOpen ? 'rotate-180' : ''}`}>
-            <polyline points="6 9 12 15 18 9" />
-          </svg>
-        </button>
+  const novelBtn = (
+    <button type="button"
+      className={`${novelCreated ? 'btn-ghost' : 'btn-primary'} ${pad} flex-1 min-w-0`}
+      disabled={createBusy === 'novel'}
+      title={titleFor(novelCreated, 'novel')}
+      onClick={() => (novelCreated && createdRedirect) ? goto(createdRedirect) : onCreate('novel')}>
+      {novelLabel}
+    </button>
+  );
+  const dramaBtn = (
+    <button type="button"
+      className={`btn-ghost ${pad} flex-1 min-w-0`}
+      disabled={createBusy === 'drama'}
+      title={titleFor(dramaCreated, 'drama')}
+      onClick={() => (dramaCreated && createdRedirect) ? goto(createdRedirect) : onCreate('drama')}>
+      {dramaLabel}
+    </button>
+  );
+
+  if (compact) {
+    return (
+      <div className="flex items-center gap-2 flex-1 min-w-0">
+        {novelBtn}
+        {dramaBtn}
       </div>
-      {menuOpen && (
-        <>
-          <div className="fixed inset-0 z-40" onClick={() => setMenuOpen(false)} />
-          <div className="absolute right-0 top-full mt-1.5 z-50 min-w-[200px] p-1.5 animate-scale-in shadow-[0_20px_50px_-16px_rgba(0,0,0,0.85)]"
-            style={{ background: 'rgb(var(--ink-100))', border: '1px solid rgb(var(--ink-300))', borderRadius: 'var(--radius-md)' }}>
-            <button type="button" className="w-full text-left px-3 py-2 text-[13px] transition-colors hover:bg-ink-200"
-              style={{ borderRadius: 'var(--radius-xs)', color: 'rgb(var(--ink-800))' }}
-              disabled={!!createBusy}
-              onClick={() => { setMenuOpen(false); createdType === 'novel' ? gotoCreated() : onPick('novel'); }}>
-              {createdType === 'novel' ? '已创建小说 · 点击查看' : '创建小说项目'}
-              {createBusy === 'novel' && <span className="text-ink-500 ml-1">创建中…</span>}
-            </button>
-            <button type="button" className="w-full text-left px-3 py-2 text-[13px] transition-colors hover:bg-ink-200"
-              style={{ borderRadius: 'var(--radius-xs)', color: 'rgb(var(--ink-800))' }}
-              disabled={!!createBusy}
-              onClick={() => { setMenuOpen(false); createdType === 'drama' ? gotoCreated() : onPick('drama'); }}>
-              {createdType === 'drama' ? '已创建漫剧 · 点击查看' : '创建漫剧草稿'}
-              {createBusy === 'drama' && <span className="text-ink-500 ml-1">创建中…</span>}
-            </button>
-          </div>
-        </>
-      )}
+    );
+  }
+  return (
+    <div className="space-y-2.5">
+      {novelBtn}
+      {dramaBtn}
     </div>
   );
 }
@@ -236,7 +235,7 @@ export default function InspirationDetailPage({ id }: { id: string }) {
 
   useEffect(() => { load(); }, [load]);
 
-  /* -------- 一键创建（§5.4） -------- */
+  /* -------- 一键创建（§5.4）：小说 / 漫剧两个独立入口 -------- */
   const doCreate = useCallback(async (target: 'novel' | 'drama') => {
     setMobileMenuOpen(false);
     if (createBusy) return;
@@ -257,7 +256,14 @@ export default function InspirationDetailPage({ id }: { id: string }) {
           push('error', '创建漫剧草稿失败', e.message);
         }
       } else {
-        push('error', target === 'novel' ? '创建小说项目失败' : '创建漫剧草稿失败', errMsg(e));
+        // 409：一条灵感只能创建一个项目，另一种类型再创建会被后端拒绝 → 给出可读提示
+        const raw = String((errToLog(e) as any)?.message || e || '');
+        if (/\b409\b/.test(raw.split(':')[0] || '')) {
+          const detail = raw.replace(/^HTTP \d+:\s*/, '') || '该灵感已创建过项目';
+          push('error', '无法重复创建项目', `${detail}。一条灵感只能创建一个项目；可点击「已创建${target === 'novel' ? '小说' : '漫剧'}」按钮旁的另一状态查看已有项目。`);
+        } else {
+          push('error', target === 'novel' ? '创建小说项目失败' : '创建漫剧草稿失败', errMsg(e));
+        }
       }
     } finally { setCreateBusy(null); }
   }, [id, createBusy, push, load]);
@@ -329,20 +335,27 @@ export default function InspirationDetailPage({ id }: { id: string }) {
   const canRegenerate = d.status === 'new' || d.status === 'adopted';
 
   const createdRedirect = createdType === 'novel' ? `#/novel/${createdId}` : createdType === 'drama' ? `#/drama/${createdId}` : '';
-  const primaryLabel = createdType === 'novel' ? '已创建小说' : createdType === 'drama' ? '已创建漫剧' : '一键创建';
 
   const scaleLines: string[] = [];
   if (scale.chapters || scale.words_per_chapter) scaleLines.push(`小说：${scale.chapters ?? '—'} 章 × 每章 ${scale.words_per_chapter ?? '—'} 字`);
   if (scale.episodes || scale.duration_sec) scaleLines.push(`漫剧：${scale.episodes ?? '—'} 集 × 单集 ${scale.duration_sec ?? '—'} 秒`);
 
-  /* 一键创建下拉按钮：桌面右栏 / 移动吸底各渲染一份，菜单状态独立 */
-  const createSplit = (
-    <CreateSplitButton
+  /* 一键创建：桌面右栏（纵向全宽）与移动吸底（紧凑横排）共用同一状态 */
+  const createActions = (
+    <CreateActions
       createdType={createdType}
       createdRedirect={createdRedirect}
       createBusy={createBusy}
-      primaryLabel={primaryLabel}
-      onPick={doCreate}
+      onCreate={doCreate}
+    />
+  );
+  const createActionsCompact = (
+    <CreateActions
+      createdType={createdType}
+      createdRedirect={createdRedirect}
+      createBusy={createBusy}
+      compact
+      onCreate={doCreate}
     />
   );
 
@@ -459,8 +472,29 @@ export default function InspirationDetailPage({ id }: { id: string }) {
           </SectionPanel>
         </div>
 
-        {/* ---------- 右栏 ---------- */}
+        {/* ---------- 右栏（依次：操作 / 评分 / 生成信息） ---------- */}
         <div className="space-y-5 min-w-0">
+          {/* 操作区（桌面，置顶） */}
+          <div className="glass-panel p-4 sm:p-5 space-y-2.5 animate-fade-in">
+            <div className="text-[12.5px] font-semibold text-white mb-1">操作</div>
+            {createActions}
+            <button className="btn-ghost w-full" onClick={() => setEditing(true)}>编辑</button>
+            <button className="btn-ghost w-full" disabled={!canRegenerate}
+              title={canRegenerate ? undefined : '仅「待评估 / 已采用」状态可重新生成'}
+              onClick={() => setConfirm({
+                title: '重新生成这条灵感？',
+                desc: '将重新采集信号并生成一条新灵感；当前条目会被标记为「已替代」，已创建的项目不受影响。',
+                confirmText: '重新生成', onConfirm: doRegenerate,
+              })}>重新生成</button>
+            <button className="btn-ghost w-full" style={{ color: 'rgb(var(--status-error-fg))' }} disabled={!canReject}
+              title={canReject ? undefined : '仅「待评估」状态可淘汰'}
+              onClick={() => setConfirm({
+                title: '淘汰这条灵感？',
+                desc: '淘汰后状态变为「已淘汰」，不再出现在默认筛选中，可随时在列表中查看。',
+                danger: true, confirmText: '淘汰', onConfirm: doReject,
+              })}>淘汰</button>
+          </div>
+
           {/* 评分卡：竞争度按全站约定以「蓝海度」正向展示 */}
           <SectionPanel title="评分与理由">
             <div className="flex items-end gap-3 mb-3">
@@ -501,27 +535,6 @@ export default function InspirationDetailPage({ id }: { id: string }) {
               </Row>
             )}
           </SectionPanel>
-
-          {/* 操作区（桌面） */}
-          <div className="glass-panel p-4 sm:p-5 space-y-2.5 animate-fade-in">
-            <div className="text-[12.5px] font-semibold text-white mb-1">操作</div>
-            {createSplit}
-            <button className="btn-ghost w-full" onClick={() => setEditing(true)}>编辑</button>
-            <button className="btn-ghost w-full" disabled={!canRegenerate}
-              title={canRegenerate ? undefined : '仅「待评估 / 已采用」状态可重新生成'}
-              onClick={() => setConfirm({
-                title: '重新生成这条灵感？',
-                desc: '将重新采集信号并生成一条新灵感；当前条目会被标记为「已替代」，已创建的项目不受影响。',
-                confirmText: '重新生成', onConfirm: doRegenerate,
-              })}>重新生成</button>
-            <button className="btn-ghost w-full" style={{ color: 'rgb(var(--status-error-fg))' }} disabled={!canReject}
-              title={canReject ? undefined : '仅「待评估」状态可淘汰'}
-              onClick={() => setConfirm({
-                title: '淘汰这条灵感？',
-                desc: '淘汰后状态变为「已淘汰」，不再出现在默认筛选中，可随时在列表中查看。',
-                danger: true, confirmText: '淘汰', onConfirm: doReject,
-              })}>淘汰</button>
-          </div>
         </div>
       </div>
 
@@ -529,7 +542,7 @@ export default function InspirationDetailPage({ id }: { id: string }) {
       <div className="fixed bottom-0 inset-x-0 z-40 lg:hidden"
         style={{ background: 'rgb(var(--ink-50))', borderTop: '1px solid rgb(var(--ink-300))' }}>
         <div className="px-4 py-2.5 flex items-center gap-2 max-w-[1280px] mx-auto">
-          {createSplit}
+          {createActionsCompact}
           <button className="btn-ghost shrink-0 !px-3" onClick={() => setEditing(true)}>编辑</button>
           <div className="relative shrink-0">
             <button className="btn-ghost !px-3" aria-label="更多操作"
@@ -610,8 +623,8 @@ export default function InspirationDetailPage({ id }: { id: string }) {
         }}
       />
 
-      {/* 确认弹窗 */}
-      {confirm && (
+      {/* 确认弹窗（portal 挂 body：design-language §3.7 硬规则） */}
+      {confirm && typeof document !== 'undefined' && createPortal(
         <div className="fixed inset-0 z-[80] grid place-items-center p-4" style={{ background: 'rgba(0,0,0,0.55)' }}
           onMouseDown={() => setConfirm(null)}>
           <div className="bg-ink-100 border border-ink-300 w-full max-w-[420px] p-5 animate-scale-in"
@@ -625,7 +638,8 @@ export default function InspirationDetailPage({ id }: { id: string }) {
               </button>
             </div>
           </div>
-        </div>
+        </div>,
+        document.body
       )}
     </div>
   );
@@ -721,7 +735,10 @@ function EditInspirationDialog({ item, onClose, push, onSaved }: {
 
   const fieldLabel = 'block text-[12px] font-medium text-white mb-1.5';
 
-  return (
+  // portal 挂 body：design-language §3.7 硬规则。页面 <main> 上的 animate-fade-in
+  // 会保留 transform，使内部 position:fixed 相对 main 而非视口定位，弹窗必须绕开它。
+  if (typeof document === 'undefined') return null;
+  return createPortal(
     <div className="fixed inset-0 z-[70] grid place-items-center p-4" style={{ background: 'rgba(0,0,0,0.72)' }}
       onMouseDown={() => { if (!busy) onClose(); }}>
       <div className="bg-ink-100 border border-ink-300 w-full max-w-[760px] max-h-[93vh] overflow-hidden flex flex-col animate-scale-in shadow-[0_30px_80px_-20px_rgba(0,0,0,0.9)]"
@@ -848,7 +865,8 @@ function EditInspirationDialog({ item, onClose, push, onSaved }: {
           </div>
         </div>
       </div>
-    </div>
+    </div>,
+    document.body
   );
 }
 

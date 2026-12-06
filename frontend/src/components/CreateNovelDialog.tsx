@@ -1,6 +1,7 @@
 'use client';
 
 import { useEffect, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { api } from '@/lib/api';
 import { genresForAudience, subsOf, NOVEL_GENRES, type Audience } from '@/lib/novelGenres';
 
@@ -211,7 +212,10 @@ export default function CreateNovelDialog({ open, onClose, onCreated, dialogTitl
     border: `1px solid ${active ? 'rgba(var(--brand-400),0.7)' : 'rgb(var(--ink-300))'}`,
   });
 
-  return (
+  // portal 挂 body：design-language §3.7 硬规则。父级容器的动画 transform 会把
+  // position:fixed 的包含块从视口改成本地，弹窗必须挂到 document.body 才能全屏居中。
+  if (typeof document === 'undefined') return null;
+  return createPortal(
     <div className="fixed inset-0 z-[70] grid place-items-center p-4"
       style={{ background: 'rgba(0,0,0,0.72)' }}
       onMouseDown={() => { if (!busy && !aiBusy) onClose(); }}>
@@ -351,6 +355,7 @@ export default function CreateNovelDialog({ open, onClose, onCreated, dialogTitl
           </div>
         </div>
       </div>
-    </div>
+    </div>,
+    document.body
   );
 }

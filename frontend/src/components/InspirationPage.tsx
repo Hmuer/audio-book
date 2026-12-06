@@ -1,6 +1,7 @@
 'use client';
 
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { api, errToLog, type InspirationListItem, type InspirationListResp, type InspirationStatusResp } from '@/lib/api';
 import { fmtElapsed, formatDateTime, parseTime, relativeTime } from '@/lib/time';
 import {
@@ -59,7 +60,9 @@ function ConfirmDialog({ open, title, desc, confirmText = '确认', danger, onCo
   open: boolean; title: string; desc?: string; confirmText?: string; danger?: boolean; onConfirm: () => void; onCancel: () => void;
 }) {
   if (!open) return null;
-  return (
+  // portal 挂 body：design-language §3.7 硬规则
+  if (typeof document === 'undefined') return null;
+  return createPortal(
     <div className="fixed inset-0 z-[80] grid place-items-center p-4" style={{ background: 'rgba(0,0,0,0.55)' }} onMouseDown={onCancel}>
       <div className="bg-ink-100 border border-ink-300 w-full max-w-[420px] p-5 animate-scale-in"
         style={{ borderRadius: 'var(--radius-lg)' }} onMouseDown={e => e.stopPropagation()}>
@@ -70,7 +73,8 @@ function ConfirmDialog({ open, title, desc, confirmText = '确认', danger, onCo
           <button className={danger ? 'btn-danger' : 'btn-primary'} onClick={onConfirm}>{confirmText}</button>
         </div>
       </div>
-    </div>
+    </div>,
+    document.body
   );
 }
 
@@ -656,10 +660,13 @@ function SourceDialog({ mode, source, onClose, push, onSaved, onDeleted }: {
     border: `1px solid ${active ? 'rgba(var(--brand-400),0.7)' : 'rgb(var(--ink-300))'}`,
   });
 
+  // portal 挂 body：design-language §3.7 硬规则（父级动画 transform 会让 fixed 相对容器定位）
+  if (typeof document === 'undefined') return null;
   return (
     <>
-      <div className="fixed inset-0 z-[70] grid place-items-center p-4" style={{ background: 'rgba(0,0,0,0.72)' }}
-        onMouseDown={() => { if (!busy) onClose(); }}>
+      {createPortal(
+        <div className="fixed inset-0 z-[70] grid place-items-center p-4" style={{ background: 'rgba(0,0,0,0.72)' }}
+          onMouseDown={() => { if (!busy) onClose(); }}>
         <div className="bg-ink-100 border border-ink-300 w-full max-w-[640px] max-h-[93vh] overflow-hidden flex flex-col animate-scale-in shadow-[0_30px_80px_-20px_rgba(0,0,0,0.9)]"
           style={{ borderRadius: 'var(--radius-md)' }}
           onMouseDown={e => e.stopPropagation()} role="dialog" aria-modal="true" aria-label={isEdit ? '编辑来源' : '新增来源'}>
@@ -777,7 +784,9 @@ function SourceDialog({ mode, source, onClose, push, onSaved, onDeleted }: {
             </div>
           </div>
         </div>
-      </div>
+      </div>,
+        document.body
+      )}
 
       <ConfirmDialog open={confirmDel} title="删除来源"
         desc={`确定删除「${String(source?.name || '')}」？该来源将不再参与采集；已入库的灵感证据不受影响。`}
@@ -977,10 +986,13 @@ function RunDialog({ run, onClose, push, onRetried }: {
     </div>
   );
 
+  // portal 挂 body：design-language §3.7 硬规则（父级动画 transform 会让 fixed 相对容器定位）
+  if (typeof document === 'undefined') return null;
   return (
     <>
-      <div className="fixed inset-0 z-[70] grid place-items-center p-4" style={{ background: 'rgba(0,0,0,0.72)' }}
-        onMouseDown={onClose}>
+      {createPortal(
+        <div className="fixed inset-0 z-[70] grid place-items-center p-4" style={{ background: 'rgba(0,0,0,0.72)' }}
+          onMouseDown={onClose}>
         <div className="bg-ink-100 border border-ink-300 w-full max-w-[680px] max-h-[93vh] overflow-hidden flex flex-col animate-scale-in shadow-[0_30px_80px_-20px_rgba(0,0,0,0.9)]"
           style={{ borderRadius: 'var(--radius-md)' }}
           onMouseDown={e => e.stopPropagation()} role="dialog" aria-modal="true" aria-label="运行详情">
@@ -1095,7 +1107,9 @@ function RunDialog({ run, onClose, push, onRetried }: {
             </div>
           </div>
         </div>
-      </div>
+      </div>,
+        document.body
+      )}
 
       <ConfirmDialog open={confirmRetry} title="重试本次运行"
         desc="将复用原 Run ID 原地重跑：状态重置为生成中、进度清零。确定重试？"
