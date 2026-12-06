@@ -68,7 +68,7 @@ def strip_chapter_prefix(title: str) -> str:
 # 章级标记（第X章/回/节）：一行内出现即按章处理；合体行标题从它起截取。
 # 数字字符组与 CHAPTER_SPLIT_PATTERNS 第 1 条保持一致。
 _CH_MARKER_RE = re.compile(
-    r"第[ \t]*[零〇一二三四五六七八九十百千两0-9]+[ \t]*(?:章|回(?!合)|节)"
+    r"第[ \t]*[零〇一二三四五六七八九十百千两0-9]+[ \t]*(?:章|回(?!合)|节(?!点|奏))"
 )
 # 卷级标记（第X卷/篇/部）：仅当行内没有章级标记时才是「卷分组头」
 _VOL_MARKER_RE = re.compile(
@@ -121,6 +121,36 @@ _NUMBERED_SECTION_LINE_RE = re.compile(r"^[ \t\u3000]*第\s*(\d+)\s*节\s*[:：]
 _BODY_HEADING_RE = re.compile(
     r"^[ \t\u3000]*第\s*[零〇一二三四五六七八九十百千两0-9]+\s*(?:章|回|篇|节)"
 )
+
+# 正文里常出现「第27章前哨站里...」这种引用式句子。只凭行首「第X章」会把
+# 它误切成幽灵章（实测破壁纪元出现 3 个：标题变成整段正文、章节号错位）。
+_SENTENCE_END_RE = re.compile(r"[。；;]")
+_HEADING_MAX_LEN = 80
+
+
+def _is_plausible_heading_line(line: str) -> bool:
+    """判断正则命中的一行是否真的像章节标题，而不是正文里的章节引用。
+
+    - 标题行不应包含句号/分号（正文句子常见）；
+    - 标题行不应超过 80 字（超长说明是正文段落）；
+    - 「第X章」后无空格且直接跟很长内容时，也判为正文引用。
+    """
+    s = (line or "").strip()
+    if not s or len(s) > _HEADING_MAX_LEN:
+        return False
+    if _SENTENCE_END_RE.search(s):
+        return False
+    # 「第四节点亮起白光」中的「第四节点」不是「第四节」；节点/节奏等词
+    # 常出现在正文，不能当章节标记。
+    if re.match(r"^\s*第\s*[零〇一二三四五六七八九十百千两0-9]+\s*节点", s):
+        return False
+    m = _CH_MARKER_RE.search(s)
+    if m:
+        rest = s[m.end():]
+        if rest and not rest[0].isspace() and rest[0] not in ":：、.,，":
+            if len(rest) > 30:
+                return False
+    return True
 
 
 # 中文数字 → 阿拉伯，用于章节序号归一化（仅前 99）
@@ -368,6 +398,8 @@ def split_chapters_regex(text: str, *, min_matches: Optional[int] = None) -> lis
             if len(m.group(0).strip()) > 110:
                 continue
             if re.match(r"第[^\n]{0,20}回合", m.group(0).strip()):
+                continue
+            if not _is_plausible_heading_line(m.group(0)):
                 continue
             seen_starts.add(start)
             matches.append((start, m.end(), m.group(0).strip()))

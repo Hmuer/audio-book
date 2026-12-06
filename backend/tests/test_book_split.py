@@ -224,3 +224,23 @@ def test_h21_keyword_titles_still_match():
         assert c.text.strip(), f"第 {c.idx+1} 章正文为空"
         first_line = c.text.split("\n")[0].strip()
         assert first_line != c.title.strip(), f"第 {c.idx+1} 章正文首行是标题行残留"
+
+
+def test_prose_lines_starting_with_chapter_reference_not_ghost_headings():
+    """正文里以「第X章...」「第四节点...」开头的句子不能被切成幽灵章。"""
+    text = """第1章 开端
+第一段正文。
+第27章前哨站里苏婉的影像——她的眼神里有疲惫，有坚定，还有一种林拓读不懂的东西。此刻他读懂了。那是选择留下的决绝。
+第二段正文。
+第四节点亮起白光，坐标数据涌入晶核的存储层。但就在同一刻，共鸣中断导致晶核内部空间剧烈反噬。
+第2章 继续
+第三段正文。
+第150章逃离时沾染在引擎外壳上的母巢液残留，在引擎高温和竖井符号能量的双重作用下被激活了。
+第3章 结尾
+最后一段。
+"""
+    chapters = split_chapters_regex(text, min_matches=2)
+    assert [c.title for c in chapters] == ["第1章 开端", "第2章 继续", "第3章 结尾"]
+    assert "第27章前哨站" in chapters[0].text
+    assert "第四节点亮起" in chapters[0].text
+    assert "第150章逃离" in chapters[1].text
