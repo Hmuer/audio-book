@@ -2426,6 +2426,20 @@ _EDITABLE_SETTINGS = {
     "INSPIRATION_CIRCUIT_FAILURES": ("int", "灵感", "连续失败熔断阈值"),
     "INSPIRATION_ALERT_WEBHOOK": ("str", "灵感", "告警 webhook（空则用日报告警 webhook）"),
     "INSPIRATION_RETENTION_DAYS": ("int", "灵感", "运行记录保留天数"),
+    # ---- AI 漫剧（drama）----
+    "DRAMA_ENABLED": ("bool", "AI漫剧", "启用 AI 漫剧功能（关闭后生成类接口 404、队列不启动）"),
+    "DRAMA_QUEUE_CONCURRENCY": ("int", "AI漫剧", "漫剧车道并发（同一项目内串行）"),
+    "DRAMA_SHOT_SECONDS": ("int", "AI漫剧", "默认单镜时长（秒）"),
+    "DRAMA_MAX_SHOTS_PER_EPISODE": ("int", "AI漫剧", "单集镜数硬上限"),
+    "DRAMA_MAX_EPISODES": ("int", "AI漫剧", "单项目集数上限"),
+    "DRAMA_IMAGE_CONCURRENCY": ("int", "AI漫剧", "分镜图/资产图生成并发"),
+    "DRAMA_IMAGE_TIMEOUT_SECONDS": ("int", "AI漫剧", "单图生成超时（秒）"),
+    "DRAMA_VIDEO_TIMEOUT_SECONDS": ("int", "AI漫剧", "单镜视频轮询超时（秒）"),
+    "DRAMA_BUDGET_CNY_PER_PROJECT": ("float", "AI漫剧", "单项目成本熔断阈值（元）"),
+    "DRAMA_MODEL_PRICES": ("json", "AI漫剧", "漫剧单价表 JSON（元/千token、元/张、元/千字、元/秒）"),
+    "DRAMA_LLM_TIMEOUT": ("int", "AI漫剧", "单次剧本/设定 LLM 超时（秒）"),
+    "DRAMA_PROMPT_VERSION": ("str", "AI漫剧", "Prompt 版本号"),
+    "DRAMA_TASK_TIMEOUT_HOURS": ("int", "AI漫剧", "单阶段任务超时（小时，孤儿判定）"),
 }
 
 # 需要脱敏回显的设置键（GET 回「***」+ 末 4 位；PUT 收到「***」占位时保留原值）。

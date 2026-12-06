@@ -8,7 +8,7 @@ from datetime import UTC, datetime
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from ..db.models import DramaProject
+from ...db.models import DramaProject
 
 
 def _utcnow() -> datetime:
@@ -47,8 +47,13 @@ async def create_drama_project(
     duration_target_sec: int = 90,
     aspect_ratio: str = "9:16",
     source_inspiration_id: int | None = None,
+    source_type: str = "manual",
+    script_source_text: str | None = None,
+    narrator_voice_id: str | None = None,
+    budget_cny: float | None = None,
+    prompt_version: str | None = None,
 ) -> tuple[DramaProject, bool]:
-    """创建漫剧草稿。返回 (project, 是否幂等命中已存在)。
+    """创建漫剧项目（草稿/手动/粘贴原著）。返回 (project, 是否幂等命中已存在)。
 
     幂等：source_inspiration_id 非空时，重复创建返回已存在的草稿。
     （数据库部分唯一索引 ux_drama_projects_source_insp 兜底并发。）
@@ -61,6 +66,8 @@ async def create_drama_project(
         protagonist_json = json.dumps(protagonist_json, ensure_ascii=False)
     elif not protagonist_json:
         protagonist_json = "{}"
+
+    from ...core.config import settings as _settings
 
     now = _utcnow()
     project = DramaProject(
@@ -80,6 +87,11 @@ async def create_drama_project(
         aspect_ratio=(aspect_ratio or "9:16")[:16],
         status="draft",
         source_inspiration_id=source_inspiration_id,
+        source_type=(source_type or "manual")[:16],
+        script_source_text=(script_source_text or None),
+        narrator_voice_id=(narrator_voice_id or None),
+        budget_cny=float(budget_cny if budget_cny is not None else _settings.DRAMA_BUDGET_CNY_PER_PROJECT),
+        prompt_version=(prompt_version or _settings.DRAMA_PROMPT_VERSION),
         created_at=now,
         updated_at=now,
     )
@@ -88,7 +100,7 @@ async def create_drama_project(
 
 
 def drama_public(p: DramaProject) -> dict:
-    """漫剧草稿公开视图（供 API 返回）。"""
+    """漫剧项目公开视图（供 API 返回）。"""
     return {
         "id": p.id,
         "title": p.title,
@@ -105,6 +117,13 @@ def drama_public(p: DramaProject) -> dict:
         "aspect_ratio": p.aspect_ratio,
         "status": p.status,
         "source_inspiration_id": p.source_inspiration_id,
+        "source_type": p.source_type,
+        "narrator_voice_id": p.narrator_voice_id,
+        "budget_cny": p.budget_cny,
+        "spent_cny": p.spent_cny,
+        "prompt_version": p.prompt_version,
         "created_at": p.created_at.isoformat(sep=" ", timespec="seconds") if p.created_at else None,
         "updated_at": p.updated_at.isoformat(sep=" ", timespec="seconds") if p.updated_at else None,
     }
+
+"""AI 漫剧服务包（§8）：prompts → script → assets → shots → tts → video → compose → pipeline → queue。"""

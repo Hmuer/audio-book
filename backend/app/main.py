@@ -254,6 +254,14 @@ async def lifespan(app: FastAPI):
             await ensure_novel_queue_started()
     except Exception as e:
         logger.error(f"[novel_queue] 启动失败: {type(e).__name__}: {e}")
+    # AI 漫剧：独立车道（仅 DRAMA_ENABLED 时启动；空表轮询开销可忽略）
+    try:
+        from .core.config import settings as _drama_settings
+        if getattr(_drama_settings, "DRAMA_ENABLED", False):
+            from .services.drama import queue as drama_queue
+            await drama_queue.ensure_drama_queue_started()
+    except Exception as e:
+        logger.error(f"[drama.queue] 启动失败: {type(e).__name__}: {e}")
     try:
         yield
     finally:
@@ -265,6 +273,11 @@ async def lifespan(app: FastAPI):
         try:
             from .services.novel_queue import stop_novel_queue
             await stop_novel_queue()
+        except Exception:
+            pass
+        try:
+            from .services.drama import queue as drama_queue
+            await drama_queue.stop_drama_queue()
         except Exception:
             pass
         try:

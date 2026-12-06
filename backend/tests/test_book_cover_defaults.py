@@ -8,6 +8,8 @@ import httpx
 from fastapi.testclient import TestClient
 
 from backend.app.services import build, cover
+from backend.app.ai.providers import image as image_mod
+from backend.app.core import config as cfgmod
 
 
 @pytest.mark.asyncio
@@ -112,7 +114,7 @@ def test_ai_cover_uses_book_metadata_and_archives_result(monkeypatch, provider_i
 
     fake = FakeStorage()
     monkeypatch.setattr(cover, "get_storage", lambda: fake)
-    monkeypatch.setattr(cover, "get_active", lambda kind: (
+    monkeypatch.setattr(cfgmod, "get_active", lambda kind: (
         provider_id, model, {
             "enabled": True, "api_key": "test-key", "base_url": "https://images.example/v1",
         }
@@ -140,7 +142,7 @@ def test_ai_cover_uses_book_metadata_and_archives_result(monkeypatch, provider_i
 
     original_client = httpx.AsyncClient
     transport = httpx.MockTransport(respond)
-    monkeypatch.setattr(cover.httpx, "AsyncClient", lambda **kw: original_client(transport=transport, **kw))
+    monkeypatch.setattr(image_mod.httpx, "AsyncClient", lambda **kw: original_client(transport=transport, **kw))
 
     from backend.app.main import app
     with TestClient(app) as client:
@@ -183,12 +185,15 @@ async def test_minimax_cover_surfaces_provider_error(monkeypatch):
 
     monkeypatch.setattr(cover, "_set_progress", set_progress)
     monkeypatch.setattr(cover, "_save_cover", save_cover)
+    monkeypatch.setattr(cfgmod, "get_active", lambda kind: (
+        "minimax", "image-01", {"enabled": True, "api_key": "test-key", "base_url": "https://api.minimaxi.com/v1"},
+    ))
     transport = httpx.MockTransport(lambda request: httpx.Response(200, json={
         "base_resp": {"status_code": 1008, "status_msg": "insufficient balance"},
         "data": {},
     }))
     original_client = httpx.AsyncClient
-    monkeypatch.setattr(cover.httpx, "AsyncClient", lambda **kw: original_client(transport=transport, **kw))
+    monkeypatch.setattr(image_mod.httpx, "AsyncClient", lambda **kw: original_client(transport=transport, **kw))
 
     await cover._generate(
         "book-id", "minimax", "image-01", {"api_key": "test-key", "base_url": "https://api.minimaxi.com/v1"},

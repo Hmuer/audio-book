@@ -111,6 +111,34 @@ class MockLLMProvider(BaseLLMProvider):
                 "source_ids": sids[:3] if len(sids) >= 3 else sids,
             })
 
+        # 「AI 漫剧」：剧本分镜 / 资产设定
+        if schema_name == "ScriptResult":
+            shots = [
+                {"idx": i, "scene_desc": f"第 {i} 镜画面描述", "asset_ids": [1],
+                 "scene_asset_id": 9, "emotion": "calm", "camera_move": "static",
+                 "duration_sec": 5,
+                 "lines": [{"speaker_asset_id": 0, "text": f"第 {i} 句台词", "emotion": "calm"}]}
+                for i in range(1, 13)
+            ]
+            return output_schema.model_validate({
+                "title": "除名之日", "synopsis": "杂役弟子被逐出宗门，一头会说话的猪开口叫他主人。",
+                "prev_summary": "少年与猪踏上修仙路。", "shots": shots,
+            })
+
+        if schema_name == "AssetResult":
+            return output_schema.model_validate({
+                "characters": [
+                    {"name": "林小凡", "gender": "male", "desc": "被逐杂役弟子",
+                     "locked_prompt": "清秀少年，粗布麻衣，眼神坚毅，腰间别着一把生锈柴刀"},
+                    {"name": "猪九戒", "gender": "unknown", "desc": "会说话的猪",
+                     "locked_prompt": "金色毛发的猪，体型圆润，眼睛闪着金光，神态灵动"},
+                ],
+                "scenes": [
+                    {"name": "青云宗大殿外", "desc": "暴雨中的宗门广场",
+                     "locked_prompt": "暴雨如注的宗门广场，青石板路，远处巍峨殿宇，阴云压顶"},
+                ],
+            })
+
         if schema_name == "BookMetadata":
             return output_schema.model_validate({
                 "category": "女频" if "已有人工分类（必须沿用）：女频" in prompt else "文学",

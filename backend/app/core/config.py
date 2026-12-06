@@ -474,6 +474,31 @@ class Settings(BaseSettings):
     INSPIRATION_RETENTION_DAYS: int = 90  # 运行记录保留天数
 
 
+    # =====================================================================
+    # AI 漫剧（drama）—— 见 docs/ai-manga-ps.md §5.5
+    # =====================================================================
+    DRAMA_ENABLED: bool = True  # 总开关（关闭后生成类接口 404、队列不启动）
+    DRAMA_QUEUE_CONCURRENCY: int = 1  # 漫剧车道并发（同一项目内串行）
+    DRAMA_SHOT_SECONDS: int = 5  # 默认单镜时长（秒），用于推导镜数
+    DRAMA_MAX_SHOTS_PER_EPISODE: int = 24  # 单集镜数硬上限
+    DRAMA_MAX_EPISODES: int = 100  # 单项目集数上限
+    DRAMA_IMAGE_CONCURRENCY: int = 2  # 分镜图 / 资产图生成并发
+    DRAMA_IMAGE_TIMEOUT_SECONDS: int = 240  # 单图生成超时（与封面一致）
+    DRAMA_VIDEO_TIMEOUT_SECONDS: int = 1200  # 单镜视频轮询超时
+    DRAMA_BUDGET_CNY_PER_PROJECT: float = 8.0  # 单项目成本熔断阈值（元）
+    # 单价表（元 / 千token、元 / 张、元 / 千字、元 / 秒）
+    DRAMA_MODEL_PRICES: str = _json.dumps({
+        "llm_per_1k_tokens_in": 0.004,
+        "llm_per_1k_tokens_out": 0.012,
+        "image_per_call": 0.2,
+        "tts_per_1k_chars": 2.0,
+        "video_per_sec": 0.5,
+    }, ensure_ascii=False)
+    DRAMA_LLM_TIMEOUT: int = 300  # 单次剧本 / 设定 LLM 调用超时
+    DRAMA_PROMPT_VERSION: str = "v1"  # Prompt 版本号（写入账本）
+    DRAMA_TASK_TIMEOUT_HOURS: int = 6  # 单阶段任务超时（孤儿判定）
+
+
     # Build running 超时（小时）：如果 start_build 命中的 running build
     # started_at 距离现在超过该值，认为是被 kill 的孤儿，直接改 status 回 queued
     # 并起新 worker。避免"重启后端后 Build 永远合成中"。

@@ -3,7 +3,7 @@ import hashlib
 import time as _time
 from typing import Callable, Optional
 
-from .base import BaseLLMProvider, BaseTTSProvider, BaseVideoProvider
+from .base import BaseLLMProvider, BaseTTSProvider, BaseVideoProvider, BaseImageProvider
 from .providers.minimax.llm import MiniMaxLLMProvider
 
 
@@ -70,6 +70,23 @@ def get_video() -> BaseVideoProvider | None:
     if factory_fn is None:
         return None
     return factory_fn()
+
+
+# =====================================================================
+# 图片模型（封面 / 漫剧分镜图共用）
+# =====================================================================
+def get_image_provider() -> BaseImageProvider | None:
+    """返回激活图片厂商的 provider 实例；未激活 / 缺 key 返回 None。"""
+    from ..core.config import get_active
+
+    pid, mid, prov = get_active("image")
+    if not pid or not mid or prov is None or not prov.get("enabled"):
+        return None
+    if not prov.get("api_key") or not prov.get("base_url"):
+        return None
+    from .providers.image import build_image_provider
+
+    return build_image_provider(pid, mid, dict(prov))
 
 
 # =====================================================================

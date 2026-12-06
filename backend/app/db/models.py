@@ -977,3 +977,170 @@ class DramaProject(Base):
     source_inspiration_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow, onupdate=_utcnow)
+
+    # ---- AI 漫剧扩展列（§6.1；旧库启动自动 ALTER 补列）----
+    source_type: Mapped[str] = mapped_column(String(16), default="manual")  # manual | inspiration | novel
+    script_source_text: Mapped[str | None] = mapped_column(Text, nullable=True)
+    narrator_voice_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    budget_cny: Mapped[float] = mapped_column(Float, default=8.0)
+    spent_cny: Mapped[float] = mapped_column(Float, default=0.0)
+    prompt_version: Mapped[str | None] = mapped_column(String(16), nullable=True)
+
+
+# =====================================================================
+# AI 漫剧（§6.2 新增表）
+# =====================================================================
+
+class DramaEpisode(Base):
+    """漫剧的一集。status 9 值推进；视频子状态由 video_status 表达。"""
+    __tablename__ = "drama_episodes"
+    __table_args__ = (
+        Index("ux_drama_episodes_drama_idx", "drama_id", "idx", unique=True),
+    )
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    owner_user_id: Mapped[int | None] = mapped_column(
+        Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    drama_id: Mapped[str] = mapped_column(String(64))
+    idx: Mapped[int] = mapped_column(Integer)  # 1..N
+    title: Mapped[str] = mapped_column(String(256), default="")
+    synopsis: Mapped[str | None] = mapped_column(Text, nullable=True)
+    prev_summary: Mapped[str | None] = mapped_column(Text, nullable=True)
+    duration_actual_sec: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    status: Mapped[str] = mapped_column(String(24), default="draft")  # 9 值
+    video_status: Mapped[str] = mapped_column(String(24), default="pending_model")
+    shots_version: Mapped[int] = mapped_column(Integer, default=0)
+    error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow, onupdate=_utcnow)
+
+    shots: Mapped[list["DramaShot"]] = relationship(
+        back_populates="episode", cascade="all, delete-orphan", order_by="DramaShot.idx"
+    )
+
+
+class DramaAsset(Base):
+    """角色 / 场景资产：文字设定 + 定妆图 + 固定 seed + 音色（角色）。"""
+    __tablename__ = "drama_assets"
+    __table_args__ = (Index("ix_drama_assets_drama", "drama_id"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    owner_user_id: Mapped[int | None] = mapped_column(
+        Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    drama_id: Mapped[str] = mapped_column(String(64))
+    kind: Mapped[str] = mapped_column(String(16))  # character | scene
+    name: Mapped[str] = mapped_column(String(128))
+    gender: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    desc_json: Mapped[str] = mapped_column(Text, default="{}")
+    voice_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    image_path: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    image_seed: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    status: Mapped[str] = mapped_column(String(16), default="draft")  # draft | imaged | failed
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow, onupdate=_utcnow)
+
+
+class DramaShot(Base):
+    """集内的一个分镜（图 / 音 / 视频最小单元）。"""
+    __tablename__ = "drama_shots"
+    __table_args__ = (
+        Index("ux_drama_shots_ep_idx", "episode_id", "idx", unique=True),
+        Index("ix_drama_shots_drama_ep", "drama_id", "episode_id"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    owner_user_id: Mapped[int | None] = mapped_column(
+        Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    drama_id: Mapped[str] = mapped_column(String(64))
+    episode_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("drama_episodes.id", ondelete="CASCADE")
+    )
+    idx: Mapped[int] = mapped_column(Integer)
+    scene_desc: Mapped[str] = mapped_column(String(1024))
+    asset_ids_json: Mapped[str] = mapped_column(Text, default="[]")
+    scene_asset_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    emotion: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    camera_move: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    duration_sec: Mapped[int] = mapped_column(Integer, default=5)
+    lines_json: Mapped[str] = mapped_column(Text, default="[]")
+    image_prompt: Mapped[str | None] = mapped_column(Text, nullable=True)
+    image_path: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    image_seed: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    image_status: Mapped[str] = mapped_column(String(16), default="pending")
+    audio_path: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    audio_status: Mapped[str] = mapped_column(String(16), default="pending")
+    video_task_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    video_path: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    video_status: Mapped[str] = mapped_column(String(16), default="pending")
+    video_prompt: Mapped[str | None] = mapped_column(Text, nullable=True)
+    error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow, onupdate=_utcnow)
+
+    episode: Mapped[DramaEpisode] = relationship(back_populates="shots")
+
+
+class DramaGenerationTask(Base):
+    """漫剧阶段任务（车道条目 + 断点）。"""
+    __tablename__ = "drama_generation_task"
+    __table_args__ = (
+        Index("ix_drama_task_drama", "drama_id", "created_at"),
+        Index("ix_drama_task_status", "status"),
+    )
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    owner_user_id: Mapped[int | None] = mapped_column(
+        Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    drama_id: Mapped[str] = mapped_column(String(64))
+    episode_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    stage: Mapped[str] = mapped_column(String(16))  # script|assets|shots|tts|video|compose
+    status: Mapped[str] = mapped_column(String(16), default="queued")
+    progress_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    cost_cny: Mapped[float] = mapped_column(Float, default=0.0)
+    error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    started_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow, onupdate=_utcnow)
+
+
+class DramaQueueItem(Base):
+    """漫剧独立车道（仿 novel_queue_items）。"""
+    __tablename__ = "drama_queue_items"
+    __table_args__ = (Index("ix_drama_queue_status", "status"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    task_id: Mapped[str] = mapped_column(String(64))
+    drama_id: Mapped[str] = mapped_column(String(64))
+    status: Mapped[str] = mapped_column(String(16), default="queued")  # queued|running|done
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
+    started_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+
+class DramaUsage(Base):
+    """漫剧成本账本（独立表，仿 NovelLlmUsage）。"""
+    __tablename__ = "drama_usage"
+    __table_args__ = (
+        Index("ix_drama_usage_drama", "drama_id", "created_at"),
+        Index("ix_drama_usage_episode", "episode_id"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    owner_user_id: Mapped[int | None] = mapped_column(
+        Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    drama_id: Mapped[str] = mapped_column(String(64))
+    episode_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    stage: Mapped[str] = mapped_column(String(16))
+    model: Mapped[str] = mapped_column(String(128), default="")
+    kind: Mapped[str] = mapped_column(String(16))  # llm|image|tts|video
+    calls: Mapped[int] = mapped_column(Integer, default=0)
+    chars: Mapped[int] = mapped_column(Integer, default=0)
+    cost_cny: Mapped[float] = mapped_column(Float, default=0.0)
+    estimated: Mapped[bool] = mapped_column(Boolean, default=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)

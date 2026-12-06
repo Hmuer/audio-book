@@ -170,3 +170,32 @@ class BaseVideoProvider(ABC):
     async def cancel(self, task_id: str) -> None:
         """取消任务（可选；默认 no-op，厂商支持时覆写）。"""
         return None
+
+
+class BaseImageProvider(ABC):
+    """图片生成厂商抽象（从 cover.py 图片调用核心抽出，§8.3）。
+
+    封面与漫剧分镜图共用；画幅与参考图输入通道参数化：
+    - `aspect_ratio`：Gemini `imageConfig.aspectRatio`、MiniMax `aspect_ratio`、
+      OpenAI 兼容 `size` 映射（封面保持 "1:1"/1024x1024 原值）；
+    - `ref_images`：参考图输入（一致性锚），仅 Gemini inlineData 多图支持，
+      其余厂商自动降级纯文字 + seed。
+    """
+
+    name: str = "base"
+    provider: str = "base"
+
+    @abstractmethod
+    async def generate(
+        self,
+        prompt: str,
+        *,
+        aspect_ratio: str = "1:1",
+        negative_prompt: str = "",
+        ref_images: list[bytes] | None = None,
+    ) -> bytes:
+        """文生图，返回图片 bytes。失败抛 RuntimeError（中文可执行 detail）。"""
+        ...
+
+    def supports_ref_images(self) -> bool:
+        return False

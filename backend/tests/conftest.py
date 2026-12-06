@@ -143,6 +143,15 @@ def _reset_global_singletons() -> None:
         insp_sched._started = False
         insp_sched._task = None
 
+    # 「AI 漫剧」独立车道：_EVENT / _CLAIM_LOCK 是 asyncio 对象，跨用例必须重置
+    dq = _get("backend.app.services.drama.queue")
+    if dq is not None:
+        dq._STARTED = False
+        dq._TASKS = []
+        dq._RUNNING_DRAMAS = set()
+        dq._EVENT = None
+        dq._CLAIM_LOCK = None
+
 
 @pytest.fixture(autouse=True)
 def _isolate_data_dir(tmp_path, monkeypatch):

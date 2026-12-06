@@ -158,7 +158,7 @@ audio-book/
 │   │   ├── api/daily_routes.py     # /api/daily/*（科技前沿日报：列表/详情/发布/音频/RSS）
 │   │   ├── api/novel_routes.py     # /api/novel/*（AI 小说创作）
 │   │   ├── api/inspiration_routes.py # /api/inspirations/*（灵感：列表/生成/一键创建/来源/运行记录）
-│   │   ├── api/drama_routes.py     # /api/drama/projects（漫剧草稿最小契约）
+│   │   ├── api/drama_routes.py     # /api/drama/*（AI 漫剧：项目/集/阶段/分镜/产物）
 │   │   ├── ai/
 │   │   │   ├── base.py             # BaseLLMProvider / BaseTTSProvider 抽象
 │   │   │   ├── factory.py          # get_llm() / get_tts()（多厂商 + ACTIVE_* 指针）
@@ -168,7 +168,7 @@ audio-book/
 │   │   ├── services/               # 业务逻辑（全部 LLM 驱动 + 数据库 ORM）
 │   │   │   ├── auth.py             # JWT + bcrypt + seed admin + ENV=prod 安全门槛
 │   │   │   ├── ownership.py        # Project/Build 资源归属守卫
-│   │   │   ├── drama.py            # 漫剧草稿创建（按来源灵感幂等）
+│   │   │   ├── drama/            # AI 漫剧：prompts/script/assets/shots/tts/video/compose/pipeline/queue
 │   │   │   ├── inspiration/        # 灵感流水线：collect → dedupe → score → distill → pipeline → scheduler
 │   │   │   ├── project.py          # 项目 CRUD + 章节/对白/角色识别（status checkpoint 可中断恢复）
 │   │   │   ├── build.py            # 构建任务（Build + BuildArtifact 三级结构）
@@ -688,6 +688,23 @@ MiniMax TTS 的 Token Plan 额度按 **5 小时滚动窗口**重置。日报不�
 - `:fire:` 之类的标题短代码、`【重磅】` 前缀会在采集阶段清洗掉。
 
 ---
+
+## AI 漫剧（drama）
+
+剧本 → 设定 → 分镜图 → 配音 → 图文版 MP4 的单集漫剧创作台；视频为预留接口（`BaseVideoProvider`，无视频模型时可跳过）。
+
+- **流程**：`script`（LLM 剧本分镜）→ `assets`（角色/场景设定）→ `shots`（分镜图，一致性三锚定）
+  → `tts`（逐镜逐句配音）→ `video`（预留，未配置返回 409）→ `compose`（ffmpeg 图文版 MP4 + SRT 字幕）；
+  依赖链校验，阶段通过 `POST /api/drama/projects/{id}/stage/{stage}` 入队，独立车道 `drama_queue_items` 串行执行。
+- **无视频降级**：`get_active("video")` 为空时 `video` stage 409「未配置视频模型」，
+  集 `video_status=pending_model`；`compose` 在 `voiced` 状态直接出图文版（静帧 + 音轨 + 字幕）。
+- **数据表**：`drama_projects` 扩展列 + `drama_episodes / drama_assets / drama_shots /
+  drama_generation_task / drama_queue_items / drama_usage`；旧库启动自动补列/补索引。
+- **预算熔断**：每次模型调用写 `drama_usage` 明细并同事务累加 `spent_cny`；
+  超 `budget_cny`（默认 8.0）任务置 `blocked`，`POST /api/drama/projects/{id}/unblock` 前需先调大预算。
+- **分镜 HITL**：`PATCH /api/drama/episodes/{ep_id}/shots` 乐观锁（`shots_version`），
+  改动镜的图/音置 `stale`，重跑只补 stale/failed、ready 跳过。
+- **设置**：「AI漫剧」分组 `DRAMA_*`；「模型配置」分组 `ACTIVE_VIDEO_PROVIDER/MODEL`。
 
 ## 灵感（每日选题情报）
 

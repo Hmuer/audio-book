@@ -130,6 +130,16 @@ _CREATION_JOB_NEW_COLUMNS = {
     "progress_json": "TEXT",
 }
 
+# DramaProject 扩展（AI 漫剧 §6.1）——旧库启动自动 ALTER 补列
+_DRAMA_PROJECT_NEW_COLUMNS = {
+    "source_type": "VARCHAR(16) DEFAULT 'manual'",
+    "script_source_text": "TEXT",
+    "narrator_voice_id": "VARCHAR(64)",
+    "budget_cny": "REAL DEFAULT 8.0",
+    "spent_cny": "REAL DEFAULT 0.0",
+    "prompt_version": "VARCHAR(16)",
+}
+
 # 需要在旧库上补建的索引（SQLAlchemy 的 create_all 只对「新建的表」建索引，
 # 已存在的表不会补建 → 必须显式 CREATE INDEX IF NOT EXISTS）。
 # 命名与 models.py 的 Index(...) 保持一致，便于对照。
@@ -184,6 +194,57 @@ _NEW_INDEXES: tuple[tuple[str, str, str], ...] = (
         "drama_projects",
         "CREATE UNIQUE INDEX IF NOT EXISTS ux_drama_projects_source_insp "
         "ON drama_projects (source_inspiration_id) WHERE source_inspiration_id IS NOT NULL",
+    ),
+    # 「AI 漫剧」新表索引（§6.2）—— 幂等兜底（create_all 只对新建表建索引）
+    (
+        "ux_drama_episodes_drama_idx",
+        "drama_episodes",
+        "CREATE UNIQUE INDEX IF NOT EXISTS ux_drama_episodes_drama_idx "
+        "ON drama_episodes (drama_id, idx)",
+    ),
+    (
+        "ix_drama_assets_drama",
+        "drama_assets",
+        "CREATE INDEX IF NOT EXISTS ix_drama_assets_drama ON drama_assets (drama_id)",
+    ),
+    (
+        "ux_drama_shots_ep_idx",
+        "drama_shots",
+        "CREATE UNIQUE INDEX IF NOT EXISTS ux_drama_shots_ep_idx "
+        "ON drama_shots (episode_id, idx)",
+    ),
+    (
+        "ix_drama_shots_drama_ep",
+        "drama_shots",
+        "CREATE INDEX IF NOT EXISTS ix_drama_shots_drama_ep "
+        "ON drama_shots (drama_id, episode_id)",
+    ),
+    (
+        "ix_drama_task_drama",
+        "drama_generation_task",
+        "CREATE INDEX IF NOT EXISTS ix_drama_task_drama "
+        "ON drama_generation_task (drama_id, created_at)",
+    ),
+    (
+        "ix_drama_task_status",
+        "drama_generation_task",
+        "CREATE INDEX IF NOT EXISTS ix_drama_task_status "
+        "ON drama_generation_task (status)",
+    ),
+    (
+        "ix_drama_queue_status",
+        "drama_queue_items",
+        "CREATE INDEX IF NOT EXISTS ix_drama_queue_status ON drama_queue_items (status)",
+    ),
+    (
+        "ix_drama_usage_drama",
+        "drama_usage",
+        "CREATE INDEX IF NOT EXISTS ix_drama_usage_drama ON drama_usage (drama_id, created_at)",
+    ),
+    (
+        "ix_drama_usage_episode",
+        "drama_usage",
+        "CREATE INDEX IF NOT EXISTS ix_drama_usage_episode ON drama_usage (episode_id)",
     ),
 )
 
@@ -308,6 +369,12 @@ def _migrate_existing_sync(conn) -> None:
         for col, ddl in _CREATION_JOB_NEW_COLUMNS.items():
             if col not in existing_cols:
                 conn.execute(text(f"ALTER TABLE creation_jobs ADD COLUMN {col} {ddl}"))
+
+    if "drama_projects" in tables:
+        existing_cols = {c["name"] for c in insp.get_columns("drama_projects")}
+        for col, ddl in _DRAMA_PROJECT_NEW_COLUMNS.items():
+            if col not in existing_cols:
+                conn.execute(text(f"ALTER TABLE drama_projects ADD COLUMN {col} {ddl}"))
 
     # F-2：补建缺失索引。CREATE INDEX IF NOT EXISTS 本身幂等，重复启动无副作用；
     # 仍先确认表存在，避免在极老/残缺库上报错中断整个迁移。
