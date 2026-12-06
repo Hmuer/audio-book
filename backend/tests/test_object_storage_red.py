@@ -272,7 +272,7 @@ async def test_os7_sign_returns_direct_url_when_remote(build_for_sign, monkeypat
     class _FakeRemote:
         archives_remotely = True
 
-        def url(self, key: str) -> str:
+        def url(self, key: str, filename: str | None = None, disposition: str | None = None) -> str:
             return f"https://cdn.example.com/{key}"
 
     monkeypatch.setattr(_routes, "get_storage", lambda: _FakeRemote())
@@ -321,7 +321,7 @@ async def test_remote_old_chapter_is_repaired_before_direct_playback(build_for_s
             self.data = bytes(segment) * 2
             self.uploads = 0
 
-        def url(self, key):
+        def url(self, key, filename=None, disposition=None):
             return f"https://cdn.example.com/{key}"
 
         async def peek_bytes(self, key, count):
@@ -383,7 +383,7 @@ async def test_os7_sign_uses_local_file_when_remote_archive_failed(build_for_sig
     class _FakeRemote:
         archives_remotely = True
 
-        def url(self, key: str) -> str:
+        def url(self, key: str, filename: str | None = None, disposition: str | None = None) -> str:
             return f"https://cdn.example.com/{key}"
 
     monkeypatch.setattr(_routes, "get_storage", lambda: _FakeRemote())

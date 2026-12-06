@@ -87,7 +87,7 @@ async def test_remote_build_keeps_only_sidecars_locally(_isolate_data_dir, monke
     remote = _MemoryObjectStorage()
     monkeypatch.setattr(build, "get_storage", lambda: remote)
     monkeypatch.setattr(settings, "STORAGE_CLEANUP_LOCAL", True)
-    monkeypatch.setattr(settings, "ZIP_SHARD_CHAPTERS", 1)  # 旧设置不应影响新构建。
+    monkeypatch.setattr(settings, "ZIP_SHARD_CHAPTERS", 0)  # 0 = 单整包（>0 才按配置分卷）。
 
     async def synth(*_args, **_kwargs):
         return make_silent_mp3(180, sample_rate=24000), 180
