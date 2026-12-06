@@ -140,6 +140,51 @@ _NEW_INDEXES: tuple[tuple[str, str, str], ...] = (
         "CREATE INDEX IF NOT EXISTS ix_project_dialogues_project_chapter "
         "ON project_dialogues (project_id, chapter_idx)",
     ),
+    # 「灵感」功能（inspiration）—— 见 docs/inspiration-ps.md §6。
+    # 表是新建的，create_all 会建索引；这里补一份幂等 DDL 兜底「表已存在但
+    # 索引缺失」的中间部署状态（与 create_all 只对新建表建索引的语义一致）。
+    (
+        "ix_inspiration_runs_owner_date",
+        "inspiration_runs",
+        "CREATE INDEX IF NOT EXISTS ix_inspiration_runs_owner_date "
+        "ON inspiration_runs (owner_user_id, run_date)",
+    ),
+    (
+        "ux_inspiration_runs_auto_date",
+        "inspiration_runs",
+        "CREATE UNIQUE INDEX IF NOT EXISTS ux_inspiration_runs_auto_date "
+        "ON inspiration_runs (run_date) WHERE trigger IN ('auto','auto_catchup')",
+    ),
+    (
+        "ix_inspiration_items_owner_date",
+        "inspiration_items",
+        "CREATE INDEX IF NOT EXISTS ix_inspiration_items_owner_date "
+        "ON inspiration_items (owner_user_id, item_date)",
+    ),
+    (
+        "ix_inspiration_items_status",
+        "inspiration_items",
+        "CREATE INDEX IF NOT EXISTS ix_inspiration_items_status "
+        "ON inspiration_items (status)",
+    ),
+    (
+        "ix_inspiration_items_dedupe",
+        "inspiration_items",
+        "CREATE INDEX IF NOT EXISTS ix_inspiration_items_dedupe "
+        "ON inspiration_items (dedupe_key)",
+    ),
+    (
+        "ix_inspiration_item_sources_item",
+        "inspiration_item_sources",
+        "CREATE INDEX IF NOT EXISTS ix_inspiration_item_sources_item "
+        "ON inspiration_item_sources (item_id)",
+    ),
+    (
+        "ux_drama_projects_source_insp",
+        "drama_projects",
+        "CREATE UNIQUE INDEX IF NOT EXISTS ux_drama_projects_source_insp "
+        "ON drama_projects (source_inspiration_id) WHERE source_inspiration_id IS NOT NULL",
+    ),
 )
 
 

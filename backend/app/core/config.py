@@ -442,6 +442,37 @@ class Settings(BaseSettings):
     NOVEL_MODEL_PRICES: str = '{"default": {"in": 0.002, "out": 0.006}}'
 
 
+    # =====================================================================
+    # 「灵感」功能（inspiration）—— 每日选题情报，见 docs/inspiration-ps.md §5.7
+    # =====================================================================
+    INSPIRATION_ENABLED: bool = True  # 总开关；关闭后不自动运行，手动也禁用
+    INSPIRATION_DAILY_TIME: str = "05:00"  # 每日运行时间 HH:MM（非法回退 05:00 并告警）
+    INSPIRATION_TIMEZONE: str = "Asia/Shanghai"  # 调度时区（非法回退 Asia/Shanghai 并告警）
+    INSPIRATION_ITEMS_PER_RUN: int = 1  # 每次生成条数（本期固定 1）
+    INSPIRATION_DEDUPE_DAYS: int = 30  # 主题去重窗口（天）
+    INSPIRATION_SIGNAL_WINDOW_HOURS: int = 72  # 信号时间窗口（小时）
+    INSPIRATION_MAX_SIGNALS: int = 200  # 单次最多处理信号数
+    INSPIRATION_FETCH_TIMEOUT_SECONDS: int = 20  # 单来源抓取超时（秒）
+    INSPIRATION_MIN_SOURCES: int = 3  # 生成所需最少来源数
+    INSPIRATION_LLM_MODEL: str = ""  # 空 = 使用当前激活 LLM
+    INSPIRATION_SEARCH_PROVIDER: str = "none"  # none | tavily | bocha
+    INSPIRATION_SEARCH_API_KEY: str = ""  # 搜索 API Key（脱敏显示）
+    # 搜索查询词列表（JSON 数组字符串）
+    INSPIRATION_SEARCH_QUERIES_JSON: str = _json.dumps(
+        [
+            "漫剧 爆款 题材 2026",
+            "短剧 分账 热门 题材",
+            "网文 新书榜 上升 题材",
+            "有声书 畅销榜 题材",
+            "小说 改编 漫剧 趋势",
+        ],
+        ensure_ascii=False,
+    )
+    INSPIRATION_CIRCUIT_FAILURES: int = 2  # 连续失败熔断阈值
+    INSPIRATION_ALERT_WEBHOOK: str = ""  # 告警 webhook，空则用 DAILY_ALERT_WEBHOOK
+    INSPIRATION_RETENTION_DAYS: int = 90  # 运行记录保留天数
+
+
     # Build running 超时（小时）：如果 start_build 命中的 running build
     # started_at 距离现在超过该值，认为是被 kill 的孤儿，直接改 status 回 queued
     # 并起新 worker。避免"重启后端后 Build 永远合成中"。

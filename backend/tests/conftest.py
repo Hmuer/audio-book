@@ -130,6 +130,17 @@ def _reset_global_singletons() -> None:
         s._storage = None
         s._storage_fingerprint = None
 
+    # 「灵感」：运行互斥标记 / 调度任务 / 互斥锁都是进程级，跨用例必须清掉
+    # （asyncio.Lock 在旧事件循环里等待过后不能在新循环里复用）。
+    insp = _get("backend.app.services.inspiration.pipeline")
+    if insp is not None:
+        insp._current_run_id = None
+        insp._lock = asyncio.Lock()
+    insp_sched = _get("backend.app.services.inspiration.scheduler")
+    if insp_sched is not None:
+        insp_sched._started = False
+        insp_sched._task = None
+
 
 @pytest.fixture(autouse=True)
 def _isolate_data_dir(tmp_path, monkeypatch):

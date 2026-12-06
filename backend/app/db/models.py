@@ -1,6 +1,18 @@
-from datetime import datetime, UTC
+from datetime import date, datetime, UTC
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
-from sqlalchemy import ForeignKey, Index, Integer, String, Text, Float, DateTime, Boolean, UniqueConstraint
+from sqlalchemy import (
+    Boolean,
+    Date,
+    DateTime,
+    Float,
+    ForeignKey,
+    Index,
+    Integer,
+    String,
+    Text,
+    UniqueConstraint,
+    text,
+)
 
 
 def _utcnow() -> datetime:
@@ -785,3 +797,183 @@ class NovelQaReport(Base):
     model: Mapped[str] = mapped_column(String(128), default="")
     cost_cny: Mapped[float] = mapped_column(Float, default=0.0)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
+
+
+# =====================================================================
+# 「灵感」功能（每日选题情报）—— P2
+# 表说明见 docs/inspiration-ps.md §6 数据模型。
+# owner_user_id 统一：nullable=True + ForeignKey(users.id, ondelete="SET NULL")。
+# 删除语义：本项目 SQLite 未开启 foreign_keys=ON，ON DELETE 不会被执行，
+# 级联删除必须靠 ORM relationship 显式处理（见 InspirationItem.sources）。
+# =====================================================================
+
+class InspirationSource(Base):
+    """采集源：rss | html | api。"""
+    __tablename__ = "inspiration_sources"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    owner_user_id: Mapped[int | None] = mapped_column(
+        Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    name: Mapped[str] = mapped_column(String(128))
+    source_type: Mapped[str] = mapped_column(String(16))  # rss | html | api
+    url: Mapped[str] = mapped_column(String(1024))
+    enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    weight: Mapped[float] = mapped_column(Float, default=1.0)
+    config_json: Mapped[str] = mapped_column(Text, default="{}")
+    headers_json: Mapped[str] = mapped_column(Text, default="{}")
+    last_fetch_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    last_status: Mapped[str | None] = mapped_column(String(16), nullable=True)  # ok | error
+    last_error: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow, onupdate=_utcnow)
+
+
+class InspirationRun(Base):
+    """一次「采集 → 去重 → 打分 → 提炼 → 入库」的运行记录。"""
+    __tablename__ = "inspiration_runs"
+    __table_args__ = (
+        Index("ix_inspiration_runs_owner_date", "owner_user_id", "run_date"),
+        # 同一天最多一条自动运行（auto / auto_catchup 共享坑位），成功失败都占坑。
+        Index(
+            "ux_inspiration_runs_auto_date",
+            "run_date",
+            unique=True,
+            sqlite_where=text("trigger IN ('auto','auto_catchup')"),
+        ),
+    )
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    owner_user_id: Mapped[int | None] = mapped_column(
+        Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    run_date: Mapped[date] = mapped_column(Date)
+    trigger: Mapped[str] = mapped_column(String(16))  # auto | manual | auto_catchup
+    status: Mapped[str] = mapped_column(String(16))  # running | success | failed
+    stage: Mapped[str] = mapped_column(String(24))  # collect|dedupe|score|distill|persist|done|failed
+    progress: Mapped[int] = mapped_column(Integer, default=0)
+    signals_fetched: Mapped[int] = mapped_column(Integer, default=0)
+    signals_after_dedupe: Mapped[int] = mapped_column(Integer, default=0)
+    item_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # 重新生成：完成后把 regenerate_from_item_id 指向的旧条目标 superseded，
+    # 新条目写 regenerated_from_id 指向旧条目（见 PS §5.2 / §7.7）。
+    regenerate_from_item_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # PS §5.6/§7.9：运行详情弹窗需要「阶段耗时」。§6 DDL 未定义该列，
+    # 这里按 additive 方式补一列（JSON：{"collect": {"elapsed_ms": 123}, ...}）。
+    stage_timings_json: Mapped[str] = mapped_column(Text, default="{}")
+    # PS §5.2「生成信息」需要展示模型名：记录本次运行实际使用的 LLM 模型
+    llm_model: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    log_tail: Mapped[str | None] = mapped_column(Text, nullable=True)
+    started_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
+
+
+class InspirationItem(Base):
+    """灵感条目（选题卡 + 小说/漫剧双 payload）。"""
+    __tablename__ = "inspiration_items"
+    __table_args__ = (
+        Index("ix_inspiration_items_owner_date", "owner_user_id", "item_date"),
+        Index("ix_inspiration_items_status", "status"),
+        Index("ix_inspiration_items_dedupe", "dedupe_key"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    owner_user_id: Mapped[int | None] = mapped_column(
+        Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    run_id: Mapped[str] = mapped_column(String(64))
+    item_date: Mapped[date] = mapped_column(Date)
+    title: Mapped[str] = mapped_column(String(256))
+    logline: Mapped[str] = mapped_column(String(512))
+    recommended_type: Mapped[str] = mapped_column(String(16))  # drama | novel
+    audience: Mapped[str] = mapped_column(String(32))  # male | female
+    audience_detail: Mapped[str | None] = mapped_column(String(256), nullable=True)
+    genre_major: Mapped[str] = mapped_column(String(64))
+    genre_minor: Mapped[str] = mapped_column(String(64))
+    theme: Mapped[str] = mapped_column(String(2048))
+    hook: Mapped[str] = mapped_column(String(1024))
+    protagonist_json: Mapped[str] = mapped_column(Text, default="{}")
+    rhythm: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    platform_advice: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    monetization_advice: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    scale_json: Mapped[str] = mapped_column(Text, default="{}")
+    novel_payload_json: Mapped[str] = mapped_column(Text, default="{}")
+    drama_payload_json: Mapped[str] = mapped_column(Text, default="{}")
+    payload_version: Mapped[int] = mapped_column(Integer, default=1)
+    score_heat: Mapped[int] = mapped_column(Integer, default=0)
+    score_competition: Mapped[int] = mapped_column(Integer, default=0)
+    score_gap: Mapped[int] = mapped_column(Integer, default=0)
+    score_feasibility: Mapped[int] = mapped_column(Integer, default=0)
+    score_total: Mapped[int] = mapped_column(Integer, default=0)
+    score_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    status: Mapped[str] = mapped_column(String(16), default="new")  # new | adopted | rejected | superseded
+    created_project_type: Mapped[str | None] = mapped_column(String(16), nullable=True)  # novel | drama
+    created_project_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    regenerated_from_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    dedupe_key: Mapped[str] = mapped_column(String(64))
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow, onupdate=_utcnow)
+
+    sources: Mapped[list["InspirationItemSource"]] = relationship(
+        back_populates="item", cascade="all, delete-orphan"
+    )
+
+
+class InspirationItemSource(Base):
+    """灵感 ↔ 来源证据（冗余存储标题/链接/摘录，不联动来源表）。"""
+    __tablename__ = "inspiration_item_sources"
+    __table_args__ = (Index("ix_inspiration_item_sources_item", "item_id"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    item_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("inspiration_items.id", ondelete="CASCADE")
+    )
+    owner_user_id: Mapped[int | None] = mapped_column(
+        Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    source_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    title: Mapped[str] = mapped_column(String(512))
+    url: Mapped[str] = mapped_column(String(1024))
+    published_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    fetched_at: Mapped[datetime] = mapped_column(DateTime)
+    excerpt: Mapped[str] = mapped_column(String(512))  # ≤300 字
+    credibility: Mapped[str] = mapped_column(String(16), default="medium")  # high | medium | low
+    sort_order: Mapped[int] = mapped_column(Integer, default=0)
+
+    item: Mapped[InspirationItem] = relationship(back_populates="sources")
+
+
+class DramaProject(Base):
+    """漫剧草稿项目（最小契约，供灵感一键创建）。"""
+    __tablename__ = "drama_projects"
+    __table_args__ = (
+        Index(
+            "ux_drama_projects_source_insp",
+            "source_inspiration_id",
+            unique=True,
+            sqlite_where=text("source_inspiration_id IS NOT NULL"),
+        ),
+    )
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    owner_user_id: Mapped[int | None] = mapped_column(
+        Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    title: Mapped[str] = mapped_column(String(256))
+    logline: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    audience: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    genre_major: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    genre_minor: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    theme: Mapped[str | None] = mapped_column(Text, nullable=True)
+    hook: Mapped[str | None] = mapped_column(String(1024), nullable=True)
+    protagonist_json: Mapped[str] = mapped_column(Text, default="{}")
+    style: Mapped[str] = mapped_column(String(128), default="2D国漫厚涂")
+    episodes_target: Mapped[int] = mapped_column(Integer, default=10)
+    duration_target_sec: Mapped[int] = mapped_column(Integer, default=90)
+    aspect_ratio: Mapped[str] = mapped_column(String(16), default="9:16")
+    status: Mapped[str] = mapped_column(String(16), default="draft")
+    source_inspiration_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow, onupdate=_utcnow)

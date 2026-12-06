@@ -1,0 +1,822 @@
+"""「灵感」功能 REST 路由（§7.1–7.12）。"""
+from __future__ import annotations
+
+import json
+import logging
+import time
+from datetime import datetime, time as dtime, timedelta
+from typing import Any
+
+from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel, Field
+from sqlalchemy import func, select
+
+from ..core.config import settings
+from ..db.models import (
+    InspirationItem,
+    InspirationItemSource,
+    InspirationRun,
+    InspirationSource,
+    User,
+)
+from ..db.session import get_session_factory
+from ..services.drama import create_drama_project
+from ..services.novel.create_job import create_job_row, find_by_idempotency_key
+from ..services.ownership import is_admin_user
+from ..services.inspiration import collect as collect_mod
+from ..services.inspiration import pipeline
+from ..services.inspiration.constants import (
+    NOVEL_GENRES,
+    parse_daily_time,
+    resolve_timezone,
+    validate_genre,
+)
+from ..services.inspiration.types import InspirationError
+from .routes import get_current_user
+
+logger = logging.getLogger(__name__)
+
+router = APIRouter(
+    prefix="/api/inspirations", tags=["inspiration"], dependencies=[Depends(get_current_user)]
+)
+
+
+def _dt(v) -> str | None:
+    return v.isoformat(sep=" ", timespec="seconds") if v else None
+
+
+# =====================================================================
+# 请求模型
+# =====================================================================
+
+class GenerateReq(BaseModel):
+    trigger: str = "manual"
+
+
+class CreateReq(BaseModel):
+    target_type: str = Field(..., pattern="^(novel|drama)$")
+    overrides: dict = Field(default_factory=dict)
+
+
+class PatchItemReq(BaseModel):
+    title: str | None = Field(default=None, max_length=256)
+    logline: str | None = Field(default=None, max_length=512)
+    audience: str | None = Field(default=None, max_length=32)
+    genre_major: str | None = Field(default=None, max_length=64)
+    genre_minor: str | None = Field(default=None, max_length=64)
+    theme: str | None = Field(default=None, max_length=2048)
+    hook: str | None = Field(default=None, max_length=1024)
+    protagonist_json: dict | str | None = None
+    rhythm: str | None = Field(default=None, max_length=512)
+    platform_advice: str | None = Field(default=None, max_length=512)
+    monetization_advice: str | None = Field(default=None, max_length=512)
+    novel_payload_json: dict | str | None = None
+    drama_payload_json: dict | str | None = None
+
+
+class SourceIn(BaseModel):
+    name: str = Field(..., min_length=1, max_length=128)
+    source_type: str = Field(..., pattern="^(rss|html|api)$")
+    url: str = Field(..., min_length=1, max_length=1024)
+    weight: float = Field(default=1.0, ge=0.1, le=3.0)
+    enabled: bool = True
+    config_json: dict | None = Field(default_factory=dict)
+    headers_json: dict | None = Field(default_factory=dict)
+
+
+# =====================================================================
+# 序列化
+# =====================================================================
+
+def _item_summary(item: InspirationItem) -> dict:
+    return {
+        "id": item.id,
+        "item_date": item.item_date.isoformat() if item.item_date else None,
+        "title": item.title,
+        "logline": item.logline,
+        "genre_major": item.genre_major,
+        "genre_minor": item.genre_minor,
+        "score_total": item.score_total,
+        "status": item.status,
+        "recommended_type": item.recommended_type,
+    }
+
+
+def _json_field(value: Any, item_id: int, name: str) -> str:
+    """payload 字段：接受对象或 JSON 字符串，统一落库为 JSON 字符串。"""
+    if value is None or value == "":
+        return "{}"
+    if isinstance(value, str):
+        try:
+            parsed = json.loads(value)
+        except ValueError:
+            raise ValueError(f"{name} 不是合法的 JSON 字符串")
+        if not isinstance(parsed, dict):
+            raise ValueError(f"{name} 必须是 JSON 对象")
+        return json.dumps(parsed, ensure_ascii=False)
+    if not isinstance(value, dict):
+        raise ValueError(f"{name} 必须是 JSON 对象")
+    return json.dumps(value, ensure_ascii=False)
+
+
+def _json_obj(raw: str | None) -> Any:
+    try:
+        return json.loads(raw or "{}")
+    except (TypeError, ValueError):
+        return {}
+
+
+def _item_detail(item: InspirationItem, sources: list[dict], gen: dict | None = None) -> dict:
+    gen = gen or {}
+    return {
+        "id": item.id,
+        "item_date": item.item_date.isoformat() if item.item_date else None,
+        "title": item.title,
+        "logline": item.logline,
+        "recommended_type": item.recommended_type,
+        "audience": item.audience,
+        "audience_detail": item.audience_detail,
+        "genre_major": item.genre_major,
+        "genre_minor": item.genre_minor,
+        "theme": item.theme,
+        "hook": item.hook,
+        "protagonist_json": _json_obj(item.protagonist_json),
+        "rhythm": item.rhythm,
+        "platform_advice": item.platform_advice,
+        "monetization_advice": item.monetization_advice,
+        "scale_json": _json_obj(item.scale_json),
+        "novel_payload": _json_obj(item.novel_payload_json),
+        "drama_payload": _json_obj(item.drama_payload_json),
+        "scores": {
+            "heat": item.score_heat,
+            "competition": item.score_competition,
+            "gap": item.score_gap,
+            "feasibility": item.score_feasibility,
+            "total": item.score_total,
+        },
+        # 子分平铺（前端详情页直接读 score_* 顶层字段）
+        "score_heat": item.score_heat,
+        "score_competition": item.score_competition,
+        "score_gap": item.score_gap,
+        "score_feasibility": item.score_feasibility,
+        "score_total": item.score_total,
+        "score_reason": item.score_reason,
+        # 编辑弹窗按原始 JSON 字符串回填
+        "novel_payload_json": item.novel_payload_json or "{}",
+        "drama_payload_json": item.drama_payload_json or "{}",
+        "payload_version": item.payload_version,
+        # 生成信息（§5.2）：模型名 / Prompt 版本 / 触发方式
+        "prompt_version": pipeline.PROMPT_VERSION,
+        "llm_model": gen.get("llm_model"),
+        "model": gen.get("llm_model"),
+        "trigger": gen.get("trigger"),
+        "generated_at": gen.get("started_at") or _dt(item.created_at),
+        "status": item.status,
+        "created_project_type": item.created_project_type,
+        "created_project_id": item.created_project_id,
+        "regenerated_from_id": item.regenerated_from_id,
+        "dedupe_key": item.dedupe_key,
+        "run_id": item.run_id,
+        "sources": sources,
+        "created_at": _dt(item.created_at),
+        "updated_at": _dt(item.updated_at),
+    }
+
+
+def _source_public(s: InspirationSource) -> dict:
+    return {
+        "id": s.id,
+        "name": s.name,
+        "source_type": s.source_type,
+        "url": s.url,
+        "weight": s.weight,
+        "enabled": bool(s.enabled),
+        "config_json": _json_obj(s.config_json),
+        "headers_json": _json_obj(s.headers_json),
+        "last_fetch_at": _dt(s.last_fetch_at),
+        "last_status": s.last_status,
+        "last_error": s.last_error,
+        "created_at": _dt(s.created_at),
+        "updated_at": _dt(s.updated_at),
+    }
+
+
+def _run_public(r: InspirationRun) -> dict:
+    return {
+        "run_id": r.id,
+        "run_date": r.run_date.isoformat() if r.run_date else None,
+        "trigger": r.trigger,
+        "status": r.status,
+        "stage": r.stage,
+        "progress": r.progress,
+        "signals_fetched": r.signals_fetched,
+        "signals_after_dedupe": r.signals_after_dedupe,
+        "item_id": r.item_id,
+        "error": r.error,
+        "started_at": _dt(r.started_at),
+        "finished_at": _dt(r.finished_at),
+        "created_at": _dt(r.created_at),
+    }
+
+
+# =====================================================================
+# 归属校验
+# =====================================================================
+
+async def _get_item_checked(
+    session, item_id: int, user: User, *, writable: bool = False,
+) -> InspirationItem:
+    item = await session.get(InspirationItem, item_id)
+    if item is None:
+        raise HTTPException(404, "灵感不存在")
+    if is_admin_user(user):
+        return item
+    if item.owner_user_id == user.id:
+        return item
+    raise HTTPException(403, "无权操作该灵感" if writable else "无权访问该灵感")
+
+
+async def _get_source_checked(
+    session, source_id: int, user: User, *, writable: bool = False,
+) -> InspirationSource:
+    s = await session.get(InspirationSource, source_id)
+    if s is None:
+        raise HTTPException(404, "来源不存在")
+    if is_admin_user(user):
+        return s
+    if s.owner_user_id == user.id:
+        return s
+    raise HTTPException(403, "无权操作该来源" if writable else "无权访问该来源")
+
+
+def _run_scope(user: User):
+    """返回运行记录的 owner 过滤条件（admin 看全部，普通用户看自己）。"""
+    if is_admin_user(user):
+        return None
+    return user.id
+
+
+# =====================================================================
+# 列表 / 状态
+# =====================================================================
+
+@router.get("")
+async def list_inspirations(
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=20, ge=1, le=100),
+    status: str | None = Query(default=None),
+    genre_major: str | None = Query(default=None),
+    q: str | None = Query(default=None),
+    date_from: str | None = Query(default=None),
+    date_to: str | None = Query(default=None),
+    sort: str = Query(default="date", pattern="^(date|score)$"),
+    user: User = Depends(get_current_user),
+):
+    factory = get_session_factory()
+    async with factory() as s:
+        stmt = select(InspirationItem)
+        if not is_admin_user(user):
+            stmt = stmt.where(InspirationItem.owner_user_id == user.id)
+        if status:
+            stmt = stmt.where(InspirationItem.status == status)
+        if genre_major:
+            stmt = stmt.where(InspirationItem.genre_major == genre_major)
+        if q:
+            like = f"%{q}%"
+            stmt = stmt.where(
+                InspirationItem.title.like(like) | InspirationItem.logline.like(like)
+            )
+        if date_from:
+            stmt = stmt.where(InspirationItem.item_date >= date_from)
+        if date_to:
+            stmt = stmt.where(InspirationItem.item_date <= date_to)
+
+        total = (
+            await s.execute(select(func.count()).select_from(stmt.subquery()))
+        ).scalar_one()
+
+        order = (
+            InspirationItem.score_total.desc()
+            if sort == "score"
+            else InspirationItem.item_date.desc()
+        )
+        rows = (
+            await s.execute(
+                stmt.order_by(order, InspirationItem.id.desc())
+                .offset((page - 1) * page_size)
+                .limit(page_size)
+            )
+        ).scalars().all()
+
+    return {
+        "items": [_item_summary(i) for i in rows],
+        "total": total,
+        "page": page,
+        "page_size": page_size,
+    }
+
+
+def _next_run_at() -> str:
+    tz = resolve_timezone(settings.INSPIRATION_TIMEZONE)
+    now = datetime.now(tz)
+    hour, minute = parse_daily_time(settings.INSPIRATION_DAILY_TIME)
+    today = datetime.combine(now.date(), dtime(hour, minute), tzinfo=tz)
+    nxt = today if now < today else today + timedelta(days=1)
+    return nxt.isoformat()
+
+
+@router.get("/status")
+async def status(user: User = Depends(get_current_user)):
+    current_run = None
+    run_id = pipeline.current_run_id()
+    if run_id:
+        factory = get_session_factory()
+        async with factory() as s:
+            r = await s.get(InspirationRun, run_id)
+            if r is not None:
+                current_run = {
+                    "run_id": r.id,
+                    "stage": r.stage,
+                    "progress": r.progress,
+                    "trigger": r.trigger,
+                }
+    return {
+        "enabled": bool(settings.INSPIRATION_ENABLED),
+        "running": pipeline.is_running(),
+        "circuit_open": await pipeline.circuit_open(),
+        "consecutive_failures": await pipeline.consecutive_failures(),
+        "next_run_at": _next_run_at(),
+        "current_run": current_run,
+    }
+
+
+# =====================================================================
+# 生成 / 重试 / 熔断
+# =====================================================================
+
+@router.post("/generate", status_code=202)
+async def generate(req: GenerateReq | None = None, user: User = Depends(get_current_user)):
+    try:
+        started = await pipeline.start_run("manual", owner_user_id=user.id)
+    except InspirationError as e:
+        raise HTTPException(409, str(e))
+    return JSONResponse(status_code=202, content=started)
+
+
+@router.post("/reset-circuit")
+async def reset_circuit(user: User = Depends(get_current_user)):
+    if pipeline.is_running():
+        raise HTTPException(409, "生成进行中，请稍候再重置")
+    await pipeline.reset_circuit()
+    return {"ok": True, "circuit_open": False, "consecutive_failures": 0}
+
+
+@router.post("/runs/{run_id}/retry", status_code=202)
+async def retry_run(run_id: str, user: User = Depends(get_current_user)):
+    try:
+        result = await pipeline.retry_run(run_id, owner_user_id=user.id)
+    except InspirationError as e:
+        raise HTTPException(409, str(e))
+    return JSONResponse(status_code=202, content=result)
+
+
+@router.get("/runs")
+async def list_runs(
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=20, ge=1, le=100),
+    user: User = Depends(get_current_user),
+):
+    factory = get_session_factory()
+    async with factory() as s:
+        stmt = select(InspirationRun)
+        scope = _run_scope(user)
+        if scope is not None:
+            stmt = stmt.where(InspirationRun.owner_user_id == scope)
+        # 仅展示最近 INSPIRATION_RETENTION_DAYS 天
+        cutoff = pipeline._utcnow() - timedelta(days=max(1, int(settings.INSPIRATION_RETENTION_DAYS)))
+        stmt = stmt.where(InspirationRun.created_at >= cutoff)
+        total = (
+            await s.execute(select(func.count()).select_from(stmt.subquery()))
+        ).scalar_one()
+        rows = (
+            await s.execute(
+                stmt.order_by(InspirationRun.created_at.desc())
+                .offset((page - 1) * page_size)
+                .limit(page_size)
+            )
+        ).scalars().all()
+    return {"items": [_run_public(r) for r in rows], "total": total, "page": page, "page_size": page_size}
+
+
+@router.get("/runs/{run_id}")
+async def get_run(run_id: str, user: User = Depends(get_current_user)):
+    factory = get_session_factory()
+    async with factory() as s:
+        run = await s.get(InspirationRun, run_id)
+        if run is None:
+            raise HTTPException(404, "运行记录不存在")
+        scope = _run_scope(user)
+        if scope is not None and run.owner_user_id != scope:
+            raise HTTPException(403, "无权访问该运行记录")
+        elapsed = None
+        if run.started_at:
+            end = run.finished_at or pipeline._utcnow()
+            elapsed = round((end - run.started_at).total_seconds(), 1)
+        return {
+            **_run_public(run),
+            "elapsed_seconds": elapsed,
+            # 阶段耗时：{collect: {elapsed_ms}, dedupe: {...}, ...}
+            "stage_timings": _json_obj(run.stage_timings_json),
+            "llm_model": run.llm_model,
+            "log_tail": (run.log_tail or "").splitlines()[-200:],
+        }
+
+
+# =====================================================================
+# 来源管理
+# =====================================================================
+
+def _source_dict(s: InspirationSource) -> dict:
+    return {
+        "id": s.id,
+        "name": s.name,
+        "source_type": s.source_type,
+        "url": s.url,
+        "weight": s.weight,
+        "config_json": s.config_json or "{}",
+        "headers_json": s.headers_json or "{}",
+        "enabled": bool(s.enabled),
+    }
+
+
+@router.get("/sources")
+async def list_sources(user: User = Depends(get_current_user)):
+    factory = get_session_factory()
+    async with factory() as s:
+        stmt = select(InspirationSource)
+        if not is_admin_user(user):
+            stmt = stmt.where(InspirationSource.owner_user_id == user.id)
+        rows = (await s.execute(stmt.order_by(InspirationSource.id))).scalars().all()
+        return {"items": [_source_public(r) for r in rows]}
+
+
+def _validate_source_in(req: SourceIn) -> None:
+    """来源校验：http/https 地址；html 类型必须配置 item_selector。"""
+    url = (req.url or "").strip()
+    if not url.startswith(("http://", "https://")):
+        raise HTTPException(422, "来源地址必须是 http/https URL")
+    if req.source_type == "html":
+        cfg = req.config_json or {}
+        if not str(cfg.get("item_selector") or "").strip():
+            raise HTTPException(422, "html 类型来源必须在配置 JSON 中提供 item_selector")
+
+
+@router.post("/sources")
+async def create_source(req: SourceIn, user: User = Depends(get_current_user)):
+    _validate_source_in(req)
+    factory = get_session_factory()
+    async with factory() as s:
+        source = InspirationSource(
+            owner_user_id=user.id,
+            name=req.name,
+            source_type=req.source_type,
+            url=req.url,
+            weight=req.weight,
+            enabled=req.enabled,
+            config_json=json.dumps(req.config_json or {}, ensure_ascii=False),
+            headers_json=json.dumps(req.headers_json or {}, ensure_ascii=False),
+        )
+        s.add(source)
+        await s.commit()
+        await s.refresh(source)
+        return _source_public(source)
+
+
+@router.patch("/sources/{source_id}")
+async def patch_source(source_id: int, req: SourceIn, user: User = Depends(get_current_user)):
+    _validate_source_in(req)
+    factory = get_session_factory()
+    async with factory() as s:
+        source = await _get_source_checked(s, source_id, user, writable=True)
+        source.name = req.name
+        source.source_type = req.source_type
+        source.url = req.url
+        source.weight = req.weight
+        source.enabled = req.enabled
+        source.config_json = json.dumps(req.config_json or {}, ensure_ascii=False)
+        source.headers_json = json.dumps(req.headers_json or {}, ensure_ascii=False)
+        await s.commit()
+        await s.refresh(source)
+        return _source_public(source)
+
+
+@router.delete("/sources/{source_id}")
+async def delete_source(source_id: int, user: User = Depends(get_current_user)):
+    factory = get_session_factory()
+    async with factory() as s:
+        source = await _get_source_checked(s, source_id, user, writable=True)
+        await s.delete(source)
+        await s.commit()
+        return {"ok": True}
+
+
+@router.post("/sources/{source_id}/test")
+async def test_source(source_id: int, user: User = Depends(get_current_user)):
+    factory = get_session_factory()
+    async with factory() as s:
+        source = await _get_source_checked(s, source_id, user)
+        source_dict = _source_dict(source)
+
+    t0 = time.monotonic()
+    try:
+        signals, errors = await collect_mod.collect_sources(
+            [source_dict], window_hours=24 * 30, max_signals=50,
+        )
+    except Exception as e:  # noqa: BLE001
+        return {"ok": False, "count": 0, "samples": [], "elapsed_ms": _elapsed_ms(t0), "error": f"{type(e).__name__}: {e}"}
+    elapsed_ms = _elapsed_ms(t0)
+    error = (errors[0].get("error") or "") if errors else ""
+    if not signals:
+        return {"ok": False, "count": 0, "samples": [], "elapsed_ms": elapsed_ms, "error": error or "未抓取到条目"}
+    return {
+        "ok": True,
+        "count": len(signals),
+        "samples": [s.title for s in signals[:3]],
+        "elapsed_ms": elapsed_ms,
+        "error": error,
+    }
+
+
+def _elapsed_ms(t0: float) -> int:
+    return int((time.monotonic() - t0) * 1000)
+
+
+# =====================================================================
+# 详情 / 编辑 / 淘汰 / 重新生成
+# =====================================================================
+
+async def _resolve_source_names(s, sources: list[InspirationItemSource]) -> dict[int, str]:
+    ids = [x.source_id for x in sources if x.source_id is not None]
+    if not ids:
+        return {}
+    rows = (
+        await s.execute(select(InspirationSource.id, InspirationSource.name).where(
+            InspirationSource.id.in_(ids)
+        ))
+    ).all()
+    return {r[0]: r[1] for r in rows}
+
+
+@router.get("/{item_id}")
+async def get_item(item_id: int, user: User = Depends(get_current_user)):
+    factory = get_session_factory()
+    async with factory() as s:
+        item = await _get_item_checked(s, item_id, user)
+        rows = (
+            await s.execute(
+                select(InspirationItemSource)
+                .where(InspirationItemSource.item_id == item_id)
+                .order_by(InspirationItemSource.sort_order)
+            )
+        ).scalars().all()
+        run = await s.get(InspirationRun, item.run_id) if item.run_id else None
+        gen = {
+            "llm_model": run.llm_model if run is not None else None,
+            "trigger": run.trigger if run is not None else None,
+            "started_at": _dt(run.finished_at) if run is not None else None,
+        }
+        names = await _resolve_source_names(s, rows)
+        sources = [
+            {
+                "id": r.id,
+                "source_id": r.source_id,
+                "source_name": names.get(r.source_id, "") if r.source_id is not None else "",
+                "title": r.title,
+                "url": r.url,
+                "published_at": _dt(r.published_at),
+                "fetched_at": _dt(r.fetched_at),
+                "excerpt": r.excerpt,
+                "credibility": r.credibility,
+                "sort_order": r.sort_order,
+            }
+            for r in rows
+        ]
+        return _item_detail(item, sources, gen)
+
+
+@router.patch("/{item_id}")
+async def patch_item(item_id: int, req: PatchItemReq, user: User = Depends(get_current_user)):
+    factory = get_session_factory()
+    async with factory() as s:
+        item = await _get_item_checked(s, item_id, user, writable=True)
+        fields = req.model_fields_set
+        if "audience" in fields and req.audience not in ("male", "female"):
+            raise HTTPException(422, "受众只能是 male 或 female")
+        if "genre_major" in fields or "genre_minor" in fields:
+            genre_major = req.genre_major if "genre_major" in fields else item.genre_major
+            genre_minor = req.genre_minor if "genre_minor" in fields else item.genre_minor
+            ok, msg = validate_genre(genre_major, genre_minor)
+            if not ok:
+                raise HTTPException(422, msg)
+
+        for field in (
+            "title", "logline", "audience", "genre_major", "genre_minor",
+            "theme", "hook", "rhythm", "platform_advice", "monetization_advice",
+        ):
+            if field in fields:
+                setattr(item, field, getattr(req, field))
+        try:
+            if "protagonist_json" in fields:
+                item.protagonist_json = _json_field(req.protagonist_json, item_id, "protagonist_json")
+            if "novel_payload_json" in fields:
+                item.novel_payload_json = _json_field(req.novel_payload_json, item_id, "novel_payload_json")
+            if "drama_payload_json" in fields:
+                item.drama_payload_json = _json_field(req.drama_payload_json, item_id, "drama_payload_json")
+        except ValueError as e:
+            raise HTTPException(422, str(e))
+        await s.commit()
+        return {"ok": True, "id": item.id, "updated_at": _dt(item.updated_at)}
+
+
+@router.post("/{item_id}/reject")
+async def reject_item(item_id: int, user: User = Depends(get_current_user)):
+    factory = get_session_factory()
+    async with factory() as s:
+        item = await _get_item_checked(s, item_id, user, writable=True)
+        if item.status != "new":
+            raise HTTPException(409, "仅「待评估」的灵感可以淘汰")
+        item.status = "rejected"
+        await s.commit()
+        return {"status": "rejected"}
+
+
+@router.post("/{item_id}/regenerate", status_code=202)
+async def regenerate_item(item_id: int, user: User = Depends(get_current_user)):
+    factory = get_session_factory()
+    async with factory() as s:
+        item = await _get_item_checked(s, item_id, user, writable=True)
+        if item.status not in ("new", "adopted"):
+            raise HTTPException(409, "仅「待评估」或「已采用」的灵感可以重新生成")
+        genre_pref = (
+            f"继承题材偏好：{item.genre_major}/{item.genre_minor}，受众 {item.audience}"
+        )
+    try:
+        started = await pipeline.start_run(
+            "manual", owner_user_id=user.id,
+            genre_pref=genre_pref, regenerate_from_item_id=item_id,
+        )
+    except InspirationError as e:
+        raise HTTPException(409, str(e))
+    return JSONResponse(status_code=202, content={"run_id": started["run_id"], "item_id": None})
+
+
+# =====================================================================
+# 一键创建
+# =====================================================================
+
+def _novel_fields_and_errors(payload: dict, overrides: dict) -> tuple[dict, list[str]]:
+    data = {
+        "theme": payload.get("theme") or "",
+        "notes": payload.get("notes") or "",
+        "genre": payload.get("genre") or "",
+        "subgenre": payload.get("subgenre") or "",
+        "audience": payload.get("audience") or "",
+        "target_chapters": payload.get("target_chapters", 20),
+        "words_per_chapter": payload.get("words_per_chapter", 2500),
+    }
+    allowed = {"theme", "notes", "genre", "subgenre", "audience", "target_chapters", "words_per_chapter"}
+    for k in allowed:
+        if k in overrides:
+            data[k] = overrides[k]
+
+    missing: list[str] = []
+    theme_len = len(str(data["theme"] or "").strip())
+    if theme_len < 200 or theme_len > 4000:
+        missing.append("theme")
+    if str(data["audience"] or "").strip() not in ("male", "female"):
+        missing.append("audience")
+    genre = str(data["genre"] or "").strip()
+    subgenre = str(data["subgenre"] or "").strip()
+    if genre not in NOVEL_GENRES:
+        missing.append("genre")
+    elif subgenre and subgenre not in NOVEL_GENRES[genre]:
+        missing.append("subgenre")
+    try:
+        tc = int(data["target_chapters"])
+        if tc < 1 or tc > int(getattr(settings, "NOVEL_MAX_CHAPTERS", 10000) or 10000):
+            missing.append("target_chapters")
+    except (TypeError, ValueError):
+        missing.append("target_chapters")
+    try:
+        wpc = int(data["words_per_chapter"])
+        if wpc < 300 or wpc > int(getattr(settings, "NOVEL_MAX_WORDS_PER_CHAPTER", 100000) or 100000):
+            missing.append("words_per_chapter")
+    except (TypeError, ValueError):
+        missing.append("words_per_chapter")
+    return data, missing
+
+
+@router.post("/{item_id}/create")
+async def create_project(item_id: int, req: CreateReq, user: User = Depends(get_current_user)):
+    factory = get_session_factory()
+    async with factory() as s:
+        item = await _get_item_checked(s, item_id, user, writable=True)
+        if item.status not in ("new", "adopted"):
+            raise HTTPException(409, "该灵感已淘汰或已被替代，不能再创建项目")
+        if item.created_project_id and item.created_project_type != req.target_type:
+            # 一条灵感只能创建一个项目：避免覆盖已有的 created_project_* 指针
+            raise HTTPException(
+                409,
+                f"该灵感已创建{'小说项目' if item.created_project_type == 'novel' else '漫剧草稿'}，"
+                "不能重复创建另一类型",
+            )
+
+        if req.target_type == "novel":
+            payload = _json_obj(item.novel_payload_json)
+            data, missing = _novel_fields_and_errors(payload, req.overrides or {})
+            if missing:
+                return JSONResponse(
+                    status_code=422,
+                    content={"detail": "字段缺失或不合法，请补全后创建", "missing_fields": missing},
+                )
+            # 幂等：已创建过小说
+            if item.created_project_type == "novel" and item.created_project_id:
+                return {
+                    "project_type": "novel",
+                    "project_id": item.created_project_id,
+                    "redirect": f"#/novel/{item.created_project_id}",
+                }
+            key = f"inspiration:{item.id}:novel"
+            existing = await find_by_idempotency_key(s, key)
+            if existing is not None:
+                item.status = "adopted"
+                item.created_project_type = "novel"
+                item.created_project_id = existing.job_id
+                await s.commit()
+                return {
+                    "project_type": "novel",
+                    "project_id": existing.job_id,
+                    "redirect": f"#/novel/{existing.job_id}",
+                }
+            job = create_job_row(
+                s,
+                user_id=item.owner_user_id,
+                theme=str(data["theme"]),
+                notes=str(data["notes"]),
+                genre=str(data["genre"]),
+                subgenre=str(data["subgenre"]),
+                audience=str(data["audience"]),
+                target_chapters=int(data["target_chapters"]),
+                words_per_chapter=int(data["words_per_chapter"]),
+                mode="collab",
+                goal="audiobook",
+                title=item.title,
+                idempotency_key=key,
+            )
+            item.status = "adopted"
+            item.created_project_type = "novel"
+            item.created_project_id = job.job_id
+            await s.commit()
+            return {
+                "project_type": "novel",
+                "project_id": job.job_id,
+                "redirect": f"#/novel/{job.job_id}",
+            }
+
+        # drama
+        payload = _json_obj(item.drama_payload_json)
+        if item.created_project_type == "drama" and item.created_project_id:
+            return {
+                "project_type": "drama",
+                "project_id": item.created_project_id,
+                "redirect": f"#/drama/{item.created_project_id}",
+            }
+        project, _existed = await create_drama_project(
+            s,
+            owner_user_id=item.owner_user_id,
+            title=item.title,
+            logline=item.logline,
+            audience=item.audience,
+            genre_major=item.genre_major,
+            genre_minor=item.genre_minor,
+            theme=item.theme,
+            hook=item.hook,
+            protagonist_json=item.protagonist_json,
+            style=payload.get("style") or "2D国漫厚涂",
+            episodes_target=int(payload.get("episodes_target") or 10),
+            duration_target_sec=int(payload.get("duration_target_sec") or 90),
+            aspect_ratio=payload.get("aspect_ratio") or "9:16",
+            source_inspiration_id=item.id,
+        )
+        item.status = "adopted"
+        item.created_project_type = "drama"
+        item.created_project_id = project.id
+        await s.commit()
+        return {
+            "project_type": "drama",
+            "project_id": project.id,
+            "redirect": f"#/drama/{project.id}",
+        }
+
+

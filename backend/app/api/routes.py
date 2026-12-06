@@ -2409,7 +2409,27 @@ _EDITABLE_SETTINGS = {
     "DOUBAO_AUDIO_SAMPLE_RATE": ("int", "豆包配置", "豆包合成采样率（Hz，默认 24000）"),
     "DOUBAO_AUDIO_LOUDNESS_RATE": ("int", "豆包配置", "豆包合成响度（-50~100，默认 0）"),
     "DOUBAO_TTS_V3_BASE_URL": ("str", "豆包配置", "豆包 v3 TTS 端点（留空走 provider）"),
+    # ---- 「灵感」功能（每日选题情报）----
+    "INSPIRATION_ENABLED": ("bool", "灵感", "启用灵感功能（总开关；关闭后不自动运行，手动也禁用）"),
+    "INSPIRATION_DAILY_TIME": ("str", "灵感", "每日运行时间 HH:MM（非法回退 05:00）"),
+    "INSPIRATION_TIMEZONE": ("str", "灵感", "调度时区（非法回退 Asia/Shanghai）"),
+    "INSPIRATION_ITEMS_PER_RUN": ("int", "灵感", "每次生成条数（本期固定 1）"),
+    "INSPIRATION_DEDUPE_DAYS": ("int", "灵感", "主题去重窗口（天）"),
+    "INSPIRATION_SIGNAL_WINDOW_HOURS": ("int", "灵感", "信号时间窗口（小时）"),
+    "INSPIRATION_MAX_SIGNALS": ("int", "灵感", "单次最多处理信号数"),
+    "INSPIRATION_FETCH_TIMEOUT_SECONDS": ("int", "灵感", "单来源抓取超时（秒）"),
+    "INSPIRATION_MIN_SOURCES": ("int", "灵感", "生成所需最少来源数"),
+    "INSPIRATION_LLM_MODEL": ("str", "灵感", "提炼/打分 LLM 模型（空=使用当前激活 LLM）"),
+    "INSPIRATION_SEARCH_PROVIDER": ("str", "灵感", "搜索 API 提供商：none / tavily / bocha"),
+    "INSPIRATION_SEARCH_API_KEY": ("str", "灵感", "搜索 API Key（脱敏显示）"),
+    "INSPIRATION_SEARCH_QUERIES_JSON": ("json", "灵感", "搜索查询词列表 JSON"),
+    "INSPIRATION_CIRCUIT_FAILURES": ("int", "灵感", "连续失败熔断阈值"),
+    "INSPIRATION_ALERT_WEBHOOK": ("str", "灵感", "告警 webhook（空则用日报告警 webhook）"),
+    "INSPIRATION_RETENTION_DAYS": ("int", "灵感", "运行记录保留天数"),
 }
+
+# 需要脱敏回显的设置键（GET 回「***」+ 末 4 位；PUT 收到「***」占位时保留原值）
+_SENSITIVE_SETTING_KEYS = {"INSPIRATION_SEARCH_API_KEY"}
 
 # 只读字段（展示用，不可通过 API 修改）
 _READONLY_SETTINGS = {
@@ -2435,7 +2455,8 @@ class SettingsResp(BaseModel):
 
 
 class SettingsUpdateReq(BaseModel):
-    updates: dict[str, str | int | bool | list[str] | dict] = Field(default_factory=dict)
+    # json 类型既可能是对象也可能是数组（如 INSPIRATION_SEARCH_QUERIES_JSON），放宽为 list
+    updates: dict[str, str | int | float | bool | list | dict] = Field(default_factory=dict)
 
 
 # =====================================================================
@@ -2600,6 +2621,14 @@ async def update_providers(
     }
 
 
+def _mask_secret(raw) -> str:
+    """脱敏设置值：非空回显「***」+ 末 4 位，空回显空串。"""
+    s = (raw or "").strip()
+    if not s:
+        return ""
+    return "***" + s[-4:]
+
+
 @router.get("/settings", response_model=list[SettingsResp])
 async def get_settings(
     cred: HTTPAuthorizationCredentials = Depends(HTTPBearer()),
@@ -2613,6 +2642,8 @@ async def get_settings(
     # 可编辑项
     for key, (typ, group, label) in _EDITABLE_SETTINGS.items():
         val = getattr(settings, key, None)
+        if key in _SENSITIVE_SETTING_KEYS:
+            val = _mask_secret(val)
         result.append(SettingsResp(
             key=key, value=val, type=typ, group=group, label=label, readonly=False,
         ))
@@ -2686,6 +2717,10 @@ async def update_settings(
         except (ValueError, TypeError) as e:
             skipped.append(f"{key}(类型转换失败: {e})")
             continue
+
+        # 脱敏键：前端回传「***xxxx」占位符时保留现有值，不覆盖
+        if key in _SENSITIVE_SETTING_KEYS and isinstance(val, str) and val.startswith("***"):
+            val = getattr(settings, key, None) or ""
 
         setattr(settings, key, val)
         updated.append(key)

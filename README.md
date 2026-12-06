@@ -156,6 +156,9 @@ audio-book/
 │   │   ├── api/routes.py           # /api/* 路由（薄壳 → services；所有路由强制鉴权）
 │   │   ├── api/agent_routes.py     # /api/agent/*（DSH 插件桥接，独立 X-DSH-Token 鉴权）
 │   │   ├── api/daily_routes.py     # /api/daily/*（科技前沿日报：列表/详情/发布/音频/RSS）
+│   │   ├── api/novel_routes.py     # /api/novel/*（AI 小说创作）
+│   │   ├── api/inspiration_routes.py # /api/inspirations/*（灵感：列表/生成/一键创建/来源/运行记录）
+│   │   ├── api/drama_routes.py     # /api/drama/projects（漫剧草稿最小契约）
 │   │   ├── ai/
 │   │   │   ├── base.py             # BaseLLMProvider / BaseTTSProvider 抽象
 │   │   │   ├── factory.py          # get_llm() / get_tts()（多厂商 + ACTIVE_* 指针）
@@ -165,6 +168,8 @@ audio-book/
 │   │   ├── services/               # 业务逻辑（全部 LLM 驱动 + 数据库 ORM）
 │   │   │   ├── auth.py             # JWT + bcrypt + seed admin + ENV=prod 安全门槛
 │   │   │   ├── ownership.py        # Project/Build 资源归属守卫
+│   │   │   ├── drama.py            # 漫剧草稿创建（按来源灵感幂等）
+│   │   │   ├── inspiration/        # 灵感流水线：collect → dedupe → score → distill → pipeline → scheduler
 │   │   │   ├── project.py          # 项目 CRUD + 章节/对白/角色识别（status checkpoint 可中断恢复）
 │   │   │   ├── build.py            # 构建任务（Build + BuildArtifact 三级结构）
 │   │   │   ├── job_tasks.py        # 后台任务心跳、孤儿检测与恢复
@@ -681,6 +686,76 @@ MiniMax TTS 的 Token Plan 额度按 **5 小时滚动窗口**重置。日报不�
 - 字幕：新生成期数用 TTS 分段真实时长，时间轴与音频一致；同时产出 LRC（喜马拉雅上传用）
   和 SRT（其他平台用），老期数按字数比例兜底，重生成本期可获精确时间轴。
 - `:fire:` 之类的标题短代码、`【重磅】` 前缀会在采集阶段清洗掉。
+
+---
+
+## 灵感（每日选题情报）
+
+每天从公开网络信号（RSS / HTML 榜单 / 搜索 API）自动提炼**一条结构化选题卡**，
+含公共选题字段 + 可执行的小说 payload 与漫剧 payload，支持一键创建小说项目或漫剧草稿。
+
+### 调度
+
+- 进程内调度器每 30 秒检查一次，每天 `INSPIRATION_DAILY_TIME`（默认 `05:00`，
+  时区 `INSPIRATION_TIMEZONE`，默认 `Asia/Shanghai`）自动运行一次；
+- 服务重启补跑：当天已过 `INSPIRATION_DAILY_TIME` 且当天无 `auto/auto_catchup` 记录时补跑
+  `auto_catchup`；当天已有记录（含失败）不补跑，失败运行由用户在运行记录里手动重试；
+- 同一天最多一条自动运行（数据库唯一索引 `ux_inspiration_runs_auto_date` 兜底）；连续失败达到
+  `INSPIRATION_CIRCUIT_FAILURES`（默认 2）后熔断，需在页面「重置熔断」；
+- 失败运行在「运行记录」里手动重试时是**原地重跑**：复用原 run_id / trigger，只重置状态与阶段；
+- 进程重启时，所有残留的 `running` 运行会被置为 `failed`（新进程里不可能还有旧任务在跑）。
+
+### 来源配置
+
+- **系统不内置默认来源**：来源地址必须从部署机逐个实测后录入（见下方「已知边界」）。
+  首次使用请先在「灵感 → 来源管理」新增至少 3 个可用来源，否则运行会以
+  「有效信号不足」失败，连续 2 次后触发熔断；
+- `rss`：复用 `services/daily/collect.py` 的 RSS 解析；
+- `html`：`config_json` 指定 `item_selector` / `title_selector` / `link_selector` /
+  `date_selector` / `summary_selector` 选择器（摘录统一截 300 字）；
+- `api`：按 `INSPIRATION_SEARCH_PROVIDER`（`none`/`tavily`/`bocha`）调用搜索 API，需配置
+  `INSPIRATION_SEARCH_API_KEY`；
+- SSRF 防护：仅 http/https、拒绝私有/回环/链路本地 IP、重定向后重新校验、
+  响应体 ≤2MB、超时 20s、只取文本不执行脚本。
+
+### 接口（`/api/inspirations/*`、`/api/drama/*`）
+
+| 接口 | 说明 |
+|---|---|
+| `GET /api/inspirations` | 灵感库列表（分页/筛选/排序） |
+| `GET /api/inspirations/status` | 当前状态（是否运行/熔断/下次运行时间） |
+| `POST /api/inspirations/generate` | 手动立即生成 |
+| `GET /api/inspirations/{id}` | 灵感详情（含来源证据） |
+| `PATCH /api/inspirations/{id}` | 编辑灵感 |
+| `POST /api/inspirations/{id}/reject` | 淘汰 |
+| `POST /api/inspirations/{id}/regenerate` | 重新生成 |
+| `POST /api/inspirations/{id}/create` | 一键创建小说/漫剧（`target_type=novel|drama`） |
+| `GET/POST /api/inspirations/sources`、`PATCH/DELETE .../{id}`、`POST .../{id}/test` | 来源 CRUD + 测试抓取 |
+| `GET /api/inspirations/runs`、`GET/POST .../{run_id}`、`POST .../{run_id}/retry` | 运行记录 + 重试 |
+| `POST /api/inspirations/reset-circuit` | 重置熔断 |
+| `POST /api/drama/projects`、`GET /api/drama/projects/{id}` | 漫剧草稿创建/查询 |
+
+所有 `INSPIRATION_*` 配置项在「系统 → 设置 → 灵感」分组中管理（`INSPIRATION_SEARCH_API_KEY` 脱敏显示，
+回传 `***xxxx` 占位符时保留原值）。
+
+### 数据表（`backend/app/db/models.py`，旧库启动时自动建表/补索引）
+
+`inspiration_sources`、`inspiration_runs`、`inspiration_items`、`inspiration_item_sources`、
+`drama_projects`。相比 `docs/inspiration-ps.md` §6 的 DDL，实现时额外加了三列（均为可空/带默认，纯增量）：
+
+| 表.列 | 用途 |
+|---|---|
+| `inspiration_runs.stage_timings_json` | 各阶段耗时，供运行详情弹窗展示 |
+| `inspiration_runs.llm_model` | 本次运行使用的模型名，供灵感详情「生成信息」展示 |
+| `inspiration_runs.regenerate_from_item_id` | 「重新生成」时指向被替代的旧条目 |
+
+### 已知边界
+
+- 「一键创建小说」只创建小说任务（`CreationJob`，状态 `draft`），不会自动开始写作；
+- 抓取只保存标题 / 链接 / ≤300 字摘录，不存全文；无发布时间或无摘录的信号保留但在打分时降权；
+- 「主题去重」按 `sha256(题材大类 + 核心主题词)` 比对近 `INSPIRATION_DEDUPE_DAYS` 天的灵感；
+  编辑题材后 `dedupe_key` 不重算；
+- 来源站返回 403/429 时只记录到该来源的 `last_error`，不做自动降频重试。
 
 ---
 

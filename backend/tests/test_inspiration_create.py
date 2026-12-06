@@ -1,0 +1,204 @@
+"""一键创建幂等 + 校验 + 熔断单测（novel / drama）。"""
+from __future__ import annotations
+
+import json
+from datetime import UTC, date, datetime
+
+import pytest
+from sqlalchemy import select
+
+from backend.app.db.models import CreationJob, DramaProject, InspirationItem
+
+
+def _now():
+    return datetime.now(UTC).replace(tzinfo=None)
+
+
+async def _seed_item(**overrides):
+    from backend.app.db.session import get_session_factory
+
+    base = dict(
+        owner_user_id=None, run_id="run_x", item_date=date(2026, 12, 6),
+        title="被宗门除名后我靠养猪成圣", logline="一句话卖点",
+        recommended_type="drama", audience="male", audience_detail="18-30 男",
+        genre_major="玄幻", genre_minor="东方玄幻", theme="核心情绪价值",
+        hook="钩子", protagonist_json="{}", scale_json="{}",
+        novel_payload_json=json.dumps({
+            "audience": "male", "genre": "玄幻", "subgenre": "东方玄幻",
+            "theme": "长" * 300, "notes": "", "target_chapters": 20,
+            "words_per_chapter": 2500,
+        }, ensure_ascii=False),
+        drama_payload_json=json.dumps({
+            "style": "2D国漫厚涂", "episodes_target": 10,
+            "duration_target_sec": 90, "aspect_ratio": "9:16",
+        }, ensure_ascii=False),
+        dedupe_key="k1", status="new", created_at=_now(), updated_at=_now(),
+    )
+    base.update(overrides)
+    factory = get_session_factory()
+    async with factory() as s:
+        item = InspirationItem(**base)
+        s.add(item)
+        await s.commit()
+        await s.refresh(item)
+        return item.id
+
+
+def _client(token):
+    from httpx import ASGITransport, AsyncClient
+    from backend.app.main import app
+    return AsyncClient(
+        transport=ASGITransport(app=app), base_url="http://test",
+        headers={"Authorization": f"Bearer {token}"},
+    )
+
+
+@pytest.mark.asyncio
+async def test_create_novel_idempotent(_isolate_data_dir, admin_token):
+    item_id = await _seed_item()
+    async with _client(admin_token) as c:
+        r = await c.post(f"/api/inspirations/{item_id}/create", json={"target_type": "novel"})
+        assert r.status_code == 200
+        body = r.json()
+        assert body["project_type"] == "novel"
+        job_id = body["project_id"]
+        assert body["redirect"] == f"#/novel/{job_id}"
+
+        # 重复点击：幂等返回原项目，不重复创建
+        r = await c.post(f"/api/inspirations/{item_id}/create", json={"target_type": "novel"})
+        assert r.status_code == 200
+        assert r.json()["project_id"] == job_id
+
+    # 事务内：项目已建 + 灵感已 adopted + created_project_id 已写
+    from backend.app.db.session import get_session_factory
+    factory = get_session_factory()
+    async with factory() as s:
+        item = await s.get(InspirationItem, item_id)
+        assert item.status == "adopted"
+        assert item.created_project_type == "novel"
+        assert item.created_project_id == job_id
+        job = await s.get(CreationJob, job_id)
+        assert job is not None
+        assert job.content_type == "novel"
+        assert job.idempotency_key == f"inspiration:{item_id}:novel"
+        # 只创建了一个 novel 任务
+        rows = (await s.execute(select(CreationJob).where(CreationJob.content_type == "novel"))).scalars().all()
+        assert len(rows) == 1
+
+
+@pytest.mark.asyncio
+async def test_create_novel_validation_422(_isolate_data_dir, admin_token):
+    # theme 过短 → missing theme
+    item_id = await _seed_item(novel_payload_json=json.dumps({
+        "audience": "male", "genre": "玄幻", "subgenre": "东方玄幻",
+        "theme": "太短", "target_chapters": 20, "words_per_chapter": 2500,
+    }))
+    async with _client(admin_token) as c:
+        r = await c.post(f"/api/inspirations/{item_id}/create", json={"target_type": "novel"})
+        assert r.status_code == 422
+        assert "theme" in r.json()["missing_fields"]
+
+    # audience 非法 → missing audience
+    item_id = await _seed_item(novel_payload_json=json.dumps({
+        "audience": "general", "genre": "玄幻", "subgenre": "东方玄幻",
+        "theme": "长" * 300, "target_chapters": 20, "words_per_chapter": 2500,
+    }))
+    async with _client(admin_token) as c:
+        r = await c.post(f"/api/inspirations/{item_id}/create", json={"target_type": "novel"})
+        assert r.status_code == 422
+        assert "audience" in r.json()["missing_fields"]
+
+
+@pytest.mark.asyncio
+async def test_create_novel_with_overrides(_isolate_data_dir, admin_token):
+    item_id = await _seed_item(novel_payload_json=json.dumps({
+        "audience": "male", "genre": "玄幻", "subgenre": "东方玄幻",
+        "theme": "", "target_chapters": 20, "words_per_chapter": 2500,
+    }))
+    async with _client(admin_token) as c:
+        r = await c.post(f"/api/inspirations/{item_id}/create", json={
+            "target_type": "novel",
+            "overrides": {"theme": "长" * 300},
+        })
+        assert r.status_code == 200
+        assert r.json()["project_type"] == "novel"
+
+
+@pytest.mark.asyncio
+async def test_create_drama_idempotent(_isolate_data_dir, admin_token):
+    item_id = await _seed_item()
+    async with _client(admin_token) as c:
+        r = await c.post(f"/api/inspirations/{item_id}/create", json={"target_type": "drama"})
+        assert r.status_code == 200
+        body = r.json()
+        assert body["project_type"] == "drama"
+        drama_id = body["project_id"]
+        assert body["redirect"] == f"#/drama/{drama_id}"
+
+        r = await c.post(f"/api/inspirations/{item_id}/create", json={"target_type": "drama"})
+        assert r.status_code == 200
+        assert r.json()["project_id"] == drama_id
+
+    from backend.app.db.session import get_session_factory
+    factory = get_session_factory()
+    async with factory() as s:
+        item = await s.get(InspirationItem, item_id)
+        assert item.status == "adopted"
+        assert item.created_project_type == "drama"
+        assert item.created_project_id == drama_id
+        drama = await s.get(DramaProject, drama_id)
+        assert drama is not None
+        assert drama.status == "draft"
+        assert drama.source_inspiration_id == item_id
+        rows = (await s.execute(select(DramaProject))).scalars().all()
+        assert len(rows) == 1
+
+
+@pytest.mark.asyncio
+async def test_create_invalid_target_type(_isolate_data_dir, admin_token):
+    item_id = await _seed_item()
+    async with _client(admin_token) as c:
+        r = await c.post(f"/api/inspirations/{item_id}/create", json={"target_type": "bad"})
+        assert r.status_code == 422
+
+
+@pytest.mark.asyncio
+async def test_create_other_type_after_created_is_rejected(_isolate_data_dir, admin_token):
+    """一条灵感只对应一个项目：已建小说后不能再建漫剧（避免覆盖 created_project_*）。"""
+    item_id = await _seed_item()
+    async with _client(admin_token) as c:
+        r = await c.post(f"/api/inspirations/{item_id}/create", json={"target_type": "novel"})
+        assert r.status_code == 200
+        job_id = r.json()["project_id"]
+        r = await c.post(f"/api/inspirations/{item_id}/create", json={"target_type": "drama"})
+        assert r.status_code == 409
+    from backend.app.db.session import get_session_factory
+    async with get_session_factory()() as s:
+        item = await s.get(InspirationItem, item_id)
+        assert item.created_project_type == "novel" and item.created_project_id == job_id
+
+
+@pytest.mark.asyncio
+async def test_create_novel_commits_project_and_item_atomically(_isolate_data_dir, admin_token, monkeypatch):
+    """任一步失败整体回滚：不出现「项目已建但灵感未标记」。"""
+    from backend.app.api import inspiration_routes
+    from backend.app.services.novel import create_job as cj
+
+    item_id = await _seed_item()
+    real_create = cj.create_job_row
+
+    def _boom(session, **kw):
+        real_create(session, **kw)  # 项目行已加入会话
+        raise RuntimeError("模拟入库失败")
+
+    monkeypatch.setattr(inspiration_routes, "create_job_row", _boom)
+    async with _client(admin_token) as c:
+        with pytest.raises(RuntimeError):
+            await c.post(f"/api/inspirations/{item_id}/create", json={"target_type": "novel"})
+
+    from backend.app.db.session import get_session_factory
+    async with get_session_factory()() as s:
+        item = await s.get(InspirationItem, item_id)
+        assert item.status == "new" and item.created_project_id is None
+        jobs = (await s.execute(select(CreationJob))).scalars().all()
+        assert jobs == [], "事务回滚：项目不落库"

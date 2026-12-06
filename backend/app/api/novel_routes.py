@@ -184,23 +184,18 @@ def _ensure_enabled() -> None:
 
 
 def _create_job_row(session, user_id: int | None, req: CreateNovelReq, mode: str | None = None) -> CreationJob:
-    job_id = uuid.uuid4().hex
-    params = {
-        "theme": req.theme, "notes": req.notes, "genre": req.genre, "subgenre": req.subgenre,
-        "audience": req.audience, "target_chapters": int(req.target_chapters),
-        "words_per_chapter": int(req.words_per_chapter),
-        "mode": mode or req.mode, "goal": req.goal, "auto_approve": bool(req.auto_approve),
-    }
-    job = CreationJob(
-        job_id=job_id, content_type="novel", workflow_version="novel-v1",
-        stage="concept", status="draft", title=req.title or "",
-        owner_user_id=user_id, idempotency_key=req.idempotency_key,
-        payload_json=json.dumps({"params": params}, ensure_ascii=False),
-        budget_cny=float(req.budget_cny or settings.NOVEL_BUDGET_CNY_PER_BOOK or 0.0),
-        created_at=_utcnow(), updated_at=_utcnow(),
+    # 抽到公共服务函数，供灵感一键创建复用（不跨路由 import 私有函数）
+    from ..services.novel.create_job import create_job_row
+    return create_job_row(
+        session,
+        user_id=user_id,
+        theme=req.theme, notes=req.notes, genre=req.genre, subgenre=req.subgenre,
+        audience=req.audience, target_chapters=int(req.target_chapters),
+        words_per_chapter=int(req.words_per_chapter),
+        mode=mode or req.mode, goal=req.goal, title=req.title,
+        budget_cny=req.budget_cny, idempotency_key=req.idempotency_key,
+        auto_approve=bool(req.auto_approve),
     )
-    session.add(job)
-    return job
 
 
 @public_router.get("/health")

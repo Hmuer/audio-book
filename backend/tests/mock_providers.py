@@ -67,6 +67,50 @@ class MockLLMProvider(BaseLLMProvider):
 
         schema_name = output_schema.__name__
 
+        # 「灵感」功能：打分 / 提炼。prompt 里的信号 JSON 形如 {"id": "s0_ab12cd34", ...}
+        if schema_name in ("ScoreBatchResult", "DistilledInspiration"):
+            import json as _json
+            import re as _re
+            sids = _re.findall(r'"id":\s*"(s\d+_[0-9a-f]{6,})"', prompt)
+            if schema_name == "ScoreBatchResult":
+                return output_schema.model_validate({"items": [
+                    {"id": sid, "heat": 80, "gap": 70, "competition": 50,
+                     "feasibility": 80, "reason": "多源共振，题材上升期"}
+                    for sid in sids
+                ]})
+            return output_schema.model_validate({
+                "title": "被宗门除名后我靠养猪成圣",
+                "logline": "被逐出宗门的杂役弟子，靠一头会说话的猪逆袭成圣。",
+                "recommended_type": "drama",
+                "audience": "male",
+                "audience_detail": "18-30 岁男性，通勤/睡前刷竖屏短剧",
+                "genre_major": "玄幻",
+                "genre_minor": "东方玄幻",
+                "theme": "底层逆袭与反套路金手指",
+                "hook": "被逐出宗门那天，只有一头猪开口叫了他一声主人。",
+                "protagonist_json": {
+                    "identity": "青云宗杂役弟子", "desire": "重新修炼、证明自己",
+                    "obstacle": "灵根被废、宗门驱逐", "golden_finger": "一头会说话、能预知机缘的猪",
+                },
+                "rhythm": "每 30 秒一个小反转，每集结尾一个打脸钩子",
+                "platform_advice": "抖音/快手竖屏；番茄漫剧频道",
+                "monetization_advice": "平台分账 + 付费解锁",
+                "scale_json": {"episodes": 10, "duration_sec": 90},
+                "novel_payload": {
+                    "audience": "male", "genre": "玄幻", "subgenre": "东方玄幻",
+                    "theme": "杂役弟子被逐出宗门后，靠一头会说话的猪踏上修仙路。" * 12,
+                    "notes": "节奏快、打脸密、避免苦大仇深",
+                    "target_chapters": 20, "words_per_chapter": 2500,
+                },
+                "drama_payload": {
+                    "style": "2D国漫厚涂", "episodes_target": 10,
+                    "duration_target_sec": 90, "aspect_ratio": "9:16",
+                    "visual_refs": "金色宗门、青色灵光、粗粝麻衣",
+                },
+                "scores": {"heat": 80, "competition": 50, "gap": 70, "feasibility": 80, "total": 75},
+                "source_ids": sids[:3] if len(sids) >= 3 else sids,
+            })
+
         if schema_name == "BookMetadata":
             return output_schema.model_validate({
                 "category": "女频" if "已有人工分类（必须沿用）：女频" in prompt else "文学",

@@ -106,11 +106,16 @@ def test_f2_model_declares_composite_index():
 def test_f2_migration_ddl_targets_the_composite_index():
     from backend.app.db import session as sess
 
-    names = {name for name, _table, _ddl in sess._NEW_INDEXES}
-    assert "ix_project_dialogues_project_chapter" in names
-    for _name, table, ddl in sess._NEW_INDEXES:
-        assert table == "project_dialogues"
+    by_name = {name: (table, ddl) for name, table, ddl in sess._NEW_INDEXES}
+    assert "ix_project_dialogues_project_chapter" in by_name
+    table, _ddl = by_name["ix_project_dialogues_project_chapter"]
+    assert table == "project_dialogues"
+    # 所有补建索引 DDL 必须幂等
+    for _name, _table, ddl in sess._NEW_INDEXES:
         assert "IF NOT EXISTS" in ddl, "补建索引必须幂等"
+    # 「灵感」功能新增的索引也按 _NEW_INDEXES 模式登记（见 inspiration-ps.md §6）
+    assert "ux_inspiration_runs_auto_date" in by_name
+    assert "ux_drama_projects_source_insp" in by_name
 
 
 async def test_f2_index_is_created_for_legacy_db(tmp_path, monkeypatch):

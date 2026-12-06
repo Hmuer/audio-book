@@ -18,6 +18,8 @@ from .api.routes import router as api_router, auth_router, public_router
 from .api.agent_routes import router as agent_router
 from .api.daily_routes import router as daily_router, public_router as daily_public_router
 from .api.novel_routes import router as novel_router, public_router as novel_public_router
+from .api.inspiration_routes import router as inspiration_router
+from .api.drama_routes import router as drama_router
 from .services.auth import seed_admin_user
 
 # ---------------------------------------------------------------------------
@@ -222,6 +224,14 @@ async def lifespan(app: FastAPI):
             logger.info("[daily] 已清理残留的生成中状态")
     except Exception as e:
         logger.warning(f"[daily] 启动状态恢复失败: {type(e).__name__}: {e}")
+    # 「灵感」功能：启动恢复（残留 running → failed）+ 每日调度器
+    try:
+        from .services.inspiration import pipeline as inspiration_pipeline
+        from .services.inspiration import scheduler as inspiration_scheduler
+        await inspiration_pipeline.recover_stale_runs()
+        inspiration_scheduler.ensure_scheduler_started()
+    except Exception as e:
+        logger.error(f"[inspiration] 启动恢复/调度器失败: {type(e).__name__}: {e}")
     # P1 #7：启动后台任务持久化（JobTask 表）的启动恢复 + 看门狗；
     # 把上次没跑完的孤儿任务自动 enqueue 一次，避免 UI 永远卡"合成中"。
     try:
@@ -254,6 +264,11 @@ async def lifespan(app: FastAPI):
         try:
             from .services.novel_queue import stop_novel_queue
             await stop_novel_queue()
+        except Exception:
+            pass
+        try:
+            from .services.inspiration.scheduler import stop_scheduler
+            await stop_scheduler()
         except Exception:
             pass
 
@@ -335,6 +350,10 @@ app.include_router(daily_router)
 # AI 小说创作（浏览器 JWT；NOVEL_ENABLED=false 时各端点返回 404）
 app.include_router(novel_public_router)
 app.include_router(novel_router)
+# 「灵感」功能（浏览器 JWT）
+app.include_router(inspiration_router)
+# 漫剧草稿（浏览器 JWT）
+app.include_router(drama_router)
 app.include_router(api_router)
 
 # /media -> audio files（鉴权 + Range 支持）
