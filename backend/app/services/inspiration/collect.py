@@ -188,6 +188,53 @@ def _node_link(node: Any, selector: str | None, base_url: str) -> str:
     return urljoin(base_url, href) if base_url else href
 
 
+def decode_html_bytes(content: bytes, encoding: str | None = None) -> str:
+    """按响应实际编码解码 HTML bytes。
+
+    优先级：调用方给的 charset（Content-Type 头）→ meta charset →
+    bs4 UnicodeDammit 探测 → utf-8 替换解码。
+    """
+    tried: set[str] = set()
+
+    def _try(name: str | None) -> str | None:
+        if not name:
+            return None
+        name = name.lower()
+        if name in tried:
+            return None
+        tried.add(name)
+        try:
+            return content.decode(name, errors="replace")
+        except (LookupError, UnicodeDecodeError):
+            return None
+
+    if result := _try(encoding):
+        return result
+    # 常见别名归并：网页 meta 常写 gbk/gb2312/gb18030，按 gb18030 解码最宽
+    head = content[:2048]
+    meta = re.search(
+        rb'<meta[^>]+charset\s*=\s*["\']?\s*([A-Za-z0-9_\-]+)',
+        head, re.IGNORECASE,
+    )
+    meta_charset = meta.group(1).decode("ascii", errors="ignore") if meta else None
+    if meta_charset and meta_charset.lower() in ("gbk", "gb2312"):
+        meta_charset = "gb18030"
+    if result := _try(meta_charset):
+        return result
+    from bs4 import UnicodeDammit
+
+    d = UnicodeDammit(content)
+    if d.unicode_markup:
+        return d.unicode_markup
+    return content.decode("utf-8", errors="replace")
+
+
+def _charset_from_headers(resp: httpx.Response) -> str | None:
+    ctype = resp.headers.get("content-type", "")
+    m = re.search(r"charset\s*=\s*['\"]?([A-Za-z0-9_\-]+)", ctype, re.IGNORECASE)
+    return m.group(1) if m else None
+
+
 def parse_html_signals(
     content: bytes | str,
     *,
@@ -198,12 +245,18 @@ def parse_html_signals(
     fetched_at: datetime | None,
     start_idx: int = 0,
     request_url: str = "",
+    encoding: str | None = None,
 ) -> list[Signal]:
-    """按 config_json 选择器解析 HTML 列表页为信号。纯函数，便于单测。"""
+    """按 config_json 选择器解析 HTML 列表页为信号。纯函数，便于单测。
+
+    - 选择器是 CSS 选择器，支持「class 包含」写法如 `[class*="_title_"]`
+      （soupsieve），适配 CSS Module 哈希后缀会变的场景；
+    - bytes 入参时按 encoding / UnicodeDammit 解码（支持 GBK/GB18030 页面）。
+    """
     from ..daily.collect import parse_date
 
-    raw = content.encode("utf-8") if isinstance(content, str) else content
-    soup = BeautifulSoup(raw, "lxml")
+    text = content if isinstance(content, str) else decode_html_bytes(content, encoding=encoding)
+    soup = BeautifulSoup(text, "lxml")
     item_selector = str(config.get("item_selector") or "").strip()
     if not item_selector:
         raise InspirationError("html 来源缺少 item_selector 配置")
@@ -376,6 +429,7 @@ async def _fetch_html(
         weight=float(source.get("weight") or 1.0),
         fetched_at=datetime.now(UTC),
         request_url=url,
+        encoding=_charset_from_headers(resp),
     )
     return signals, None
 

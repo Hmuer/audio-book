@@ -137,6 +137,29 @@ async def _resolve_owner_id() -> int | None:
 DEFAULT_SOURCE_URL = "https://magpie.ls-lh.cn/v1/responses"
 DEFAULT_SOURCE_NAME_MAX = 128
 
+# 实测可稳定抓取的 HTML 榜单来源模板（PS §5.5 默认来源）。
+# 选择器用「class 包含」写法，适配 CSS Module 哈希后缀会变的场景。
+_QIDIAN_MOBILE_UA = (
+    "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) "
+    "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1"
+)
+HTML_RANK_SOURCES: tuple[dict, ...] = (
+    {
+        "name": "起点月票榜（移动端）",
+        "source_type": "html",
+        "url": "https://m.qidian.com/rank/yuepiao/",
+        "weight": 1.0,
+        "config_json": {
+            "item_selector": "div.y-list__item",
+            "title_selector": 'h2[class*="_title_"]',
+            "link_selector": 'a[class*="_bookItem_"]',
+            "summary_selector": 'p[class*="_bookDesc_"]',
+            "base_url": "https://m.qidian.com",
+        },
+        "headers_json": {"User-Agent": _QIDIAN_MOBILE_UA},
+    },
+)
+
 
 def _default_queries() -> list[str]:
     """解析 INSPIRATION_SEARCH_QUERIES_JSON，返回非空默认查询词列表。"""
@@ -150,16 +173,14 @@ def _default_queries() -> list[str]:
 
 
 async def seed_default_sources() -> int:
-    """首次启动 seed：inspiration_sources 表为空时，为每条默认查询词插入一条 api 来源。
+    """首次启动 seed：inspiration_sources 表为空时插入默认来源。
 
-    - 每条来源独立拥有 source_id —— select_topic（score.py）按 source_id 去重统计
-      主题簇来源数，硬性要求 ≥ INSPIRATION_MIN_SOURCES（默认 3）；只 seed 1 条来源
-      会让 distinct 来源数=1，选题阶段必然失败，因此必须一源一词；
-    - 每条：name=「灵感搜索 · {词}」（截 128 字）、config_json={"query": 词,
-      "max_results": 20}、url=DEFAULT_SOURCE_URL、enabled=True、weight=1.0；
-    - owner_user_id 取 seed admin（找不到 admin 则不 seed，返回 0）；
+    - N 条 api 搜索来源（N=默认查询词数，一源一词）——每个查询词独立 source_id，
+      满足 select_topic 的来源数下限（≥ INSPIRATION_MIN_SOURCES，默认 3）；
+    - 追加实测可抓的 HTML 榜单来源（HTML_RANK_SOURCES，当前为起点月票榜移动端）；
+    - 每条：owner 取 seed admin、enabled=True、weight=1.0；
     - 幂等：表已有任意来源（含手动预置）则不重复插入。
-    返回本次插入条数（0 或 N，N=默认查询词数）。
+    返回本次插入条数（0 或 N+len(HTML_RANK_SOURCES)）。
     """
     factory = get_session_factory()
     async with factory() as s:
@@ -180,6 +201,7 @@ async def seed_default_sources() -> int:
         if not queries:
             logger.warning("[inspiration] 默认来源未 seed：INSPIRATION_SEARCH_QUERIES_JSON 为空")
             return 0
+        inserted = 0
         for q in queries:
             s.add(InspirationSource(
                 owner_user_id=admin.id,
@@ -191,6 +213,20 @@ async def seed_default_sources() -> int:
                 config_json=json.dumps({"query": q, "max_results": 20}, ensure_ascii=False),
                 headers_json="{}",
             ))
+            inserted += 1
+        for tpl in HTML_RANK_SOURCES:
+            s.add(InspirationSource(
+                owner_user_id=admin.id,
+                name=str(tpl["name"])[:DEFAULT_SOURCE_NAME_MAX],
+                source_type=str(tpl["source_type"]),
+                url=str(tpl["url"]),
+                enabled=True,
+                weight=float(tpl.get("weight") or 1.0),
+                config_json=json.dumps(tpl["config_json"], ensure_ascii=False),
+                headers_json=json.dumps(tpl.get("headers_json") or {}, ensure_ascii=False),
+            ))
+            inserted += 1
         await s.commit()
-    logger.info("[inspiration] 已 seed %d 条默认搜索来源", len(queries))
-    return len(queries)
+    logger.info("[inspiration] 已 seed %d 条默认来源（api=%d, html=%d）",
+                inserted, len(queries), len(HTML_RANK_SOURCES))
+    return inserted

@@ -325,3 +325,79 @@ def test_ssrf_rejects_private_and_loopback():
         validate_http_url("ftp://example.com/x")
     # 公网 IP 字面量应通过（不触发 DNS）
     _assert_public_ip("8.8.8.8")
+
+
+# ---------------------------------------------------------------------------
+# HTML 榜单来源（起点移动端）与编码解码
+# ---------------------------------------------------------------------------
+
+QIDIAN_HTML = """
+<html><body><div class="rank-list">
+<div class="y-list__item" data-index="0"><!--[--><a href="//m.qidian.com/book/1035420986/" title="玄鉴仙族最新章节在线阅读" class="_bookItem_1i1u2_93"><img src="https://img.example.com/x.png"><div class="_bookItemRight_1i1u2_98"><div class="_topTitle_1i1u2_157"><div class="_ranking_1i1u2_264 _front_1i1u2_313">1</div><h2 class="_title_1i1u2_355" title="月票榜第1位">玄鉴仙族</h2><div><div class="_bookTitleR_1i1u2_162">2.9万月票</div></div></div><p class="_bookDesc_1i1u2_103">陆江仙熬夜猝死，残魂却附在了一面满是裂痕的青灰色铜镜上。</p><p class="_subTitle_1i1u2_406">季越人</p></div></a><!--]--></div>
+<div class="y-list__item" data-index="1"><!--[--><a href="//m.qidian.com/book/1050460263/" title="神宠供应商最新章节在线阅读" class="_bookItem_1i1u2_93"><img src="https://img.example.com/x2.png"><div class="_bookItemRight_1i1u2_98"><div class="_topTitle_1i1u2_157"><div class="_ranking_1i1u2_264 _front_1i1u2_313">2</div><h2 class="_title_1i1u2_355" title="月票榜第2位">神宠供应商</h2><div><div class="_bookTitleR_1i1u2_162">2.1万月票</div></div></div><p class="_bookDesc_1i1u2_103">宠物也能成为最强战力。</p><p class="_subTitle_1i1u2_406">作者乙</p></div></a><!--]--></div>
+</div></body></html>
+"""
+
+QIDIAN_CONFIG = {
+    "item_selector": "div.y-list__item",
+    "title_selector": 'h2[class*="_title_"]',
+    "link_selector": 'a[class*="_bookItem_"]',
+    "summary_selector": 'p[class*="_bookDesc_"]',
+    "base_url": "https://m.qidian.com",
+}
+
+
+def test_parse_qidian_mobile_rank_with_class_contains_selectors():
+    signals = parse_html_signals(
+        QIDIAN_HTML, config=QIDIAN_CONFIG, source_id=10, source_name="起点月票榜",
+        weight=1.0, fetched_at=datetime.now(UTC),
+    )
+    assert len(signals) == 2
+    assert signals[0].title == "玄鉴仙族"
+    assert signals[0].url == "https://m.qidian.com/book/1035420986/"
+    assert signals[0].excerpt == "陆江仙熬夜猝死，残魂却附在了一面满是裂痕的青灰色铜镜上。"
+    assert signals[1].title == "神宠供应商"
+    assert signals[1].url == "https://m.qidian.com/book/1050460263/"
+    # 顶层「月票榜」标题不在 item 内，不会被当成书
+    assert all(s.source_type == "html" for s in signals)
+
+
+def test_html_excerpt_truncated_to_300():
+    long_desc = "<div class='y-list__item'><a class='_bookItem_x' href='/book/1'><h2 class='_title_x'>书</h2><p class='_bookDesc_x'>" + "长" * 600 + "</p></a></div>"
+    signals = parse_html_signals(
+        long_desc, config=QIDIAN_CONFIG, source_id=1, source_name="x",
+        weight=1.0, fetched_at=datetime.now(UTC),
+    )
+    assert len(signals[0].excerpt) <= 300
+
+
+def test_parse_html_bytes_gbk_decoding():
+    """GBK/GB18030 页面（晋江类）按实际编码解码，中文不乱码。"""
+    html = (
+        '<html><head><meta http-equiv="Content-Type" content="text/html; charset=gb18030"></head>'
+        '<body><div class="list"><div class="item"><a class="b" href="/book/1">'
+        '<h2 class="t">玄鉴仙族</h2><p class="d">简介内容</p></a></div></div></body></html>'
+    )
+    content = html.encode("gb18030")
+    signals = parse_html_signals(
+        content,
+        config={
+            "item_selector": "div.item",
+            "title_selector": "h2.t",
+            "link_selector": "a.b",
+            "summary_selector": "p.d",
+            "base_url": "https://example.com",
+        },
+        source_id=1, source_name="晋江", weight=1.0, fetched_at=datetime.now(UTC),
+    )
+    assert signals[0].title == "玄鉴仙族"
+    assert signals[0].excerpt == "简介内容"
+
+
+def test_parse_html_bytes_explicit_encoding():
+    """Content-Type 头 charset 优先：显式 gb18030 时正确解码。"""
+    from backend.app.services.inspiration.collect import decode_html_bytes
+
+    html = '<html><head><meta charset="gbk"></head><body>正文中文</body></html>'
+    text = decode_html_bytes(html.encode("gbk"), encoding="gb18030")
+    assert "正文中文" in text

@@ -29,36 +29,51 @@ async def _source_count(session) -> int:
 
 
 @pytest.mark.asyncio
-async def test_seed_empty_table_creates_one_source_per_query(_isolate_data_dir, admin_token):
+async def test_seed_empty_table_creates_sources_per_query_plus_html_ranks(_isolate_data_dir, admin_token):
     from backend.app.db.session import get_session_factory
 
     queries = _default_queries()
+    html_templates = scheduler.HTML_RANK_SOURCES
     assert len(queries) == 5, "默认查询词应为 5 条"
-    assert await scheduler.seed_default_sources() == 5
+    expected_total = len(queries) + len(html_templates)
+    assert await scheduler.seed_default_sources() == expected_total
 
     async with get_session_factory()() as s:
         rows = await _sources(s)
-        assert len(rows) == 5, "每条默认查询词一条来源"
+        assert len(rows) == expected_total, "5 条 api + N 条 html 榜单"
         admin = (
             await s.execute(select(User).where(User.username == "admin"))
         ).scalar_one()
 
         source_ids = {r.id for r in rows}
-        assert len(source_ids) == 5, "5 个独立 source_id"
-        for r, q in zip(rows, queries):
+        assert len(source_ids) == expected_total, "每个来源独立 source_id"
+
+        api_rows = [r for r in rows if r.source_type == "api"]
+        html_rows = [r for r in rows if r.source_type == "html"]
+        assert len(api_rows) == 5
+        assert len(html_rows) == len(html_templates)
+
+        for r, q in zip(api_rows, queries):
             assert r.owner_user_id == admin.id
-            assert r.source_type == "api"
             assert r.url == DEFAULT_SOURCE_URL
-            assert r.enabled is True
-            assert r.weight == 1.0
+            assert r.enabled is True and r.weight == 1.0
             assert r.name == f"灵感搜索 · {q}"
-            assert len(r.name) <= 128
             assert json.loads(r.config_json) == {"query": q, "max_results": 20}
+
+        for r, tpl in zip(html_rows, html_templates):
+            assert r.owner_user_id == admin.id
+            assert r.enabled is True and r.weight == float(tpl.get("weight") or 1.0)
+            assert r.url == tpl["url"]
+            assert r.name == tpl["name"]
+            cfg = json.loads(r.config_json)
+            assert cfg["item_selector"] == tpl["config_json"]["item_selector"]
+            assert cfg["title_selector"] == tpl["config_json"]["title_selector"]
+            assert "User-Agent" in json.loads(r.headers_json)
 
     # 幂等：再次调用不重复插入
     assert await scheduler.seed_default_sources() == 0
     async with get_session_factory()() as s:
-        assert await _source_count(s) == 5
+        assert await _source_count(s) == expected_total
 
 
 @pytest.mark.asyncio

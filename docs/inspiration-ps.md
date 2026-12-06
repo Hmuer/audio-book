@@ -334,6 +334,9 @@ adopted（已采用）
   "summary_selector": "p.intro",   // 可选：摘录选择器，未配置时按下方「摘录规则」回退
   "base_url": "https://example.com"
 }
+// 说明：选择器是 CSS 选择器，支持「class 包含」写法如 `h2[class*="_title_"]`，
+// 适配 CSS Module 哈希后缀会变的站点；页面按 Content-Type/meta charset 解码
+// （GBK/GB18030 均可），无需在 config_json 里指定编码。
 // api 类型（magpie web_search）
 { "query": "漫剧 爆款 题材", "max_results": 20 }
 ```
@@ -370,6 +373,10 @@ adopted（已采用）
   key/base_url/model 复用 `PROVIDERS_CONFIG`；未配置 magpie LLM 则该来源返回空信号并记录日志；
 - seed 时机：后端 lifespan 初始化时，若 `inspiration_sources` 表为空则插入 N 条，
   owner 取 seed admin 用户；表已有任意来源则不重复插入（兼容手动预置的数据）；
+- **另内置 HTML 榜单来源**（实测可稳定抓取）：起点月票榜（移动端）
+  `https://m.qidian.com/rank/yuepiao/`，需移动端 User-Agent（写在来源的 headers_json）；
+  选择器：item=`div.y-list__item`、书名=`h2[class*="_title_"]`、链接=`a[class*="_bookItem_"]`、
+  简介=`p[class*="_bookDesc_"]`（截 300 字）；
 - 用户仍可在来源管理中自行新增 RSS / HTML / 更多 api 来源。
 
 **安全（SSRF）**
