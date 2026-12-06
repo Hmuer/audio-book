@@ -68,7 +68,7 @@ async def test_seed_empty_table_creates_sources_per_query_plus_html_ranks(_isola
             cfg = json.loads(r.config_json)
             assert cfg["item_selector"] == tpl["config_json"]["item_selector"]
             assert cfg["title_selector"] == tpl["config_json"]["title_selector"]
-            assert "User-Agent" in json.loads(r.headers_json)
+            assert json.loads(r.headers_json) == (tpl.get("headers_json") or {})
 
     # 幂等：再次调用不重复插入
     assert await scheduler.seed_default_sources() == 0

@@ -711,15 +711,20 @@ MiniMax TTS 的 Token Plan 额度按 **5 小时滚动窗口**重置。日报不�
   `inspiration_sources` 表为空则自动 seed（每条名称「灵感搜索 · {词}」、`query` 为对应词、
   owner 取 seed admin）。一源一词让每个查询词有独立 `source_id`——选题阶段按来源数去重、
   要求 ≥ `INSPIRATION_MIN_SOURCES`（默认 3），单条来源会因 distinct=1 而选题失败；
-- **另内置 1 条 HTML 榜单来源**：起点月票榜（移动端）`https://m.qidian.com/rank/yuepiao/`，
-  移动端 User-Agent 写在来源 headers_json；实测可稳定提取 20 本书名 + 链接 + ≤300 字简介
-  （选择器用 `[class*="..."]` 适配 CSS Module 哈希后缀）；
+- **另内置 2 条 HTML 榜单来源**（实测可稳定抓取）：
+  - 起点月票榜（移动端）`https://m.qidian.com/rank/yuepiao/`，移动端 User-Agent 写在来源
+    headers_json；实测稳定提取 20 本书名 + 链接 + ≤300 字简介（选择器 `[class*="..."]`
+    适配 CSS Module 哈希后缀）；
+  - 原生短剧热播榜（zongyimi）`https://www.zongyimi.com/drama/rankings/native/`，
+    两步来源：先抓入口页取最新一期榜单链接（`a.rank-date-card` 第一个），再抓榜单页
+    （`ol.rank-list li.rank-row`，剧名 `div.rank-work-title h2 a`）；实测 100 部全命中；
 - 表已有任意来源（含手动插入的）则不重复 seed；用户可自行新增/删除来源；
 - `rss`：复用 `services/daily/collect.py` 的 RSS 解析；
 - `html`：`config_json` 指定 `item_selector` / `title_selector` / `link_selector` /
   `date_selector` / `summary_selector` 选择器（摘录统一截 300 字）；选择器支持
   `[class*="..."]` 这种「class 包含」写法，页面按 Content-Type/meta charset 解码
-  （GBK/GB18030 均可）；
+  （GBK/GB18030 均可）；可选 `entry_url` + `entry_selector` 实现「先取最新一期入口
+  再抓榜单页」的两步榜单来源；
 - `api`：调用**激活 LLM 厂商（magpie 网关）的 OpenAI Responses 格式 web_search**
   （`POST {base_url}/responses`，`tools:[{"type":"web_search"}]`），key/base_url/model
   复用 `PROVIDERS_CONFIG` 里激活 LLM 的配置，不再单独配置搜索 API Key；

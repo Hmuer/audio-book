@@ -137,6 +137,7 @@ class _FakeResp:
         self.status_code = status_code
         self._payload = payload
         self.content = html
+        self.headers: dict = {}
 
     def json(self):
         return self._payload
@@ -401,3 +402,92 @@ def test_parse_html_bytes_explicit_encoding():
     html = '<html><head><meta charset="gbk"></head><body>正文中文</body></html>'
     text = decode_html_bytes(html.encode("gbk"), encoding="gb18030")
     assert "正文中文" in text
+
+
+# ---------------------------------------------------------------------------
+# zongyimi 短剧榜单（两步入口 + 榜单页解析）
+# ---------------------------------------------------------------------------
+
+ZONGYIMI_RANK_HTML = """
+<ol class="rank-list" aria-label="原生短剧热播榜">
+<li class="rank-row">
+  <div class="rank-position rank-leading">1</div>
+  <div class="rank-poster-wrap"><a class="poster" href="/drama/subject/452026842006/" aria-label="莞城人生的作品资料"></a></div>
+  <div class="rank-work">
+    <div class="rank-work-title"><h2><a href="/drama/subject/452026842006/">莞城人生</a></h2></div>
+    <p class="rank-work-tags">真人AI,现代言情</p>
+    <p class="rank-work-summary">二零零五年，陈欢被谈了三年的女友卷走母亲的救命钱。</p>
+    <div class="rank-work-facts"><span>137 集</span><span>出品：希希剧场</span></div>
+    <a class="rank-detail-link" href="/drama/subject/452026842006/">查看作品资料 →</a>
+  </div>
+</li>
+<li class="rank-row">
+  <div class="rank-position rank-leading">2</div>
+  <div class="rank-poster-wrap"><a class="poster" href="/drama/subject/518192774082/" aria-label="五十岁宠夫的作品资料"></a></div>
+  <div class="rank-work">
+    <div class="rank-work-title"><h2><a href="/drama/subject/518192774082/">五十岁宠夫，反骨仔排队喊我妈</a></h2></div>
+    <p class="rank-work-tags">女频</p>
+    <p class="rank-work-summary">五十岁的她重活一世，决定只宠自己。</p>
+    <div class="rank-work-facts"><span>80 集</span><span>出品：XX剧场</span></div>
+    <a class="rank-detail-link" href="/drama/subject/518192774082/">查看作品资料 →</a>
+  </div>
+</li>
+</ol>
+"""
+
+ZONGYIMI_CONFIG = {
+    "entry_url": "https://www.zongyimi.com/drama/rankings/native/",
+    "entry_selector": "a.rank-date-card",
+    "item_selector": "ol.rank-list li.rank-row",
+    "title_selector": "div.rank-work-title h2 a",
+    "link_selector": "div.rank-work-title h2 a",
+    "summary_selector": "p.rank-work-summary",
+    "base_url": "https://www.zongyimi.com",
+}
+
+
+def test_parse_zongyimi_rank_page():
+    signals = parse_html_signals(
+        ZONGYIMI_RANK_HTML, config=ZONGYIMI_CONFIG, source_id=20,
+        source_name="原生短剧热播榜", weight=1.0, fetched_at=datetime.now(UTC),
+    )
+    assert len(signals) == 2
+    assert signals[0].title == "莞城人生"
+    assert signals[0].url == "https://www.zongyimi.com/drama/subject/452026842006/"
+    assert signals[0].excerpt == "二零零五年，陈欢被谈了三年的女友卷走母亲的救命钱。"
+    assert signals[1].title == "五十岁宠夫，反骨仔排队喊我妈"
+
+
+ZONGYIMI_ENTRY_HTML = """
+<div class="rank-date-grid">
+  <a class="rank-date-card" href="/drama/rankings/native/2026-12-05/"><div><time datetime="2026-12-05">2026-12-05</time></div></a>
+  <a class="rank-date-card" href="/drama/rankings/native/2026-12-04/"></a>
+</div>
+"""
+
+
+@pytest.mark.asyncio
+async def test_resolve_entry_url_takes_first_card(monkeypatch):
+    import backend.app.services.inspiration.collect as collect
+
+    async def _fake_safe_get(client, url, *, headers=None, timeout=None, max_redirects=5):
+        assert url == "https://www.zongyimi.com/drama/rankings/native/"
+        return _FakeResp(status_code=200, html=ZONGYIMI_ENTRY_HTML.encode("utf-8"))
+
+    monkeypatch.setattr(collect, "_safe_get", _fake_safe_get)
+    source = {"url": "https://www.zongyimi.com/drama/rankings/native/", "headers_json": "{}"}
+    resolved = await collect._resolve_entry_url(_FakeClient(), source, ZONGYIMI_CONFIG, timeout=20.0)
+    assert resolved == "https://www.zongyimi.com/drama/rankings/native/2026-12-05/"
+
+
+@pytest.mark.asyncio
+async def test_resolve_entry_url_falls_back_when_no_match(monkeypatch):
+    import backend.app.services.inspiration.collect as collect
+
+    async def _fake_safe_get(client, url, *, headers=None, timeout=None, max_redirects=5):
+        return _FakeResp(status_code=200, html="<html><body>没有榜单卡片</body></html>".encode("utf-8"))
+
+    monkeypatch.setattr(collect, "_safe_get", _fake_safe_get)
+    source = {"url": "https://www.zongyimi.com/drama/rankings/native/", "headers_json": "{}"}
+    resolved = await collect._resolve_entry_url(_FakeClient(), source, ZONGYIMI_CONFIG, timeout=20.0)
+    assert resolved == "https://www.zongyimi.com/drama/rankings/native/"

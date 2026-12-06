@@ -158,6 +158,24 @@ HTML_RANK_SOURCES: tuple[dict, ...] = (
         },
         "headers_json": {"User-Agent": _QIDIAN_MOBILE_UA},
     },
+    {
+        "name": "原生短剧热播榜（zongyimi）",
+        "source_type": "html",
+        # 默认 URL 是历史榜单列表页；config_json.entry_url/entry_selector 让采集器
+        # 先解析出最新一期榜单页再抓（两步榜单来源）。
+        "url": "https://www.zongyimi.com/drama/rankings/native/",
+        "weight": 1.0,
+        "config_json": {
+            "entry_url": "https://www.zongyimi.com/drama/rankings/native/",
+            "entry_selector": "a.rank-date-card",
+            "item_selector": "ol.rank-list li.rank-row",
+            "title_selector": "div.rank-work-title h2 a",
+            "link_selector": "div.rank-work-title h2 a",
+            "summary_selector": "p.rank-work-summary",
+            "base_url": "https://www.zongyimi.com",
+        },
+        "headers_json": {},
+    },
 )
 
 

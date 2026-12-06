@@ -412,15 +412,52 @@ async def _fetch_rss(
     ), None
 
 
+async def _resolve_entry_url(
+    client: httpx.AsyncClient, source: dict[str, Any], config: dict[str, Any], *, timeout: float,
+) -> str:
+    """两步榜单来源：先抓入口页，取最新一期榜单链接。
+
+    config_json 可选字段：
+    - entry_url：入口页（历史榜单列表页，不带日期）；
+    - entry_selector：入口页里指向榜单页的 a 选择器（取第一个 href）。
+    未配置则直接返回 source.url；抓取/解析失败回退 source.url，不阻塞整次运行。
+    """
+    entry_url = str(config.get("entry_url") or "").strip()
+    entry_selector = str(config.get("entry_selector") or "").strip()
+    if not entry_url or not entry_selector:
+        return str(source.get("url") or "")
+    try:
+        resp = await _safe_get(
+            client, entry_url, headers=_source_headers(source), timeout=timeout,
+        )
+        if resp.status_code >= 400:
+            logger.warning("[inspiration] 榜单入口页 HTTP %s，回退默认 URL", resp.status_code)
+            return str(source.get("url") or "")
+        soup = BeautifulSoup(
+            decode_html_bytes(_enforce_size(resp), _charset_from_headers(resp)), "lxml",
+        )
+        a = soup.select_one(entry_selector)
+        href = (a.get("href") or "").strip() if a is not None else ""
+        if href:
+            base = str(config.get("base_url") or entry_url)
+            resolved = urljoin(base, href)
+            logger.info("[inspiration] 榜单入口解析到最新一期：%s", resolved)
+            return resolved
+        logger.warning("[inspiration] 榜单入口页未命中 entry_selector=%r，回退默认 URL", entry_selector)
+    except Exception as e:  # noqa: BLE001 - 入口失败回退，不阻塞
+        logger.warning("[inspiration] 榜单入口解析失败（%s），回退默认 URL", type(e).__name__)
+    return str(source.get("url") or "")
+
+
 async def _fetch_html(
     client: httpx.AsyncClient, source: dict[str, Any], *, timeout: float,
 ) -> tuple[list[Signal], None]:
-    url = str(source.get("url") or "")
+    config = _parse_config(source)
+    url = await _resolve_entry_url(client, source, config, timeout=timeout)
     headers = _source_headers(source)
     resp = await _safe_get(client, url, headers=headers, timeout=timeout)
     if resp.status_code >= 400:
         raise InspirationError(f"HTTP {resp.status_code}")
-    config = _parse_config(source)
     signals = parse_html_signals(
         _enforce_size(resp),
         config=config,

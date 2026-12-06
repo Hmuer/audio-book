@@ -373,10 +373,14 @@ adopted（已采用）
   key/base_url/model 复用 `PROVIDERS_CONFIG`；未配置 magpie LLM 则该来源返回空信号并记录日志；
 - seed 时机：后端 lifespan 初始化时，若 `inspiration_sources` 表为空则插入 N 条，
   owner 取 seed admin 用户；表已有任意来源则不重复插入（兼容手动预置的数据）；
-- **另内置 HTML 榜单来源**（实测可稳定抓取）：起点月票榜（移动端）
-  `https://m.qidian.com/rank/yuepiao/`，需移动端 User-Agent（写在来源的 headers_json）；
-  选择器：item=`div.y-list__item`、书名=`h2[class*="_title_"]`、链接=`a[class*="_bookItem_"]`、
-  简介=`p[class*="_bookDesc_"]`（截 300 字）；
+- **另内置 HTML 榜单来源**（实测可稳定抓取）：
+  - 起点月票榜（移动端）`https://m.qidian.com/rank/yuepiao/`，需移动端 User-Agent
+    （写在来源的 headers_json）；item=`div.y-list__item`、书名=`h2[class*="_title_"]`、
+    链接=`a[class*="_bookItem_"]`、简介=`p[class*="_bookDesc_"]`；
+  - 原生短剧热播榜（zongyimi）：两步榜单来源——先抓入口页
+    `https://www.zongyimi.com/drama/rankings/native/` 取最新一期链接（`a.rank-date-card`
+    第一个），再抓榜单页；榜单页 item=`ol.rank-list li.rank-row`、
+    剧名/链接=`div.rank-work-title h2 a`、简介=`p.rank-work-summary`（截 300 字）；
 - 用户仍可在来源管理中自行新增 RSS / HTML / 更多 api 来源。
 
 **安全（SSRF）**
