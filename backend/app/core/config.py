@@ -168,6 +168,9 @@ class Settings(BaseSettings):
     ACTIVE_TTS_MODEL: str = "volcano_tts"
     ACTIVE_LLM_PROVIDER: str = "minimax"
     ACTIVE_LLM_MODEL: str = "MiniMax-M3"
+    # 视频模型（AI 漫剧）：默认无激活，用户配好厂商 key 后在设置页激活。
+    ACTIVE_VIDEO_PROVIDER: str = ""
+    ACTIVE_VIDEO_MODEL: str = ""
 
     # Server
     ENV: str = "dev"  # dev / test / prod / stage
@@ -612,13 +615,14 @@ def _parse_providers_config() -> dict[str, Any]:
     try:
         cfg = _json.loads(settings.PROVIDERS_CONFIG or "{}")
         if not isinstance(cfg, dict):
-            return {"providers": [], "active": {"tts": {}, "llm": {}, "image": {}}}
+            return {"providers": [], "active": {"tts": {}, "llm": {}, "image": {}, "video": {}}}
         cfg.setdefault("providers", [])
-        cfg.setdefault("active", {"tts": {}, "llm": {}, "image": {}})
+        cfg.setdefault("active", {"tts": {}, "llm": {}, "image": {}, "video": {}})
         cfg["active"].setdefault("image", {})
+        cfg["active"].setdefault("video", {})
         return cfg
     except Exception:
-        return {"providers": [], "active": {"tts": {}, "llm": {}, "image": {}}}
+        return {"providers": [], "active": {"tts": {}, "llm": {}, "image": {}, "video": {}}}
 
 
 def list_providers() -> list[dict[str, Any]]:
@@ -635,16 +639,25 @@ def get_provider(provider_id: str) -> dict[str, Any] | None:
 
 def get_active(kind: str) -> tuple[str | None, str | None, dict[str, Any] | None]:
     """返回 (provider_id, model_id, provider_dict)；找不到则 (None, None, None)。
-    kind ∈ {"tts", "llm", "image"}。
+
+    kind ∈ {"tts", "llm", "image", "video"}。
+    优先读 PROVIDERS_CONFIG.active[kind]；缺失时回退扁平 ACTIVE_*_PROVIDER/MODEL
+    （tts/llm/video 有扁平字段；image 无扁平字段，缺失即空）。
     """
     cfg = _parse_providers_config()
     active = cfg.get("active", {}).get(kind, {}) or {}
-    pid = active.get("provider_id") or (
-        settings.ACTIVE_TTS_PROVIDER if kind == "tts" else settings.ACTIVE_LLM_PROVIDER if kind == "llm" else ""
-    )
-    mid = active.get("model_id") or (
-        settings.ACTIVE_TTS_MODEL if kind == "tts" else settings.ACTIVE_LLM_MODEL if kind == "llm" else ""
-    )
+    flat_provider = {
+        "tts": settings.ACTIVE_TTS_PROVIDER,
+        "llm": settings.ACTIVE_LLM_PROVIDER,
+        "video": settings.ACTIVE_VIDEO_PROVIDER,
+    }.get(kind, "")
+    flat_model = {
+        "tts": settings.ACTIVE_TTS_MODEL,
+        "llm": settings.ACTIVE_LLM_MODEL,
+        "video": settings.ACTIVE_VIDEO_MODEL,
+    }.get(kind, "")
+    pid = (active.get("provider_id") or flat_provider) or None
+    mid = (active.get("model_id") or flat_model) or None
     prov = get_provider(pid) if pid else None
     return pid, mid, prov
 
@@ -656,6 +669,12 @@ def get_active_tts_provider() -> dict[str, Any] | None:
 
 def get_active_llm_provider() -> dict[str, Any] | None:
     _, _, prov = get_active("llm")
+    return prov
+
+
+def get_active_video_provider() -> dict[str, Any] | None:
+    """当前激活视频厂商的 provider dict；未激活返回 None。"""
+    _, _, prov = get_active("video")
     return prov
 
 

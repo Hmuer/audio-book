@@ -3,7 +3,7 @@ import hashlib
 import time as _time
 from typing import Callable, Optional
 
-from .base import BaseLLMProvider, BaseTTSProvider
+from .base import BaseLLMProvider, BaseTTSProvider, BaseVideoProvider
 from .providers.minimax.llm import MiniMaxLLMProvider
 
 
@@ -40,6 +40,36 @@ def invalidate_llm_cache() -> None:
     """清空 LLM 单例缓存（改激活厂商/模型/base_url/key/thinking 后立即生效）。"""
     global _llm_instance
     _llm_instance = None
+
+
+# =====================================================================
+# 视频模型（AI 漫剧 §8.6）：预留接口，暂无厂商 adapter 落地
+# =====================================================================
+# 未来接入可灵/即梦/Runway 等厂商时，往 _VIDEO_REGISTRY 注册工厂函数即可。
+# get_video() 在「未激活 / 无对应 adapter」时返回 None（前端据此显示「待配置视频模型」）。
+_VIDEO_REGISTRY: dict[str, Callable[[], BaseVideoProvider]] = {}
+
+
+def register_video_provider(provider_name: str, factory_fn: Callable[[], BaseVideoProvider]) -> None:
+    """注册视频厂商工厂（未来接入具体 adapter 时调用）。provider_name 为小写命名空间。"""
+    _VIDEO_REGISTRY[provider_name.lower()] = factory_fn
+
+
+def get_video() -> BaseVideoProvider | None:
+    """返回激活视频厂商的 provider 实例；未激活 / 无对应 adapter 时返回 None。
+
+    PS 硬约束：不做真实厂商 adapter，接口先就位——当前 _VIDEO_REGISTRY 为空，
+    恒返回 None；用户配置好 key 并注册 adapter 后即可启用视频步骤。
+    """
+    from ..core.config import get_active
+
+    pid, _mid, prov = get_active("video")
+    if not pid or prov is None:
+        return None
+    factory_fn = _VIDEO_REGISTRY.get(pid.lower())
+    if factory_fn is None:
+        return None
+    return factory_fn()
 
 
 # =====================================================================

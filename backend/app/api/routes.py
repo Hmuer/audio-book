@@ -2344,6 +2344,8 @@ _EDITABLE_SETTINGS = {
     "ACTIVE_TTS_MODEL": ("str", "模型配置", "激活的 TTS 模型"),
     "ACTIVE_LLM_PROVIDER": ("str", "模型配置", "激活的 LLM 厂商"),
     "ACTIVE_LLM_MODEL": ("str", "模型配置", "激活的 LLM 模型"),
+    "ACTIVE_VIDEO_PROVIDER": ("str", "模型配置", "激活的视频厂商（AI 漫剧）"),
+    "ACTIVE_VIDEO_MODEL": ("str", "模型配置", "激活的视频模型（AI 漫剧）"),
     # ---- 遗留扁平字段（保留兜底；新 UI 不再展示）----
     # 注：MiniMax TTS 的 TTS_API_KEY / TTS_BASE_URL / TTS_RPM_LIMIT 已随 TTS 一起删除。
     "LLM_API_KEY": ("str", "模型配置", "LLM API Key（遗留）"),
@@ -2504,6 +2506,7 @@ async def get_providers(current: User = Depends(get_current_user)):
     tts_pid, tts_mid, _ = get_active("tts")
     llm_pid, llm_mid, _ = get_active("llm")
     image_pid, image_mid, _ = get_active("image")
+    video_pid, video_mid, _ = get_active("video")
     providers = list_providers()
     for p in providers:
         if p.get("id") == "minimax":
@@ -2524,6 +2527,7 @@ async def get_providers(current: User = Depends(get_current_user)):
             "tts": {"provider_id": tts_pid, "model_id": tts_mid},
             "llm": {"provider_id": llm_pid, "model_id": llm_mid},
             "image": {"provider_id": image_pid, "model_id": image_mid},
+            "video": {"provider_id": video_pid, "model_id": video_mid},
         },
     }
 
@@ -2566,7 +2570,7 @@ async def update_providers(
                 p[f] = (old_prov or {}).get(f, "")
 
     # 激活项：必须是已存在的 provider，且 model_id 必须是该 provider 下的 model 且 kind 一致
-    for kind in ("tts", "llm", "image"):
+    for kind in ("tts", "llm", "image", "video"):
         a = (active_in.get(kind) or {})
         pid = a.get("provider_id")
         mid = a.get("model_id")
@@ -2603,10 +2607,13 @@ async def update_providers(
     # 同步激活字段到 settings
     tts_a = active_in.get("tts") or {}
     llm_a = active_in.get("llm") or {}
+    video_a = active_in.get("video") or {}
     settings.ACTIVE_TTS_PROVIDER = tts_a.get("provider_id") or ""
     settings.ACTIVE_TTS_MODEL = tts_a.get("model_id") or ""
     settings.ACTIVE_LLM_PROVIDER = llm_a.get("provider_id") or ""
     settings.ACTIVE_LLM_MODEL = llm_a.get("model_id") or ""
+    settings.ACTIVE_VIDEO_PROVIDER = video_a.get("provider_id") or ""
+    settings.ACTIVE_VIDEO_MODEL = video_a.get("model_id") or ""
     # 让新的激活 LLM 厂商/模型/思考开关即时生效（否则单例会缓存旧实例）
     try:
         from ..ai.factory import invalidate_llm_cache

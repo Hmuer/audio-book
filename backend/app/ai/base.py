@@ -138,3 +138,35 @@ class BaseTTSProvider(ABC):
         返回 (output_path, duration_ms)
         """
         ...
+
+
+class BaseVideoProvider(ABC):
+    """视频生成厂商抽象（AI 漫剧 §8.6 预留接口）。
+
+    对齐 OpenAI 兼容 / 可灵（Kling）异步任务制：`submit` 提交生成任务返回
+    `task_id`，`poll` 轮询任务状态直至 ready/failed。`cancel` 为可选取消。
+
+    本抽象只定义接口，不落地任何具体厂商 adapter（等用户提供 key 后另起任务）。
+    """
+
+    name: str = "base"
+    provider: str = "base"  # 命名空间标识，如 kling / seedance / runway
+
+    @abstractmethod
+    async def submit(
+        self,
+        prompt: str,
+        image_path: str | None = None,
+        seconds: int = 5,
+    ) -> str:
+        """提交图生视频任务，返回 task_id。image_path 为首帧图（可空）。"""
+        ...
+
+    @abstractmethod
+    async def poll(self, task_id: str) -> dict[str, Any]:
+        """轮询任务状态，返回 {"status": "pending|rendering|ready|failed", "url"?, "error"?}。"""
+        ...
+
+    async def cancel(self, task_id: str) -> None:
+        """取消任务（可选；默认 no-op，厂商支持时覆写）。"""
+        return None

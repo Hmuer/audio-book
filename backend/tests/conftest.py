@@ -105,6 +105,8 @@ def _reset_global_singletons() -> None:
         fd._tts_sem = None
         # H-1：并发值缓存一并清零，保证下个用例按自己的 settings 重建
         fd._tts_sem_value = 0
+        # 视频厂商 registry（预留接口）：清掉测试注册的 mock，避免跨用例残留
+        fd._VIDEO_REGISTRY = {}
 
     mm_tts = _get("backend.app.ai.providers.minimax.tts")
     if mm_tts is not None:
