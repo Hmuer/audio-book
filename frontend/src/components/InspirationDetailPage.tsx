@@ -163,7 +163,8 @@ function CreateActions({ createdType, createdRedirect, createBusy, compact, onCr
 }) {
   const novelCreated = createdType === 'novel';
   const dramaCreated = createdType === 'drama';
-  const pad = compact ? '!py-1.5 !px-2 text-[12px]' : '';
+  // 竖排（桌面右栏）：w-full 与「编辑/重新生成/淘汰」同宽；紧凑（吸底栏）：flex-1 平分一行
+  const widthCls = compact ? 'flex-1 min-w-0 !py-1.5 !px-2 text-[12px]' : 'w-full';
   const novelLabel = novelCreated ? '已创建小说' : (createBusy === 'novel' ? '创建中…' : '一键创建小说');
   const dramaLabel = dramaCreated ? '已创建漫剧' : (createBusy === 'drama' ? '创建中…' : '一键创建漫剧');
   const titleFor = (created: boolean, target: string) =>
@@ -171,7 +172,7 @@ function CreateActions({ createdType, createdRedirect, createBusy, compact, onCr
 
   const novelBtn = (
     <button type="button"
-      className={`${novelCreated ? 'btn-ghost' : 'btn-primary'} ${pad} flex-1 min-w-0`}
+      className={`${novelCreated ? 'btn-ghost' : 'btn-primary'} ${widthCls}`}
       disabled={createBusy === 'novel'}
       title={titleFor(novelCreated, 'novel')}
       onClick={() => (novelCreated && createdRedirect) ? goto(createdRedirect) : onCreate('novel')}>
@@ -180,7 +181,7 @@ function CreateActions({ createdType, createdRedirect, createBusy, compact, onCr
   );
   const dramaBtn = (
     <button type="button"
-      className={`btn-ghost ${pad} flex-1 min-w-0`}
+      className={`btn-ghost ${widthCls}`}
       disabled={createBusy === 'drama'}
       title={titleFor(dramaCreated, 'drama')}
       onClick={() => (dramaCreated && createdRedirect) ? goto(createdRedirect) : onCreate('drama')}>
