@@ -707,10 +707,10 @@ MiniMax TTS 的 Token Plan 额度按 **5 小时滚动窗口**重置。日报不�
 
 ### 来源配置
 
-- **内置 1 条 magpie 搜索来源**（「AI 全网选题搜索」，类型 `api`）：首次启动时若
-  `inspiration_sources` 表为空则自动 seed，owner 取 seed admin；覆盖全部 5 个默认查询词
-  （`_fetch_api` 发现 `config_json.query` 为空时，会依次跑完 `INSPIRATION_SEARCH_QUERIES_JSON`
-  的 5 条词，结果合并去重）；
+- **内置 N 条 magpie 搜索来源（N = 5 个默认查询词）**：首次启动时若
+  `inspiration_sources` 表为空则自动 seed（每条名称「灵感搜索 · {词}」、`query` 为对应词、
+  owner 取 seed admin）。一源一词让每个查询词有独立 `source_id`——选题阶段按来源数去重、
+  要求 ≥ `INSPIRATION_MIN_SOURCES`（默认 3），单条来源会因 distinct=1 而选题失败；
 - 表已有任意来源（含手动插入的）则不重复 seed；用户可自行新增/删除来源；
 - `rss`：复用 `services/daily/collect.py` 的 RSS 解析；
 - `html`：`config_json` 指定 `item_selector` / `title_selector` / `link_selector` /

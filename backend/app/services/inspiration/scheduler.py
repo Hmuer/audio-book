@@ -134,18 +134,32 @@ async def _resolve_owner_id() -> int | None:
         return row[0] if row else None
 
 
-DEFAULT_SOURCE_NAME = "AI 全网选题搜索"
 DEFAULT_SOURCE_URL = "https://magpie.ls-lh.cn/v1/responses"
+DEFAULT_SOURCE_NAME_MAX = 128
+
+
+def _default_queries() -> list[str]:
+    """解析 INSPIRATION_SEARCH_QUERIES_JSON，返回非空默认查询词列表。"""
+    try:
+        q = json.loads(settings.INSPIRATION_SEARCH_QUERIES_JSON or "[]")
+    except (TypeError, ValueError):
+        return []
+    if not isinstance(q, list):
+        return []
+    return [str(x).strip() for x in q if str(x).strip()]
 
 
 async def seed_default_sources() -> int:
-    """首次启动 seed：inspiration_sources 表为空时插入一条 magpie 搜索来源。
+    """首次启动 seed：inspiration_sources 表为空时，为每条默认查询词插入一条 api 来源。
 
-    - 只插入一条 api 来源，config_json 的 query 为空 —— 采集时 `_fetch_api`
-      会跑完 `INSPIRATION_SEARCH_QUERIES_JSON` 的全部 5 个默认查询词；
-    - owner_user_id 取 seed admin 用户（找不到 admin 则不 seed，返回 0）；
-    - 幂等：表已有任意来源（包括用户手动插入的）则不重复插入。
-    返回本次插入条数（0 或 1）。
+    - 每条来源独立拥有 source_id —— select_topic（score.py）按 source_id 去重统计
+      主题簇来源数，硬性要求 ≥ INSPIRATION_MIN_SOURCES（默认 3）；只 seed 1 条来源
+      会让 distinct 来源数=1，选题阶段必然失败，因此必须一源一词；
+    - 每条：name=「灵感搜索 · {词}」（截 128 字）、config_json={"query": 词,
+      "max_results": 20}、url=DEFAULT_SOURCE_URL、enabled=True、weight=1.0；
+    - owner_user_id 取 seed admin（找不到 admin 则不 seed，返回 0）；
+    - 幂等：表已有任意来源（含手动预置）则不重复插入。
+    返回本次插入条数（0 或 N，N=默认查询词数）。
     """
     factory = get_session_factory()
     async with factory() as s:
@@ -162,16 +176,21 @@ async def seed_default_sources() -> int:
         if admin is None:
             logger.warning("[inspiration] 默认来源未 seed：找不到 seed admin 用户")
             return 0
-        s.add(InspirationSource(
-            owner_user_id=admin.id,
-            name=DEFAULT_SOURCE_NAME,
-            source_type="api",
-            url=DEFAULT_SOURCE_URL,
-            enabled=True,
-            weight=1.0,
-            config_json=json.dumps({"query": "", "max_results": 20}, ensure_ascii=False),
-            headers_json="{}",
-        ))
+        queries = _default_queries()
+        if not queries:
+            logger.warning("[inspiration] 默认来源未 seed：INSPIRATION_SEARCH_QUERIES_JSON 为空")
+            return 0
+        for q in queries:
+            s.add(InspirationSource(
+                owner_user_id=admin.id,
+                name=f"灵感搜索 · {q}"[:DEFAULT_SOURCE_NAME_MAX],
+                source_type="api",
+                url=DEFAULT_SOURCE_URL,
+                enabled=True,
+                weight=1.0,
+                config_json=json.dumps({"query": q, "max_results": 20}, ensure_ascii=False),
+                headers_json="{}",
+            ))
         await s.commit()
-    logger.info("[inspiration] 已 seed 默认搜索来源（%s）", DEFAULT_SOURCE_NAME)
-    return 1
+    logger.info("[inspiration] 已 seed %d 条默认搜索来源", len(queries))
+    return len(queries)

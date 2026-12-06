@@ -360,12 +360,15 @@ adopted（已采用）
 
 **默认来源（首次启动自动 seed）**
 
-- 内置 **1 条 magpie 搜索来源**（名称「AI 全网选题搜索」、类型 `api`），
-  覆盖全部 5 个默认查询词：采集时 `_fetch_api` 发现该来源 `config_json.query` 为空，
-  会依次跑完 `INSPIRATION_SEARCH_QUERIES_JSON` 的 5 条词（每条一次搜索，结果合并去重）；
+- 内置 **N 条 magpie 搜索来源，N = `INSPIRATION_SEARCH_QUERIES_JSON` 的默认查询词数**
+  （当前 5 条），每条来源对应一个查询词：
+  - name =「灵感搜索 · {词}」（截 128 字）、`config_json={"query": 词, "max_results": 20}`；
+  - 一源一词是为了让每个查询词拥有独立的 `source_id` —— 选题阶段 `select_topic`
+    按 source_id 去重统计主题簇来源数，硬性要求 ≥ `INSPIRATION_MIN_SOURCES`（默认 3），
+    只 seed 1 条来源会让 distinct 来源数=1、选题必然失败；
 - 调用激活 LLM 厂商（magpie 网关）的 OpenAI Responses 格式 web_search，
   key/base_url/model 复用 `PROVIDERS_CONFIG`；未配置 magpie LLM 则该来源返回空信号并记录日志；
-- seed 时机：后端 lifespan 初始化时，若 `inspiration_sources` 表为空则插入 1 条，
+- seed 时机：后端 lifespan 初始化时，若 `inspiration_sources` 表为空则插入 N 条，
   owner 取 seed admin 用户；表已有任意来源则不重复插入（兼容手动预置的数据）；
 - 用户仍可在来源管理中自行新增 RSS / HTML / 更多 api 来源。
 
@@ -974,5 +977,5 @@ LLM 输出严格 JSON（Pydantic 校验），字段见 §6 `inspiration_items`�
 - LLM 使用现有激活 provider；若未配置 LLM Key，生成会失败并提示「请先在设置中配置 LLM」。
 - 搜索 API 复用激活 LLM 厂商（magpie 网关）的 web_search；未配置 magpie LLM 时
   api 来源返回空信号，仍可依赖 RSS/HTML 来源运行。
-- 默认来源为 1 条 magpie 搜索来源（首次启动自动 seed），不保证长期可用；
-  不可用时用户可在来源管理中替换。
+- 默认来源为 N 条 magpie 搜索来源（N=默认查询词数，首次启动自动 seed），
+  不保证长期可用；不可用时用户可在来源管理中替换。
