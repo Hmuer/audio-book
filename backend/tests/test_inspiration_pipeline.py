@@ -24,6 +24,13 @@ from backend.app.services.inspiration.types import InspirationError, Signal
 NOW = datetime(2026, 12, 6, 12, 0, tzinfo=UTC)
 
 
+@pytest.fixture(autouse=True)
+def _enable_inspiration(monkeypatch):
+    """conftest 默认关掉灵感总开关，本文件测 pipeline 状态机，需打开。"""
+    from backend.app.core import config as cfgmod
+    monkeypatch.setattr(cfgmod.settings, "INSPIRATION_ENABLED", True)
+
+
 def _signals(n=4, sid_prefix="a1b2c3d4"):
     return [
         Signal(

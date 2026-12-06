@@ -183,6 +183,10 @@ def _isolate_data_dir(tmp_path, monkeypatch):
     monkeypatch.setattr(cfgmod.settings, "DISABLE_AUTH", False)
     # 默认本地存储：日报/书库测试不应真的访问对象存储；需要 s3 的用例自行 override
     monkeypatch.setattr(cfgmod.settings, "STORAGE_BACKEND", "local")
+    # 灵感功能默认关闭：避免 TestClient 运行 lifespan 时调度器补跑起真 pipeline，
+    # 用真实 httpx/magpie 打外网，并污染其它用例 monkeypatch 的 httpx.AsyncClient。
+    # 需要启用调度/生成的灵感用例自行 monkeypatch 置 True。
+    monkeypatch.setattr(cfgmod.settings, "INSPIRATION_ENABLED", False)
 
     # 重置 DB engine / session_factory 全局缓存，确保每个测试用独立 DB
     # （session.py 的 _engine / _session_factory 是模块级缓存，

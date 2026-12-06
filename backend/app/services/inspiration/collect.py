@@ -461,28 +461,14 @@ async def _enrich_one(
     return (url, title, desc)
 
 
-async def _fetch_api(
-    client: httpx.AsyncClient, source: dict[str, Any], *, timeout: float,
-) -> tuple[list[Signal], None]:
-    search = _resolve_search_llm()
-    if search is None:
-        # 未配置可用的 magpie LLM：跳过该源（不算失败）
-        logger.info("[inspiration] api 来源跳过：未找到带 base_url/api_key 的激活 LLM（magpie）")
-        return [], None
-    config = _parse_config(source)
-    query = str(config.get("query") or "").strip()
-    if not query:
-        default_queries = _default_search_queries()
-        if not default_queries:
-            return [], None
-        query = default_queries[0]
-    max_results = max(1, int(config.get("max_results") or 20))
-    fetched_at = datetime.now(UTC)
-    source_id = source.get("id")
-    source_name = str(source.get("name") or query)
-    weight = float(source.get("weight") or 1.0)
+async def _call_web_search(
+    client: httpx.AsyncClient, search: dict[str, str], query: str, *, timeout: float,
+) -> dict[str, Any]:
+    """单次 magpie /responses 调用（OpenAI Responses 格式 web_search）。
 
-    # 目标固定为 magpie 网关，不做 SSRF 校验；key 只用于 Authorization，不落日志
+    目标固定为 magpie 网关，不做 SSRF 校验；key 只用于 Authorization，不落日志。
+    最小参数：model/input/tools/max_output_tokens，不照搬对话参数（thinking 等）。
+    """
     try:
         resp = await client.post(
             f"{search['base_url']}/responses",
@@ -499,9 +485,49 @@ async def _fetch_api(
         raise InspirationError(f"magpie web_search 请求失败: {type(e).__name__}")
     if resp.status_code >= 400:
         raise InspirationError(f"magpie web_search HTTP {resp.status_code}")
-    urls = extract_search_urls(resp.json())[:max_results]
-    if not urls:
+    return resp.json()
+
+
+async def _fetch_api(
+    client: httpx.AsyncClient, source: dict[str, Any], *, timeout: float,
+) -> tuple[list[Signal], None]:
+    search = _resolve_search_llm()
+    if search is None:
+        # 未配置可用的 magpie LLM：跳过该源（不算失败）
+        logger.info("[inspiration] api 来源跳过：未找到带 base_url/api_key 的激活 LLM（magpie）")
         return [], None
+    config = _parse_config(source)
+    query = str(config.get("query") or "").strip()
+    # query 为空 → 跑全部默认查询词（每个词一次搜索，结果合并去重）
+    queries = [query] if query else _default_search_queries()
+    if not queries:
+        return [], None
+    max_results = max(1, int(config.get("max_results") or 20))
+    fetched_at = datetime.now(UTC)
+    source_id = source.get("id")
+    source_name = str(source.get("name") or query or "AI 全网选题搜索")
+    weight = float(source.get("weight") or 1.0)
+
+    # 逐词搜索：单个词失败记日志跳过，继续其它词；合并去重后统一截 max_results
+    urls: list[str] = []
+    seen: set[str] = set()
+    failures: list[str] = []
+    for q in queries:
+        try:
+            payload = await _call_web_search(client, search, q, timeout=timeout)
+        except InspirationError as e:
+            failures.append(str(e))
+            logger.warning("[inspiration] magpie 搜索失败（词 %r）：%s", q[:40], e)
+            continue
+        for u in extract_search_urls(payload):
+            if u not in seen:
+                seen.add(u)
+                urls.append(u)
+    if not urls:
+        if failures:
+            raise InspirationError(f"magpie web_search 全部查询失败: {failures[0]}")
+        return [], None
+    urls = urls[:max_results]
     enriched = await _enrich_urls(client, urls)
     out: list[Signal] = []
     for i, (url, title, excerpt) in enumerate(enriched):

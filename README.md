@@ -707,9 +707,11 @@ MiniMax TTS 的 Token Plan 额度按 **5 小时滚动窗口**重置。日报不�
 
 ### 来源配置
 
-- **系统不内置默认来源**：来源地址必须从部署机逐个实测后录入（见下方「已知边界」）。
-  首次使用请先在「灵感 → 来源管理」新增至少 3 个可用来源，否则运行会以
-  「有效信号不足」失败，连续 2 次后触发熔断；
+- **内置 1 条 magpie 搜索来源**（「AI 全网选题搜索」，类型 `api`）：首次启动时若
+  `inspiration_sources` 表为空则自动 seed，owner 取 seed admin；覆盖全部 5 个默认查询词
+  （`_fetch_api` 发现 `config_json.query` 为空时，会依次跑完 `INSPIRATION_SEARCH_QUERIES_JSON`
+  的 5 条词，结果合并去重）；
+- 表已有任意来源（含手动插入的）则不重复 seed；用户可自行新增/删除来源；
 - `rss`：复用 `services/daily/collect.py` 的 RSS 解析；
 - `html`：`config_json` 指定 `item_selector` / `title_selector` / `link_selector` /
   `date_selector` / `summary_selector` 选择器（摘录统一截 300 字）；
@@ -717,7 +719,8 @@ MiniMax TTS 的 Token Plan 额度按 **5 小时滚动窗口**重置。日报不�
   （`POST {base_url}/responses`，`tools:[{"type":"web_search"}]`），key/base_url/model
   复用 `PROVIDERS_CONFIG` 里激活 LLM 的配置，不再单独配置搜索 API Key；
   `config_json` 约定 `{ "query": "...", "max_results": 20 }`，query 为空回退
-  `INSPIRATION_SEARCH_QUERIES_JSON` 第一条；
+  `INSPIRATION_SEARCH_QUERIES_JSON` 全部默认词（每条一次搜索，合并去重后截
+  `max_results` 条）；
 - SSRF 防护：仅 http/https、拒绝私有/回环/链路本地 IP、重定向后重新校验、
   响应体 ≤2MB、只取文本不执行脚本（api 来源的搜索请求目标固定为 magpie 网关，
   不做 SSRF 校验；但其返回的每条结果 URL 做标题补抓时同样走 SSRF 校验）。

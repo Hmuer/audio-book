@@ -55,7 +55,9 @@ def _client(token):
 
 
 @pytest.mark.asyncio
-async def test_status_endpoint(_isolate_data_dir, admin_token):
+async def test_status_endpoint(_isolate_data_dir, admin_token, monkeypatch):
+    from backend.app.core import config as cfgmod
+    monkeypatch.setattr(cfgmod.settings, "INSPIRATION_ENABLED", True)
     async with _client(admin_token) as c:
         r = await c.get("/api/inspirations/status")
         assert r.status_code == 200

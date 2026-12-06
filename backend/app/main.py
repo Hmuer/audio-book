@@ -229,6 +229,7 @@ async def lifespan(app: FastAPI):
         from .services.inspiration import pipeline as inspiration_pipeline
         from .services.inspiration import scheduler as inspiration_scheduler
         await inspiration_pipeline.recover_stale_runs()
+        await inspiration_scheduler.seed_default_sources()
         inspiration_scheduler.ensure_scheduler_started()
     except Exception as e:
         logger.error(f"[inspiration] 启动恢复/调度器失败: {type(e).__name__}: {e}")

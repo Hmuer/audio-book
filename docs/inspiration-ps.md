@@ -358,14 +358,16 @@ adopted（已采用）
 
 - 编辑弹窗底部 `删除来源`（danger），二次确认。
 
-**默认来源（交付时必须至少 3 个可用）**
+**默认来源（首次启动自动 seed）**
 
-实现时需逐个实测可访问性，不可访问的不内置。建议分类：
-
-1. **RSS**：行业媒体/内容平台公开 RSS（如 36 氪、虎嗅等，实测后填入）。
-2. **HTML 榜单**：起点中文网公开榜、番茄小说公开榜、七猫公开榜、晋江文学城排行榜（选可访问的 2–3 个）。
-3. **API**（可选）：调用激活 LLM 厂商（magpie 网关）的 OpenAI Responses 格式 web_search，
-   key/base_url/model 复用 `PROVIDERS_CONFIG`；未配置 magpie LLM 则跳过该源。
+- 内置 **1 条 magpie 搜索来源**（名称「AI 全网选题搜索」、类型 `api`），
+  覆盖全部 5 个默认查询词：采集时 `_fetch_api` 发现该来源 `config_json.query` 为空，
+  会依次跑完 `INSPIRATION_SEARCH_QUERIES_JSON` 的 5 条词（每条一次搜索，结果合并去重）；
+- 调用激活 LLM 厂商（magpie 网关）的 OpenAI Responses 格式 web_search，
+  key/base_url/model 复用 `PROVIDERS_CONFIG`；未配置 magpie LLM 则该来源返回空信号并记录日志；
+- seed 时机：后端 lifespan 初始化时，若 `inspiration_sources` 表为空则插入 1 条，
+  owner 取 seed admin 用户；表已有任意来源则不重复插入（兼容手动预置的数据）；
+- 用户仍可在来源管理中自行新增 RSS / HTML / 更多 api 来源。
 
 **安全（SSRF）**
 
@@ -970,5 +972,7 @@ LLM 输出严格 JSON（Pydantic 校验），字段见 §6 `inspiration_items`�
 
 - 平台为单 uvicorn worker 部署（与现有 `job_tasks` 看门狗一致）；若未来多 worker，调度需改为分布式锁。
 - LLM 使用现有激活 provider；若未配置 LLM Key，生成会失败并提示「请先在设置中配置 LLM」。
-- 搜索 API 为可选增强；未配置时依赖 RSS/HTML 来源，仍可运行。
-- 默认来源的具体 URL 在实现时逐个实测，不保证长期可用；不可用时用户可在来源管理中替换。
+- 搜索 API 复用激活 LLM 厂商（magpie 网关）的 web_search；未配置 magpie LLM 时
+  api 来源返回空信号，仍可依赖 RSS/HTML 来源运行。
+- 默认来源为 1 条 magpie 搜索来源（首次启动自动 seed），不保证长期可用；
+  不可用时用户可在来源管理中替换。

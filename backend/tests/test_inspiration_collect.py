@@ -238,6 +238,48 @@ async def test_fetch_api_empty_result(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_fetch_api_query_empty_runs_all_default_queries(monkeypatch):
+    """query 为空 → 跑全部 5 个默认查询词，结果合并去重并截断。"""
+    import json as _json
+
+    import backend.app.services.inspiration.collect as collect
+    from backend.app.core import config as cfgmod
+
+    monkeypatch.setattr(collect, "_resolve_search_llm",
+                        lambda: {"base_url": "https://magpie.example/v1", "api_key": "k", "model": "m"})
+    monkeypatch.setattr(cfgmod.settings, "INSPIRATION_SEARCH_QUERIES_JSON",
+                        _json.dumps(["词1", "词2", "词3", "词4", "词5"], ensure_ascii=False))
+
+    called: list[str] = []
+
+    def _payload(query: str) -> dict:
+        # 词1 与词2 返回同一个 URL（去重）；其余各给一个
+        idx = {"词1": 1, "词2": 1, "词3": 3, "词4": 4, "词5": 5}[query]
+        return {"output": [{"type": "web_search_call", "action": {
+            "sources": [{"type": "url", "url": f"https://a.com/{idx}"}]}}]}
+
+    async def _fake_call(client, search, query, *, timeout):
+        called.append(query)
+        return _payload(query)
+
+    async def _fake_enrich(client, urls):
+        return [(u, "标题", "摘要") for u in urls]
+
+    monkeypatch.setattr(collect, "_call_web_search", _fake_call)
+    monkeypatch.setattr(collect, "_enrich_urls", _fake_enrich)
+
+    source = _api_source(config_json='{"query":"","max_results":20}')
+    signals, err = await _fetch_api(_FakeClient(), source, timeout=20.0)
+    assert err is None
+    assert called == ["词1", "词2", "词3", "词4", "词5"], "覆盖全部默认查询词"
+    # 词1/词2 去重 → 4 条
+    assert [s.url for s in signals] == [
+        "https://a.com/1", "https://a.com/3", "https://a.com/4", "https://a.com/5",
+    ]
+    assert all(s.title == "标题" and s.excerpt == "摘要" for s in signals)
+
+
+@pytest.mark.asyncio
 async def test_fetch_api_missing_key_skips(monkeypatch):
     import backend.app.services.inspiration.collect as collect
 

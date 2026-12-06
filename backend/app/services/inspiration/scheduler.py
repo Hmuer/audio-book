@@ -7,13 +7,14 @@ run_date 取目标时区日期，唯一索引按该 run_date 占坑；当天 aut
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 from datetime import datetime, time
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 
 from ...core.config import settings
-from ...db.models import InspirationRun, User
+from ...db.models import InspirationRun, InspirationSource, User
 from ...db.session import get_session_factory
 from . import pipeline
 from .constants import parse_daily_time, resolve_timezone
@@ -131,3 +132,46 @@ async def _resolve_owner_id() -> int | None:
             )
         ).first()
         return row[0] if row else None
+
+
+DEFAULT_SOURCE_NAME = "AI 全网选题搜索"
+DEFAULT_SOURCE_URL = "https://magpie.ls-lh.cn/v1/responses"
+
+
+async def seed_default_sources() -> int:
+    """首次启动 seed：inspiration_sources 表为空时插入一条 magpie 搜索来源。
+
+    - 只插入一条 api 来源，config_json 的 query 为空 —— 采集时 `_fetch_api`
+      会跑完 `INSPIRATION_SEARCH_QUERIES_JSON` 的全部 5 个默认查询词；
+    - owner_user_id 取 seed admin 用户（找不到 admin 则不 seed，返回 0）；
+    - 幂等：表已有任意来源（包括用户手动插入的）则不重复插入。
+    返回本次插入条数（0 或 1）。
+    """
+    factory = get_session_factory()
+    async with factory() as s:
+        count = (
+            await s.execute(select(func.count()).select_from(InspirationSource))
+        ).scalar_one()
+        if count > 0:
+            return 0
+        admin = (
+            await s.execute(
+                select(User).where(User.username == settings.SEED_ADMIN_USER)
+            )
+        ).scalar_one_or_none()
+        if admin is None:
+            logger.warning("[inspiration] 默认来源未 seed：找不到 seed admin 用户")
+            return 0
+        s.add(InspirationSource(
+            owner_user_id=admin.id,
+            name=DEFAULT_SOURCE_NAME,
+            source_type="api",
+            url=DEFAULT_SOURCE_URL,
+            enabled=True,
+            weight=1.0,
+            config_json=json.dumps({"query": "", "max_results": 20}, ensure_ascii=False),
+            headers_json="{}",
+        ))
+        await s.commit()
+    logger.info("[inspiration] 已 seed 默认搜索来源（%s）", DEFAULT_SOURCE_NAME)
+    return 1
