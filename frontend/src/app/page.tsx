@@ -9,8 +9,12 @@ import VoiceLibraryPage from '@/components/VoiceLibraryPage';
 import SettingsPage from '@/components/SettingsPage';
 import DailyPage from '@/components/DailyPage';
 import NovelPage from '@/components/NovelPage';
+import InspirationPage from '@/components/InspirationPage';
+import InspirationDetailPage from '@/components/InspirationDetailPage';
+import DramaDraftPage from '@/components/DramaDraftPage';
 import LoginPage from '@/components/LoginPage';
 import { api, errToLog, Voice, ProjectListItem, QueueSnapshot } from '@/lib/api';
+import { parseInspirationRoute } from '@/lib/inspiration';
 import { voiceProvider } from '@/lib/voiceUtils';
 
 // ---- 新路由结构 ----
@@ -24,6 +28,9 @@ type Route =
   | { name: 'settings' }                 // #/settings           设置
   | { name: 'novel-list' }               // #/novel              AI 小说创作列表
   | { name: 'novel-detail'; id: string } // #/novel/:id          小说创作工作台
+  | { name: 'inspiration-list' }         // #/inspiration        灵感库（三 Tab）
+  | { name: 'inspiration-detail'; id: string } // #/inspiration/:id 灵感详情
+  | { name: 'drama-detail'; id: string } // #/drama/:id          漫剧草稿只读页
   | { name: 'unknown' };                 // fallback
 
 // 旧路由 → 新路由重定向表
@@ -68,6 +75,9 @@ function parseHash(): { route: Route; path: string } {
     const date = decodeURIComponent(mDaily[1]);
     return { route: { name: 'daily-detail', date }, path: `/daily/${mDaily[1]}` };
   }
+  // 灵感：#/inspiration 列表 / #/inspiration/:id 详情；#/drama/:id 漫剧草稿
+  const insp = parseInspirationRoute(h);
+  if (insp) return { route: insp as Route, path: insp.name === 'inspiration-list' ? '/inspiration' : h };
   // 详情
   const m = h.match(/^\/audiobooks\/([^/]+)$/);
   if (m) return { route: { name: 'ab-detail', id: decodeURIComponent(m[1]) }, path: h };
@@ -118,6 +128,34 @@ export default function HomePage() {
     const id = setInterval(loadNovel, 8000);
     return () => { alive = false; clearInterval(id); };
   }, [user]);
+
+  // 灵感计数同步给顶栏状态胶囊（总数 / 待评估 / 已采用）；
+  // 详情页创建、淘汰、运行结束时会派发 app:inspiration-refreshed 主动刷新
+  const [inspCounts, setInspCounts] = useState<{ total: number; fresh: number; adopted: number } | null>(null);
+  useEffect(() => {
+    const r = routeInfo.route;
+    const onInspRoute = r.name === 'inspiration-list' || r.name === 'inspiration-detail' || r.name === 'drama-detail';
+    if (!user || !onInspRoute) return;
+    let alive = true;
+    const loadCounts = () => api.inspirationList({ page: 1, page_size: 500 })
+      .then(d => {
+        if (!alive) return;
+        const items = d.items || [];
+        setInspCounts({
+          total: Number(d.total ?? items.length),
+          fresh: items.filter((it: any) => it.status === 'new').length,
+          adopted: items.filter((it: any) => it.status === 'adopted').length,
+        });
+      })
+      .catch(e => console.error('inspiration(header) 加载失败:', errToLog(e)));
+    loadCounts();
+    window.addEventListener('app:inspiration-refreshed', loadCounts);
+    return () => {
+      alive = false;
+      window.removeEventListener('app:inspiration-refreshed', loadCounts);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [user, routeInfo.route.name]);
 
   // 自定义事件：ProjectListPage 刷新项目时，通知 header 同步
   useEffect(() => {
@@ -190,6 +228,17 @@ export default function HomePage() {
         ] : []),
       ];
     }
+    if (R.name === 'inspiration-list' || R.name === 'inspiration-detail' || R.name === 'drama-detail') {
+      const total = inspCounts?.total ?? 0;
+      // 没有数据时只显示总数，不显示 0 的细分胶囊（design-language §1.2）
+      return [
+        { label: '灵感',   value: String(total).padStart(2, '0'), tone: 'brand' as const },
+        ...(total > 0 ? [
+          { label: '待评估', value: String(inspCounts?.fresh ?? 0).padStart(2, '0'), tone: 'cold' as const },
+          { label: '已采用', value: String(inspCounts?.adopted ?? 0).padStart(2, '0'), tone: 'ok' as const },
+        ] : []),
+      ];
+    }
     if (R.name === 'voices') {
       const activeProvider = voices[0] ? voiceProvider(voices[0]) : null;
       return [
@@ -223,6 +272,9 @@ export default function HomePage() {
               {R.name === 'settings' && '系统 · 设置'}
               {R.name === 'novel-list' && 'AI 小说创作 · 我的作品库'}
               {R.name === 'novel-detail' && 'AI 小说创作 · 工作台'}
+              {R.name === 'inspiration-list' && '灵感 · 灵感库'}
+              {R.name === 'inspiration-detail' && '灵感 · 灵感详情'}
+              {R.name === 'drama-detail' && '灵感 · 漫剧草稿'}
             </div>
             {/* 状态胶囊组 */}
             <div className="hidden sm:flex items-center gap-1.5 pl-3 ml-1 border-l border-ink-300/60">
@@ -251,6 +303,9 @@ export default function HomePage() {
           {R.name === 'settings' && <SettingsPage />}
           {R.name === 'novel-list' && <NovelPage />}
           {R.name === 'novel-detail' && <NovelPage jobId={R.id} />}
+          {R.name === 'inspiration-list' && <InspirationPage />}
+          {R.name === 'inspiration-detail' && <InspirationDetailPage id={R.id} />}
+          {R.name === 'drama-detail' && <DramaDraftPage id={R.id} />}
           {R.name === 'unknown' && (
             <PlaceholderPage title="页面不存在" desc="该路由暂未实现" iconName="unknown" actionHref="#/audiobooks" actionLabel="返回有声书列表" />
           )}

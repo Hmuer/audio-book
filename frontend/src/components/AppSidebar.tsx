@@ -27,7 +27,9 @@ type Module = {
 // ================= 菜单数据 =================
 // 音色库是跨内容类型共享的资源（AI 有声书 / 科技前沿日报都用它），
 // 因此从「AI有声书」的二级菜单上移为系统级一级菜单。
+// 「灵感」是创作起点（选题 → 小说/漫剧），放在 AI小说创作 之前。
 const MODULES: Module[] = [
+  { key: 'inspiration', label: '灵感',       icon: 'sparkles', href: '#/inspiration' },
   { key: 'novel',      label: 'AI小说创作', icon: 'pen',     href: '#/novel' },
   { key: 'audiobooks', label: 'AI有声书',   icon: 'speaker', href: '#/audiobooks' },
   { key: 'comic',      label: 'AI漫剧',     icon: 'palette', disabled: true },
@@ -46,7 +48,7 @@ const SETTINGS_ITEM: MenuItem = {
 // 所有拥有独立菜单项的路径（去掉 # 前缀）。
 // 用于消歧：currentPath 精确命中其中某项时，仅有那一项激活。
 const EXACT_NAV_PATHS: Set<string> = new Set<string>(
-  [SETTINGS_ITEM.href, VOICES_ITEM.href, '#/daily', '#/audiobooks', '#/novel']
+  [SETTINGS_ITEM.href, VOICES_ITEM.href, '#/daily', '#/audiobooks', '#/novel', '#/inspiration']
     .map(h => h.replace(/^#/, ''))
 );
 
@@ -452,6 +454,9 @@ function MenuIcon({ name, size = 16, className = '' }: { name: string; size?: nu
       return (<svg {...common}><path d="M12 19l7-7 3 3-7 7-3-3z"/><path d="M18 13l-1.5-7.5L2 2l3.5 14.5L13 18l5-5z"/><path d="M2 2l7.586 7.586"/><circle cx="11" cy="11" r="2"/></svg>);
     case 'clapper':
       return (<svg {...common}><path d="M3 8l2-2 4 2 4-2 4 2 4-2v12H3z"/><path d="M3 8v12h18V8"/></svg>);
+    case 'sparkles':
+      // 灵感：四角星主体 + 两粒小星（线性、无 emoji，与现有图标同风格）
+      return (<svg {...common}><path d="M12 3.5l1.7 5a2 2 0 001.2 1.2l5 1.7-5 1.7a2 2 0 00-1.2 1.2l-1.7 5-1.7-5a2 2 0 00-1.2-1.2l-5-1.7 5-1.7a2 2 0 001.2-1.2l1.7-5z"/><path d="M19 3v3"/><path d="M20.5 4.5h-3"/><path d="M5 17v2.5"/><path d="M6.25 18.25H3.75"/></svg>);
     case 'palette':
       return (<svg {...common}><circle cx="13.5" cy="6.5" r="1.5"/><circle cx="17.5" cy="10.5" r="1.5"/><circle cx="8.5" cy="7.5" r="1.5"/><circle cx="6.5" cy="12.5" r="1.5"/><path d="M12 22a10 10 0 110-20 8 8 0 015.3 14A4 4 0 0015 22h-3z"/></svg>);
     case 'cog':

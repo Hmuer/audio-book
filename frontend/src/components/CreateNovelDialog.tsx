@@ -2,15 +2,49 @@
 
 import { useEffect, useState } from 'react';
 import { api } from '@/lib/api';
-import { genresForAudience, subsOf, type Audience } from '@/lib/novelGenres';
+import { genresForAudience, subsOf, NOVEL_GENRES, type Audience } from '@/lib/novelGenres';
+
+/** 补全后创建模式：预填灵感 payload 已有字段（§5.4.1） */
+export type CreateNovelPrefill = {
+  audience?: Audience;
+  genre?: string;
+  subgenre?: string;
+  theme?: string;
+  notes?: string;
+  target_chapters?: number;
+  words_per_chapter?: number;
+};
+
+/** 补全后创建模式的提交值（与创建小说的请求字段同构） */
+export type CreateNovelValues = {
+  theme: string;
+  notes: string;
+  genre: string;
+  subgenre: string;
+  audience: Audience;
+  target_chapters: number;
+  words_per_chapter: number;
+};
 
 type Props = {
   open: boolean;
   onClose: () => void;
   onCreated: (job: any) => void;
+  /** 弹窗标题（默认「新建小说」；补全模式传「补全后创建小说」） */
+  dialogTitle?: string;
+  /** 主操作文案（默认「创建并进入工作台」） */
+  submitLabel?: string;
+  /** 预填字段：打开时覆盖表单初值 */
+  prefill?: CreateNovelPrefill;
+  /**
+   * 自定义提交：传入后不再直连 POST /api/novel/jobs，而是把表单值交给这里
+   * （灵感「补全后创建」用：带 overrides 调 POST /api/inspirations/{id}/create）。
+   * 抛错时错误文案展示在弹窗内。
+   */
+  customSubmit?: (values: CreateNovelValues) => Promise<void>;
 };
 
-export default function CreateNovelDialog({ open, onClose, onCreated }: Props) {
+export default function CreateNovelDialog({ open, onClose, onCreated, dialogTitle, submitLabel, prefill, customSubmit }: Props) {
   const initialGenre = genresForAudience('male')[0];
   const [audience, setAudience] = useState<Audience>('male');
   const [genre, setGenre] = useState(initialGenre.name);
@@ -29,7 +63,15 @@ export default function CreateNovelDialog({ open, onClose, onCreated }: Props) {
   const [history, setHistory] = useState<string[]>([]);
   const [lastInfo, setLastInfo] = useState<any>(null);
 
-  const options = genresForAudience(audience);
+  const options = (() => {
+    const base = genresForAudience(audience);
+    // 补全模式：预填题材可能不在当前受众的题材列表里，附加进列表避免选择被静默改写
+    if (customSubmit && genre && !base.some(g => g.name === genre)) {
+      const hit = NOVEL_GENRES.find(g => g.name === genre);
+      if (hit) return [...base, hit];
+    }
+    return base;
+  })();
   const current = options.find(g => g.name === genre) || options[0];
   const subs = subsOf(current?.name || genre);
 
@@ -37,6 +79,31 @@ export default function CreateNovelDialog({ open, onClose, onCreated }: Props) {
     if (!open) return;
     setError('');
     api.novelLimits().then(setLimits).catch(() => {});
+    // 预填模式：用灵感 payload 已有字段覆盖表单初值
+    if (prefill) {
+      const pf = prefill;
+      const aud: Audience = pf.audience === 'female' ? 'female' : 'male';
+      setAudience(aud);
+      const g = NOVEL_GENRES.find(x => x.name === pf.genre);
+      if (g) {
+        setGenre(g.name);
+        setSubgenre(g.subs.includes(String(pf.subgenre)) ? String(pf.subgenre) : g.subs[0]);
+      } else {
+        const first = genresForAudience(aud)[0];
+        setGenre(first.name);
+        setSubgenre(first.subs[0]);
+      }
+      setTheme(String(pf.theme || ''));
+      setSuggestion('');
+      setNotes(String(pf.notes || ''));
+      setTarget(Number(pf.target_chapters) > 0 ? Number(pf.target_chapters) : 20);
+      setWords(Number(pf.words_per_chapter) >= 300 ? Number(pf.words_per_chapter) : 2500);
+      setRec(null);
+      setRound(0);
+      setHistory([]);
+      setLastInfo(null);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open]);
 
   useEffect(() => {
@@ -115,12 +182,21 @@ export default function CreateNovelDialog({ open, onClose, onCreated }: Props) {
     }
     setBusy(true); setError('');
     try {
-      const job = await api.novelCreate({
-        theme, notes, genre, subgenre, audience,
-        target_chapters: target, words_per_chapter: words,
-        mode: 'collab', goal: 'audiobook',
-      });
-      onCreated(job);
+      if (customSubmit) {
+        // 补全后创建：同一套表单与校验，提交交给调用方（灵感层 create 接口 + overrides）
+        await customSubmit({
+          theme, notes, genre: current?.name || genre, subgenre, audience,
+          target_chapters: target, words_per_chapter: words,
+        });
+        onCreated(null);
+      } else {
+        const job = await api.novelCreate({
+          theme, notes, genre: current?.name || genre, subgenre, audience,
+          target_chapters: target, words_per_chapter: words,
+          mode: 'collab', goal: 'audiobook',
+        });
+        onCreated(job);
+      }
     } catch (e: any) {
       setError(String(e?.message || e || '创建失败，请稍后重试').replace(/^HTTP \d+:\s*/, ''));
     } finally { setBusy(false); }
@@ -146,7 +222,7 @@ export default function CreateNovelDialog({ open, onClose, onCreated }: Props) {
         <div className="relative shrink-0 px-6 py-4 flex items-center justify-between"
           style={{ borderBottom: '1px solid rgb(var(--ink-300))', background: 'rgb(var(--ink-50))' }}>
           <div>
-            <h3 className="text-[16px] font-semibold text-white leading-tight">新建小说</h3>
+            <h3 className="text-[16px] font-semibold text-white leading-tight">{dialogTitle || '新建小说'}</h3>
           </div>
           <button type="button" onClick={onClose} disabled={busy || aiBusy} aria-label="关闭"
             className="w-7 h-7 grid place-items-center transition-all text-ink-600 hover:text-ink-900 hover:bg-ink-200"
@@ -271,7 +347,7 @@ export default function CreateNovelDialog({ open, onClose, onCreated }: Props) {
           <div className="text-[10.5px] text-ink-500">目标章数 1–{Number(limits.max_chapters || 10000).toLocaleString()} · 每章 300–{Number(limits.max_words_per_chapter || 100000).toLocaleString()} 字</div>
           <div className="flex items-center gap-2">
             <button type="button" className="btn-ghost" disabled={busy || aiBusy} onClick={onClose}>取消</button>
-            <button type="button" className="btn-primary" disabled={busy || aiBusy} onClick={create}>{busy ? '创建中…' : '创建并进入工作台'}</button>
+            <button type="button" className="btn-primary" disabled={busy || aiBusy} onClick={create}>{busy ? '创建中…' : (submitLabel || '创建并进入工作台')}</button>
           </div>
         </div>
       </div>

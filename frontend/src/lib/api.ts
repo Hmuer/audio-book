@@ -223,6 +223,63 @@ export interface VoiceRec {
   reason: string;
 }
 
+// ---------- 灵感（inspiration）：一键创建的 422 专用处理 ----------
+//
+// POST /api/inspirations/{id}/create 在字段不合法时返回 422 + {detail, missing_fields}，
+// 前端需要拿到 missing_fields 弹「补全后创建」弹窗，不能走 _fetch 的统一 throw。
+export class InspirationCreateValidationError extends Error {
+  missingFields: string[];
+  constructor(message: string, missingFields: string[]) {
+    super(message);
+    this.name = 'InspirationCreateValidationError';
+    this.missingFields = missingFields;
+  }
+}
+
+async function _inspirationCreate(
+  id: number | string,
+  body: { target_type: 'novel' | 'drama'; overrides?: Record<string, unknown> }
+): Promise<InspirationCreateResp> {
+  const token = getToken();
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  if (token) headers['Authorization'] = `Bearer ${token}`;
+  const res = await fetch(`${BASE}/api/inspirations/${id}/create`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify(body),
+  });
+  if (res.status === 401) {
+    clearToken();
+    if (_onAuthFail) _onAuthFail();
+    throw new Error('登录已失效，请重新登录');
+  }
+  if (res.status === 422) {
+    let msg = '字段校验未通过';
+    let missing: string[] = [];
+    try {
+      const j: any = await res.json();
+      const d = j?.detail;
+      if (typeof d === 'string') msg = d;
+      else if (d && typeof d === 'object' && typeof d.message === 'string') msg = d.message;
+      else if (d) msg = JSON.stringify(d);
+      if (Array.isArray(j?.missing_fields)) missing = j.missing_fields.map(String);
+    } catch { /* keep default msg */ }
+    throw new InspirationCreateValidationError(msg, missing);
+  }
+  if (!res.ok) {
+    let msg = `HTTP ${res.status}`;
+    try {
+      const j: any = await res.json();
+      const d = j?.detail;
+      if (typeof d === 'string') msg += `: ${d}`;
+      else if (d && typeof d === 'object' && typeof d.message === 'string') msg += `: ${d.message}`;
+      else if (d) msg += `: ${JSON.stringify(d)}`;
+    } catch { /* ignore */ }
+    throw new Error(msg);
+  }
+  return (await res.json()) as InspirationCreateResp;
+}
+
 export const api = {
   health: () => _fetch<{ status: string }>('/api/health'),
   voices: (opts?: { tts_provider?: string; free_only?: boolean }) => {
@@ -676,6 +733,77 @@ export const api = {
     const base = `/api/novel/jobs/${id}/export?format=${format}`;
     return token ? `${base}&token=${encodeURIComponent(token)}` : base;
   },
+
+  // ---------- 灵感（inspiration，PS docs/inspiration-ps.md §7） ----------
+  // 列表：page/page_size/status/genre_major/q/date_from/date_to；
+  // sort 为前端扩展参数（§5.1 要求「综合推荐」降序，§7.1 未定义，后端可忽略）
+  inspirationList: (params: {
+    page?: number; page_size?: number; status?: string; genre_major?: string;
+    q?: string; date_from?: string; date_to?: string; sort?: string;
+  } = {}) => {
+    const qs = new URLSearchParams();
+    qs.set('page', String(params.page ?? 1));
+    qs.set('page_size', String(params.page_size ?? 20));
+    if (params.status) qs.set('status', params.status);
+    if (params.genre_major) qs.set('genre_major', params.genre_major);
+    if (params.q) qs.set('q', params.q);
+    if (params.date_from) qs.set('date_from', params.date_from);
+    if (params.date_to) qs.set('date_to', params.date_to);
+    if (params.sort) qs.set('sort', params.sort);
+    return _fetch<InspirationListResp>(`/api/inspirations?${qs.toString()}`);
+  },
+  // 当前生成状态（含运行中 run 的阶段/进度、熔断信息）
+  inspirationStatus: () => _fetch<InspirationStatusResp>('/api/inspirations/status'),
+  // 手动生成：202 立即返回；已有运行在跑时 409
+  inspirationGenerate: () =>
+    _fetch<{ run_id: string; started_at: string }>('/api/inspirations/generate', {
+      method: 'POST',
+      body: JSON.stringify({ trigger: 'manual' }),
+    }),
+  // 灵感详情：完整字段 + sources 数组
+  inspirationGet: (id: number | string) => _fetch<any>(`/api/inspirations/${id}`),
+  // 编辑灵感（§7.5 字段；*_json 字段传解析后的 JSON 对象）
+  inspirationPatch: (id: number | string, patch: Record<string, unknown>) =>
+    _fetch<any>(`/api/inspirations/${id}`, {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+    }),
+  // 淘汰 → {"status":"rejected"}
+  inspirationReject: (id: number | string) =>
+    _fetch<{ status: string }>(`/api/inspirations/${id}/reject`, { method: 'POST' }),
+  // 重新生成 → 202 {run_id, item_id:null}；完成后旧条目 superseded
+  inspirationRegenerate: (id: number | string) =>
+    _fetch<{ run_id: string; item_id: number | null }>(`/api/inspirations/${id}/regenerate`, {
+      method: 'POST',
+    }),
+  // 一键创建：novel/drama 都只走本接口；422 带 missing_fields 时抛
+  // InspirationCreateValidationError，由调用方弹「补全后创建」
+  inspirationCreate: (id: number | string, body: { target_type: 'novel' | 'drama'; overrides?: Record<string, unknown> }) =>
+    _inspirationCreate(id, body),
+  // 运行记录
+  inspirationRuns: (page = 1, page_size = 20) =>
+    _fetch<any>(`/api/inspirations/runs?page=${page}&page_size=${page_size}`),
+  inspirationRunGet: (runId: string) => _fetch<any>(`/api/inspirations/runs/${encodeURIComponent(runId)}`),
+  inspirationRunRetry: (runId: string) =>
+    _fetch<any>(`/api/inspirations/runs/${encodeURIComponent(runId)}/retry`, { method: 'POST' }),
+  // 熔断重置
+  inspirationResetCircuit: () =>
+    _fetch<{ ok: boolean }>('/api/inspirations/reset-circuit', { method: 'POST' }),
+  // 来源 CRUD + 测试抓取（测试结果不落库）
+  inspirationSources: () => _fetch<any>('/api/inspirations/sources'),
+  inspirationSourceCreate: (body: Record<string, unknown>) =>
+    _fetch<any>('/api/inspirations/sources', { method: 'POST', body: JSON.stringify(body) }),
+  inspirationSourcePatch: (id: number | string, body: Record<string, unknown>) =>
+    _fetch<any>(`/api/inspirations/sources/${id}`, { method: 'PATCH', body: JSON.stringify(body) }),
+  inspirationSourceDelete: (id: number | string) =>
+    _fetch<{ ok: boolean }>(`/api/inspirations/sources/${id}`, { method: 'DELETE' }),
+  inspirationSourceTest: (id: number | string) =>
+    _fetch<{ ok: boolean; count: number; samples: string[]; elapsed_ms: number; error?: string }>(
+      `/api/inspirations/sources/${id}/test`, { method: 'POST' }
+    ),
+
+  // ---------- 漫剧草稿（drama，PS §7.13 最小契约） ----------
+  dramaGet: (id: string) => _fetch<any>(`/api/drama/projects/${encodeURIComponent(id)}`),
 };
 
 // ---------- 公共书库（从书库导入） ----------
@@ -1403,4 +1531,48 @@ export async function downloadAuthed(path: string, fallbackName: string): Promis
   a.href = url; a.download = name;
   document.body.appendChild(a); a.click(); a.remove();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+// =====================================================================
+// 灵感（inspiration，PS docs/inspiration-ps.md §6/§7）
+// =====================================================================
+
+export type InspirationStatus = 'new' | 'adopted' | 'rejected' | 'superseded';
+export type InspirationRecommendedType = 'drama' | 'novel';
+
+export interface InspirationListItem {
+  id: number;
+  item_date: string;
+  title: string;
+  logline: string;
+  genre_major: string;
+  genre_minor: string;
+  score_total: number;
+  status: InspirationStatus;
+  recommended_type?: InspirationRecommendedType;
+}
+
+export interface InspirationListResp {
+  items: InspirationListItem[];
+  total: number;
+  page: number;
+  page_size: number;
+}
+
+/** GET /api/inspirations/status：模块级运行/熔断状态 */
+export interface InspirationStatusResp {
+  enabled: boolean;
+  running: boolean;
+  circuit_open: boolean;
+  consecutive_failures: number;
+  next_run_at: string | null;
+  /** 运行中的 run 摘要（stage/progress 契约字段，其余字段容忍缺失） */
+  current_run: { run_id: string; stage?: string; progress?: number } | null;
+}
+
+/** POST /api/inspirations/{id}/create 成功响应（§7.8） */
+export interface InspirationCreateResp {
+  project_type: 'novel' | 'drama';
+  project_id: string;
+  redirect: string;
 }

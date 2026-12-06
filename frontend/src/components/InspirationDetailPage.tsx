@@ -1,0 +1,858 @@
+'use client';
+
+import { useCallback, useEffect, useState, type ReactNode } from 'react';
+import { api, errToLog, InspirationCreateValidationError } from '@/lib/api';
+import { formatDateTime } from '@/lib/time';
+import {
+  INSPIRATION_STATUS, audienceLabel, blueOcean, credibilityMeta, stageLabel,
+  toneChipStyle, triggerLabel,
+} from '@/lib/inspiration';
+import { NOVEL_GENRES, subsOf } from '@/lib/novelGenres';
+import CreateNovelDialog from '@/components/CreateNovelDialog';
+
+/* ============================================================
+   灵感 · 详情页（选题卡 / 双 payload / 评分 / 来源 / 生成信息）
+   布局：桌面左 2/3 内容 + 右 1/3 评分·生成信息·操作；移动端单栏、操作吸底
+   规范：docs/inspiration-ps.md §5.2 / §9
+   ============================================================ */
+
+function goto(hash: string) {
+  if (typeof window !== 'undefined') window.location.hash = hash;
+}
+function errMsg(e: unknown): string {
+  return String((errToLog(e) as any)?.message || e || '未知错误').replace(/^HTTP \d+:\s*/, '');
+}
+function notifyInspirationRefreshed() {
+  window.dispatchEvent(new CustomEvent('app:inspiration-refreshed'));
+}
+
+/** 后端 *_json 字段可能是对象或 JSON 字符串，统一安全取对象 */
+function asJson(v: any): Record<string, any> {
+  if (v == null) return {};
+  if (typeof v === 'object') return Array.isArray(v) ? {} : (v as Record<string, any>);
+  if (typeof v === 'string') {
+    const t = v.trim();
+    if (!t) return {};
+    try {
+      const p = JSON.parse(t);
+      return p && typeof p === 'object' && !Array.isArray(p) ? p : {};
+    } catch { return {}; }
+  }
+  return {};
+}
+
+// ---------------- Toast ----------------
+type Toast = { id: number; type: 'success' | 'error' | 'info'; title: string; desc?: string };
+function useToasts() {
+  const [items, setItems] = useState<Toast[]>([]);
+  const push = useCallback((type: Toast['type'], title: string, desc?: string) => {
+    const id = Date.now() + Math.random();
+    setItems(x => [...x, { id, type, title, desc }]);
+    setTimeout(() => setItems(x => x.filter(i => i.id !== id)), 4200);
+  }, []);
+  const tone = (t: Toast['type']) =>
+    t === 'success' ? { b: 'var(--status-success-bg)', c: 'var(--status-success-fg)' }
+      : t === 'error' ? { b: 'var(--status-error-bg)', c: 'var(--status-error-fg)' }
+        : { b: 'var(--brand-500)', c: 'var(--brand-300)' };
+  const view = (
+    <div className="fixed right-5 bottom-5 z-[70] flex flex-col gap-2 w-[330px]">
+      {items.map(t => (
+        <div key={t.id} className="animate-slide-in-right rounded-lg px-3.5 py-2.5 text-[12.5px] flex items-start gap-2.5"
+          style={{ background: 'rgb(var(--ink-100))', border: `1px solid rgba(${tone(t.type).b},0.5)`, boxShadow: '0 16px 40px -18px rgba(0,0,0,0.8)' }}>
+          <span className="mt-1 shrink-0 w-2 h-2 rounded-full" style={{ background: `rgb(${tone(t.type).c})` }} />
+          <div className="min-w-0">
+            <div style={{ color: `rgb(${tone(t.type).c})` }} className="font-medium leading-snug">{t.title}</div>
+            {t.desc && <div className="text-ink-500 mt-0.5 leading-snug break-words">{t.desc}</div>}
+          </div>
+        </div>
+      ))}
+    </div>
+  );
+  return { push, view };
+}
+
+// ---------------- 通用小组件 ----------------
+function StatusChip({ status }: { status: string }) {
+  const meta = INSPIRATION_STATUS[(status as keyof typeof INSPIRATION_STATUS)] ?? { label: status || '—', tone: 'muted' as const };
+  const s = toneChipStyle(meta.tone);
+  return (
+    <span className="chip" style={{ background: s.background, color: s.color }}>
+      <span className="badge-dot" style={{ backgroundColor: s.color }} />
+      {meta.label}
+    </span>
+  );
+}
+
+function Bar({ percent }: { percent: number }) {
+  return (
+    <div className="progress-track">
+      <div className="progress-fill" style={{ width: `${Math.max(0, Math.min(100, percent))}%` }} />
+    </div>
+  );
+}
+
+function HelpTip({ title, children }: { title?: string; children: ReactNode }) {
+  const [open, setOpen] = useState(false);
+  return (
+    <span className="relative inline-flex items-center align-middle" onMouseEnter={() => setOpen(true)} onMouseLeave={() => setOpen(false)}>
+      <button type="button" aria-label={title || '查看说明'} onClick={() => setOpen(v => !v)}
+        className="inline-flex items-center justify-center rounded-full border transition-colors hover:opacity-80"
+        style={{ width: 18, height: 18, fontSize: 11, fontWeight: 700, lineHeight: 1,
+                 borderColor: 'rgb(var(--ink-400))', color: 'rgb(var(--ink-600))', background: 'rgb(var(--ink-200))' }}>?</button>
+      {open && (
+        <div className="absolute z-[60] left-0 top-6 p-3 animate-scale-in"
+          style={{ width: 300, maxWidth: '80vw', background: 'rgb(var(--ink-100))',
+                   border: '1px solid rgb(var(--ink-300))', borderRadius: 'var(--radius-md)',
+                   boxShadow: '0 20px 50px -20px rgba(0,0,0,0.9)' }}>
+          {title && <div className="text-[12px] font-semibold text-white mb-1.5">{title}</div>}
+          <div className="text-[11.5px] text-ink-600 leading-relaxed">{children}</div>
+        </div>
+      )}
+    </span>
+  );
+}
+
+function SectionPanel({ title, children }: { title: string; children: ReactNode }) {
+  return (
+    <div className="glass-panel p-5 sm:p-6 animate-fade-in">
+      <div className="text-[12.5px] font-semibold text-white mb-3">{title}</div>
+      {children}
+    </div>
+  );
+}
+
+function Row({ label, children }: { label: string; children: ReactNode }) {
+  return (
+    <div className="flex gap-3 py-1.5">
+      <div className="text-[11px] text-ink-500 w-[84px] shrink-0 pt-0.5">{label}</div>
+      <div className="text-[13px] text-ink-700 min-w-0 flex-1 break-words whitespace-pre-wrap leading-6">{children}</div>
+    </div>
+  );
+}
+
+/** payload 中已知字段以外的附加键（对标作品/差异化卖点等）原样展示 */
+function ExtraRows({ obj, knownKeys }: { obj: Record<string, any>; knownKeys: string[] }) {
+  const extras = Object.entries(obj || {}).filter(([k, v]) =>
+    !knownKeys.includes(k) && k !== 'source_ids' && v != null && v !== '');
+  if (!extras.length) return null;
+  return (
+    <>
+      {extras.map(([k, v]) => (
+        <Row key={k} label={k}>{typeof v === 'object' ? JSON.stringify(v, null, 2) : String(v)}</Row>
+      ))}
+    </>
+  );
+}
+
+const PROTAGONIST_FIELDS: [string, string][] = [
+  ['identity', '身份'], ['desire', '欲望'], ['obstacle', '阻碍'], ['golden_finger', '金手指'],
+];
+
+/* -------- 一键创建下拉按钮（桌面右栏 / 移动吸底共用，各自独立菜单状态） -------- */
+function CreateSplitButton({ createdType, createdRedirect, createBusy, primaryLabel, onPick }: {
+  createdType: string | null;
+  createdRedirect: string;
+  createBusy: 'novel' | 'drama' | null;
+  primaryLabel: string;
+  onPick: (target: 'novel' | 'drama') => void;
+}) {
+  const [menuOpen, setMenuOpen] = useState(false);
+  const gotoCreated = () => { if (createdType && createdRedirect) goto(createdRedirect); };
+
+  return (
+    <div className="relative w-full min-w-0">
+      <div className="flex">
+        <button type="button" className="btn-primary !rounded-r-none flex-1 min-w-0"
+          disabled={!!createBusy}
+          onClick={() => {
+            if (createdType) gotoCreated();
+            else setMenuOpen(v => !v);
+          }}>
+          {createBusy ? '创建中…' : primaryLabel}
+        </button>
+        <button type="button" className="btn-primary !rounded-l-none !px-2 shrink-0" aria-label="展开创建选项"
+          disabled={!!createBusy}
+          onClick={() => setMenuOpen(v => !v)}>
+          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round"
+            className={`transition-transform ${menuOpen ? 'rotate-180' : ''}`}>
+            <polyline points="6 9 12 15 18 9" />
+          </svg>
+        </button>
+      </div>
+      {menuOpen && (
+        <>
+          <div className="fixed inset-0 z-40" onClick={() => setMenuOpen(false)} />
+          <div className="absolute right-0 top-full mt-1.5 z-50 min-w-[200px] p-1.5 animate-scale-in shadow-[0_20px_50px_-16px_rgba(0,0,0,0.85)]"
+            style={{ background: 'rgb(var(--ink-100))', border: '1px solid rgb(var(--ink-300))', borderRadius: 'var(--radius-md)' }}>
+            <button type="button" className="w-full text-left px-3 py-2 text-[13px] transition-colors hover:bg-ink-200"
+              style={{ borderRadius: 'var(--radius-xs)', color: 'rgb(var(--ink-800))' }}
+              disabled={!!createBusy}
+              onClick={() => { setMenuOpen(false); createdType === 'novel' ? gotoCreated() : onPick('novel'); }}>
+              {createdType === 'novel' ? '已创建小说 · 点击查看' : '创建小说项目'}
+              {createBusy === 'novel' && <span className="text-ink-500 ml-1">创建中…</span>}
+            </button>
+            <button type="button" className="w-full text-left px-3 py-2 text-[13px] transition-colors hover:bg-ink-200"
+              style={{ borderRadius: 'var(--radius-xs)', color: 'rgb(var(--ink-800))' }}
+              disabled={!!createBusy}
+              onClick={() => { setMenuOpen(false); createdType === 'drama' ? gotoCreated() : onPick('drama'); }}>
+              {createdType === 'drama' ? '已创建漫剧 · 点击查看' : '创建漫剧草稿'}
+              {createBusy === 'drama' && <span className="text-ink-500 ml-1">创建中…</span>}
+            </button>
+          </div>
+        </>
+      )}
+    </div>
+  );
+}
+
+/* ============================ 详情页主体 ============================ */
+export default function InspirationDetailPage({ id }: { id: string }) {
+  const { push, view } = useToasts();
+  const [d, setD] = useState<Record<string, any> | null>(null);
+  const [runInfo, setRunInfo] = useState<Record<string, any> | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState('');
+  const [editing, setEditing] = useState(false);
+  const [createBusy, setCreateBusy] = useState<'novel' | 'drama' | null>(null);
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  // 一键创建 422 + missing_fields → 「补全后创建」弹窗（复用 CreateNovelDialog）
+  const [prefill, setPrefill] = useState<null | { missingFields: string[]; message: string }>(null);
+  const [confirm, setConfirm] = useState<null | { title: string; desc: string; danger?: boolean; confirmText: string; onConfirm: () => void }>(null);
+
+  const load = useCallback(async () => {
+    setLoading(true); setError('');
+    try {
+      const item = await api.inspirationGet(id);
+      setD(item);
+      // 触发方式/模型名等生成信息部分挂在 run 上，尽力补全（失败不影响主内容）
+      const rid = item?.run_id;
+      if (rid) {
+        api.inspirationRunGet(String(rid)).then(setRunInfo).catch(() => { setRunInfo(null); });
+      }
+    } catch (e) {
+      setError(errMsg(e));
+    } finally { setLoading(false); }
+  }, [id]);
+
+  useEffect(() => { load(); }, [load]);
+
+  /* -------- 一键创建（§5.4） -------- */
+  const doCreate = useCallback(async (target: 'novel' | 'drama') => {
+    setMobileMenuOpen(false);
+    if (createBusy) return;
+    setCreateBusy(target);
+    try {
+      const r = await api.inspirationCreate(id, { target_type: target });
+      push('success', target === 'novel' ? '小说项目已创建' : '漫剧草稿已创建',
+        r.project_id ? `项目 ${r.project_id}` : undefined);
+      notifyInspirationRefreshed();
+      if (r.redirect) { goto(r.redirect); return; }
+      load();
+    } catch (e) {
+      if (e instanceof InspirationCreateValidationError) {
+        if (target === 'novel') {
+          // 灵感层校验失败 → 弹「补全后创建」，预填已有字段，确认后带 overrides 重调同一接口
+          setPrefill({ missingFields: e.missingFields, message: e.message });
+        } else {
+          push('error', '创建漫剧草稿失败', e.message);
+        }
+      } else {
+        push('error', target === 'novel' ? '创建小说项目失败' : '创建漫剧草稿失败', errMsg(e));
+      }
+    } finally { setCreateBusy(null); }
+  }, [id, createBusy, push, load]);
+
+  /* -------- 淘汰（§5.2 状态流转） -------- */
+  const doReject = useCallback(async () => {
+    try {
+      await api.inspirationReject(id);
+      push('success', '已淘汰该灵感');
+      notifyInspirationRefreshed();
+      load();
+    } catch (e) {
+      push('error', '淘汰失败', errMsg(e));
+    }
+  }, [id, push, load]);
+
+  /* -------- 重新生成：旧条目 → superseded，跳回列表看进度 -------- */
+  const doRegenerate = useCallback(async () => {
+    try {
+      await api.inspirationRegenerate(id);
+      push('info', '已开始重新生成', '当前条目将被标记为「已替代」');
+      notifyInspirationRefreshed();
+      goto('#/inspiration');
+    } catch (e) {
+      push('error', '重新生成失败', errMsg(e));
+    }
+  }, [id, push]);
+
+  if (loading) {
+    return (
+      <div className="space-y-5 max-w-3xl">
+        {view}
+        <div className="skeleton h-9 w-40" />
+        <div className="skeleton h-7 w-2/3" />
+        <div className="glass-panel p-6 space-y-3">{[1, 2, 3, 4].map(i => <div key={i} className="skeleton h-5 w-full" />)}</div>
+        <div className="glass-panel p-6 space-y-3">{[1, 2, 3].map(i => <div key={i} className="skeleton h-5 w-full" />)}</div>
+      </div>
+    );
+  }
+
+  if (error || !d) {
+    return (
+      <div className="space-y-5">
+        {view}
+        <div className="glass-panel p-10 text-center">
+          <div className="text-[14px] text-ink-700 font-medium">灵感详情加载失败</div>
+          <div className="text-[12px] text-ink-500 mt-1 break-words">{error || '灵感不存在或已被删除'}</div>
+          <div className="mt-4 flex items-center justify-center gap-2">
+            <button className="btn-ghost" onClick={load}>重试</button>
+            <button className="btn-ghost" onClick={() => goto('#/inspiration')}>返回灵感库</button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  /* -------- 解析展示数据 -------- */
+  const novelPayload = asJson(d.novel_payload_json ?? d.novel_payload);
+  const dramaPayload = asJson(d.drama_payload_json ?? d.drama_payload);
+  const protagonist = asJson(d.protagonist_json);
+  const scale = asJson(d.scale_json);
+  const sources = (Array.isArray(d.sources) ? d.sources : []).slice()
+    .sort((a: any, b: any) => (Number(a.sort_order ?? 0) - Number(b.sort_order ?? 0)) || (Number(a.id ?? 0) - Number(b.id ?? 0)));
+
+  const scoreTotal = Number(d.score_total ?? 0);
+  const createdType: string | null = d.created_project_type ?? null;
+  const createdId: string = d.created_project_id ?? '';
+  const canReject = d.status === 'new';
+  const canRegenerate = d.status === 'new' || d.status === 'adopted';
+
+  const createdRedirect = createdType === 'novel' ? `#/novel/${createdId}` : createdType === 'drama' ? `#/drama/${createdId}` : '';
+  const primaryLabel = createdType === 'novel' ? '已创建小说' : createdType === 'drama' ? '已创建漫剧' : '一键创建';
+
+  const scaleLines: string[] = [];
+  if (scale.chapters || scale.words_per_chapter) scaleLines.push(`小说：${scale.chapters ?? '—'} 章 × 每章 ${scale.words_per_chapter ?? '—'} 字`);
+  if (scale.episodes || scale.duration_sec) scaleLines.push(`漫剧：${scale.episodes ?? '—'} 集 × 单集 ${scale.duration_sec ?? '—'} 秒`);
+
+  /* 一键创建下拉按钮：桌面右栏 / 移动吸底各渲染一份，菜单状态独立 */
+  const createSplit = (
+    <CreateSplitButton
+      createdType={createdType}
+      createdRedirect={createdRedirect}
+      createBusy={createBusy}
+      primaryLabel={primaryLabel}
+      onPick={doCreate}
+    />
+  );
+
+  return (
+    <div className="space-y-5 pb-16 lg:pb-0">
+      {view}
+
+      {/* 顶部：返回 + 标题 + 状态 + 综合推荐 */}
+      <div className="animate-fade-in">
+        <button className="btn-ghost !py-1 !px-2.5 text-[12px]" onClick={() => goto('#/inspiration')}>← 返回列表</button>
+        <div className="mt-3 flex items-center gap-2.5 flex-wrap min-w-0">
+          <h1 className="headline-lg text-[20px] sm:text-[22px] break-words">{d.title || '(未命名)'}</h1>
+          <StatusChip status={d.status} />
+          <span className="chip" style={{ background: 'rgba(var(--brand-600),0.16)', color: 'rgb(var(--brand-300))', border: '1px solid rgba(var(--brand-400),0.35)' }}>
+            <span className="badge-dot" style={{ background: 'rgb(var(--brand-400))' }} />
+            综合推荐 <span className="tabular-nums">{scoreTotal}</span>
+          </span>
+        </div>
+        <div className="text-[12px] text-ink-500 mt-1.5">
+          {d.item_date || '—'} · 推荐类型：{d.recommended_type === 'drama' ? '漫剧优先' : d.recommended_type === 'novel' ? '小说优先' : '—'}
+        </div>
+      </div>
+
+      {/* 双栏：左 2/3 内容，右 1/3 评分 / 生成信息 / 操作 */}
+      <div className="grid grid-cols-1 lg:grid-cols-3 gap-5 items-start">
+        {/* ---------- 左栏 ---------- */}
+        <div className="lg:col-span-2 space-y-5 min-w-0">
+          <SectionPanel title="选题卡">
+            <Row label="工作标题">{d.title}</Row>
+            <Row label="一句话卖点">{d.logline}</Row>
+            <Row label="受众">{audienceLabel(d.audience)}{d.audience_detail ? ` · ${d.audience_detail}` : ''}</Row>
+            <Row label="题材">{d.genre_major || '—'}{d.genre_minor ? ` · ${d.genre_minor}` : ''}</Row>
+            <Row label="主题">{d.theme}</Row>
+            <Row label="核心钩子">{d.hook}</Row>
+            <Row label="主角设定">
+              {protagonist && Object.keys(protagonist).length > 0 ? (
+                <span className="block space-y-0.5">
+                  {PROTAGONIST_FIELDS.map(([k, label]) => protagonist[k] ? (
+                    <span key={k} className="block"><span className="text-ink-500">{label}：</span>{String(protagonist[k])}</span>
+                  ) : null)}
+                  {Object.entries(protagonist)
+                    .filter(([k]) => !PROTAGONIST_FIELDS.some(([pk]) => pk === k))
+                    .map(([k, v]) => (
+                      <span key={k} className="block"><span className="text-ink-500">{k}：</span>{String(v ?? '')}</span>
+                    ))}
+                </span>
+              ) : '—'}
+            </Row>
+            <Row label="节奏">{d.rhythm}</Row>
+            <Row label="平台建议">{d.platform_advice}</Row>
+            <Row label="变现建议">{d.monetization_advice}</Row>
+            <Row label="规模建议">{scaleLines.length ? scaleLines.join('\n') : '—'}</Row>
+          </SectionPanel>
+
+          <SectionPanel title="小说可执行信息">
+            <Row label="受众">{audienceLabel(novelPayload.audience ?? d.audience)}</Row>
+            <Row label="一级题材">{novelPayload.genre || d.genre_major || '—'}</Row>
+            <Row label="细分题材">{novelPayload.subgenre || d.genre_minor || '—'}</Row>
+            <Row label="目标章数">{novelPayload.target_chapters != null ? `${novelPayload.target_chapters} 章` : '—'}</Row>
+            <Row label="每章字数">{novelPayload.words_per_chapter != null ? `${Number(novelPayload.words_per_chapter).toLocaleString()} 字` : '—'}</Row>
+            <Row label="补充意见">{novelPayload.notes}</Row>
+            <Row label="主题正文">
+              {novelPayload.theme
+                ? <span className="block surface !p-3 text-[12.5px] leading-6" style={{ borderRadius: 'var(--radius-sm)' }}>
+                    {String(novelPayload.theme)}
+                    <span className="block mt-2 text-[10.5px] text-ink-500 tabular-nums">{String(novelPayload.theme).length.toLocaleString()} 字 · 创建时需 200–4000 字</span>
+                  </span>
+                : '—'}
+            </Row>
+            <ExtraRows obj={novelPayload} knownKeys={['audience', 'genre', 'subgenre', 'theme', 'notes', 'target_chapters', 'words_per_chapter']} />
+          </SectionPanel>
+
+          <SectionPanel title="漫剧可执行信息">
+            <Row label="受众">{audienceLabel(d.audience)}</Row>
+            <Row label="题材">{d.genre_major || '—'}{d.genre_minor ? ` · ${d.genre_minor}` : ''}</Row>
+            <Row label="视觉风格">{dramaPayload.style || '2D国漫厚涂'}</Row>
+            <Row label="目标集数">{dramaPayload.episodes_target != null ? `${dramaPayload.episodes_target} 集` : '—'}</Row>
+            <Row label="单集时长">{dramaPayload.duration_target_sec != null ? `${dramaPayload.duration_target_sec} 秒（${(Number(dramaPayload.duration_target_sec) / 60).toFixed(1)} 分钟）` : '—'}</Row>
+            <Row label="画幅">{dramaPayload.aspect_ratio || '9:16'}</Row>
+            <Row label="视觉参考">{dramaPayload.visual_refs}</Row>
+            <ExtraRows obj={dramaPayload} knownKeys={['style', 'episodes_target', 'duration_target_sec', 'aspect_ratio', 'visual_refs']} />
+          </SectionPanel>
+
+          <SectionPanel title={`来源证据（${sources.length}）`}>
+            {sources.length === 0 ? (
+              <div className="text-[12.5px] text-ink-500 py-2">暂无来源证据</div>
+            ) : (
+              <div className="space-y-2.5">
+                {sources.map((s: any, i: number) => {
+                  const cred = credibilityMeta(s.credibility);
+                  const credStyle = toneChipStyle(cred.tone);
+                  return (
+                    <div key={s.id ?? i} className="surface !p-3.5 space-y-1.5" style={{ borderRadius: 'var(--radius-sm)' }}>
+                      <div className="flex items-center gap-2 flex-wrap min-w-0">
+                        <a href={s.url || '#'} target="_blank" rel="noreferrer"
+                          className="text-[13px] font-medium underline underline-offset-2 break-words min-w-0"
+                          style={{ color: 'rgb(var(--brand-300))' }}>{s.title || '(无标题)'}</a>
+                        <span className="chip-soft chip !py-0.5">{s.source_name ?? s.source ?? '来源'}</span>
+                        <span className="chip !py-0.5" style={{ background: credStyle.background, color: credStyle.color }}>
+                          <span className="badge-dot" style={{ backgroundColor: credStyle.color }} />{cred.label}
+                        </span>
+                      </div>
+                      <div className="text-[10.5px] text-ink-500 tabular-nums">
+                        发布时间：{s.published_at ? formatDateTime(s.published_at) : '—'} · 抓取时间：{s.fetched_at ? formatDateTime(s.fetched_at) : '—'}
+                      </div>
+                      <div className="text-[12px] text-ink-600 leading-6 break-words">
+                        {s.excerpt ? String(s.excerpt) : '（无摘录）'}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </SectionPanel>
+        </div>
+
+        {/* ---------- 右栏 ---------- */}
+        <div className="space-y-5 min-w-0">
+          {/* 评分卡：竞争度按全站约定以「蓝海度」正向展示 */}
+          <SectionPanel title="评分与理由">
+            <div className="flex items-end gap-3 mb-3">
+              <span className="headline-lg text-[30px] tabular-nums leading-none">{scoreTotal}</span>
+              <span className="text-[11px] text-ink-500 pb-0.5">综合推荐分（0–100）</span>
+            </div>
+            <Bar percent={scoreTotal} />
+            {d.score_reason && <div className="text-[12.5px] text-ink-600 leading-6 mt-2.5">{d.score_reason}</div>}
+            <div className="mt-4 space-y-3">
+              {([
+                ['热度', Number(d.score_heat ?? 0)],
+                ['蓝海度', blueOcean(d.score_competition)],
+                ['供给缺口', Number(d.score_gap ?? 0)],
+                ['可执行性', Number(d.score_feasibility ?? 0)],
+              ] as [string, number][]).map(([label, v]) => (
+                <div key={label}>
+                  <div className="flex items-center justify-between text-[11.5px] mb-1">
+                    <span className="text-ink-600">{label === '蓝海度' ? <>蓝海度 <HelpTip title="蓝海度是什么">竞争度是反向指标（越高越红海）。蓝海度 = 100 − 竞争度，越高越好；全站统一以蓝海度展示，不直接显示竞争度原始分。</HelpTip></> : label}</span>
+                    <span className="text-ink-700 tabular-nums">{v}</span>
+                  </div>
+                  <Bar percent={v} />
+                </div>
+              ))}
+            </div>
+          </SectionPanel>
+
+          {/* 生成信息 */}
+          <SectionPanel title="生成信息">
+            <Row label="Run ID"><span className="font-mono text-[11.5px] break-all">{String(d.run_id ?? '—')}</span></Row>
+            <Row label="生成时间">{d.created_at ? formatDateTime(d.created_at) : '—'}</Row>
+            <Row label="模型名">{d.llm_model ?? d.model ?? '—'}</Row>
+            <Row label="Prompt 版本">{d.prompt_version ?? '—'}</Row>
+            <Row label="触发方式">{triggerLabel(runInfo?.trigger ?? d.trigger)}</Row>
+            {d.regenerated_from_id != null && (
+              <Row label="替代自">
+                <a className="underline underline-offset-2" style={{ color: 'rgb(var(--brand-300))' }}
+                  href={`#/inspiration/${d.regenerated_from_id}`}>灵感 #{d.regenerated_from_id}</a>
+              </Row>
+            )}
+          </SectionPanel>
+
+          {/* 操作区（桌面） */}
+          <div className="glass-panel p-4 sm:p-5 space-y-2.5 animate-fade-in">
+            <div className="text-[12.5px] font-semibold text-white mb-1">操作</div>
+            {createSplit}
+            <button className="btn-ghost w-full" onClick={() => setEditing(true)}>编辑</button>
+            <button className="btn-ghost w-full" disabled={!canRegenerate}
+              title={canRegenerate ? undefined : '仅「待评估 / 已采用」状态可重新生成'}
+              onClick={() => setConfirm({
+                title: '重新生成这条灵感？',
+                desc: '将重新采集信号并生成一条新灵感；当前条目会被标记为「已替代」，已创建的项目不受影响。',
+                confirmText: '重新生成', onConfirm: doRegenerate,
+              })}>重新生成</button>
+            <button className="btn-ghost w-full" style={{ color: 'rgb(var(--status-error-fg))' }} disabled={!canReject}
+              title={canReject ? undefined : '仅「待评估」状态可淘汰'}
+              onClick={() => setConfirm({
+                title: '淘汰这条灵感？',
+                desc: '淘汰后状态变为「已淘汰」，不再出现在默认筛选中，可随时在列表中查看。',
+                danger: true, confirmText: '淘汰', onConfirm: doReject,
+              })}>淘汰</button>
+          </div>
+        </div>
+      </div>
+
+      {/* 移动端：操作按钮吸底 */}
+      <div className="fixed bottom-0 inset-x-0 z-40 lg:hidden"
+        style={{ background: 'rgb(var(--ink-50))', borderTop: '1px solid rgb(var(--ink-300))' }}>
+        <div className="px-4 py-2.5 flex items-center gap-2 max-w-[1280px] mx-auto">
+          {createSplit}
+          <button className="btn-ghost shrink-0 !px-3" onClick={() => setEditing(true)}>编辑</button>
+          <div className="relative shrink-0">
+            <button className="btn-ghost !px-3" aria-label="更多操作"
+              onClick={() => setMobileMenuOpen(v => !v)}>⋯</button>
+            {mobileMenuOpen && (
+              <>
+                <div className="fixed inset-0 z-40" onClick={() => setMobileMenuOpen(false)} />
+                <div className="absolute right-0 bottom-full mb-1.5 z-50 min-w-[150px] p-1.5 animate-scale-in shadow-[0_20px_50px_-16px_rgba(0,0,0,0.85)]"
+                  style={{ background: 'rgb(var(--ink-100))', border: '1px solid rgb(var(--ink-300))', borderRadius: 'var(--radius-md)' }}>
+                  <button type="button" className="w-full text-left px-3 py-2 text-[13px] transition-colors hover:bg-ink-200 disabled:opacity-40"
+                    style={{ borderRadius: 'var(--radius-xs)', color: 'rgb(var(--ink-800))' }}
+                    disabled={!canRegenerate}
+                    onClick={() => { setMobileMenuOpen(false); setConfirm({
+                      title: '重新生成这条灵感？',
+                      desc: '将重新采集信号并生成一条新灵感；当前条目会被标记为「已替代」，已创建的项目不受影响。',
+                      confirmText: '重新生成', onConfirm: doRegenerate,
+                    }); }}>重新生成</button>
+                  <button type="button" className="w-full text-left px-3 py-2 text-[13px] transition-colors hover:bg-ink-200 disabled:opacity-40"
+                    style={{ borderRadius: 'var(--radius-xs)', color: 'rgb(var(--status-error-fg))' }}
+                    disabled={!canReject}
+                    onClick={() => { setMobileMenuOpen(false); setConfirm({
+                      title: '淘汰这条灵感？',
+                      desc: '淘汰后状态变为「已淘汰」，不再出现在默认筛选中，可随时在列表中查看。',
+                      danger: true, confirmText: '淘汰', onConfirm: doReject,
+                    }); }}>淘汰</button>
+                </div>
+              </>
+            )}
+          </div>
+        </div>
+      </div>
+
+      {/* 编辑弹窗 */}
+      {editing && (
+        <EditInspirationDialog
+          item={d}
+          onClose={() => setEditing(false)}
+          push={push}
+          onSaved={() => { setEditing(false); load(); notifyInspirationRefreshed(); }}
+        />
+      )}
+
+      {/* 补全后创建（复用 CreateNovelDialog 表单与校验，提交走 inspiration create + overrides） */}
+      <CreateNovelDialog
+        open={!!prefill}
+        onClose={() => setPrefill(null)}
+        onCreated={() => setPrefill(null)}
+        dialogTitle="补全后创建小说"
+        submitLabel="创建小说项目"
+        prefill={{
+          audience: (['male', 'female'].includes(novelPayload.audience) ? novelPayload.audience : d.audience) as 'male' | 'female' | undefined,
+          genre: novelPayload.genre || d.genre_major,
+          subgenre: novelPayload.subgenre || d.genre_minor,
+          theme: novelPayload.theme || d.theme || '',
+          notes: novelPayload.notes || '',
+          target_chapters: Number(novelPayload.target_chapters ?? 20) || 20,
+          words_per_chapter: Number(novelPayload.words_per_chapter ?? 2500) || 2500,
+        }}
+        customSubmit={async (values) => {
+          const theme = String(values.theme || '');
+          if (theme.length < 200) {
+            throw new Error(`主题需 200–4000 字，当前 ${theme.length} 字`);
+          }
+          if (theme.length > 4000) {
+            throw new Error(`主题需 200–4000 字，当前 ${theme.length} 字`);
+          }
+          const overrides: Record<string, unknown> = {
+            theme, notes: values.notes || '',
+            genre: values.genre, subgenre: values.subgenre,
+            audience: values.audience, target_chapters: values.target_chapters,
+            words_per_chapter: values.words_per_chapter,
+          };
+          const r = await api.inspirationCreate(id, { target_type: 'novel', overrides });
+          push('success', '小说项目已创建', r.project_id ? `项目 ${r.project_id}` : undefined);
+          notifyInspirationRefreshed();
+          if (r.redirect) goto(r.redirect);
+          else load();
+        }}
+      />
+
+      {/* 确认弹窗 */}
+      {confirm && (
+        <div className="fixed inset-0 z-[80] grid place-items-center p-4" style={{ background: 'rgba(0,0,0,0.55)' }}
+          onMouseDown={() => setConfirm(null)}>
+          <div className="bg-ink-100 border border-ink-300 w-full max-w-[420px] p-5 animate-scale-in"
+            style={{ borderRadius: 'var(--radius-lg)' }} onMouseDown={e => e.stopPropagation()}>
+            <div className="text-[15px] font-semibold text-white">{confirm.title}</div>
+            <div className="text-[13px] text-ink-500 mt-2 leading-relaxed">{confirm.desc}</div>
+            <div className="flex justify-end gap-2 mt-5">
+              <button className="btn-ghost" onClick={() => setConfirm(null)}>取消</button>
+              <button className={confirm.danger ? 'btn-danger' : 'btn-primary'} onClick={() => { const c = confirm; setConfirm(null); c.onConfirm(); }}>
+                {confirm.confirmText}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+/* ============================ 编辑弹窗（§5.2 编辑） ============================ */
+function EditInspirationDialog({ item, onClose, push, onSaved }: {
+  item: Record<string, any>;
+  onClose: () => void;
+  push: (t: Toast['type'], title: string, desc?: string) => void;
+  onSaved: () => void;
+}) {
+  const novelPayload = asJson(item.novel_payload_json ?? item.novel_payload);
+  const dramaPayload = asJson(item.drama_payload_json ?? item.drama_payload);
+  const protagonist = asJson(item.protagonist_json);
+
+  const [title, setTitle] = useState(String(item.title || ''));
+  const [logline, setLogline] = useState(String(item.logline || ''));
+  const [audience, setAudience] = useState<'male' | 'female'>(item.audience === 'female' ? 'female' : 'male');
+  const [genreMajor, setGenreMajor] = useState(() => genreMajorSafe(item.genre_major));
+  const [genreMinor, setGenreMinor] = useState(() => {
+    const m = String(item.genre_minor || '');
+    return subsOf(genreMajorSafe(item.genre_major)).includes(m) ? m : subsOf(genreMajorSafe(item.genre_major))[0];
+  });
+  const [theme, setTheme] = useState(String(item.theme || ''));
+  const [hook, setHook] = useState(String(item.hook || ''));
+  const [protagFields, setProtagFields] = useState<Record<string, string>>(() => ({
+    identity: String(protagonist.identity ?? ''),
+    desire: String(protagonist.desire ?? ''),
+    obstacle: String(protagonist.obstacle ?? ''),
+    golden_finger: String(protagonist.golden_finger ?? ''),
+  }));
+  const [rhythm, setRhythm] = useState(String(item.rhythm || ''));
+  const [platformAdvice, setPlatformAdvice] = useState(String(item.platform_advice || ''));
+  const [monetizationAdvice, setMonetizationAdvice] = useState(String(item.monetization_advice || ''));
+  const [novelJson, setNovelJson] = useState(() => JSON.stringify(novelPayload, null, 2));
+  const [dramaJson, setDramaJson] = useState(() => JSON.stringify(dramaPayload, null, 2));
+  const [error, setError] = useState('');
+  const [busy, setBusy] = useState(false);
+
+  const minorOptions = subsOf(genreMajor);
+
+  useEffect(() => {
+    if (!minorOptions.includes(genreMinor)) setGenreMinor(minorOptions[0]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [genreMajor]);
+
+  const pickMajor = (name: string) => {
+    const hit = NOVEL_GENRES.find(g => g.name === name);
+    if (!hit) return;
+    setGenreMajor(hit.name);
+    setGenreMinor(hit.subs[0]);
+  };
+
+  const save = async () => {
+    setError('');
+    if (!title.trim()) { setError('请填写工作标题。'); return; }
+    if (!logline.trim()) { setError('请填写一句话卖点。'); return; }
+    let novelObj: any, dramaObj: any;
+    try { novelObj = novelJson.trim() ? JSON.parse(novelJson) : {}; }
+    catch (e: any) { setError(`小说 payload JSON 格式错误：${String(e?.message || e)}`); return; }
+    try { dramaObj = dramaJson.trim() ? JSON.parse(dramaJson) : {}; }
+    catch (e: any) { setError(`漫剧 payload JSON 格式错误：${String(e?.message || e)}`); return; }
+    if (!novelObj || typeof novelObj !== 'object' || Array.isArray(novelObj)) { setError('小说 payload 必须是 JSON 对象。'); return; }
+    if (!dramaObj || typeof dramaObj !== 'object' || Array.isArray(dramaObj)) { setError('漫剧 payload 必须是 JSON 对象。'); return; }
+
+    // protagonist：保留原对象中可能的附加键
+    const protag = { ...protagonist };
+    for (const [k] of PROTAGONIST_FIELDS) protag[k] = protagFields[k] ?? '';
+
+    setBusy(true);
+    try {
+      await api.inspirationPatch(item.id, {
+        title: title.trim(), logline: logline.trim(), audience,
+        genre_major: genreMajor, genre_minor: genreMinor,
+        theme, hook, protagonist_json: protag,
+        rhythm, platform_advice: platformAdvice, monetization_advice: monetizationAdvice,
+        novel_payload_json: novelObj, drama_payload_json: dramaObj,
+      });
+      push('success', '灵感已保存');
+      onSaved();
+    } catch (e: any) {
+      setError(errMsg(e));
+    } finally { setBusy(false); }
+  };
+
+  const audChip = (active: boolean) => ({
+    borderRadius: 'var(--radius-sm)',
+    background: active ? 'rgba(var(--brand-600),0.9)' : 'rgb(var(--ink-200))',
+    color: active ? 'rgb(var(--color-white))' : 'rgb(var(--ink-700))',
+    border: `1px solid ${active ? 'rgba(var(--brand-400),0.7)' : 'rgb(var(--ink-300))'}`,
+  });
+
+  const fieldLabel = 'block text-[12px] font-medium text-white mb-1.5';
+
+  return (
+    <div className="fixed inset-0 z-[70] grid place-items-center p-4" style={{ background: 'rgba(0,0,0,0.72)' }}
+      onMouseDown={() => { if (!busy) onClose(); }}>
+      <div className="bg-ink-100 border border-ink-300 w-full max-w-[760px] max-h-[93vh] overflow-hidden flex flex-col animate-scale-in shadow-[0_30px_80px_-20px_rgba(0,0,0,0.9)]"
+        style={{ borderRadius: 'var(--radius-md)' }}
+        onMouseDown={e => e.stopPropagation()} role="dialog" aria-modal="true" aria-label="编辑灵感">
+        {/* 标题栏 */}
+        <div className="relative shrink-0 px-5 py-3.5 flex items-center justify-between"
+          style={{ borderBottom: '1px solid rgb(var(--ink-300))', background: 'rgb(var(--ink-50))' }}>
+          <h3 className="text-[15px] font-semibold text-white">编辑灵感</h3>
+          <button type="button" onClick={onClose} disabled={busy} aria-label="关闭"
+            className="w-7 h-7 grid place-items-center transition-all text-ink-600 hover:text-ink-900 hover:bg-ink-200"
+            style={{ borderRadius: 'var(--radius-xs)' }}>
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><line x1="18" y1="6" x2="6" y2="18" /><line x1="6" y1="6" x2="18" y2="18" /></svg>
+          </button>
+        </div>
+
+        {/* 内容 */}
+        <div className="flex-1 min-h-0 overflow-y-auto px-5 py-4 space-y-4">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+            <div>
+              <label className={fieldLabel}>工作标题</label>
+              <input className="input" value={title} onChange={e => setTitle(e.target.value)} maxLength={256} />
+            </div>
+            <div>
+              <label className={fieldLabel}>一句话卖点（logline）</label>
+              <input className="input" value={logline} onChange={e => setLogline(e.target.value)} maxLength={512} />
+            </div>
+          </div>
+
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+            <div>
+              <div className={fieldLabel}>受众</div>
+              <div className="flex gap-2">
+                {(['male', 'female'] as const).map(a => (
+                  <button key={a} type="button" className="px-3 py-1.5 text-[12px] transition-all" style={audChip(audience === a)}
+                    onClick={() => setAudience(a)} disabled={busy}>{audienceLabel(a)}</button>
+                ))}
+              </div>
+            </div>
+            <div>
+              <label className={fieldLabel}>题材大类</label>
+              <select className="input" value={genreMajor} onChange={e => pickMajor(e.target.value)} disabled={busy}>
+                {NOVEL_GENRES.map(g => <option key={g.name} value={g.name}>{g.name}</option>)}
+              </select>
+            </div>
+            <div className="col-span-2">
+              <label className={fieldLabel}>细分题材</label>
+              <select className="input" value={genreMinor} onChange={e => setGenreMinor(e.target.value)} disabled={busy}>
+                {minorOptions.map(s => <option key={s} value={s}>{s}</option>)}
+              </select>
+            </div>
+          </div>
+
+          <div>
+            <label className={fieldLabel}>主题（核心情绪价值）</label>
+            <textarea className="textarea w-full !min-h-[80px] text-[12.5px]" value={theme} maxLength={2048}
+              onChange={e => setTheme(e.target.value)} />
+          </div>
+          <div>
+            <label className={fieldLabel}>核心钩子（前 3 秒 / 前三章）</label>
+            <textarea className="textarea w-full !min-h-[64px] text-[12.5px]" value={hook} maxLength={1024}
+              onChange={e => setHook(e.target.value)} />
+          </div>
+
+          <div>
+            <div className={fieldLabel}>主角设定</div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              {PROTAGONIST_FIELDS.map(([k, label]) => (
+                <div key={k}>
+                  <label className="block text-[11px] text-ink-500 mb-1">{label}</label>
+                  <input className="input !py-2 text-[12.5px]" value={protagFields[k] ?? ''}
+                    onChange={e => setProtagFields(f => ({ ...f, [k]: e.target.value }))} maxLength={256} />
+                </div>
+              ))}
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+            <div>
+              <label className={fieldLabel}>节奏（爽点 / 反转密度）</label>
+              <input className="input" value={rhythm} onChange={e => setRhythm(e.target.value)} maxLength={512} />
+            </div>
+            <div>
+              <label className={fieldLabel}>平台建议</label>
+              <input className="input" value={platformAdvice} onChange={e => setPlatformAdvice(e.target.value)} maxLength={512} />
+            </div>
+          </div>
+          <div>
+            <label className={fieldLabel}>变现建议</label>
+            <input className="input" value={monetizationAdvice} onChange={e => setMonetizationAdvice(e.target.value)} maxLength={512} />
+          </div>
+
+          <div>
+            <label className={fieldLabel}>小说 payload（JSON，一键创建小说时使用）</label>
+            <textarea className="textarea w-full !min-h-[120px] font-mono text-[11.5px] leading-5" value={novelJson}
+              onChange={e => setNovelJson(e.target.value)} spellCheck={false} />
+          </div>
+          <div>
+            <label className={fieldLabel}>漫剧 payload（JSON，一键创建漫剧时使用）</label>
+            <textarea className="textarea w-full !min-h-[120px] font-mono text-[11.5px] leading-5" value={dramaJson}
+              onChange={e => setDramaJson(e.target.value)} spellCheck={false} />
+          </div>
+
+          <div className="rounded-lg px-3 py-2 text-[11px] leading-relaxed"
+            style={{ background: 'rgb(var(--ink-50))', border: '1px solid rgb(var(--ink-300))', color: 'rgb(var(--ink-500))' }}>
+            推荐类型、评分、来源证据不可编辑；公共字段与两套 payload 中的受众/题材不自动联动，一键创建以 payload 为准。
+          </div>
+
+          {error && (
+            <div className="rounded-lg px-3 py-2 text-[12px]"
+              style={{ background: 'rgba(var(--status-error-bg),0.1)', border: '1px solid rgba(var(--status-error-bg),0.3)', color: 'rgb(var(--status-error-fg))' }}>
+              {error}
+            </div>
+          )}
+        </div>
+
+        {/* 底部操作栏 */}
+        <div className="shrink-0 px-5 py-3 flex items-center justify-between gap-3"
+          style={{ borderTop: '1px solid rgb(var(--ink-300))', background: 'rgb(var(--ink-50))' }}>
+          <span className="text-[10.5px] text-ink-500">题材判错可直接改受众/题材，无需重新生成</span>
+          <div className="flex items-center gap-2">
+            <button type="button" className="btn-ghost" disabled={busy} onClick={onClose}>取消</button>
+            <button type="button" className="btn-primary" disabled={busy} onClick={save}>{busy ? '保存中…' : '保存'}</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function genreMajorSafe(v: any): string {
+  const g = String(v || '');
+  return NOVEL_GENRES.some(x => x.name === g) ? g : NOVEL_GENRES[0].name;
+}
