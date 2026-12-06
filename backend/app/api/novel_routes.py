@@ -684,7 +684,7 @@ async def patch_chapter(job_id: str, chapter_idx: int, req: PatchChapterReq,
     async with factory() as s:
         s.add(NovelChapterDraft(
             job_id=job_id, chapter_idx=chapter_idx, version=new_version,
-            title=(latest.title if latest else ""), body_path=str(p),
+            title=((latest.title if latest else "") or f"章节{chapter_idx}"), body_path=str(p),
             word_count=count_chinese_words(req.content), status="draft",
             summary_json=(latest.summary_json if latest else None), qa_json=None,
             volume_idx=(latest.volume_idx if latest else 0),

@@ -762,7 +762,7 @@ async def _save_draft(job_id: str, idx: int, prose: str, meta: schemas.ChapterMe
             body_path.write_text(prose, encoding="utf-8")
             s.add(NovelChapterDraft(
                 job_id=job_id, chapter_idx=idx, volume_idx=0,
-                title=meta.title or "", body_path=str(body_path),
+                title=(meta.title or f"章节{idx}"), body_path=str(body_path),
                 word_count=qa.count_chinese_words(prose), status=status,
                 summary_json=json.dumps(meta.model_dump(), ensure_ascii=False), version=version,
             ))
@@ -852,7 +852,8 @@ async def _ensure_chapter_title(job_id: str, chapter_idx: int, plan: dict,
         events = (meta.summary or {}).get("events") or []
         if events:
             title = valid_chapter_title(str(events[0])[:12])
-    meta.title = title or f"第{chapter_idx}章"
+    # 不要用「第X章」作为兜底：exporter.clean_title 会把它剥成空字符串。
+    meta.title = title or f"章节{chapter_idx}"
     return meta
 
 
@@ -1004,7 +1005,11 @@ async def run_qa(job_id: str, chapter_idx: int) -> dict:
                                                          plan_title=plan.get("title", ""),
                                                          existing_titles="、".join(_existing_titles2) or "（无）"),
                                           schemas.ChapterMeta, system_prompt="你是小说编辑",
-                                          temperature=0.2, max_tokens=1500, chapter_idx=chapter_idx, role="extract")
+                                          temperature=0.2,
+                                          max_tokens=int(getattr(settings, "NOVEL_CHAPTER_META_MAX_TOKENS", 3000) or 3000),
+                                          chapter_idx=chapter_idx, role="extract")
+            # 返修版本同样必须保证标题非空且全书唯一；不能把模型空标题直接落库
+            meta = await _ensure_chapter_title(job_id, chapter_idx, plan, prose, meta)
             await _save_draft(job_id, chapter_idx, prose, meta, status="revising")
             await _persist_summary(job_id, chapter_idx, meta)
         except Exception as e:

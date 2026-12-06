@@ -171,6 +171,16 @@ async def test_version_increment(db_session, monkeypatch):
     assert (v1, v2) == (1, 2)
 
 
+async def test_save_draft_never_writes_blank_title(db_session):
+    from backend.app.db.models import NovelChapterDraft
+    from sqlalchemy import select
+    meta = ChapterMeta(title="", summary={})
+    await orchestrator._save_draft("job_blank_title", 7, "正文。", meta)
+    row = (await db_session.execute(select(NovelChapterDraft).where(
+        NovelChapterDraft.job_id == "job_blank_title", NovelChapterDraft.chapter_idx == 7))).scalar_one()
+    assert row.title == "章节7"
+
+
 async def test_budget_blocks(db_session, monkeypatch):
     from backend.app.core import config as cfgmod
     from backend.app.services.novel import usage
