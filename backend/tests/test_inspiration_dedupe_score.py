@@ -5,7 +5,7 @@ from datetime import UTC, datetime
 
 import pytest
 
-from backend.app.services.inspiration.constants import validate_genre
+from backend.app.services.inspiration.constants import NOVEL_GENRES, validate_genre
 from backend.app.services.inspiration.dedupe import (
     dedupe_signals,
     normalize_url,
@@ -133,14 +133,42 @@ def test_validate_distilled_bad_audience():
         validate_distilled(_distilled(audience="general"), _cluster(), 3)
 
 
-def test_validate_distilled_bad_genre():
-    with pytest.raises(InspirationError):
-        validate_distilled(_distilled(genre_major="不存在题材"), _cluster(), 3)
+def test_validate_distilled_bad_genre_falls_back():
+    """一级题材非法 → 从标题文本扫描合法题材，扫不到取第一个题材大类，不 raise。"""
+    d = _distilled(genre_major="不存在题材")
+    validate_distilled(d, _cluster(), 3)
+    assert d.genre_major in NOVEL_GENRES
 
 
-def test_validate_distilled_bad_subgenre():
-    with pytest.raises(InspirationError):
-        validate_distilled(_distilled(genre_minor="错误细分"), _cluster(), 3)
+def test_validate_distilled_bad_genre_hint_from_title():
+    """标题含题材词时，修正为该题材。"""
+    d = _distilled(title="某科幻爆款", genre_major="不存在题材")
+    validate_distilled(d, _cluster(), 3)
+    assert d.genre_major == "科幻"
+
+
+def test_validate_distilled_bad_subgenre_falls_back():
+    """细分题材非法 → 修正为该一级的合法细分，不 raise。"""
+    d = _distilled(genre_minor="错误细分")
+    validate_distilled(d, _cluster(), 3)
+    assert d.genre_major == "玄幻"
+    assert d.genre_minor in NOVEL_GENRES["玄幻"]
+
+
+def test_validate_distilled_subgenre_fuzzy_match():
+    """LLM 措辞波动（乡村年代）→ difflib 修正到最接近的合法细分。"""
+    d = _distilled(genre_major="年代种田", genre_minor="乡村年代")
+    validate_distilled(d, _cluster(), 3)
+    assert d.genre_major == "年代种田"
+    assert d.genre_minor in NOVEL_GENRES["年代种田"]
+    # 乡村年代 与 年代文 最接近（共享「年代」），与乡村生活共享「乡村」
+    assert d.genre_minor in ("年代文", "乡村生活")
+
+
+def test_validate_distilled_empty_subgenre_falls_back_to_first():
+    d = _distilled(genre_major="玄幻", genre_minor="")
+    validate_distilled(d, _cluster(), 3)
+    assert d.genre_minor == NOVEL_GENRES["玄幻"][0]
 
 
 def test_validate_distilled_insufficient_source_ids():

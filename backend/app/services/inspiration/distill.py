@@ -2,11 +2,12 @@
 from __future__ import annotations
 
 import asyncio
+import difflib
 import logging
 
 from ...ai.base import BaseLLMProvider
-from .constants import AUDIENCES, NOVEL_GENRES, RECOMMENDED_TYPES, validate_genre
-from .prompts import DISTILL_SYSTEM, render_distill_prompt
+from .constants import AUDIENCES, NOVEL_GENRES, RECOMMENDED_TYPES, genre_hint
+from .prompts import DISTILL_SYSTEM, render_distill_prompt, render_genre_map
 from .score import _signal_public
 from .types import DistilledInspiration, InspirationError, TopicCluster
 
@@ -14,6 +15,39 @@ logger = logging.getLogger(__name__)
 
 DISTILL_RETRIES = 2
 DISTILL_BACKOFF = (2.0, 8.0)
+
+
+def _normalize_genre(d: DistilledInspiration) -> None:
+    """题材兜底修正：LLM 措辞波动不应让整次生成失败。
+
+    - genre_major 非法（一级不在题材库）：从标题/主题/卖点/钩子文本扫描合法
+      一级题材（genre_hint），扫不到取第一个题材大类；
+    - genre_minor 非法或为空：从（修正后）genre_major 的合法 subs 里挑一个，
+      优先 difflib 相似度匹配 LLM 原输出，匹配不到取第一个 subs；
+    - 修正后的值写回 d.genre_major / d.genre_minor，并记 warning，不 raise。
+    """
+    major = (d.genre_major or "").strip()
+    if major not in NOVEL_GENRES:
+        text = " ".join([
+            d.title or "", d.theme or "", d.logline or "", d.hook or "",
+        ])
+        hint = genre_hint(text)
+        fixed_major = hint or next(iter(NOVEL_GENRES))
+        logger.warning(
+            "[inspiration] 一级题材 %r 非法，修正为 %r", d.genre_major, fixed_major,
+        )
+        d.genre_major = fixed_major
+        major = fixed_major
+
+    minor = (d.genre_minor or "").strip()
+    subs = NOVEL_GENRES[major]
+    if minor not in subs:
+        close = difflib.get_close_matches(minor, subs, n=1, cutoff=0.0) if minor else []
+        fixed_minor = close[0] if close else subs[0]
+        logger.warning(
+            "[inspiration] 细分题材 %r 非法，修正为 %r", d.genre_minor, fixed_minor,
+        )
+        d.genre_minor = fixed_minor
 
 
 def validate_distilled(
@@ -28,9 +62,7 @@ def validate_distilled(
     if rec not in RECOMMENDED_TYPES:
         raise InspirationError(f"recommended_type 非法：{rec or '（空）'}")
 
-    ok, msg = validate_genre(d.genre_major, d.genre_minor)
-    if not ok:
-        raise InspirationError(msg)
+    _normalize_genre(d)
 
     if not (d.title or "").strip():
         raise InspirationError("title 为空")
@@ -66,7 +98,7 @@ async def distill(
     prompt = render_distill_prompt(
         [_signal_public(s) for s in cluster.signals],
         min_sources=min_sources,
-        genre_majors=list(NOVEL_GENRES.keys()),
+        genre_map=render_genre_map(),
         genre_pref=genre_pref,
     )
     extra = {"model": model} if model else {}

@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import json
 
+from .constants import NOVEL_GENRES
+
 
 SCORE_SYSTEM = (
     "你是资深网文/漫剧主编，负责评估一批网络内容选题信号的可开发价值。"
@@ -43,7 +45,9 @@ DISTILL_PROMPT = """你是资深网文/漫剧主编。请根据下面一组「�
 2. 不得编造具体数据（如"播放量 3 亿"），除非信号明确写出；
 3. 不得连续复制来源原文超过 30 字；
 4. audience 只能是 "male" 或 "female"；recommended_type 只能是 "drama" 或 "novel"；
-5. genre_major 必须从以下题材库选择：{genre_majors}；genre_minor 必须属于对应大类；
+5. genre_major 必须从以下题材库选择；genre_minor 必须严格是该一级题材对应的细分之一，
+   不得自造措辞（例如「年代种田」的细分只能是「年代文、种田文、六零七零、知青、乡村生活」）：
+{genre_map}
 6. novel_payload.theme 写 200–4000 字、可直接作为小说主题正文；novel_payload.target_chapters 固定 20、words_per_chapter 2500；novel_payload.genre/subgenre 与题材一致、audience 与公共字段一致；
 7. drama_payload 完整：style（默认 2D国漫厚涂）、episodes_target、duration_target_sec、aspect_ratio（默认 9:16）、visual_refs；
 8. scores 含 heat/competition/gap/feasibility 四个 0–100 分与 total（total = round(0.35*heat + 0.30*gap + 0.20*(100-competition) + 0.15*feasibility)）；
@@ -78,6 +82,13 @@ DISTILL_PROMPT = """你是资深网文/漫剧主编。请根据下面一组「�
 """
 
 
+def render_genre_map() -> str:
+    """「一级题材 → 合法细分」紧凑文本，写进提炼 prompt 约束 LLM 措辞。"""
+    return "\n".join(
+        f"{major}：{'、'.join(subs)}" for major, subs in NOVEL_GENRES.items()
+    )
+
+
 def render_score_prompt(signals: list[dict]) -> str:
     """渲染打分 prompt。signals 为已序列化的信号字典列表。"""
     return SCORE_PROMPT.format(signals_json=json.dumps(signals, ensure_ascii=False))
@@ -87,13 +98,13 @@ def render_distill_prompt(
     signals: list[dict],
     *,
     min_sources: int,
-    genre_majors: list[str],
     genre_pref: str = "",
+    genre_map: str = "",
 ) -> str:
     """渲染提炼 prompt。genre_pref 为继承的题材偏好提示（可为空）。"""
     return DISTILL_PROMPT.format(
         min_sources=min_sources,
-        genre_majors="、".join(genre_majors),
+        genre_map=genre_map or render_genre_map(),
         genre_pref=genre_pref,
         signals_json=json.dumps(signals, ensure_ascii=False),
     )
