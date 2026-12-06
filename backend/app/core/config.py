@@ -455,9 +455,7 @@ class Settings(BaseSettings):
     INSPIRATION_FETCH_TIMEOUT_SECONDS: int = 20  # 单来源抓取超时（秒）
     INSPIRATION_MIN_SOURCES: int = 3  # 生成所需最少来源数
     INSPIRATION_LLM_MODEL: str = ""  # 空 = 使用当前激活 LLM
-    INSPIRATION_SEARCH_PROVIDER: str = "none"  # none | tavily | bocha
-    INSPIRATION_SEARCH_API_KEY: str = ""  # 搜索 API Key（脱敏显示）
-    # 搜索查询词列表（JSON 数组字符串）
+    # 搜索查询词列表（JSON 数组字符串）；api 来源复用激活 LLM（magpie）的 web_search
     INSPIRATION_SEARCH_QUERIES_JSON: str = _json.dumps(
         [
             "漫剧 爆款 题材 2026",

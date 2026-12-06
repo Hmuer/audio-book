@@ -1,4 +1,4 @@
-"""采集纯函数单测：RSS 解析复用、HTML 解析、API 映射、SSRF 校验、摘录截断。"""
+"""采集纯函数单测：RSS 解析复用、HTML 解析、magpie web_search 映射、SSRF 校验、摘录截断。"""
 from __future__ import annotations
 
 from datetime import UTC, datetime
@@ -8,14 +8,17 @@ import pytest
 from backend.app.services.inspiration.collect import (
     EXCERPT_LIMIT,
     _assert_public_ip,
+    _enrich_urls,
+    _fetch_api,
     _truncate,
+    extract_search_urls,
+    fetch_title_and_description,
     parse_html_signals,
-    signals_from_bocha,
     signals_from_rss_items,
-    signals_from_tavily,
     validate_http_url,
 )
 from backend.app.services.daily.collect import parse_feed_xml
+from backend.app.services.inspiration.types import InspirationError
 
 
 RSS_XML = """<?xml version="1.0" encoding="UTF-8"?>
@@ -27,6 +30,26 @@ RSS_XML = """<?xml version="1.0" encoding="UTF-8"?>
 <item><title>没有链接的条目</title><description>x</description></item>
 </channel></rss>
 """
+
+# magpie /responses 真实返回结构（2026-12-06 实测）：
+# output[] 里 type=="web_search_call" 的项，其 action.sources 只有 {type,url}
+MAGPIE_PAYLOAD = {
+    "output": [
+        {"type": "message", "id": "msg_1", "role": "assistant", "status": "completed",
+         "content": [{"type": "output_text", "text": "综述正文…"}]},
+        {"type": "web_search_call", "id": "ws_1", "status": "completed",
+         "action": {"type": "search", "query": "漫剧 爆款 题材",
+                    "queries": ["漫剧 爆款 题材"],
+                    "sources": [
+                        {"type": "url", "url": "https://a.com/1"},
+                        {"type": "url", "url": "https://b.com/2"},
+                        {"type": "url", "url": "https://a.com/1"},  # 重复 URL
+                        {"type": "url", "url": "https://c.com/3"},
+                    ]}},
+        {"type": "message", "id": "msg_2", "role": "assistant", "status": "completed",
+         "content": [{"type": "output_text", "text": "结论…"}]},
+    ]
+}
 
 
 def test_truncate_limits_excerpt():
@@ -93,29 +116,161 @@ def test_html_missing_item_selector_raises():
         )
 
 
-def test_tavily_mapping():
-    signals = signals_from_tavily(
-        {"results": [
-            {"title": "A", "url": "https://a.com", "content": "摘要内容", "published_date": "2026-12-06T00:00:00Z"},
-            {"title": "", "url": "https://b.com", "content": ""},
-        ]},
-        source_id=9, source_name="tavily", weight=1.0, fetched_at=datetime.now(UTC),
-    )
-    assert len(signals) == 1
-    assert signals[0].url == "https://a.com"
-    assert signals[0].excerpt == "摘要内容"
+# ---------------------------------------------------------------------------
+# magpie web_search
+# ---------------------------------------------------------------------------
+
+def test_extract_search_urls_real_shape():
+    urls = extract_search_urls(MAGPIE_PAYLOAD)
+    assert urls == ["https://a.com/1", "https://b.com/2", "https://c.com/3"], "去重且只取 web_search_call.sources.url"
 
 
-def test_bocha_mapping():
-    signals = signals_from_bocha(
-        {"data": {"webPages": {"value": [
-            {"name": "B", "url": "https://b.com", "snippet": "片段"},
-        ]}}},
-        source_id=9, source_name="bocha", weight=1.0, fetched_at=datetime.now(UTC),
-    )
-    assert len(signals) == 1
-    assert signals[0].title == "B"
-    assert signals[0].excerpt == "片段"
+def test_extract_search_urls_empty_and_missing_output():
+    assert extract_search_urls({}) == []
+    assert extract_search_urls({"output": []}) == []
+    assert extract_search_urls({"output": [{"type": "message", "content": []}]}) == []
+    assert extract_search_urls({"output": [{"type": "web_search_call", "action": {}}]}) == []
+
+
+class _FakeResp:
+    def __init__(self, status_code=200, payload=None, html=b""):
+        self.status_code = status_code
+        self._payload = payload
+        self.content = html
+
+    def json(self):
+        return self._payload
+
+
+class _FakeClient:
+    """最小 httpx.AsyncClient 替身：只实现 collect 用到的 post / get。"""
+
+    def __init__(self, post_resp=None, get_html=b""):
+        self._post_resp = post_resp if post_resp is not None else _FakeResp()
+        self._get_html = get_html
+        self.post_calls: list[dict] = []
+        self.get_calls: list[str] = []
+
+    async def post(self, url, *, json=None, headers=None, timeout=None):
+        self.post_calls.append({"url": url, "json": json, "headers": headers})
+        return self._post_resp
+
+    async def get(self, url, *, headers=None, timeout=None, follow_redirects=None):
+        self.get_calls.append(url)
+        return _FakeResp(status_code=200, html=self._get_html)
+
+
+HTML_TITLE = (
+    b"<html><head><title>\xe6\x9f\x90\xe7\x8e\x84\xe5\xb9\xbb\xe7\x88\x86\xe6\xac\xbe</title>"
+    b"<meta name='description' content='\xe4\xb8\x80\xe5\x8f\xa5\xe8\xaf\x9d\xe7\xae\x80\xe4\xbb\x8b'></head></html>"
+)
+
+
+@pytest.mark.asyncio
+async def test_fetch_title_and_description(monkeypatch):
+    async def _fake_safe_get(client, url, *, headers=None, timeout=None, max_redirects=5):
+        return _FakeResp(status_code=200, html=HTML_TITLE)
+
+    import backend.app.services.inspiration.collect as collect
+    monkeypatch.setattr(collect, "_safe_get", _fake_safe_get)
+    title, desc = await fetch_title_and_description(_FakeClient(), "https://a.com/1")
+    assert title == "某玄幻爆款"
+    assert desc == "一句话简介"
+
+
+@pytest.mark.asyncio
+async def test_fetch_title_and_description_missing_meta(monkeypatch):
+    async def _fake_safe_get(client, url, *, headers=None, timeout=None, max_redirects=5):
+        return _FakeResp(status_code=200, html=b"<html><head><title>T</title></head></html>")
+
+    import backend.app.services.inspiration.collect as collect
+    monkeypatch.setattr(collect, "_safe_get", _fake_safe_get)
+    title, desc = await fetch_title_and_description(_FakeClient(), "https://a.com/1")
+    assert title == "T" and desc == ""
+
+
+def _api_source(**cfg):
+    base = {"id": 9, "name": "magpie搜索", "source_type": "api", "url": "https://magpie.example/v1",
+            "weight": 1.0, "enabled": True, "config_json": '{"query":"漫剧 爆款 题材","max_results":20}',
+            "headers_json": "{}"}
+    base.update(cfg)
+    return base
+
+
+@pytest.mark.asyncio
+async def test_fetch_api_normal_and_truncation(monkeypatch):
+    import backend.app.services.inspiration.collect as collect
+
+    monkeypatch.setattr(collect, "_resolve_search_llm",
+                        lambda: {"base_url": "https://magpie.example/v1", "api_key": "k", "model": "group/book"})
+    payload = dict(MAGPIE_PAYLOAD)
+    client = _FakeClient(post_resp=_FakeResp(status_code=200, payload=payload), get_html=HTML_TITLE)
+
+    async def _fake_fetch(client, url, *, timeout):
+        return "标题", "摘要"
+    monkeypatch.setattr(collect, "fetch_title_and_description", _fake_fetch)
+
+    source = _api_source(config_json='{"query":"漫剧 爆款 题材","max_results":2}')
+    signals, err = await _fetch_api(client, source, timeout=20.0)
+    assert err is None
+    assert len(signals) == 2, "max_results=2 截断"
+    assert signals[0].url == "https://a.com/1"
+    assert signals[0].title == "标题" and signals[0].excerpt == "摘要"
+    assert signals[0].source_type == "api" and signals[0].source_name == "magpie搜索"
+    # 只发一次搜索请求；最小参数，不带对话参数
+    assert len(client.post_calls) == 1
+    call = client.post_calls[0]
+    assert call["url"] == "https://magpie.example/v1/responses"
+    assert call["json"] == {"model": "group/book", "input": "漫剧 爆款 题材",
+                            "tools": [{"type": "web_search"}], "max_output_tokens": 1200}
+    assert call["headers"]["Authorization"] == "Bearer k"
+
+
+@pytest.mark.asyncio
+async def test_fetch_api_empty_result(monkeypatch):
+    import backend.app.services.inspiration.collect as collect
+
+    monkeypatch.setattr(collect, "_resolve_search_llm",
+                        lambda: {"base_url": "https://magpie.example/v1", "api_key": "k", "model": "m"})
+    client = _FakeClient(post_resp=_FakeResp(status_code=200, payload={"output": []}))
+    signals, err = await _fetch_api(client, _api_source(), timeout=20.0)
+    assert signals == [] and err is None
+
+
+@pytest.mark.asyncio
+async def test_fetch_api_missing_key_skips(monkeypatch):
+    import backend.app.services.inspiration.collect as collect
+
+    monkeypatch.setattr(collect, "_resolve_search_llm", lambda: None)
+    client = _FakeClient()
+    signals, err = await _fetch_api(client, _api_source(), timeout=20.0)
+    assert signals == [] and err is None
+    assert client.post_calls == [], "没有 key 时不应发搜索请求"
+
+
+@pytest.mark.asyncio
+async def test_fetch_api_http_error_raises(monkeypatch):
+    import backend.app.services.inspiration.collect as collect
+
+    monkeypatch.setattr(collect, "_resolve_search_llm",
+                        lambda: {"base_url": "https://magpie.example/v1", "api_key": "k", "model": "m"})
+    client = _FakeClient(post_resp=_FakeResp(status_code=500, payload={"error": "x"}))
+    with pytest.raises(InspirationError) as ei:
+        await _fetch_api(client, _api_source(), timeout=20.0)
+    assert "500" in str(ei.value)
+
+
+@pytest.mark.asyncio
+async def test_enrich_urls_falls_back_on_failure(monkeypatch):
+    """补抓失败/异常 → 回退空标题空摘录，不阻塞。"""
+    import backend.app.services.inspiration.collect as collect
+
+    async def _boom(client, url, *, timeout):
+        raise RuntimeError("抓不到")
+
+    monkeypatch.setattr(collect, "fetch_title_and_description", _boom)
+    results = await _enrich_urls(_FakeClient(), ["https://a.com/1", "https://b.com/2"])
+    assert results == [("https://a.com/1", "", ""), ("https://b.com/2", "", "")]
 
 
 def test_ssrf_rejects_private_and_loopback():

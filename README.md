@@ -713,10 +713,14 @@ MiniMax TTS 的 Token Plan 额度按 **5 小时滚动窗口**重置。日报不�
 - `rss`：复用 `services/daily/collect.py` 的 RSS 解析；
 - `html`：`config_json` 指定 `item_selector` / `title_selector` / `link_selector` /
   `date_selector` / `summary_selector` 选择器（摘录统一截 300 字）；
-- `api`：按 `INSPIRATION_SEARCH_PROVIDER`（`none`/`tavily`/`bocha`）调用搜索 API，需配置
-  `INSPIRATION_SEARCH_API_KEY`；
+- `api`：调用**激活 LLM 厂商（magpie 网关）的 OpenAI Responses 格式 web_search**
+  （`POST {base_url}/responses`，`tools:[{"type":"web_search"}]`），key/base_url/model
+  复用 `PROVIDERS_CONFIG` 里激活 LLM 的配置，不再单独配置搜索 API Key；
+  `config_json` 约定 `{ "query": "...", "max_results": 20 }`，query 为空回退
+  `INSPIRATION_SEARCH_QUERIES_JSON` 第一条；
 - SSRF 防护：仅 http/https、拒绝私有/回环/链路本地 IP、重定向后重新校验、
-  响应体 ≤2MB、超时 20s、只取文本不执行脚本。
+  响应体 ≤2MB、只取文本不执行脚本（api 来源的搜索请求目标固定为 magpie 网关，
+  不做 SSRF 校验；但其返回的每条结果 URL 做标题补抓时同样走 SSRF 校验）。
 
 ### 接口（`/api/inspirations/*`、`/api/drama/*`）
 
@@ -735,8 +739,7 @@ MiniMax TTS 的 Token Plan 额度按 **5 小时滚动窗口**重置。日报不�
 | `POST /api/inspirations/reset-circuit` | 重置熔断 |
 | `POST /api/drama/projects`、`GET /api/drama/projects/{id}` | 漫剧草稿创建/查询 |
 
-所有 `INSPIRATION_*` 配置项在「系统 → 设置 → 灵感」分组中管理（`INSPIRATION_SEARCH_API_KEY` 脱敏显示，
-回传 `***xxxx` 占位符时保留原值）。
+所有 `INSPIRATION_*` 配置项在「系统 → 设置 → 灵感」分组中管理。
 
 ### 数据表（`backend/app/db/models.py`，旧库启动时自动建表/补索引）
 
@@ -755,7 +758,11 @@ MiniMax TTS 的 Token Plan 额度按 **5 小时滚动窗口**重置。日报不�
 - 抓取只保存标题 / 链接 / ≤300 字摘录，不存全文；无发布时间或无摘录的信号保留但在打分时降权；
 - 「主题去重」按 `sha256(题材大类 + 核心主题词)` 比对近 `INSPIRATION_DEDUPE_DAYS` 天的灵感；
   编辑题材后 `dedupe_key` 不重算；
-- 来源站返回 403/429 时只记录到该来源的 `last_error`，不做自动降频重试。
+- 来源站返回 403/429 时只记录到该来源的 `last_error`，不做自动降频重试；
+- **magpie web_search 只返回结果 URL，不带 title/snippet**：api 来源会对每条结果 URL
+  做一次受 SSRF 防护的轻量抓取（只取 `<title>` + meta description，单条 10s、并发 5、
+  全程 60s 预算），抓取失败或超预算时回退为「URL 当标题、摘录为空」，不阻塞整次运行；
+  所以 api 信号的摘录可能为空、标题可能是链接，打分时这类信号会因「无摘录」降权。
 
 ---
 

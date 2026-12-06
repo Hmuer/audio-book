@@ -2,7 +2,7 @@
 
 复用 `services/daily/collect.py` 的 `parse_feed_xml` / `clean_title` / `strip_html`
 （RSS 摘要显式传 limit=300）；HTML 用 httpx + BeautifulSoup 按 config_json 选择器解析；
-API 按 INSPIRATION_SEARCH_PROVIDER 调用 Tavily / Bocha。
+API 按「激活 LLM 厂商」（magpie 网关）调用 OpenAI Responses 格式的 web_search。
 
 安全（SSRF，见 PS §5.5）：仅 http/https、拒绝私有/回环/链路本地 IP、
 重定向后重新校验、响应体 ≤2MB、超时 20s、只取文本不执行脚本。
@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import time
 import ipaddress
 import json
 import logging
@@ -23,7 +24,7 @@ from urllib.parse import urljoin, urlparse
 import httpx
 from bs4 import BeautifulSoup
 
-from ...core.config import settings
+from ...core.config import get_active, list_providers, settings
 from .types import Signal, InspirationError
 
 logger = logging.getLogger(__name__)
@@ -36,6 +37,11 @@ USER_AGENT = (
 EXCERPT_LIMIT = 300
 MAX_RESPONSE_BYTES = 2 * 1024 * 1024  # 2MB
 MAX_REDIRECTS = 5
+
+# api 来源（magpie web_search）的 URL 标题/摘要补抓参数
+ENRICH_TIMEOUT_SECONDS = 10.0   # 单 URL 抓取超时（只取 <title> + meta description）
+ENRICH_CONCURRENCY = 5          # 并发抓取上限
+ENRICH_TOTAL_BUDGET_SECONDS = 60.0  # 单次 api 来源补抓阶段的总时间预算
 
 _WS_RE = re.compile(r"\s+")
 _UTM_RE = re.compile(r"utm_\w+=[^&]*&?", re.IGNORECASE)
@@ -239,86 +245,35 @@ def _fallback_excerpt(node: Any, title: str) -> str:
     return _truncate(text)
 
 
-def signals_from_tavily(
-    payload: dict[str, Any],
-    *,
-    source_id: int | None,
-    source_name: str,
-    weight: float,
-    fetched_at: datetime | None,
-    start_idx: int = 0,
-) -> list[Signal]:
-    """把 Tavily 搜索结果 JSON 转成信号。纯函数，便于单测。"""
-    out: list[Signal] = []
-    results = payload.get("results") or []
-    if not isinstance(results, list):
-        return out
-    for i, r in enumerate(results):
-        if not isinstance(r, dict):
-            continue
-        title = str(r.get("title") or "").strip()
-        url = str(r.get("url") or "").strip()
-        if not title or not url:
-            continue
-        excerpt = _truncate(str(r.get("content") or ""))
-        published = None
-        pd = r.get("published_date")
-        if pd:
-            try:
-                published = datetime.fromisoformat(str(pd).replace("Z", "+00:00"))
-            except ValueError:
-                published = None
-        out.append(Signal(
-            sid=_sid(url, start_idx + i),
-            title=title[:256],
-            url=url[:1024],
-            excerpt=excerpt,
-            source_id=source_id,
-            source_name=source_name,
-            source_type="api",
-            weight=weight,
-            published=published,
-            fetched_at=fetched_at,
-            credibility=_credibility("api", weight),
-        ))
-    return out
+def extract_search_urls(payload: dict[str, Any]) -> list[str]:
+    """从 magpie /responses 的 output 数组里抽出 web_search 命中 URL。
 
-
-def signals_from_bocha(
-    payload: dict[str, Any],
-    *,
-    source_id: int | None,
-    source_name: str,
-    weight: float,
-    fetched_at: datetime | None,
-    start_idx: int = 0,
-) -> list[Signal]:
-    """把 Bocha 搜索结果 JSON 转成信号。纯函数，便于单测。"""
-    out: list[Signal] = []
-    pages = ((payload.get("data") or {}).get("webPages") or {}).get("value") or []
-    if not isinstance(pages, list):
+    实测结构（2026-12-06，magpie 网关）：
+      output[] 里 type=="web_search_call" 的项，其 action.sources 是
+      [{"type": "url", "url": "https://..."}] —— 只有 URL，没有 title/snippet。
+    因此这里只返回 URL 清单，标题/摘要由 _enrich_urls 二次抓取补齐。
+    """
+    out: list[str] = []
+    output = payload.get("output")
+    if not isinstance(output, list):
         return out
-    for i, r in enumerate(pages):
-        if not isinstance(r, dict):
+    seen: set[str] = set()
+    for item in output:
+        if not isinstance(item, dict) or item.get("type") != "web_search_call":
             continue
-        title = str(r.get("name") or "").strip()
-        url = str(r.get("url") or "").strip()
-        if not title or not url:
+        action = item.get("action")
+        if not isinstance(action, dict):
             continue
-        excerpt = _truncate(str(r.get("snippet") or r.get("summary") or ""))
-        out.append(Signal(
-            sid=_sid(url, start_idx + i),
-            title=title[:256],
-            url=url[:1024],
-            excerpt=excerpt,
-            source_id=source_id,
-            source_name=source_name,
-            source_type="api",
-            weight=weight,
-            published=None,
-            fetched_at=fetched_at,
-            credibility=_credibility("api", weight),
-        ))
+        sources = action.get("sources")
+        if not isinstance(sources, list):
+            continue
+        for s in sources:
+            if not isinstance(s, dict):
+                continue
+            url = str(s.get("url") or "").strip()
+            if url and url not in seen:
+                seen.add(url)
+                out.append(url)
     return out
 
 
@@ -357,6 +312,30 @@ def _enforce_size(resp: httpx.Response) -> bytes:
     if len(content) > MAX_RESPONSE_BYTES:
         raise InspirationError(f"响应体超过 2MB（{len(content)} 字节），已拒绝")
     return content
+
+
+async def fetch_title_and_description(
+    client: httpx.AsyncClient, url: str, *, timeout: float = ENRICH_TIMEOUT_SECONDS,
+) -> tuple[str, str]:
+    """只抓 <title> 与 meta description（复用 _safe_get 的 SSRF 防护 + 2MB 上限）。
+
+    返回 (title, description)：title 截 256 字，description 截 300 字；
+    失败抛异常，由调用方回退。只取文本，不执行脚本，不存正文。
+    """
+    resp = await _safe_get(client, url, headers={"User-Agent": USER_AGENT}, timeout=timeout)
+    if resp.status_code >= 400:
+        raise InspirationError(f"HTTP {resp.status_code}")
+    soup = BeautifulSoup(_enforce_size(resp), "lxml")
+    title = ""
+    if soup.title is not None:
+        title = " ".join(soup.title.get_text(" ", strip=True).split())
+    desc = ""
+    for meta in soup.find_all("meta"):
+        if str((meta.get("name") or "")).lower() == "description":
+            desc = str(meta.get("content") or "").strip()
+            if desc:
+                break
+    return _truncate(title, 256), _truncate(desc, EXCERPT_LIMIT)
 
 
 async def _fetch_rss(
@@ -401,54 +380,145 @@ async def _fetch_html(
     return signals, None
 
 
+def _resolve_search_llm() -> dict[str, str] | None:
+    """解析「激活 LLM 厂商」的 base_url/api_key/model（fallback：base_url 含 magpie 的厂商）。
+
+    返回 {"base_url", "api_key", "model"}；拿不到则返回 None（api 来源跳过，不抛错）。
+    注意：不要照搬对话参数（thinking 等），搜索请求用最小参数。
+    """
+    pid, mid, prov = get_active("llm")
+    if prov and (prov.get("api_key") or "").strip() and (prov.get("base_url") or "").strip():
+        model = mid or _first_llm_model(prov)
+        if model:
+            return {
+                "base_url": str(prov["base_url"]).rstrip("/"),
+                "api_key": str(prov["api_key"]).strip(),
+                "model": str(model),
+            }
+    # fallback：找 base_url 含 magpie 且带 key 的厂商
+    for p in list_providers():
+        base = str(p.get("base_url") or "")
+        if "magpie" not in base.lower():
+            continue
+        key = (p.get("api_key") or "").strip()
+        if not key:
+            continue
+        model = _first_llm_model(p)
+        if model:
+            return {
+                "base_url": base.rstrip("/"),
+                "api_key": key,
+                "model": str(model),
+            }
+    return None
+
+
+def _first_llm_model(provider: dict[str, Any]) -> str | None:
+    for m in (provider.get("models") or []):
+        if isinstance(m, dict) and m.get("kind") == "llm" and m.get("id"):
+            return str(m["id"])
+    return None
+
+
+async def _enrich_urls(
+    client: httpx.AsyncClient, urls: list[str],
+) -> list[tuple[str, str, str]]:
+    """并发补抓标题/摘要：semaphore(5) + 单条 10s 超时 + 全程 60s 预算。
+
+    返回与 urls 等长的 [(url, title, description)]；抓取失败/超时/超预算
+    的条目回退 ("", "")，绝不阻塞整次运行。
+    """
+    sem = asyncio.Semaphore(ENRICH_CONCURRENCY)
+    deadline = time.monotonic() + ENRICH_TOTAL_BUDGET_SECONDS
+    results = await asyncio.gather(
+        *[_enrich_one(client, sem, url, deadline) for url in urls],
+        return_exceptions=True,
+    )
+    out: list[tuple[str, str, str]] = []
+    for url, res in zip(urls, results):
+        if isinstance(res, BaseException):
+            out.append((url, "", ""))
+        else:
+            out.append(res)
+    return out
+
+
+async def _enrich_one(
+    client: httpx.AsyncClient, sem: asyncio.Semaphore, url: str, deadline: float,
+) -> tuple[str, str, str]:
+    if time.monotonic() > deadline:
+        return (url, "", "")
+    try:
+        async with sem:
+            if time.monotonic() > deadline:
+                return (url, "", "")
+            title, desc = await fetch_title_and_description(
+                client, url, timeout=ENRICH_TIMEOUT_SECONDS,
+            )
+    except Exception as e:  # noqa: BLE001 - 单 URL 失败回退，不阻塞
+        logger.debug("[inspiration] 链接标题补抓失败 %s: %s", url[:80], type(e).__name__)
+        return (url, "", "")
+    return (url, title, desc)
+
+
 async def _fetch_api(
     client: httpx.AsyncClient, source: dict[str, Any], *, timeout: float,
 ) -> tuple[list[Signal], None]:
-    provider = (settings.INSPIRATION_SEARCH_PROVIDER or "none").strip().lower()
-    api_key = (settings.INSPIRATION_SEARCH_API_KEY or "").strip()
-    if provider not in ("tavily", "bocha") or not api_key:
-        # 未配置搜索 API：跳过该源（不算失败）
+    search = _resolve_search_llm()
+    if search is None:
+        # 未配置可用的 magpie LLM：跳过该源（不算失败）
+        logger.info("[inspiration] api 来源跳过：未找到带 base_url/api_key 的激活 LLM（magpie）")
         return [], None
     config = _parse_config(source)
     query = str(config.get("query") or "").strip()
     if not query:
-        # 回退：取默认查询词第一条
         default_queries = _default_search_queries()
         if not default_queries:
             return [], None
         query = default_queries[0]
-    max_results = int(config.get("max_results") or 20)
+    max_results = max(1, int(config.get("max_results") or 20))
     fetched_at = datetime.now(UTC)
     source_id = source.get("id")
     source_name = str(source.get("name") or query)
     weight = float(source.get("weight") or 1.0)
 
-    if provider == "tavily":
+    # 目标固定为 magpie 网关，不做 SSRF 校验；key 只用于 Authorization，不落日志
+    try:
         resp = await client.post(
-            "https://api.tavily.com/search",
-            json={"api_key": api_key, "query": query, "max_results": max_results},
+            f"{search['base_url']}/responses",
+            json={
+                "model": search["model"],
+                "input": query,
+                "tools": [{"type": "web_search"}],
+                "max_output_tokens": 1200,
+            },
+            headers={"Authorization": f"Bearer {search['api_key']}"},
             timeout=timeout,
         )
-        if resp.status_code >= 400:
-            raise InspirationError(f"Tavily HTTP {resp.status_code}")
-        return signals_from_tavily(
-            resp.json(), source_id=source_id, source_name=source_name,
-            weight=weight, fetched_at=fetched_at,
-        ), None
-
-    # bocha
-    resp = await client.post(
-        "https://api.bochaai.com/v1/web-search",
-        json={"query": query, "count": max_results, "summary": False},
-        headers={"Authorization": f"Bearer {api_key}"},
-        timeout=timeout,
-    )
+    except Exception as e:  # noqa: BLE001
+        raise InspirationError(f"magpie web_search 请求失败: {type(e).__name__}")
     if resp.status_code >= 400:
-        raise InspirationError(f"Bocha HTTP {resp.status_code}")
-    return signals_from_bocha(
-        resp.json(), source_id=source_id, source_name=source_name,
-        weight=weight, fetched_at=fetched_at,
-    ), None
+        raise InspirationError(f"magpie web_search HTTP {resp.status_code}")
+    urls = extract_search_urls(resp.json())[:max_results]
+    if not urls:
+        return [], None
+    enriched = await _enrich_urls(client, urls)
+    out: list[Signal] = []
+    for i, (url, title, excerpt) in enumerate(enriched):
+        out.append(Signal(
+            sid=_sid(url, i),
+            title=(title or url)[:256],
+            url=url[:1024],
+            excerpt=excerpt,
+            source_id=source_id,
+            source_name=source_name,
+            source_type="api",
+            weight=weight,
+            published=None,
+            fetched_at=fetched_at,
+            credibility=_credibility("api", weight),
+        ))
+    return out, None
 
 
 def _parse_config(source: dict[str, Any]) -> dict[str, Any]:

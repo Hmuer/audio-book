@@ -2420,16 +2420,16 @@ _EDITABLE_SETTINGS = {
     "INSPIRATION_FETCH_TIMEOUT_SECONDS": ("int", "灵感", "单来源抓取超时（秒）"),
     "INSPIRATION_MIN_SOURCES": ("int", "灵感", "生成所需最少来源数"),
     "INSPIRATION_LLM_MODEL": ("str", "灵感", "提炼/打分 LLM 模型（空=使用当前激活 LLM）"),
-    "INSPIRATION_SEARCH_PROVIDER": ("str", "灵感", "搜索 API 提供商：none / tavily / bocha"),
-    "INSPIRATION_SEARCH_API_KEY": ("str", "灵感", "搜索 API Key（脱敏显示）"),
     "INSPIRATION_SEARCH_QUERIES_JSON": ("json", "灵感", "搜索查询词列表 JSON"),
     "INSPIRATION_CIRCUIT_FAILURES": ("int", "灵感", "连续失败熔断阈值"),
     "INSPIRATION_ALERT_WEBHOOK": ("str", "灵感", "告警 webhook（空则用日报告警 webhook）"),
     "INSPIRATION_RETENTION_DAYS": ("int", "灵感", "运行记录保留天数"),
 }
 
-# 需要脱敏回显的设置键（GET 回「***」+ 末 4 位；PUT 收到「***」占位时保留原值）
-_SENSITIVE_SETTING_KEYS = {"INSPIRATION_SEARCH_API_KEY"}
+# 需要脱敏回显的设置键（GET 回「***」+ 末 4 位；PUT 收到「***」占位时保留原值）。
+# 灵感搜索 API Key 已随 Tavily/Bocha 移除（api 来源现复用激活 LLM 的 key，
+# 走 PROVIDERS_CONFIG 的独立脱敏），这里保留机制、暂为空集。
+_SENSITIVE_SETTING_KEYS: set[str] = set()
 
 # 只读字段（展示用，不可通过 API 修改）
 _READONLY_SETTINGS = {

@@ -334,7 +334,7 @@ adopted（已采用）
   "summary_selector": "p.intro",   // 可选：摘录选择器，未配置时按下方「摘录规则」回退
   "base_url": "https://example.com"
 }
-// api 类型（Tavily/Bocha 等）
+// api 类型（magpie web_search）
 { "query": "漫剧 爆款 题材", "max_results": 20 }
 ```
 
@@ -343,7 +343,9 @@ adopted（已采用）
 - 统一上限 300 字：`rss` / `html` / `api` 三路来源的摘录最终都经过同一个截断函数，`limit=300`；入库 `inspiration_item_sources.excerpt` ≤300 字。
 - `rss`：复用 `services/daily/collect.py` 时须显式传 `limit=300`（该处默认 400，不传会得到 400 字摘录）。
 - `html`：优先取 `config_json.summary_selector`（可选，CSS 选择器）命中的文本；未配置或未命中时回退：取条目根元素（`item_selector` 命中节点）的文本，去掉与 title 命中部分重复的文字，折叠空白后截 300 字。
-- `api`：取搜索结果自带的摘要字段，截 300 字。
+- `api`：magpie web_search 只返回结果 URL（不含 title/snippet），因此对每条结果 URL
+  做一次 SSRF 防护下的轻量抓取，只取 `<title>` 与 meta description（title 截 256 字、
+  摘录截 300 字）；抓取失败/超时/超预算时回退「URL 当标题、摘录为空」，不阻塞整次运行。
 - 摘录为空不视为信号无效：榜单页常只有标题行。摘录为空的信号照常参与评分与聚类，但参与打分时降权（同「无发布时间」的处理方式）；UI 来源证据处显示「（无摘录）」。
 - 一期不做详情页二次抓取：`html` 摘录 = 列表页可见文本，不跟进条目链接抓正文。
 
@@ -362,7 +364,8 @@ adopted（已采用）
 
 1. **RSS**：行业媒体/内容平台公开 RSS（如 36 氪、虎嗅等，实测后填入）。
 2. **HTML 榜单**：起点中文网公开榜、番茄小说公开榜、七猫公开榜、晋江文学城排行榜（选可访问的 2–3 个）。
-3. **API**（可选）：Tavily / Bocha 搜索 API，需配置 key；未配置则不启用。
+3. **API**（可选）：调用激活 LLM 厂商（magpie 网关）的 OpenAI Responses 格式 web_search，
+   key/base_url/model 复用 `PROVIDERS_CONFIG`；未配置 magpie LLM 则跳过该源。
 
 **安全（SSRF）**
 
@@ -404,8 +407,6 @@ adopted（已采用）
 | `INSPIRATION_FETCH_TIMEOUT_SECONDS` | int | 20 | 单来源抓取超时 |
 | `INSPIRATION_MIN_SOURCES` | int | 3 | 生成所需最少来源数 |
 | `INSPIRATION_LLM_MODEL` | str | `""` | 空 = 使用当前激活 LLM |
-| `INSPIRATION_SEARCH_PROVIDER` | str | `none` | `none` / `tavily` / `bocha` |
-| `INSPIRATION_SEARCH_API_KEY` | str | `""` | 搜索 API Key（脱敏显示） |
 | `INSPIRATION_SEARCH_QUERIES_JSON` | json | 见下 | 搜索查询词列表 |
 | `INSPIRATION_CIRCUIT_FAILURES` | int | 2 | 连续失败熔断阈值 |
 | `INSPIRATION_ALERT_WEBHOOK` | str | `""` | 告警 webhook，空则用 `DAILY_ALERT_WEBHOOK` |
@@ -731,7 +732,10 @@ CREATE UNIQUE INDEX ux_drama_projects_source_insp
 - 遍历所有 `enabled=true` 的来源，按来源类型分派：
   - `rss`：复用 `services/daily/collect.py` 的 `parse_feed_xml`、`clean_title`、`strip_html`；
   - `html`：`httpx` 抓取 + BeautifulSoup 按 `config_json` 选择器解析；
-  - `api`：按 `INSPIRATION_SEARCH_PROVIDER` 调用 Tavily/Bocha（若配置），否则跳过。
+  - `api`：调用激活 LLM 厂商（magpie 网关）的 OpenAI Responses 格式 web_search
+    （`POST {base_url}/responses`，`tools:[{"type":"web_search"}]`），key/base_url/model
+    复用 `PROVIDERS_CONFIG`；搜索返回的每条结果 URL 再经 SSRF 防护的轻量抓取补齐
+    title + meta description（单条 10s、并发 5、全程 60s 预算），失败回退 URL 当标题。
 - 每个来源独立 `try/except`，失败写 `last_error`，不中断整次运行。
 - 时间窗口：`INSPIRATION_SIGNAL_WINDOW_HOURS`（默认 72 小时），无发布时间的条目保留但降权。
 - 摘录：三路来源的摘录统一经同一截断函数，`limit=300`（RSS 复用 `daily/collect.py` 时须显式传 `limit=300`，该处默认 400）；摘录为空的信号保留、降权，不算无效信号；`html` 不做详情页二次抓取。规则见 §5.5「摘录（excerpt）规则」。
