@@ -43,10 +43,11 @@ def invalidate_llm_cache() -> None:
 
 
 # =====================================================================
-# 视频模型（AI 漫剧 §8.6）：预留接口，暂无厂商 adapter 落地
+# 视频模型（AI 漫剧 §8.6）：magpie 通道内置 + 其它厂商可注册
 # =====================================================================
-# 未来接入可灵/即梦/Runway 等厂商时，往 _VIDEO_REGISTRY 注册工厂函数即可。
-# get_video() 在「未激活 / 无对应 adapter」时返回 None（前端据此显示「待配置视频模型」）。
+# magpie /v1/videos 通道内置；接入可灵/即梦/Runway 等其它厂商时往 _VIDEO_REGISTRY
+# 注册工厂函数即可。get_video() 在「未激活 / 未配置模型 / 无对应 adapter」时返回 None
+# （前端据此显示「待配置视频模型」）。
 _VIDEO_REGISTRY: dict[str, Callable[[], BaseVideoProvider]] = {}
 
 
@@ -55,17 +56,37 @@ def register_video_provider(provider_name: str, factory_fn: Callable[[], BaseVid
     _VIDEO_REGISTRY[provider_name.lower()] = factory_fn
 
 
-def get_video() -> BaseVideoProvider | None:
-    """返回激活视频厂商的 provider 实例；未激活 / 无对应 adapter 时返回 None。
+def _magpie_video_factory() -> BaseVideoProvider | None:
+    """magpie 视频通道：需 DRAMA_VIDEO_MODEL 非空 + magpie base_url/api_key 可解析。"""
+    from ..core.config import settings
+    from .providers.magpie_video import MagpieVideoProvider, resolve_magpie_credentials
 
-    PS 硬约束：不做真实厂商 adapter，接口先就位——当前 _VIDEO_REGISTRY 为空，
-    恒返回 None；用户配置好 key 并注册 adapter 后即可启用视频步骤。
+    model = (settings.DRAMA_VIDEO_MODEL or "").strip()
+    if not model:
+        return None
+    creds = resolve_magpie_credentials()
+    if creds is None:
+        return None
+    return MagpieVideoProvider(
+        model=model, api_key=creds["api_key"], base_url=creds["base_url"],
+    )
+
+
+def get_video() -> BaseVideoProvider | None:
+    """返回激活视频厂商的 provider 实例；未激活 / 未配置模型 / 无 adapter 时返回 None。
+
+    - 激活厂商 provider id 为 `magpie`（或 base_url 含 magpie）→ MagpieVideoProvider；
+      需 `DRAMA_VIDEO_MODEL` 非空（空 = 未配置）且能解析到 magpie base_url/api_key；
+    - 其它厂商走 `_VIDEO_REGISTRY` 注册的工厂。
     """
     from ..core.config import get_active
 
     pid, _mid, prov = get_active("video")
     if not pid or prov is None:
         return None
+    base = str(prov.get("base_url") or "").lower()
+    if pid.lower() == "magpie" or "magpie" in base:
+        return _magpie_video_factory()
     factory_fn = _VIDEO_REGISTRY.get(pid.lower())
     if factory_fn is None:
         return None

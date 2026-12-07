@@ -2434,6 +2434,8 @@ _EDITABLE_SETTINGS = {
     "DRAMA_IMAGE_CONCURRENCY": ("int", "AI漫剧", "分镜图/资产图生成并发"),
     "DRAMA_IMAGE_TIMEOUT_SECONDS": ("int", "AI漫剧", "单图生成超时（秒）"),
     "DRAMA_VIDEO_TIMEOUT_SECONDS": ("int", "AI漫剧", "单镜视频轮询超时（秒）"),
+    "DRAMA_VIDEO_MODEL": ("str", "AI漫剧", "视频模型 id（经 magpie 通道，如 opendesign/doubao-seedance-2-5-flash-261115；空=未配置）"),
+    "DRAMA_VIDEO_POLL_INTERVAL_SEC": ("int", "AI漫剧", "单镜视频轮询起始间隔（秒，指数退避到 120 秒）"),
     "DRAMA_BUDGET_CNY_PER_PROJECT": ("float", "AI漫剧", "单项目成本熔断阈值（元）"),
     "DRAMA_MODEL_PRICES": ("json", "AI漫剧", "漫剧单价表 JSON（元/千token、元/张、元/千字、元/秒）"),
     "DRAMA_LLM_TIMEOUT": ("int", "AI漫剧", "单次剧本/设定 LLM 超时（秒）"),

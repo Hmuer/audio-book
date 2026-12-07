@@ -704,8 +704,16 @@ MiniMax TTS 的 Token Plan 额度按 **5 小时滚动窗口**重置。日报不�
   `scenes_json` + `drama_shots`（新增 `scene_no`）。资产按 `(drama_id, kind, name)` 业务键
   upsert，重跑保留 id；已有 `outline_json` 再次提交返回 409，需 `?force=true`；用户经
   `PATCH /api/drama/assets/{id}` 改过的字段记入 `_locked_by_user`，重跑不覆盖；道具不出定妆图。
-- **无视频降级**：`get_active("video")` 为空时 `video` stage 409「未配置视频模型」，
+- **无视频降级**：`get_video()` 为空时 `video` stage 409「未配置视频模型」，
   集 `video_status=pending_model`；`compose` 在 `voiced` 状态直接出图文版（静帧 + 音轨 + 字幕）。
+- **视频模型（magpie 通道）**：激活厂商为 `magpie`（或 base_url 含 magpie）且
+  `DRAMA_VIDEO_MODEL` 非空时启用，走 `POST {base}/v1/videos` 异步任务制
+  （`MagpieVideoProvider`：首帧分镜图转 data URL 放入 `input_reference`，`duration` 夹到 4–5 秒，
+  提交带 `Idempotency-Key`，网络/5xx 同 key 重试最多 3 次）。出片为分钟级慢任务：轮询从
+  `DRAMA_VIDEO_POLL_INTERVAL_SEC`（默认 30s）指数退避到 2 分钟，单镜上限
+  `DRAMA_VIDEO_TIMEOUT_SECONDS`（默认 35 分钟），就绪后取回 MP4 落 `drama/{id}/video/`。
+  `DRAMA_VIDEO_MODEL` 默认空 = 未配置；模型 id 需在 magpie 侧被标记为视频模型
+  （否则网关返回 400「… can't make videos」）。当前通道畅用期成本按单价表记 0（`estimated`）。
 - **数据表**：`drama_projects` 扩展列 + `drama_episodes / drama_assets / drama_shots /
   drama_generation_task / drama_queue_items / drama_usage`；旧库启动自动补列/补索引。
 - **预算熔断**：每次模型调用写 `drama_usage` 明细并同事务累加 `spent_cny`；
