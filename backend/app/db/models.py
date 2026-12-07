@@ -93,6 +93,7 @@ class Project(Base):
     book_title: Mapped[str | None] = mapped_column(String(256), nullable=True)
     source_filename: Mapped[str | None] = mapped_column(String(256), nullable=True)
     source_file_path: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    source_file_key: Mapped[str | None] = mapped_column(String(512), nullable=True)
     source_file_size: Mapped[int | None] = mapped_column(Integer, nullable=True)
     source_charset: Mapped[str | None] = mapped_column(String(32), nullable=True)
 
@@ -539,6 +540,8 @@ class CreationJob(Base):
 
     # 阶段产物（brief/copy/cover prompt/qa 结果）JSON；schema 由 workflow 版本决定
     payload_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # 小说成稿 final.md 的对象存储 key（本地路径见 result_json.final_md）
+    final_md_key: Mapped[str | None] = mapped_column(String(512), nullable=True)
     result_json: Mapped[str | None] = mapped_column(Text, nullable=True)
 
     # 成本控制（元）：上报 run 累加；超过 budget 后置 blocked
@@ -649,6 +652,7 @@ class NovelChapterDraft(Base):
     chapter_idx: Mapped[int] = mapped_column(Integer, default=0)
     title: Mapped[str] = mapped_column(String(256), default="")
     body_path: Mapped[str] = mapped_column(String(512), default="")
+    body_key: Mapped[str | None] = mapped_column(String(512), nullable=True)
     word_count: Mapped[int] = mapped_column(Integer, default=0)
     status: Mapped[str] = mapped_column(String(16), default="draft")  # draft|revising|qa_failed|needs_human|final
     qa_json: Mapped[str | None] = mapped_column(Text, nullable=True)

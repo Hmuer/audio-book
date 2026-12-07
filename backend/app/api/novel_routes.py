@@ -32,6 +32,8 @@ from ..core.config import settings
 from ..services.ownership import is_admin_user
 from ..ai.factory import get_llm
 from ..services.novel import orchestrator, exporter, prompts, schemas
+from ..services.novel import files as novel_files
+from ..services import artifacts
 from ..services.novel.audiobook_bridge import to_audiobook
 from ..services import novel_queue
 from .routes import get_current_user
@@ -445,6 +447,7 @@ async def get_chapter(job_id: str, chapter_idx: int, user: User = Depends(get_cu
         )).scalar_one_or_none()
     if row is None:
         raise HTTPException(404, "章节不存在")
+    await novel_files.ensure_chapter_files(job_id)
     from pathlib import Path
     try:
         body = Path(row.body_path).read_text(encoding="utf-8")
@@ -475,6 +478,7 @@ async def auto_chapter_title(job_id: str, chapter_idx: int, user: User = Depends
             raise HTTPException(404, "章节不存在")
         body_path = row.body_path
         version = row.version
+    await novel_files.ensure_chapter_files(job_id)
     from pathlib import Path as _Path
     try:
         prose = _Path(body_path).read_text(encoding="utf-8")
@@ -689,6 +693,11 @@ async def patch_chapter(job_id: str, chapter_idx: int, req: PatchChapterReq,
         except Exception:
             await s.rollback()
             raise HTTPException(409, "保存冲突，请刷新后重试")
+    artifacts.archive_in_background(
+        novel_files.chapter_key(job_id, p.name), p,
+        on_key=lambda k, _i=chapter_idx, _v=new_version: novel_files.set_draft_body_key(
+            job_id, _i, _v, k),
+    )
     return {"ok": True, "version": new_version}
 
 
@@ -713,6 +722,7 @@ async def export_job(job_id: str, format: str = "md", user: User = Depends(get_c
         rows = (await s.execute(
             select(NovelChapterDraft).where(NovelChapterDraft.job_id == job_id)
         )).scalars().all()
+    await novel_files.ensure_chapter_files(job_id)
     latest: dict[int, NovelChapterDraft] = {}
     for r in rows:
         if r.chapter_idx not in latest or r.version > latest[r.chapter_idx].version:
@@ -748,6 +758,7 @@ async def publish_package(job_id: str, user: User = Depends(get_current_user)):
         rows = (await s.execute(
             select(NovelChapterDraft).where(NovelChapterDraft.job_id == job_id)
         )).scalars().all()
+    await novel_files.ensure_chapter_files(job_id)
     latest: dict[int, NovelChapterDraft] = {}
     for r in rows:
         if r.chapter_idx not in latest or r.version > latest[r.chapter_idx].version:
@@ -945,6 +956,7 @@ async def get_chapter_version(job_id: str, chapter_idx: int, version: int, user:
         )).scalar_one_or_none()
     if row is None:
         raise HTTPException(404, "版本不存在")
+    await novel_files.ensure_chapter_files(job_id)
     from pathlib import Path
     try:
         body = Path(row.body_path).read_text(encoding="utf-8")

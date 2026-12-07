@@ -14,12 +14,14 @@ from ...db.session import get_session_factory
 from ...db.models import CreationJob, NovelChapterDraft, Project
 from ...services.project import create_project, import_text, trigger_prepare_project
 from . import exporter
+from . import files as novel_files
 from .orchestrator import _get_payload, _read_body
 
 logger = logging.getLogger("novel.bridge")
 
 
 async def build_full_text(job_id: str) -> tuple[str, str]:
+    await novel_files.ensure_chapter_files(job_id)
     payload = await _get_payload(job_id)
     factory = get_session_factory()
     async with factory() as s:

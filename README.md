@@ -689,6 +689,33 @@ MiniMax TTS 的 Token Plan 额度按 **5 小时滚动窗口**重置。日报不�
 
 ---
 
+## 产物存储（对象存储 / 本地）
+
+开启 `STORAGE_BACKEND=s3`（腾讯 COS）后，用户需要长期保存或下载的产物会归档到对象存储；
+可重建的中间缓存留在本地。**本地文件缺失时，读取接口会自动从 COS 回源到原路径**，
+且回源发生在登录态与归属校验之后（不签发长期签名直链）。
+
+| 产物 | 存放位置 | 归档 key / 本地路径 | 说明 |
+|---|---|---|---|
+| 有声书分章 MP3 / LRC / SRT | COS + 本地（可按开关清理） | `{prefix}/{project_id}/{build_id}/{file}` | 构建时归档，`STORAGE_CLEANUP_LOCAL=true` 时归档成功后删本地 |
+| 有声书整书 ZIP（含分片） | COS + 本地（同上） | 同上 | 下载/打包时本地缺失自动回源 |
+| 项目封面 | 仅 COS | `{prefix}/{project_id}/cover/…` | 通过登录态接口读取，服务端回源临时文件 |
+| 每日日报（音频/字幕/文稿/meta/上架包） | 仅 COS | `{prefix}/daily/…` | 归档校验通过后删除本地，下载走回源 |
+| 漫剧分镜图 / 配音 / 视频 / 定妆图 / 成片 | COS + 本地 | `drama/{drama_id}/{image\|audio\|video\|asset\|compose}/file` | 后台异步归档；DB 记 `*_key`；`POST /api/drama/projects/{id}/cleanup-local` 只删已归档本地文件 |
+| 小说章节正文（多版本） | COS + 本地 | `novel/{job_id}/chapters/{file}` | 写入后后台归档，DB 记 `body_key`；导出/阅读前自动回源 |
+| 小说成稿 `final.md` | COS + 本地 | `novel/{job_id}/final.md` | 定稿时归档，DB 记 `final_md_key` |
+| 有声书项目源文件（TXT/EPUB） | COS + 本地 | `projects/{project_id}/source/{file}` | 导入后后台归档；重新识别前缺失自动回源 |
+| TTS 段级缓存 `audio/_seg_cache/` | 仅本地 | — | 可重建；按 `TTS_SEGMENT_CACHE_TTL_DAYS`（默认 30 天）与 `TTS_SEGMENT_CACHE_MAX_SIZE_GB` 自动 GC |
+| 逐章 timings sidecar（`build_*_ch*.json`） | 仅本地 | `audio/` | KB 级、重试与 LRC 需要；不归档、构建清理时刻意保留 |
+| 润色 checkpoint `polish_<pid>.json` | 仅本地 | `data/` | LLM 中间结果，重跑 prepare 可补录复用；项目删除时清理，可人工定期清理 |
+| 语音试听 `preview_*.mp3` | 仅本地 | `audio/` | 可重建；每次新试听时清理 24 小时前的旧文件 |
+| 书库索引 `cache/library_index.json` | 仅本地 | `data/cache/` | 派生缓存，可重建 |
+| 数据库备份 `backups/`、日志 `logs/` | 仅本地 | `data/` | 运维数据，不属于业务产物 |
+
+**本地删了怎么恢复**：普通读取/下载/导出/重新识别路径在发现本地缺失时，会用 DB 记录的 key
+从 COS 回源到原路径；不需要手工下载。若 COS 中也没有（归档失败时本地会保留，不会只剩远端），
+接口返回 404/空内容，需重新生成该产物。归档失败只记 warning、不影响主流程，本地文件始终保留。
+
 ## AI 漫剧（drama）
 
 大纲设定 → 剧本 → 定妆图 → 分镜图 → 配音 → 图文版 MP4 的单集漫剧创作台；视频为预留接口（`BaseVideoProvider`，无视频模型时可跳过）。

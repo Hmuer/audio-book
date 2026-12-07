@@ -15,6 +15,8 @@ from sqlalchemy import select, delete
 from sqlalchemy.exc import IntegrityError
 
 from ...db.session import get_session_factory
+from .. import artifacts
+from . import files as novel_files
 from ...db.models import (
     CreationJob, NovelOutline, NovelChapterDraft, NovelBible, NovelCharacter,
     NovelChapterSummary, NovelFactLedger, NovelQaReport,
@@ -768,10 +770,15 @@ async def _save_draft(job_id: str, idx: int, prose: str, meta: schemas.ChapterMe
             ))
             try:
                 await s.commit()
-                return version
             except IntegrityError:
                 await s.rollback()
                 continue
+            artifacts.archive_in_background(
+                novel_files.chapter_key(job_id, body_path.name), body_path,
+                on_key=lambda k, _i=idx, _v=version: novel_files.set_draft_body_key(
+                    job_id, _i, _v, k),
+            )
+            return version
     raise RuntimeError("保存草稿版本冲突重试失败")
 
 
@@ -944,6 +951,7 @@ async def run_qa(job_id: str, chapter_idx: int) -> dict:
     _st = await _active_state(job_id)
     if _st in ("cancelled", "paused", "blocked"):
         return {"stage": "qa", "chapter_idx": chapter_idx, "verdict": "skipped", "status": _st}
+    await novel_files.ensure_chapter_files(job_id)
     draft = await _current_draft(job_id, chapter_idx)
     if draft is None:
         return {"stage": "qa", "chapter_idx": chapter_idx, "verdict": "missing"}
@@ -1056,6 +1064,7 @@ async def _auto_finalize(job_id: str, _chapter_idx: int = 0) -> dict:
 
 
 async def finalize_job(job_id: str) -> dict:
+    await novel_files.ensure_chapter_files(job_id)
     payload = await _get_payload(job_id)
     factory = get_session_factory()
     async with factory() as s:
@@ -1075,7 +1084,12 @@ async def finalize_job(job_id: str) -> dict:
         out_dir = Path(settings.DATA_DIR) / "novel" / job_id
         out_dir.mkdir(parents=True, exist_ok=True)
         md = exporter.assemble_markdown(title, chapters, metadata)
-        (out_dir / "final.md").write_text(md, encoding="utf-8")
+        final_path = out_dir / "final.md"
+        final_path.write_text(md, encoding="utf-8")
+        artifacts.archive_in_background(
+            novel_files.final_key(job_id), final_path,
+            on_key=lambda k: novel_files.set_final_md_key(job_id, k),
+        )
         _target = int((payload.get("params", {}) or {}).get("target_chapters") or len(latest) or 0)
         _missing = [i for i in range(1, _target + 1) if i not in latest]
         blocking = sorted(set(_missing + [int(i) for i, r in latest.items() if r.status != "final"]))

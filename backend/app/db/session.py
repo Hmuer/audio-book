@@ -89,6 +89,7 @@ _JOB_NEW_COLUMNS = {
 
 # Doubao 扩展：项目/构建新增列（FR-18/FR-19）
 _PROJECT_NEW_COLUMNS = {
+    "source_file_key": "VARCHAR(512)",
     "book_category": "VARCHAR(64)",
     "selling_points": "TEXT",
     "ximalaya_tags_json": "TEXT",
@@ -129,6 +130,12 @@ _PROJECT_DIALOGUES_NEW_COLUMNS = {
 _CREATION_JOB_NEW_COLUMNS = {
     "owner_user_id": "INTEGER REFERENCES users(id) ON DELETE SET NULL",
     "progress_json": "TEXT",
+    "final_md_key": "VARCHAR(512)",
+}
+
+# 小说章节草稿：正文对象存储 key（本地 body_path 语义不变）
+_NOVEL_CHAPTER_DRAFT_NEW_COLUMNS = {
+    "body_key": "VARCHAR(512)",
 }
 
 # DramaProject 扩展（AI 漫剧 §6.1）——旧库启动自动 ALTER 补列
@@ -463,6 +470,12 @@ def _migrate_existing_sync(conn) -> None:
         for col, ddl in _CREATION_JOB_NEW_COLUMNS.items():
             if col not in existing_cols:
                 conn.execute(text(f"ALTER TABLE creation_jobs ADD COLUMN {col} {ddl}"))
+
+    if "novel_chapter_draft" in tables:
+        existing_cols = {c["name"] for c in insp.get_columns("novel_chapter_draft")}
+        for col, ddl in _NOVEL_CHAPTER_DRAFT_NEW_COLUMNS.items():
+            if col not in existing_cols:
+                conn.execute(text(f"ALTER TABLE novel_chapter_draft ADD COLUMN {col} {ddl}"))
 
     if "drama_projects" in tables:
         existing_cols = {c["name"] for c in insp.get_columns("drama_projects")}

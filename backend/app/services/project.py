@@ -53,6 +53,7 @@ from .dialogue import (
     Anchor,
 )
 from .voice_recommender import VoiceRecommendation, recommend_voices_with_llm
+from . import artifacts
 from .voice_instruction import generate_dialogue_instructions
 from .storage import get_storage, media_key
 
@@ -394,6 +395,34 @@ def _detect_encoding(raw_bytes: bytes) -> str:
     return "utf-8"  # 兜底
 
 
+def source_file_key(project_id: str, filename: str) -> str:
+    """源文件对象存储 key：projects/{project_id}/source/{filename}。"""
+    return f"projects/{project_id}/source/{filename}"
+
+
+async def _ensure_source_local(p) -> bool:
+    """源文件本地缺失且 DB 有归档 key 时回源到原路径；返回是否可用。"""
+    path = p.source_file_path
+    if not path:
+        return False
+    if os.path.isfile(path):
+        return True
+    key = p.source_file_key
+    if key and await artifacts.fetch_to(key, Path(path)):
+        logger.info("[project] 源文件已从对象存储回源 project=%s", str(p.project_id)[:8])
+        return True
+    return False
+
+
+async def _set_source_file_key(project_id: str, key: str) -> None:
+    factory = get_session_factory()
+    async with factory() as s:
+        row = await s.get(Project, project_id)
+        if row is not None:
+            row.source_file_key = key
+            await s.commit()
+
+
 def _project_source_path(project_id: str, ext: str = ".txt", *, replacing: bool = False) -> str:
     """首次导入沿用旧路径；替换时使用独立路径避免覆盖旧文件。"""
     uploads_dir = Path(settings.DATA_DIR) / "uploads"
@@ -458,6 +487,10 @@ async def _store_imported_source(
             Path(new_path).unlink(missing_ok=True)
             raise
 
+    artifacts.archive_in_background(
+        source_file_key(project_id, Path(new_path).name), new_path,
+        on_key=lambda k: _set_source_file_key(project_id, k),
+    )
     if old_path and old_path != new_path:
         # 仅清理本项目在 uploads 下的旧源文件，避免意外删除外部路径。
         old = Path(old_path)
@@ -668,7 +701,7 @@ async def trigger_prepare_project(
         )).scalar_one_or_none()
         if active_build:
             raise RuntimeError("项目正在合成，请先取消构建后再重新识别")
-        if not p.source_file_path or not os.path.isfile(p.source_file_path):
+        if not await _ensure_source_local(p):
             p.status = "failed"
             await session.commit()
             raise RuntimeError("项目尚未导入源文件，请先调用 /import")
@@ -1573,7 +1606,7 @@ async def _do_prepare_project_async(project_id: str) -> ProjectPrepareResp:
         p = await session.get(Project, project_id)
         if not p:
             raise ValueError(f"项目不存在: {project_id}")
-        if not p.source_file_path or not os.path.isfile(p.source_file_path):
+        if not await _ensure_source_local(p):
             # 缺失导入：先把项目置 failed（便于测试/前端直接看到状态），再抛业务异常
             p.status = "failed"
             await session.commit()
@@ -3355,7 +3388,7 @@ async def _recover_one_preparing_project(proj: Project, prog: dict, trigger: str
         # 重新读一遍最新状态（避免并发导致我们用旧快照）
         if p_latest.status != "preparing":
             return False
-        if not p_latest.source_file_path or not os.path.isfile(p_latest.source_file_path):
+        if not await _ensure_source_local(p_latest):
             # 没有源文件，不可能继续恢复；直接失败
             await sess.execute(
                 __import__("sqlalchemy").text(
@@ -3564,7 +3597,7 @@ async def _retry_one_quota_failed_project(proj: Project, trigger: str) -> bool:
         prog = _parse_progress(p_latest)
         if not _is_quota_failed_prog(prog):
             return False
-        if not p_latest.source_file_path or not os.path.isfile(p_latest.source_file_path):
+        if not await _ensure_source_local(p_latest):
             prog["last_error"] = (
                 "SourceFileMissing: 配额自动重试时发现源文件已丢失，"
                 "已停止自动重试。请删除项目后重新导入。"
@@ -3734,7 +3767,7 @@ async def _retry_one_auto_failed_project(proj: Project, trigger: str) -> bool:
         prog = _parse_progress(p)
         if _residual_failed_n(prog) <= 0:
             return False
-        if not p.source_file_path or not os.path.isfile(p.source_file_path):
+        if not await _ensure_source_local(p):
             prog["auto_retry_failed"] = {
                 "attempts": _auto_retry_failed_max(),
                 "note": "source_missing",
