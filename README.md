@@ -130,7 +130,7 @@ cp .env.example "${NOVEL_TTS_HOME:-$HOME/.novel-tts}/.env"
 
 书籍详情概览显示自动生成的分类、标签、卖点和介绍。介绍的前 150 字外显，其余内容可展开；这些字段可在「项目设置」中编辑；卖点输入框限制 20 字。详情概览还提供封面框，初始为空，可上传 PNG、JPEG 或 WebP（最大 8 MB）、点击「一键 AI 生成」或删除已有封面。生成时封面框显示阶段进度；成功写入对象存储后才替换原封面，失败时保留原图并显示错误。封面随项目删除，单次 Build 删除不会影响封面。
 
-AI 封面需先在「设置 → 模型厂商」激活图片模型。推荐使用 AIHubMix 的 Gemini 图片模型（例如 `gemini-nano-banana-2.1`）：在 aihubmix 厂商卡片填写 HTTPS Base URL（`https://aihubmix.com/v1`）、API Key，并添加 `kind=image` 的模型；服务会调用 Gemini 原生接口 `https://aihubmix.com/gemini/v1beta/models/{model}:generateContent`，请求 `responseModalities=["TEXT","IMAGE"]`、`imageConfig.aspectRatio=1:1`，从 `candidates[].content.parts[].inlineData.data` 读取图片。该模型对中文书名渲染明显更可靠，prompt 参考 `/opt/novels` 的写法：明确要求书名按正确汉字显示、按分类/标签选择场景、从书名提取意象，并附带 negative prompt。旧版 MiniMax 图片模型仍可选（官方 `image-01` / `image-01-live`，`https://api.minimax.cn/v1/image_generation`），但它对中文文字渲染不稳定，可能画出伪汉字。其他图片厂商沿用 OpenAI 兼容 `POST /images/generations`，填写 HTTPS Base URL、API Key、图片模型 ID，请求 `size=1024x1024`（分镜按画幅映射 9:16→832x1472、16:9→1472x832），响应支持两种形式：`data[0].b64_json` 直接解码，或 `data[0].url`（如 magpie/opendesign 的 `opendesign/nano-banana-2`）由服务端下载（仅 http/https、120 秒超时、≤8MB、按文件头校验格式）；上游 4xx 会原样透出错误信息。推荐默认：`magpie` 厂商下添加 `kind=image` 的 `opendesign/nano-banana-2`（备用 `opendesign/gpt-image-2`）并激活 `active.image`；AIHubMix 的 Gemini 图片模型仍保留可随时切回。封面 prompt 会使用书名、分类、标签、卖点和介绍；生成请求超时为 240 秒，期间进度条按请求、解码、上传阶段推进；服务重启中断生成任务后，重新打开页面会显示失败，可点击再次生成。封面只保存到已配置的对象存储，未启用对象存储时上传和生成会提示先配置；浏览器通过登录态读取私有封面。
+AI 封面需先在「设置 → 模型厂商」激活图片模型。推荐使用 AIHubMix 的 Gemini 图片模型（例如 `gemini-nano-banana-2.1`）：在 aihubmix 厂商卡片填写 HTTPS Base URL（`https://aihubmix.com/v1`）、API Key，并添加 `kind=image` 的模型；服务会调用 Gemini 原生接口 `https://aihubmix.com/gemini/v1beta/models/{model}:generateContent`，请求 `responseModalities=["TEXT","IMAGE"]`、`imageConfig.aspectRatio=1:1`，从 `candidates[].content.parts[].inlineData.data` 读取图片。该模型对中文书名渲染明显更可靠，prompt 参考 `/opt/novels` 的写法：明确要求书名按正确汉字显示、按分类/标签选择场景、从书名提取意象，并附带 negative prompt。旧版 MiniMax 图片模型仍可选（官方 `image-01` / `image-01-live`，`https://api.minimax.cn/v1/image_generation`），但它对中文文字渲染不稳定，可能画出伪汉字。其他图片厂商沿用 OpenAI 兼容 `POST /images/generations`，填写 HTTPS Base URL、API Key、图片模型 ID，请求 `size=1024x1024`（分镜按画幅映射 9:16→832x1472、16:9→1472x832），响应支持两种形式：`data[0].b64_json` 直接解码，或 `data[0].url`（如 magpie/opendesign 的 `opendesign/nano-banana-2`）由服务端下载（仅 http/https、120 秒超时、≤8MB、按文件头校验格式）；上游 4xx 会原样透出错误信息；其中 OpenAI 兼容分支对 **404 且响应体含 `model_not_found`** 的偶发路由错误（magpie 命中了未加载该模型的节点）自动重试 3 次（1s/2s/4s 指数退避），其它 4xx 仍不重试，重试耗尽后透传最后一次原始错误。推荐默认：`magpie` 厂商下添加 `kind=image` 的 `opendesign/nano-banana-2`（备用 `opendesign/gpt-image-2`）并激活 `active.image`；AIHubMix 的 Gemini 图片模型仍保留可随时切回。封面 prompt 会使用书名、分类、标签、卖点和介绍；生成请求超时为 240 秒，期间进度条按请求、解码、上传阶段推进；服务重启中断生成任务后，重新打开页面会显示失败，可点击再次生成。封面只保存到已配置的对象存储，未启用对象存储时上传和生成会提示先配置；浏览器通过登录态读取私有封面。
 
 豆包保留逐段语音指令生成；激活 MiniMax 时，识别流程跳过该 LLM 阶段，合成使用 MiniMax 的音色与情绪参数。
 
@@ -868,6 +868,10 @@ NOVEL_TTS_HOME="${NOVEL_TTS_HOME:-$HOME/.novel-tts}" \
   `{step:"video", done, total, ready, failed}`，前端不再长时间静止。服务重启/重跑时，
   已 `submitted` 且带 `video_task_id` 的镜先 poll 旧任务：ready 直接取回落盘（不重复
   提交、不重复扣费），failed 或任务失效（4xx/找不到）才用原幂等键重新提交。
+- **阶段重跑与队列自愈**：`POST /api/drama/projects/{id}/stage/{stage}` 在旧任务已结束时允许重跑——
+  复用同一 `task_id`，并把对应 `drama_queue_items` 复位为 `queued`（没有则新建），保证队列一定能认领；
+  若同阶段任务仍在 `queued/running` 则返回 409，不重复排队。服务启动时自动修复
+  「task 为 queued/running 但没有 queued 队列项」的孤儿任务（补齐队列项并 warning），避免静默卡死。
 - **数据表**：`drama_projects` 扩展列 + `drama_episodes / drama_assets / drama_shots /
   drama_generation_task / drama_queue_items / drama_usage`；旧库启动自动补列/补索引。
 - **预算熔断**：每次模型调用写 `drama_usage` 明细并同事务累加 `spent_cny`；

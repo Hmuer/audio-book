@@ -5,6 +5,7 @@
 """
 from __future__ import annotations
 
+import asyncio
 import base64
 import binascii
 import json
@@ -19,6 +20,10 @@ logger = logging.getLogger(__name__)
 
 MAX_IMAGE_BYTES = 8 * 1024 * 1024
 _DOWNLOAD_TIMEOUT_SECONDS = 120.0
+# magpie/opendesign 偶发 404 model_not_found（上游路由命中未加载该模型的节点），
+# 同一模型同一 key 下一次往往成功。仅该形态重试，其它 4xx 不重试。
+_MAX_MODEL_NOT_FOUND_RETRIES = 3
+_MODEL_NOT_FOUND_DELAYS = (1.0, 2.0, 4.0)
 
 # OpenAI 兼容分支 size 映射：封面 1:1 原值；分镜画幅参数化
 _SIZE_BY_ASPECT = {
@@ -49,6 +54,20 @@ def _mime(data: bytes) -> str:
     return "image/png"
 
 
+async def _sleep(seconds: float) -> None:
+    """独立 sleep（便于测试替换，避免 monkeypatch 全局 asyncio.sleep）。"""
+    await asyncio.sleep(seconds)
+
+
+class ImageHTTPError(RuntimeError):
+    """图片接口 HTTP 错误：保留状态码与上游 detail，供按形态重试。"""
+
+    def __init__(self, status_code: int, detail: str):
+        super().__init__(f"图片模型请求失败（HTTP {status_code}）：{detail}")
+        self.status_code = int(status_code)
+        self.detail = detail
+
+
 class _BaseHttpImage(BaseImageProvider):
     """共享的流式 POST + 错误提取。"""
 
@@ -69,9 +88,7 @@ class _BaseHttpImage(BaseImageProvider):
                             detail = err
                     except (ValueError, TypeError):
                         pass
-                    raise RuntimeError(
-                        f"图片模型请求失败（HTTP {response.status_code}）：{detail}"
-                    )
+                    raise ImageHTTPError(response.status_code, detail)
                 parts, total = [], 0
                 async for part in response.aiter_bytes():
                     total += len(part)
@@ -213,7 +230,27 @@ class OpenAIImageProvider(_BaseHttpImage):
             "size": _SIZE_BY_ASPECT.get(aspect_ratio, "1024x1024"),
             "n": 1,
         }
-        payload = await self._post_stream(f"{self.base_url}/images/generations", headers, body)
+        endpoint = f"{self.base_url}/images/generations"
+        payload: dict | None = None
+        for attempt in range(_MAX_MODEL_NOT_FOUND_RETRIES + 1):
+            try:
+                payload = await self._post_stream(endpoint, headers, body)
+                break
+            except ImageHTTPError as e:
+                retryable = (
+                    e.status_code == 404
+                    and "model_not_found" in (e.detail or "").lower()
+                )
+                if not retryable or attempt >= _MAX_MODEL_NOT_FOUND_RETRIES:
+                    # 非该形态或重试耗尽：原样透传最后一次错误（含上游 detail）
+                    raise
+                delay = _MODEL_NOT_FOUND_DELAYS[attempt]
+                logger.warning(
+                    "[image] 404 model_not_found，重试 %d/%d（%.0fs 后）：model=%s",
+                    attempt + 1, _MAX_MODEL_NOT_FOUND_RETRIES, delay, self.model,
+                )
+                await _sleep(delay)
+        assert payload is not None
         images = payload.get("data") or []
         if not images:
             raise RuntimeError("图片模型未返回图片数据")

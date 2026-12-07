@@ -179,3 +179,74 @@ async def test_size_mapping_kept(monkeypatch):
     await p.generate("a", aspect_ratio="9:16")
     await p.generate("b", aspect_ratio="16:9")
     assert sizes == ["832x1472", "1472x832"]
+
+
+# ---------------------------------------------------------------------------
+# Bug 2：404 model_not_found（magpie 上游路由偶发命中未加载模型的节点）
+# ---------------------------------------------------------------------------
+
+def _patch_sleep(monkeypatch):
+    sleeps: list[float] = []
+
+    async def fake_sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+
+    monkeypatch.setattr(image_mod, "_sleep", fake_sleep)
+    return sleeps
+
+
+@pytest.mark.asyncio
+async def test_404_model_not_found_retries_then_success(monkeypatch):
+    png = _png()
+    posts = {"n": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        posts["n"] += 1
+        if posts["n"] <= 3:
+            return httpx.Response(404, json={"code": "model_not_found",
+                                             "error": {"message": "model_not_found"}})
+        return httpx.Response(200, json={
+            "data": [{"b64_json": base64.b64encode(png).decode()}],
+        })
+
+    _patch(monkeypatch, handler)
+    sleeps = _patch_sleep(monkeypatch)
+    data = await _provider().generate("封面")
+
+    assert data == png
+    assert posts["n"] == 4          # 1 次原始 + 3 次重试
+    assert sleeps == [1.0, 2.0, 4.0]
+
+
+@pytest.mark.asyncio
+async def test_404_model_not_found_exhausted_passes_through(monkeypatch):
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(404, json={"code": "model_not_found",
+                                         "error": {"message": "model_not_found"}})
+
+    _patch(monkeypatch, handler)
+    sleeps = _patch_sleep(monkeypatch)
+    with pytest.raises(RuntimeError) as ei:
+        await _provider().generate("封面")
+
+    msg = str(ei.value)
+    assert "HTTP 404" in msg and "model_not_found" in msg
+    assert sleeps == [1.0, 2.0, 4.0]
+
+
+@pytest.mark.asyncio
+async def test_404_other_reason_not_retried(monkeypatch):
+    posts = {"n": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        posts["n"] += 1
+        return httpx.Response(404, json={"error": {"message": "no such route"}})
+
+    _patch(monkeypatch, handler)
+    sleeps = _patch_sleep(monkeypatch)
+    with pytest.raises(RuntimeError) as ei:
+        await _provider().generate("封面")
+
+    assert posts["n"] == 1
+    assert sleeps == []
+    assert "no such route" in str(ei.value)
