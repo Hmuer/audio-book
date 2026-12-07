@@ -2,11 +2,12 @@
 from __future__ import annotations
 
 import logging
+import urllib.parse
 from datetime import UTC, datetime
 from pathlib import Path
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, RedirectResponse, Response
 from pydantic import BaseModel, Field
 from sqlalchemy import func, select
 
@@ -682,8 +683,6 @@ async def download_episode(ep_id: str, variant: str = Query(default="storyboard"
     key = media_key(f"drama/{project.id}", "compose", f"ep{ep_id[:8]}_{variant}.mp4")
     url = storage.url(key, filename=f"ep{ep.idx}_{variant}.mp4", disposition="attachment")
     if url:
-        from fastapi.responses import RedirectResponse
-
         return RedirectResponse(url=url)
     raise HTTPException(404, "产物不存在，请先生成")
 
@@ -704,3 +703,128 @@ async def regen_asset_image(asset_id: int, user: User = Depends(get_current_user
         asset.drama_id, asset.owner_user_id, asset_id, project, seed_offset=1,
     ))
     return {"asset_id": asset_id, "status": "queued"}
+
+
+# =====================================================================
+# 7.9 分镜 / 资产媒体访问（分镜图、配音、视频、定妆图）
+# =====================================================================
+
+_MEDIA_TYPES = {
+    ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
+    ".webp": "image/webp", ".mp3": "audio/mpeg", ".wav": "audio/wav",
+    ".mp4": "video/mp4",
+}
+
+
+def _safe_media_name(name: str, default: str) -> str:
+    """可读下载名：去非法字符、限长；不暴露内部 id。"""
+    base = (name or "").strip() or default
+    for ch in '\\/:*?"<>|\r\n\t':
+        base = base.replace(ch, "_")
+    return base[:120].strip() or default
+
+
+def _media_response(value: str | None, *, download_name: str, not_found: str) -> Response:
+    """统一媒体响应。
+
+    W24 的路径字段有两种存法：本地绝对路径，或对象存储 key / 视频厂商返回的 URL。
+    - http(s) URL（视频厂商产物）→ 302 直链
+    - 本地存在的文件 → FileResponse（media_type 按后缀推断）
+    - 其余视为对象存储 key → storage.url() 签名直链 302
+    - 都没有 → 404
+    """
+    if not value:
+        raise HTTPException(404, not_found)
+    if value.startswith(("http://", "https://")):
+        return RedirectResponse(value, status_code=302)
+    local = Path(value)
+    if local.is_file():
+        media_type = _MEDIA_TYPES.get(local.suffix.lower(), "application/octet-stream")
+        return FileResponse(
+            str(local),
+            media_type=media_type,
+            headers={
+                # inline 让 <img>/<audio>/<video> 可直接播放，同时保留可读文件名供另存
+                "Content-Disposition": (
+                    "inline; filename*=UTF-8''" + urllib.parse.quote(download_name, safe="")
+                ),
+                "Cache-Control": "private, max-age=300",
+            },
+        )
+    try:
+        url = get_storage().url(
+            value.lstrip("/"), filename=download_name, disposition="inline",
+        )
+    except Exception as e:  # noqa: BLE001
+        logger.warning("[drama] 媒体签名链接生成失败 path=%s: %s", value, e)
+        url = None
+    if url:
+        return RedirectResponse(url, status_code=302)
+    raise HTTPException(404, not_found)
+
+
+async def _project_owned(session, drama_id: str, user: User) -> DramaProject:
+    """媒体访问的归属校验统一走项目 owner（admin 例外）。"""
+    project = await session.get(DramaProject, drama_id)
+    if project is None:
+        raise HTTPException(404, "漫剧项目不存在")
+    if not is_admin_user(user) and project.owner_user_id != user.id:
+        raise HTTPException(403, "无权访问该漫剧项目")
+    return project
+
+
+async def _shot_with_project(session, shot_id: int, user: User) -> tuple[DramaShot, DramaProject]:
+    """shot → episode → drama_project → owner。"""
+    shot = await session.get(DramaShot, shot_id)
+    if shot is None:
+        raise HTTPException(404, "分镜不存在")
+    episode = await session.get(DramaEpisode, shot.episode_id)
+    if episode is None:
+        raise HTTPException(404, "集不存在")
+    project = await _project_owned(session, shot.drama_id, user)
+    return shot, project
+
+
+async def _asset_with_project(session, asset_id: int, user: User) -> tuple[DramaAsset, DramaProject]:
+    """asset → drama_project → owner。"""
+    asset = await session.get(DramaAsset, asset_id)
+    if asset is None:
+        raise HTTPException(404, "资产不存在")
+    project = await _project_owned(session, asset.drama_id, user)
+    return asset, project
+
+
+@router.get("/shots/{shot_id}/image")
+async def get_shot_image(shot_id: int, user: User = Depends(get_current_user)):
+    factory = get_session_factory()
+    async with factory() as s:
+        shot, _project = await _shot_with_project(s, shot_id, user)
+        name = _safe_media_name(f"分镜{shot.idx}.png", "分镜.png")
+        return _media_response(shot.image_path, download_name=name, not_found="分镜图尚未生成")
+
+
+@router.get("/shots/{shot_id}/audio")
+async def get_shot_audio(shot_id: int, user: User = Depends(get_current_user)):
+    factory = get_session_factory()
+    async with factory() as s:
+        shot, _project = await _shot_with_project(s, shot_id, user)
+        name = _safe_media_name(f"分镜{shot.idx}.mp3", "分镜.mp3")
+        return _media_response(shot.audio_path, download_name=name, not_found="分镜配音尚未生成")
+
+
+@router.get("/shots/{shot_id}/video")
+async def get_shot_video(shot_id: int, user: User = Depends(get_current_user)):
+    factory = get_session_factory()
+    async with factory() as s:
+        shot, project = await _shot_with_project(s, shot_id, user)
+        name = _safe_media_name(f"{project.title}_第{shot.idx}镜.mp4", f"第{shot.idx}镜.mp4")
+        return _media_response(shot.video_path, download_name=name, not_found="分镜视频尚未生成")
+
+
+@router.get("/assets/{asset_id}/image")
+async def get_asset_image(asset_id: int, user: User = Depends(get_current_user)):
+    factory = get_session_factory()
+    async with factory() as s:
+        asset, project = await _asset_with_project(s, asset_id, user)
+        name = _safe_media_name(f"{project.title}_{asset.name}.png", "定妆图.png")
+        return _media_response(asset.image_path, download_name=name, not_found="定妆图尚未生成")

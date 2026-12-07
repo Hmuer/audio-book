@@ -1,12 +1,14 @@
 """AI 漫剧 API 单测：创建/列表/集/阶段依赖链/HITL 乐观锁/状态/成本/降级。"""
 from __future__ import annotations
 
+import urllib.parse
 from datetime import UTC, datetime
+from pathlib import Path
 
 import pytest
 from sqlalchemy import select
 
-from backend.app.db.models import DramaEpisode, DramaProject, DramaShot
+from backend.app.db.models import DramaAsset, DramaEpisode, DramaProject, DramaShot
 
 
 def _now():
@@ -223,3 +225,184 @@ async def test_cross_user_forbidden(_isolate_data_dir, admin_token):
         async with _client(token) as c2:
             r = await c2.get(f"/api/drama/projects/{proj['id']}")
             assert r.status_code == 403
+
+
+# =====================================================================
+# 7.9 媒体访问（分镜图 / 配音 / 视频 / 定妆图）
+# =====================================================================
+
+async def _make_user(username: str) -> str:
+    """建一个普通用户并返回 JWT。"""
+    from backend.app.db.models import User
+    from backend.app.db.session import get_session_factory
+    from backend.app.services.auth import create_access_token, hash_password
+
+    async with get_session_factory()() as s:
+        s.add(User(username=username, password_hash=hash_password("pw123456"),
+                   is_active=True, must_change_password=False))
+        await s.commit()
+    token, _ = create_access_token(username)
+    return token
+
+
+async def _seed_media_rows(drama_id: str, ep_id: str, *, with_files: bool = True):
+    """建角色资产 + 分镜，按需写本地图片/音频文件。返回 (shot_id, asset_id)。"""
+    from backend.app.core import config as cfgmod
+    from backend.app.db.session import get_session_factory
+
+    data_dir = Path(cfgmod.settings.DATA_DIR) / "drama" / drama_id
+    (data_dir / "shots").mkdir(parents=True, exist_ok=True)
+    (data_dir / "audio").mkdir(parents=True, exist_ok=True)
+    (data_dir / "assets").mkdir(parents=True, exist_ok=True)
+
+    async with get_session_factory()() as s:
+        shot = DramaShot(
+            owner_user_id=None, drama_id=drama_id, episode_id=ep_id, idx=2,
+            scene_desc="天台对峙", asset_ids_json="[]", lines_json="[]",
+        )
+        asset = DramaAsset(owner_user_id=None, drama_id=drama_id, kind="character",
+                           name="林昭", desc_json="{}", status="imaged")
+        s.add_all([shot, asset])
+        await s.commit()
+        await s.refresh(shot)
+        await s.refresh(asset)
+        shot_id, asset_id = shot.id, asset.id
+
+        if with_files:
+            (data_dir / "shots" / f"shot_{shot_id}.png").write_bytes(b"PNGDATA")
+            (data_dir / "audio" / f"shot_{shot_id}.mp3").write_bytes(b"MP3DATA")
+            (data_dir / "assets" / f"asset_{asset_id}.png").write_bytes(b"ASSETPNG")
+            shot.image_path = str(data_dir / "shots" / f"shot_{shot_id}.png")
+            shot.audio_path = str(data_dir / "audio" / f"shot_{shot_id}.mp3")
+            asset.image_path = str(data_dir / "assets" / f"asset_{asset_id}.png")
+            await s.commit()
+    return shot_id, asset_id
+
+
+@pytest.mark.asyncio
+async def test_shot_and_asset_media_local_200(_isolate_data_dir, admin_token):
+    async with _client(admin_token) as c:
+        proj = await _create_project(c)
+        ep = await _add_episode(c, proj["id"])
+        shot_id, asset_id = await _seed_media_rows(proj["id"], ep["id"])
+
+        r = await c.get(f"/api/drama/shots/{shot_id}/image")
+        assert r.status_code == 200, r.text
+        assert r.content == b"PNGDATA"
+        assert r.headers["content-type"] == "image/png"
+        assert "filename*=UTF-8''" in r.headers["content-disposition"]
+        assert "分镜2" in urllib.parse.unquote(r.headers["content-disposition"])
+
+        r = await c.get(f"/api/drama/shots/{shot_id}/audio")
+        assert r.status_code == 200
+        assert r.content == b"MP3DATA"
+        assert r.headers["content-type"] == "audio/mpeg"
+
+        r = await c.get(f"/api/drama/assets/{asset_id}/image")
+        assert r.status_code == 200
+        assert r.content == b"ASSETPNG"
+
+        # 视频未生成 → 404
+        r = await c.get(f"/api/drama/shots/{shot_id}/video")
+        assert r.status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_shot_video_remote_url_redirect(_isolate_data_dir, admin_token):
+    from backend.app.db.session import get_session_factory
+
+    async with _client(admin_token) as c:
+        proj = await _create_project(c)
+        ep = await _add_episode(c, proj["id"])
+        shot_id, _asset_id = await _seed_media_rows(proj["id"], ep["id"])
+        async with get_session_factory()() as s:
+            shot = await s.get(DramaShot, shot_id)
+            shot.video_path = "https://cdn.example.com/drama/shot.mp4"
+            shot.video_status = "ready"
+            await s.commit()
+        r = await c.get(f"/api/drama/shots/{shot_id}/video")
+        assert r.status_code == 302
+        assert r.headers["location"] == "https://cdn.example.com/drama/shot.mp4"
+
+
+@pytest.mark.asyncio
+async def test_media_storage_key_redirect(_isolate_data_dir, admin_token, monkeypatch):
+    """路径字段是对象存储 key（非本地文件）→ 签名直链 302。"""
+    from backend.app.api import drama_routes
+    from backend.app.db.session import get_session_factory
+
+    class _FakeStorage:
+        archives_remotely = True
+
+        def url(self, key, *, filename=None, disposition="inline"):
+            return f"https://cos.example.com/{key}?sign=1"
+
+    monkeypatch.setattr(drama_routes, "get_storage", lambda: _FakeStorage())
+
+    async with _client(admin_token) as c:
+        proj = await _create_project(c)
+        ep = await _add_episode(c, proj["id"])
+        shot_id, asset_id = await _seed_media_rows(proj["id"], ep["id"], with_files=False)
+        async with get_session_factory()() as s:
+            shot = await s.get(DramaShot, shot_id)
+            shot.image_path = "drama/xx/shots/shot_1.png"
+            shot.audio_path = "drama/xx/audio/shot_1.mp3"
+            asset = await s.get(DramaAsset, asset_id)
+            asset.image_path = "drama/xx/assets/asset_1.png"
+            await s.commit()
+
+        r = await c.get(f"/api/drama/shots/{shot_id}/image")
+        assert r.status_code == 302
+        assert "sign=1" in r.headers["location"]
+        r = await c.get(f"/api/drama/shots/{shot_id}/audio")
+        assert r.status_code == 302
+        r = await c.get(f"/api/drama/assets/{asset_id}/image")
+        assert r.status_code == 302
+
+
+@pytest.mark.asyncio
+async def test_media_missing_file_404(_isolate_data_dir, admin_token):
+    async with _client(admin_token) as c:
+        proj = await _create_project(c)
+        ep = await _add_episode(c, proj["id"])
+        shot_id, asset_id = await _seed_media_rows(proj["id"], ep["id"], with_files=False)
+        # 路径为 None → 404
+        for path in (
+            f"/api/drama/shots/{shot_id}/image",
+            f"/api/drama/shots/{shot_id}/audio",
+            f"/api/drama/shots/{shot_id}/video",
+            f"/api/drama/assets/{asset_id}/image",
+        ):
+            r = await c.get(path)
+            assert r.status_code == 404, path
+
+
+@pytest.mark.asyncio
+async def test_media_owner_check_and_admin(_isolate_data_dir, admin_token):
+    other_token = await _make_user("other_media")
+
+    async with _client(admin_token) as admin:
+        proj = await _create_project(admin)
+        ep = await _add_episode(admin, proj["id"])
+        shot_id, asset_id = await _seed_media_rows(proj["id"], ep["id"])
+
+        # 普通用户越权 → 403（4 个接口都校验归属）
+        async with _client(other_token) as other:
+            for path in (
+                f"/api/drama/shots/{shot_id}/image",
+                f"/api/drama/shots/{shot_id}/audio",
+                f"/api/drama/shots/{shot_id}/video",
+                f"/api/drama/assets/{asset_id}/image",
+            ):
+                r = await other.get(path)
+                assert r.status_code == 403, path
+
+        # admin 可访问他人项目
+        r = await admin.get(f"/api/drama/shots/{shot_id}/image")
+        assert r.status_code == 200
+
+        # 不存在的 shot / asset → 404
+        r = await admin.get("/api/drama/shots/999999/image")
+        assert r.status_code == 404
+        r = await admin.get("/api/drama/assets/999999/image")
+        assert r.status_code == 404

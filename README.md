@@ -704,6 +704,10 @@ MiniMax TTS 的 Token Plan 额度按 **5 小时滚动窗口**重置。日报不�
   超 `budget_cny`（默认 8.0）任务置 `blocked`，`POST /api/drama/projects/{id}/unblock` 前需先调大预算。
 - **分镜 HITL**：`PATCH /api/drama/episodes/{ep_id}/shots` 乐观锁（`shots_version`），
   改动镜的图/音置 `stale`，重跑只补 stale/failed、ready 跳过。
+- **媒体访问**：分镜图/配音/视频/定妆图走 `GET /api/drama/shots/{id}/{image|audio|video}`、
+  `GET /api/drama/assets/{id}/image`；owner/admin 校验（shot→episode→project→owner），
+  本地文件 `FileResponse`，对象存储 key 或视频厂商 URL 走 302 直链，未生成/不存在 404，
+  `Content-Disposition` 带可读中文名（如「分镜2.png」「剧名_第2镜.mp4」）。
 - **设置**：「AI漫剧」分组 `DRAMA_*`；「模型配置」分组 `ACTIVE_VIDEO_PROVIDER/MODEL`。
 
 ## 灵感（每日选题情报）
