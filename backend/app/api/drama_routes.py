@@ -371,7 +371,8 @@ def _asset_public(a: DramaAsset) -> dict:
         "id": a.id, "kind": a.kind, "name": a.name, "gender": a.gender,
         "role_type": a.role_type, "drama_function": a.drama_function,
         "desc_json": jload(a.desc_json, {}), "profile_json": jload(a.profile_json, {}),
-        "voice_id": a.voice_id, "first_episode": a.first_episode,
+        "voice_id": a.voice_id, "voice_speed": a.voice_speed, "voice_pitch": a.voice_pitch,
+        "first_episode": a.first_episode,
         "key_episodes": jload(a.key_episodes_json, []),
         "image_path": a.image_path, "image_seed": a.image_seed, "status": a.status,
     }
@@ -401,6 +402,29 @@ async def list_assets(drama_id: str, user: User = Depends(get_current_user)):
         return {"items": [_asset_public(a) for a in rows]}
 
 
+@router.get("/voices")
+async def list_drama_voices():
+    """漫剧可选音色（登录态，router 已挂鉴权）：[{id,name,gender,age_band,timbre}]。"""
+    from ..ai.factory import get_tts
+    from ..services.drama.voice_casting import describe_voice
+
+    active = get_active("tts")[0] or "doubao"
+    try:
+        voices = await get_tts(active).list_voices()
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(503, f"音色库不可用：{type(e).__name__}: {e}") from e
+    items: list[dict] = []
+    for v in voices:
+        meta = describe_voice(v)
+        if not meta.id:
+            continue
+        items.append({
+            "id": meta.id, "name": meta.name, "gender": meta.gender,
+            "age_band": meta.age_band, "timbre": meta.timbre,
+        })
+    return items
+
+
 class PatchAssetReq(BaseModel):
     """资产编辑：顶层额外字段（如 speech_style / memory_hook）合并进 profile_json。
 
@@ -410,6 +434,8 @@ class PatchAssetReq(BaseModel):
     name: str | None = Field(default=None, max_length=128)
     desc_json: dict | None = None
     voice_id: str | None = Field(default=None, max_length=64)
+    voice_speed: float | None = Field(default=None, ge=0.5, le=2.0)
+    voice_pitch: float | None = Field(default=None, ge=-12.0, le=12.0)
     profile_json: dict | None = None
 
     model_config = {"extra": "allow"}
@@ -460,6 +486,10 @@ async def patch_asset(asset_id: int, req: PatchAssetReq, user: User = Depends(ge
                 ]
         if req.voice_id is not None:
             asset.voice_id = req.voice_id or None
+        if req.voice_speed is not None:
+            asset.voice_speed = float(req.voice_speed)
+        if req.voice_pitch is not None:
+            asset.voice_pitch = float(req.voice_pitch)
         await s.commit()
         await s.refresh(asset)
         return _asset_public(asset)

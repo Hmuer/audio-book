@@ -259,8 +259,25 @@ class MiniMaxTTSProvider(BaseTTSProvider):
         self._voices_at = time.monotonic()
         return list(self._voices)
 
+    @staticmethod
+    def _build_voice_setting(bare_id: str, speed: float, pitch: float,
+                             emotion: str = "calm") -> dict[str, Any]:
+        """构造 voice_setting：pitch 为整数半音 [-12,12]，0=原调。"""
+        try:
+            pitch_semi = int(round(float(pitch or 0.0)))
+        except (TypeError, ValueError):
+            pitch_semi = 0
+        pitch_semi = max(-12, min(12, pitch_semi))
+        vs: dict[str, Any] = {
+            "voice_id": bare_id, "speed": speed, "vol": 1, "pitch": pitch_semi,
+        }
+        if emotion and emotion in {"happy", "sad", "angry", "fearful", "disgusted", "surprised", "calm"}:
+            vs["emotion"] = emotion
+        return vs
+
     async def synthesize_to_bytes(
         self, text: str, voice_id: str, *, emotion: str = "calm", speed: float = 1.0,
+        pitch: float = 0.0,
         instruction_text: str | None = None, speaker_style: str | None = None,
     ) -> tuple[bytes, int]:
         if not text.strip():
@@ -274,9 +291,8 @@ class MiniMaxTTSProvider(BaseTTSProvider):
         model = BUILD_TTS_MODEL.get() or active_model
         if model not in SUPPORTED_TTS_MODELS:
             raise RuntimeError("设置页未激活有效的 MiniMax 语音模型")
-        voice_setting: dict[str, Any] = {"voice_id": bare_id, "speed": speed, "vol": 1, "pitch": 0}
-        if emotion and emotion in {"happy", "sad", "angry", "fearful", "disgusted", "surprised", "calm"}:
-            voice_setting["emotion"] = emotion
+        # 音高：MiniMax voice_setting.pitch 为整数半音，取值 [-12,12]，0=不变。
+        voice_setting = self._build_voice_setting(bare_id, speed, pitch, emotion)
         payload = {
             "model": model, "text": text, "stream": False,
             "text_normalization_mode": "quality" if model.startswith(("speech-2.8", "speech-2.6")) else "basic",
@@ -333,10 +349,13 @@ class MiniMaxTTSProvider(BaseTTSProvider):
 
     async def synthesize_to_file(
         self, text: str, voice_id: str, output_path: str, *, emotion: str = "calm",
-        speed: float = 1.0, instruction_text: str | None = None,
+        speed: float = 1.0, pitch: float = 0.0,
+        instruction_text: str | None = None,
         speaker_style: str | None = None,
     ) -> tuple[str, int]:
-        audio, duration = await self.synthesize_to_bytes(text, voice_id, emotion=emotion, speed=speed)
+        audio, duration = await self.synthesize_to_bytes(
+            text, voice_id, emotion=emotion, speed=speed, pitch=pitch,
+        )
         path = Path(output_path)
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(audio)

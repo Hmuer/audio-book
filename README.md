@@ -782,6 +782,20 @@ NOVEL_TTS_HOME="${NOVEL_TTS_HOME:-$HOME/.novel-tts}" \
   `scenes_json` + `drama_shots`（新增 `scene_no`）。资产按 `(drama_id, kind, name)` 业务键
   upsert，重跑保留 id；已有 `outline_json` 再次提交返回 409，需 `?force=true`；用户经
   `PATCH /api/drama/assets/{id}` 改过的字段记入 `_locked_by_user`，重跑不覆盖；道具不出定妆图。
+- **音色选角（不走有声书「按性别取第一个」的低标准）**：`assets` 阶段对尚无 `voice_id` 的角色，
+  先用一次轻量 LLM 把角色档案（身份/年龄/外貌/性格/`tags`）压成音色画像
+  `{age_band:少年|青年|中年|老年, timbre, vibe, speed, pitch}`；LLM 失败或缺项时用关键词规则
+  （老/翁/婆婆/师尊/少年/十六七岁…）兜底，**不会因 LLM 挂了就不出图/不选角**。把音色目录的
+  名称/标签/官方 `age` 归一成同套标签后打分：`age_band` 权重最高，其次 `timbre`/`vibe`，
+  同分优先未使用、再按 id 稳定排序（幂等）。**硬约束**：老年角色不得匹配少年/青年/萌/萝莉/童声；
+  少年角色不得匹配婆婆/青叔/渊博小叔一类中老年男声；严格通道无候选时回退「按性别第一个未使用」
+  并打 warning。旁白：项目 `narrator_voice_id` 为空时自动挑「沉稳/书卷气」音色写入，不覆盖已有值、
+  不与角色重复。`GET /api/drama/voices`（登录态）返回 `[{id,name,gender,age_band,timbre}]`；
+  `PATCH /api/drama/assets/{id}` 支持 `voice_id/voice_speed/voice_pitch`（语速倍率 0.5–2.0、音高半音 -12~12）。
+  画像产出的语速/音高落 `drama_assets.voice_speed/voice_pitch`，配音时下发：豆包 v1 换算
+  `pitch_ratio`、豆包 v3 `post_process.pitch`、MiniMax `voice_setting.pitch`。
+  ⚠️ **局限**：豆包 2.0 官方音色库没有真正的老年男声，老年男性只能用「中年男声 + pitch 下调 2~3 半音 +
+  语速 0.9」逼近，`pitch` 不是真老年音色；追求更强区分度需接入音色复刻/老年音色资源。
 - **无视频降级**：`get_video()` 为空时 `video` stage 409「未配置视频模型」，
   集 `video_status=pending_model`；`compose` 在 `voiced` 状态直接出图文版（静帧 + 音轨 + 字幕）。
 - **视频模型（magpie `/v1/videos` 通道）**：激活厂商为 `magpie`（或 base_url 含 magpie）时启用，

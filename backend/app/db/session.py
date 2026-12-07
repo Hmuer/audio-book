@@ -162,6 +162,8 @@ _DRAMA_ASSET_NEW_COLUMNS = {
     "profile_json": "TEXT DEFAULT '{}'",
     "first_episode": "INTEGER",
     "key_episodes_json": "TEXT DEFAULT '[]'",
+    "voice_speed": "REAL",
+    "voice_pitch": "REAL",
 }
 _DRAMA_SHOT_NEW_COLUMNS = {
     "scene_no": "VARCHAR(16)",

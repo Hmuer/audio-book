@@ -526,6 +526,7 @@ class MockTTSProvider(BaseTTSProvider):
         *,
         emotion: str = "calm",
         speed: float = 1.0,
+        pitch: float = 0.0,
         instruction_text: str | None = None,
         speaker_style: str | None = None,
     ) -> tuple[bytes, int]:
@@ -541,11 +542,12 @@ class MockTTSProvider(BaseTTSProvider):
         *,
         emotion: str = "calm",
         speed: float = 1.0,
+        pitch: float = 0.0,
         instruction_text: str | None = None,
         speaker_style: str | None = None,
     ) -> tuple[str, int]:
         data, dur = await self.synthesize_to_bytes(
-            text, voice_id, emotion=emotion, speed=speed,
+            text, voice_id, emotion=emotion, speed=speed, pitch=pitch,
             instruction_text=instruction_text, speaker_style=speaker_style,
         )
         Path(output_path).parent.mkdir(parents=True, exist_ok=True)

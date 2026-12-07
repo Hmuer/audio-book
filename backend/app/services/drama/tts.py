@@ -20,15 +20,21 @@ _SENTENCE_GAP_MS = 250
 _PARAGRAPH_GAP_MS = 1500
 
 
-async def _voice_map(drama_id: str, narrator_voice_id: str | None) -> dict[int, str]:
-    """asset_id → voice_id（0=旁白）。"""
+async def _voice_settings_map(drama_id: str, narrator_voice_id: str | None) -> dict[int, dict]:
+    """asset_id → {voice_id, speed, pitch}（0=旁白）。"""
     factory = get_session_factory()
     async with factory() as s:
         rows = (await s.execute(select(DramaAsset).where(DramaAsset.drama_id == drama_id))).scalars().all()
-    mapping: dict[int, str] = {0: narrator_voice_id or ""}
+    mapping: dict[int, dict] = {
+        0: {"voice_id": narrator_voice_id or "", "speed": 1.0, "pitch": 0.0},
+    }
     for a in rows:
         if a.kind == "character" and a.voice_id:
-            mapping[a.id] = a.voice_id
+            mapping[a.id] = {
+                "voice_id": a.voice_id,
+                "speed": float(a.voice_speed) if a.voice_speed else 1.0,
+                "pitch": float(a.voice_pitch) if a.voice_pitch else 0.0,
+            }
     return mapping
 
 
@@ -72,7 +78,7 @@ async def synthesize_shot(
         shot = await s.get(DramaShot, shot_id)
         if shot is None:
             return
-        voice_map = await _voice_map(drama_id, narrator_voice_id)
+        voice_map = await _voice_settings_map(drama_id, narrator_voice_id)
         lines = jload(shot.lines_json, []) or []
         await check_budget(s, drama_id)
 
@@ -83,7 +89,8 @@ async def synthesize_shot(
         if not text:
             continue
         speaker = int(line.get("speaker_asset_id") or 0)
-        voice_id = voice_map.get(speaker) or voice_map.get(0) or ""
+        cfg = voice_map.get(speaker) or voice_map.get(0) or {}
+        voice_id = cfg.get("voice_id") or ""
         if not voice_id:
             raise RuntimeError(f"台词无可用音色（speaker_asset_id={speaker}），请先在设定页绑定角色音色")
         emotion = line.get("emotion") or "calm"
@@ -91,7 +98,10 @@ async def synthesize_shot(
         instruction = perf_map.get(speaker) if speaker else None
         try:
             mp3, _dur = await tts.synthesize_to_bytes(
-                text, voice_id, emotion=emotion, instruction_text=instruction,
+                text, voice_id, emotion=emotion,
+                speed=float(cfg.get("speed") or 1.0),
+                pitch=float(cfg.get("pitch") or 0.0),
+                instruction_text=instruction,
             )
         except Exception as e:  # noqa: BLE001
             await _mark_shot_audio_failed(shot_id, f"{type(e).__name__}: {e}")

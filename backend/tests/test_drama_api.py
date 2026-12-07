@@ -48,7 +48,9 @@ async def test_create_list_and_detail(_isolate_data_dir, admin_token):
         proj = await _create_project(c, script_source_text="原著文本" * 10)
         assert proj["status"] == "draft"
         assert proj["source_type"] == "manual"
-        assert proj["budget_cny"] == 8.0
+        # 默认预算取配置项（默认 8.0；生产 .env 可覆盖为 60），不写死字面量
+        from backend.app.core.config import settings as _settings
+        assert proj["budget_cny"] == float(_settings.DRAMA_BUDGET_CNY_PER_PROJECT)
 
         r = await c.get("/api/drama/projects")
         assert r.status_code == 200

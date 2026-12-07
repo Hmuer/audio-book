@@ -18,6 +18,7 @@ from ...db.session import get_session_factory
 from .archive import archive_in_background, set_asset_key
 from .usage import check_budget, estimate_cost, record_usage
 from .util import jload, stable_hash
+from . import voice_casting
 
 logger = logging.getLogger(__name__)
 
@@ -121,25 +122,60 @@ async def generate_episode_assets(
             logger.warning("[drama] 资产定妆图失败 asset=%s kind=%s: %s: %s",
                            asset.id, asset.kind, type(e).__name__, e)
 
-    # 角色音色推荐（不覆盖用户已选音色；旁白音色排除）
-    used: set[str] = {project.narrator_voice_id or ""} - {""}
+    # 角色音色选角（按档案画像匹配；不覆盖用户已选；旁白音色排除）
     voice_assigned = 0
+    narrator_assigned = ""
     async with factory() as s:
         chars = (await s.execute(
             select(DramaAsset).where(
                 DramaAsset.drama_id == drama_id, DramaAsset.kind == "character",
             )
         )).scalars().all()
+        used: set[str] = {project.narrator_voice_id or ""} - {""}
         used |= {a.voice_id for a in chars if a.voice_id}
-        for a in chars:
-            if a.voice_id:
-                continue
-            vid = await recommend_voice(a.gender or "unknown", used)
-            if vid:
-                a.voice_id = vid
+        pending = [a for a in chars if not a.voice_id]
+
+        proj_row = await s.get(DramaProject, drama_id)
+        need_narrator = bool(
+            proj_row is not None and not (proj_row.narrator_voice_id or "").strip()
+        )
+        voices: list[dict] = []
+        if pending or need_narrator:
+            from ...ai.factory import get_tts
+            try:
+                voices = await get_tts().list_voices()
+            except Exception as e:  # noqa: BLE001
+                logger.warning("[drama] 音色列表获取失败，跳过选角: %s: %s",
+                               type(e).__name__, e)
+
+        if pending and voices:
+            items = [voice_casting.cast_item_from_asset(a) for a in pending]
+            portraits = await voice_casting.build_portraits(items)
+            for a in pending:
+                portrait = portraits.get(a.id)
+                if portrait is None:  # LLM 缺项时兜底
+                    portrait = voice_casting.portrait_from_rules(
+                        voice_casting.cast_item_from_asset(a)
+                    )
+                res = voice_casting.cast_voice(portrait, a.gender, voices, used)
+                if res.voice_id:
+                    a.voice_id = res.voice_id
+                    a.voice_speed = round(float(res.speed), 2)
+                    a.voice_pitch = round(float(res.pitch), 1)
+                    used.add(res.voice_id)
+                    voice_assigned += 1
+
+        # 旁白：项目未指定时自动挑「书卷气/沉稳」音色（不与角色重复、不覆盖已有值）
+        if need_narrator and voices:
+            vid = voice_casting.pick_narrator(voices, used)
+            if vid and proj_row is not None:
+                proj_row.narrator_voice_id = vid
                 used.add(vid)
-                voice_assigned += 1
+                narrator_assigned = vid
         await s.commit()
+
+    if narrator_assigned:
+        logger.info("[drama] 自动分配旁白音色 narrative_voice=%s", narrator_assigned)
 
     async with factory() as s:
         ep = await s.get(DramaEpisode, episode_id)
@@ -154,6 +190,7 @@ async def generate_episode_assets(
         "imaged": imaged, "failed": failed,
         "skipped_props": sum(1 for a in rows if a.kind == "prop"),
         "voice_assigned": voice_assigned,
+        "narrator_assigned": narrator_assigned,
     }
 
 

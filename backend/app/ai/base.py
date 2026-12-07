@@ -111,6 +111,7 @@ class BaseTTSProvider(ABC):
         *,
         emotion: str = "calm",
         speed: float = 1.0,
+        pitch: float = 0.0,
         instruction_text: str | None = None,
         speaker_style: str | None = None,
     ) -> tuple[bytes, int]:
@@ -118,6 +119,8 @@ class BaseTTSProvider(ABC):
 
         - instruction_text: 风格/情绪描述指令（豆包 TTS 2.0 支持，MiniMax 可选）
         - speaker_style: 官方音色预置风格 id（部分豆包音色支持，如"亲切""热情"）
+        - pitch: 音高，单位半音（-12~+12，0=不变）。豆包 v1 内部换算为 pitch_ratio，
+          豆包 v3 映射到 post_process.pitch，MiniMax 映射到 voice_setting.pitch。
         """
         ...
 
@@ -130,6 +133,7 @@ class BaseTTSProvider(ABC):
         *,
         emotion: str = "calm",
         speed: float = 1.0,
+        pitch: float = 0.0,
         instruction_text: str | None = None,
         speaker_style: str | None = None,
     ) -> tuple[str, int]:

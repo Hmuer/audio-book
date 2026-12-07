@@ -806,6 +806,23 @@ class DoubaoTTSProvider(BaseTTSProvider):
             v = 1.0
         return max(DoubaoTTSProvider.MIN_SPEED, min(DoubaoTTSProvider.MAX_SPEED, v))
 
+    # 豆包 v1 的 pitch_ratio 是「频率倍率」，1.0=原调；半音 n → 2^(n/12)。
+    # 官方安全区间按 [0.5, 2.0] 收敛（±3 半音约 0.84~1.19，远在区间内）。
+    PITCH_RATIO_MIN = 0.5
+    PITCH_RATIO_MAX = 2.0
+
+    @classmethod
+    def _map_pitch_to_ratio(cls, pitch: float) -> float:
+        try:
+            semi = float(pitch or 0.0)
+        except (TypeError, ValueError):
+            semi = 0.0
+        if math.isnan(semi):
+            semi = 0.0
+        semi = max(-12.0, min(12.0, semi))
+        ratio = 2.0 ** (semi / 12.0)
+        return max(cls.PITCH_RATIO_MIN, min(cls.PITCH_RATIO_MAX, ratio))
+
     def _build_payload(
         self,
         text: str,
@@ -813,6 +830,7 @@ class DoubaoTTSProvider(BaseTTSProvider):
         *,
         emotion: str = "calm",
         speed: float = 1.0,
+        pitch: float = 0.0,
         instruction_text: str | None = None,
         speaker_style: str | None = None,
     ) -> dict[str, Any]:
@@ -822,6 +840,7 @@ class DoubaoTTSProvider(BaseTTSProvider):
         """
         speaker_for_api = self._strip_voice_id_for_api(voice_id)
         speed_ratio = self._clamp_speed(speed)
+        pitch_ratio = self._map_pitch_to_ratio(pitch)
         cluster = "volcano_tts"
         body: dict[str, Any] = {
             "text": text,                    # 平铺
@@ -842,7 +861,7 @@ class DoubaoTTSProvider(BaseTTSProvider):
                 "speed": speed_ratio,
                 "rate": speed_ratio,
                 "volume_ratio": 1.0,
-                "pitch_ratio": 1.0,
+                "pitch_ratio": pitch_ratio,
             },
             "request": {
                 "reqid": f"novel-{int(_time.time()*1000)}",
@@ -881,6 +900,7 @@ class DoubaoTTSProvider(BaseTTSProvider):
         *,
         emotion: str = "calm",
         speed: float = 1.0,
+        pitch: float = 0.0,
         instruction_text: str | None = None,
         speaker_style: str | None = None,
     ) -> tuple[bytes, int]:
@@ -890,7 +910,7 @@ class DoubaoTTSProvider(BaseTTSProvider):
             return empty, 0
 
         payload = self._build_payload(
-            text, voice_id, emotion=emotion, speed=speed,
+            text, voice_id, emotion=emotion, speed=speed, pitch=pitch,
             instruction_text=instruction_text, speaker_style=speaker_style,
         )
         headers = {
@@ -1031,13 +1051,14 @@ class DoubaoTTSProvider(BaseTTSProvider):
         *,
         emotion: str = "calm",
         speed: float = 1.0,
+        pitch: float = 0.0,
         instruction_text: str | None = None,
         speaker_style: str | None = None,
     ) -> tuple[str, int]:
         """返回 (output_path, duration_ms)，原子写。"""
         data, dur_ms = await self.synthesize_to_bytes(
             text, voice_id,
-            emotion=emotion, speed=speed,
+            emotion=emotion, speed=speed, pitch=pitch,
             instruction_text=instruction_text, speaker_style=speaker_style,
         )
         # 原子写：先写 .tmp 再 os.replace
@@ -1381,6 +1402,7 @@ class DoubaoTTSProviderV3(BaseTTSProvider):
         *,
         emotion: str = "calm",
         speed: float = 1.0,
+        pitch: float = 0.0,
         instruction_text: str | None = None,
         speaker_style: str | None = None,
     ) -> dict[str, Any]:
@@ -1417,6 +1439,14 @@ class DoubaoTTSProviderV3(BaseTTSProvider):
             payload_extras["model"] = tts_model
         if instruction_text:
             payload_extras["context_texts"] = [str(instruction_text)]
+        # 音高：v3 在 req_params.post_process.pitch，单位半音，取值 [-12,12]，0=不变。
+        try:
+            semi = int(round(float(pitch or 0.0)))
+        except (TypeError, ValueError):
+            semi = 0
+        semi = max(-12, min(12, semi))
+        if semi != 0:
+            payload_extras["post_process"] = {"pitch": semi}
         return {
             "user": {"uid": f"local-{os.getpid() % 10000:04d}"},
             "req_params": {
@@ -1571,6 +1601,7 @@ class DoubaoTTSProviderV3(BaseTTSProvider):
         *,
         emotion: str = "calm",
         speed: float = 1.0,
+        pitch: float = 0.0,
         instruction_text: str | None = None,
         speaker_style: str | None = None,
     ) -> tuple[bytes, int]:
@@ -1578,7 +1609,7 @@ class DoubaoTTSProviderV3(BaseTTSProvider):
             empty = b"\xff\xfb\x90\x64\x00" + (b"\x00" * 48)
             return empty, 0
         payload = self._build_v3_payload(
-            text, voice_id, emotion=emotion, speed=speed,
+            text, voice_id, emotion=emotion, speed=speed, pitch=pitch,
             instruction_text=instruction_text, speaker_style=speaker_style,
         )
         speaker_for_api = _strip_voice_id_for_api_v3(voice_id)
@@ -1676,12 +1707,13 @@ class DoubaoTTSProviderV3(BaseTTSProvider):
         *,
         emotion: str = "calm",
         speed: float = 1.0,
+        pitch: float = 0.0,
         instruction_text: str | None = None,
         speaker_style: str | None = None,
     ) -> tuple[str, int]:
         data, dur_ms = await self.synthesize_to_bytes(
             text, voice_id,
-            emotion=emotion, speed=speed,
+            emotion=emotion, speed=speed, pitch=pitch,
             instruction_text=instruction_text, speaker_style=speaker_style,
         )
         tmp_path = output_path + ".tmp"

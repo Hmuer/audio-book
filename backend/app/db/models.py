@@ -1056,6 +1056,9 @@ class DramaAsset(Base):
     profile_json: Mapped[str] = mapped_column(Text, default="{}")
     desc_json: Mapped[str] = mapped_column(Text, default="{}")
     voice_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    # 配音微调（选角产物）：voice_speed 倍率 0.85~1.1；voice_pitch 半音 -12~12
+    voice_speed: Mapped[float | None] = mapped_column(Float, nullable=True)
+    voice_pitch: Mapped[float | None] = mapped_column(Float, nullable=True)
     image_path: Mapped[str | None] = mapped_column(String(512), nullable=True)
     image_key: Mapped[str | None] = mapped_column(String(512), nullable=True)
     image_seed: Mapped[int | None] = mapped_column(Integer, nullable=True)
