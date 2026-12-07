@@ -377,3 +377,54 @@ async def test_episode_video_without_model_pending(_isolate_data_dir, db_session
     monkeypatch.setattr(ai_factory, "get_video", lambda: None)
     res = await video_mod.generate_episode_video("d_v3", 1, "ep_none")
     assert res == {"status": "pending_model"}
+
+
+@pytest.mark.asyncio
+async def test_single_shot_regenerate_really_generates(_isolate_data_dir, db_session,
+                                                      tmp_path, monkeypatch, patch_sleep):
+    """页面「重新生成视频」必须真的出片：只跑该镜，并收敛本集状态。
+
+    回归：该接口曾经只把 video_status 置成 pending 就返回，没有任何后台任务，
+    页面永远停在 pending（用户点了没有任何反应）。
+    """
+    await _seed_episode("d_v4", "ep_v4", n_shots=2, tmp_path=tmp_path)
+    async with get_session_factory()() as s:
+        shots = (await s.execute(select(DramaShot).order_by(DramaShot.idx))).scalars().all()
+        target = shots[1]
+        # 第一镜已就绪，第二镜待补跑
+        shots[0].video_status = "ready"
+        shots[0].video_path = str(tmp_path / "shot_1.mp4")
+        (tmp_path / "shot_1.mp4").write_bytes(b"OLD")
+        await s.commit()
+        target_id = target.id
+
+    class _Prov:
+        def __init__(self):
+            self.submits: list[str] = []
+
+        async def submit(self, prompt, image_path=None, seconds=5, *, idem_key=None):
+            self.submits.append(image_path or "")
+            return "vid_4"
+
+        async def poll(self, task_id):
+            return {"status": "ready", "url": "https://x/v4.mp4"}
+
+        async def download(self, task_id, dest_dir, filename=None):
+            p = Path(dest_dir) / (filename or "v.mp4")
+            p.write_bytes(b"MP4DATA")
+            return str(p)
+
+    from backend.app.ai import factory as ai_factory
+
+    prov = _Prov()
+    monkeypatch.setattr(ai_factory, "get_video", lambda: prov)
+
+    res = await video_mod.generate_shot_video("d_v4", 1, target_id)
+
+    assert res["shot"] == "ready" and res["ready"] == 2
+    assert len(prov.submits) == 1, "只应生成被点的那一镜"
+    async with get_session_factory()() as s:
+        shot = await s.get(DramaShot, target_id)
+        assert shot.video_status == "ready" and Path(shot.video_path).read_bytes() == b"MP4DATA"
+        ep = await s.get(DramaEpisode, "ep_v4")
+        assert ep.video_status == "ready" and ep.status == "video_ready"

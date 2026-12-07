@@ -680,6 +680,13 @@ async def regen_shot_video(shot_id: int, user: User = Depends(get_current_user))
         shot = await _get_shot_checked(s, shot_id, user)
         shot.video_status = "pending"
         await s.commit()
+        drama_id, owner_user_id = shot.drama_id, shot.owner_user_id
+    # 与图片/配音补跑一致：必须真的起后台任务，否则状态永远停在 pending
+    import asyncio
+
+    from ..services.drama import video as video_mod
+
+    asyncio.create_task(video_mod.generate_shot_video(drama_id, owner_user_id, shot_id))
     return {"shot_id": shot_id, "status": "queued"}
 
 

@@ -44,6 +44,62 @@ def build_video_prompt(shot: DramaShot) -> str:
     return "。".join(x for x in lines if x.strip())
 
 
+async def _generate_one_shot(
+    provider, shot, *, drama_id: str, episode_id: str, owner_user_id: int | None,
+    video_dir: Path, timeout: int,
+) -> str:
+    """单镜出片（提交 → 轮询 → 取回）；返回 ready / failed / skipped。"""
+    if not shot.image_path:
+        await _set_video_status(shot.id, "skipped")
+        return "skipped"
+    idem_key = _shot_idempotency_key(drama_id, episode_id, shot)
+    try:
+        prompt = build_video_prompt(shot)
+        await _set_video_status(shot.id, "pending", error=None)
+        task_id = await provider.submit(
+            prompt, image_path=shot.image_path,
+            seconds=int(shot.duration_sec or 5), idem_key=idem_key,
+        )
+        await _set_video_status(shot.id, "submitted", task_id=task_id, prompt=prompt)
+        result = await _poll_until_done(provider, task_id, timeout)
+        if result.get("status") == "ready":
+            # 优先取回 MP4 落本地；取回失败则保留网关返回的远端 URL
+            local = await _fetch_video(provider, task_id, video_dir, shot)
+            await _record_video_cost(drama_id, episode_id, owner_user_id, shot)
+            await _set_video_status(
+                shot.id, "ready", url=local or result.get("url") or "", error=None,
+            )
+            return "ready"
+        await _set_video_status(shot.id, "failed", error=result.get("error"))
+        return "failed"
+    except Exception as e:  # noqa: BLE001
+        logger.warning("[drama] 单镜视频失败 shot=%s: %s: %s", shot.id, type(e).__name__, e)
+        await _set_video_status(shot.id, "failed", error=f"{type(e).__name__}: {e}")
+        return "failed"
+
+
+async def _reconcile_episode_video(episode_id: str) -> dict:
+    """按本集所有镜头状态收敛 episode.video_status / status。"""
+    factory = get_session_factory()
+    async with factory() as s:
+        latest = (await s.execute(
+            select(DramaShot).where(DramaShot.episode_id == episode_id)
+        )).scalars().all()
+        ready_now = sum(1 for x in latest if x.video_status == "ready")
+        skipped_now = sum(1 for x in latest if x.video_status in ("skipped", "failed"))
+        episode = await s.get(DramaEpisode, episode_id)
+        if episode is not None:
+            if ready_now == len(latest) and latest:
+                episode.video_status = "ready"
+                episode.status = "video_ready"
+            elif ready_now > 0:
+                episode.video_status = "partial"
+            elif skipped_now == len(latest) and latest:
+                episode.video_status = "skipped"
+            await s.commit()
+    return {"ready": ready_now, "skipped": skipped_now, "total": len(latest)}
+
+
 async def generate_episode_video(
     drama_id: str, owner_user_id: int | None, episode_id: str,
 ) -> dict:
@@ -70,58 +126,57 @@ async def generate_episode_video(
     timeout = _timeout_seconds()
     video_dir = Path(settings.DATA_DIR) / "drama" / drama_id / "video"
     video_dir.mkdir(parents=True, exist_ok=True)
-    ready = failed = skipped = 0
+    failed = skipped = 0
     for shot in shots:
         if shot.video_status == "ready" and shot.video_path and Path(shot.video_path).is_file():
             continue
-        if not shot.image_path:
-            await _set_video_status(shot.id, "skipped")
-            skipped += 1
-            continue
-        idem_key = _shot_idempotency_key(drama_id, episode_id, shot)
-        try:
-            prompt = build_video_prompt(shot)
-            await _set_video_status(shot.id, "pending", error=None)
-            task_id = await provider.submit(
-                prompt, image_path=shot.image_path,
-                seconds=int(shot.duration_sec or 5), idem_key=idem_key,
-            )
-            await _set_video_status(shot.id, "submitted", task_id=task_id, prompt=prompt)
-            result = await _poll_until_done(provider, task_id, timeout)
-            status = result.get("status")
-            if status == "ready":
-                # 优先取回 MP4 落本地；取回失败则保留网关返回的远端 URL
-                local = await _fetch_video(provider, task_id, video_dir, shot)
-                await _record_video_cost(drama_id, episode_id, owner_user_id, shot)
-                await _set_video_status(
-                    shot.id, "ready", url=local or result.get("url") or "", error=None,
-                )
-                ready += 1
-            else:
-                await _set_video_status(shot.id, "failed", error=result.get("error"))
-                failed += 1
-        except Exception as e:  # noqa: BLE001
-            logger.warning("[drama] 单镜视频失败 shot=%s: %s: %s", shot.id, type(e).__name__, e)
-            await _set_video_status(shot.id, "failed", error=f"{type(e).__name__}: {e}")
+        outcome = await _generate_one_shot(
+            provider, shot, drama_id=drama_id, episode_id=episode_id,
+            owner_user_id=owner_user_id, video_dir=video_dir, timeout=timeout,
+        )
+        if outcome == "failed":
             failed += 1
+        elif outcome == "skipped":
+            skipped += 1
 
+    summary = await _reconcile_episode_video(episode_id)
+    return {"ready": summary["ready"], "failed": failed, "skipped": skipped,
+            "total": summary["total"]}
+
+
+async def generate_shot_video(
+    drama_id: str, owner_user_id: int | None, shot_id: int,
+) -> dict:
+    """单镜补跑（页面「重新生成视频」）：只跑这一镜，再收敛本集状态。"""
+    from ...ai.factory import get_video
+
+    provider = get_video()
+    factory = get_session_factory()
     async with factory() as s:
-        latest = (await s.execute(
-            select(DramaShot).where(DramaShot.episode_id == episode_id)
-        )).scalars().all()
-        ready_now = sum(1 for x in latest if x.video_status == "ready")
-        skipped_now = sum(1 for x in latest if x.video_status in ("skipped", "failed"))
-        episode = await s.get(DramaEpisode, episode_id)
-        if episode is not None:
-            if ready_now == len(latest) and latest:
-                episode.video_status = "ready"
-                episode.status = "video_ready"
-            elif ready_now > 0:
-                episode.video_status = "partial"
-            elif skipped_now == len(latest) and latest:
-                episode.video_status = "skipped"
-            await s.commit()
-    return {"ready": ready_now, "failed": failed, "skipped": skipped, "total": len(latest)}
+        shot = await s.get(DramaShot, shot_id)
+        if shot is None:
+            return {"status": "missing"}
+        episode_id = shot.episode_id
+    if provider is None:
+        await _set_video_status(shot_id, "pending_model")
+        return {"status": "pending_model"}
+
+    video_dir = Path(settings.DATA_DIR) / "drama" / drama_id / "video"
+    video_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        async with factory() as s:
+            await check_budget(s, drama_id)
+        outcome = await _generate_one_shot(
+            provider, shot, drama_id=drama_id, episode_id=episode_id,
+            owner_user_id=owner_user_id, video_dir=video_dir,
+            timeout=_timeout_seconds(),
+        )
+    except Exception as e:  # noqa: BLE001  预算熔断等前置失败也要落到镜头状态
+        logger.warning("[drama] 单镜补跑前置失败 shot=%s: %s: %s", shot_id, type(e).__name__, e)
+        await _set_video_status(shot_id, "failed", error=f"{type(e).__name__}: {e}")
+        outcome = "failed"
+    summary = await _reconcile_episode_video(episode_id)
+    return {"shot": outcome, **summary}
 
 
 def _shot_idempotency_key(drama_id: str, episode_id: str, shot: DramaShot) -> str:
