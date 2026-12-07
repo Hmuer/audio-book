@@ -255,10 +255,10 @@ def _build_video_segment(
             "attack=20:release=400[ducked]"
         )
         chains.append(
-            "[ducked][ta_mix]amix=inputs=2:duration=longest:dropout_transition=0[a]"
+            "[ducked][ta_mix]amix=inputs=2:duration=longest:dropout_transition=0:normalize=0[a]"
         )
     elif len(labels) == 2:
-        chains.append("[va][ta]amix=inputs=2:duration=longest:dropout_transition=0[a]")
+        chains.append("[va][ta]amix=inputs=2:duration=longest:dropout_transition=0:normalize=0[a]")
     elif labels:
         chains.append(f"{labels[0]}anull[a]")
     else:
