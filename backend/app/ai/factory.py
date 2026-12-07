@@ -75,8 +75,9 @@ def _magpie_video_factory() -> BaseVideoProvider | None:
 def get_video() -> BaseVideoProvider | None:
     """返回激活视频厂商的 provider 实例；未激活 / 未配置模型 / 无 adapter 时返回 None。
 
-    - 激活厂商 provider id 为 `magpie`（或 base_url 含 magpie）→ MagpieVideoProvider；
-      需 `DRAMA_VIDEO_MODEL` 非空（空 = 未配置）且能解析到 magpie base_url/api_key；
+    - 激活厂商 provider id 为 `magpie`/`opendesign`（或 base_url 含 magpie）→
+      MagpieVideoProvider；需 `DRAMA_VIDEO_MODEL` 非空（空 = 未配置）且能解析到
+      magpie base_url/api_key；
     - 其它厂商走 `_VIDEO_REGISTRY` 注册的工厂。
     """
     from ..core.config import get_active
@@ -85,7 +86,8 @@ def get_video() -> BaseVideoProvider | None:
     if not pid or prov is None:
         return None
     base = str(prov.get("base_url") or "").lower()
-    if pid.lower() == "magpie" or "magpie" in base:
+    # magpie 通道（实测：provider id 可能是 magpie，也可能是 opendesign 且 base_url 指向 magpie）
+    if pid.lower() in ("magpie", "opendesign") or "magpie" in base:
         return _magpie_video_factory()
     factory_fn = _VIDEO_REGISTRY.get(pid.lower())
     if factory_fn is None:

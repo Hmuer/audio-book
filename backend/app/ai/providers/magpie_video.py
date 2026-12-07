@@ -5,12 +5,17 @@
 - GET  {base}/v1/videos/{id}       查状态
 - GET  {base}/v1/videos/{id}/content  取 MP4
 
-实测约束（2026-12-07，magpie 网关）：
+实测约束（2026-12-07，magpie 网关 / OpenDesign 视频通道）：
 - `prompt` 必填（空则 400 "say what to film in prompt"）；
-- 首帧 `input_reference` 必须是 data URL 或 multipart 文件，传 http URL 会被拒；
-- `duration` 只接受 4 或 5 秒（越界会被夹到该区间后再提交）；
+- 纯文生视频：`{model, prompt, duration, ratio, resolution}` → 200；
+- 图生视频：`input_reference` **必须是对象** `{"image_url": "data:image/png;base64,..."}`；
+  传字符串（data URL 或裸 base64）会被 400 拒绝；
+- 首帧图必须是真实尺寸（如 720x1280）；1x1 图会提交成功但任务最终 failed；
+- `duration` 按模型能力夹取：Seedance 2.5/Flash 4–30 秒，MAGI-2 只能 4 或 5 秒；
+- `resolution`：Seedance Flash 720p/480p，MAGI-2 只能 1080p，Wan 2.7 720p/1080p；
+- 状态值为 `queued` / `in_progress` / `completed` / `failed`；
+- 实测耗时：Seedance 2.5 Flash 约 40–60 秒/5 秒镜头；MAGI-2 约 3.5 分钟；
 - 报文为 OpenAI 风格 `{"error": {"message": ..., "type": "invalid_request_error"}}`；
-- 出片慢（分钟级），必须异步轮询；
 - 网络 / 5xx 失败时用同一个 Idempotency-Key 重试（最多 3 次），不会重复提交任务。
 
 base_url / api_key 取法：优先用激活视频厂商自身的配置；该厂商没配 key 时回退到
@@ -37,19 +42,56 @@ DEFAULT_MODEL = ""
 def _new_client(timeout: httpx.Timeout) -> httpx.AsyncClient:
     """httpx 客户端工厂（测试替换点；生产直接构造真实客户端）。"""
     return httpx.AsyncClient(timeout=timeout)
-_DURATION_MIN = 4
-_DURATION_MAX = 5
 _SUBMIT_RETRIES = 3
 _IMAGE_MIME = {b"\x89PNG\r\n\x1a\n": "image/png", b"\xff\xd8\xff": "image/jpeg"}
 
+#: 各模型的实测能力（按 model id 子串匹配，未知模型用保守默认）
+_MODEL_CAPS: tuple[tuple[str, dict], ...] = (
+    ("seedance", {"duration_min": 4, "duration_max": 30,
+                  "resolutions": ("480p", "720p"), "default_resolution": "720p"}),
+    ("magi-2", {"duration_min": 4, "duration_max": 5,
+                "resolutions": ("1080p",), "default_resolution": "1080p"}),
+    ("wan-2.7", {"duration_min": 4, "duration_max": 10,
+                 "resolutions": ("720p", "1080p"), "default_resolution": "720p"}),
+)
+_FALLBACK_CAPS = {"duration_min": 4, "duration_max": 5,
+                  "resolutions": ("480p", "720p", "1080p"), "default_resolution": "720p"}
 
-def clamp_duration(seconds: int) -> int:
-    """MAGI/Seedance 通道只接受 4 或 5 秒。"""
+
+def model_caps(model: str) -> dict:
+    """按模型 id 返回能力（duration 范围 / resolution 列表 / 默认分辨率）。"""
+    name = (model or "").lower()
+    for key, caps in _MODEL_CAPS:
+        if key in name:
+            return dict(caps)
+    return dict(_FALLBACK_CAPS)
+
+
+def clamp_duration(seconds: int, model: str = "") -> int:
+    """按模型能力夹取时长（Seedance 4–30，MAGI-2 4–5，未知模型保守 4–5）。"""
+    caps = model_caps(model)
     try:
         n = int(seconds or 5)
     except (TypeError, ValueError):
         n = 5
-    return max(_DURATION_MIN, min(_DURATION_MAX, n))
+    return max(caps["duration_min"], min(caps["duration_max"], n))
+
+
+def resolve_resolution(model: str, requested: str) -> str:
+    """配置的 resolution 不在模型支持列表时，回退到该模型默认分辨率。"""
+    caps = model_caps(model)
+    want = (requested or "").strip()
+    if want in caps["resolutions"]:
+        return want
+    if want:
+        logger.info("[drama] 模型 %s 不支持 resolution=%s，改用 %s",
+                    model, want, caps["default_resolution"])
+    return caps["default_resolution"]
+
+
+def build_image_reference(image_path: str) -> dict:
+    """首帧参考图：网关要求对象形式 `{"image_url": data URL}`（传字符串会 400）。"""
+    return {"image_url": image_to_data_url(image_path)}
 
 
 def image_to_data_url(image_path: str) -> str:
@@ -139,18 +181,26 @@ class MagpieVideoProvider(BaseVideoProvider):
                      seconds: int = 5, *, idem_key: str | None = None) -> str:
         """提交图生视频任务，返回 task_id。
 
-        image_path 为本地首帧图；转成 data URL 放入 `input_reference`（网关不接受 http URL）。
+        首帧图转 data URL 后以对象形式放入 `input_reference`：
+        `{"image_url": "data:image/png;base64,..."}`（传字符串会被网关 400）。
+        duration 按模型能力夹取；ratio/resolution 读设置（不支持的 resolution 自动回退）。
         网络 / 5xx 失败用同一个 Idempotency-Key 重试，不会重复建任务。
         """
+        from ...core.config import settings
+
         if not (prompt or "").strip():
             raise ValueError("视频提示词不能为空（网关要求 prompt 必填）")
         body: dict[str, Any] = {
             "model": self.model,
             "prompt": prompt,
-            "duration": clamp_duration(seconds),
+            "duration": clamp_duration(seconds, self.model),
+            "ratio": (settings.DRAMA_VIDEO_RATIO or "9:16").strip(),
+            "resolution": resolve_resolution(
+                self.model, settings.DRAMA_VIDEO_RESOLUTION or "720p",
+            ),
         }
         if image_path:
-            body["input_reference"] = image_to_data_url(image_path)
+            body["input_reference"] = build_image_reference(image_path)
         key = idem_key or idempotency_key(self.model, prompt, image_path, seconds)
         resp = await self._request("POST", f"{self.base_url}/videos", json_body=body,
                                    idem_key=key)
@@ -216,6 +266,7 @@ class MagpieVideoProvider(BaseVideoProvider):
             logger.warning("[drama] 视频任务取消失败 task_id=%s: %s", task_id, e)
 
 
+# 实测状态值：queued / in_progress / completed / failed（兼容其它厂商的常见命名）
 _STATUS_MAP = {
     "queued": "pending", "pending": "pending", "created": "pending", "submitted": "pending",
     "in_progress": "rendering", "processing": "rendering", "running": "rendering",

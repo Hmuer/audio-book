@@ -14,9 +14,12 @@ import pytest
 from backend.app.ai.providers import magpie_video as mv
 from backend.app.ai.providers.magpie_video import (
     MagpieVideoProvider,
+    build_image_reference,
     clamp_duration,
     idempotency_key,
     image_to_data_url,
+    model_caps,
+    resolve_resolution,
 )
 from sqlalchemy import select
 
@@ -100,20 +103,59 @@ async def test_submit_builds_data_url_and_idempotency_key(tmp_path, monkeypatch)
     assert req.headers["Authorization"] == "Bearer k"
     body = json.loads(req.content)
     expected = "data:image/png;base64," + base64.b64encode(_png()).decode()
-    assert body["input_reference"] == expected
+    # 实测：input_reference 必须是对象 {"image_url": data URL}，传字符串会 400
+    assert body["input_reference"] == {"image_url": expected}
+    assert body["input_reference"]["image_url"].startswith("data:image/png;base64,")
     assert body["model"] == "opendesign/x" and body["prompt"] == "镜头推进"
     assert body["duration"] == 5
 
 
-def test_clamp_duration_and_data_url_mime(tmp_path):
-    assert clamp_duration(3) == 4
-    assert clamp_duration(5) == 5
-    assert clamp_duration(9) == 5
+def test_clamp_duration_per_model(tmp_path):
+    seedance = "opendesign/doubao-seedance-2-5-flash-261115"
+    # Seedance 4–30
+    assert clamp_duration(3, seedance) == 4
+    assert clamp_duration(5, seedance) == 5
+    assert clamp_duration(40, seedance) == 30
+    # MAGI-2 只能 4/5
+    assert clamp_duration(9, "opendesign/magi-2") == 5
+    assert clamp_duration(3, "opendesign/magi-2") == 4
+    # 未知模型保守 4–5
+    assert clamp_duration(9, "some/unknown") == 5
+    assert model_caps(seedance)["duration_max"] == 30
+    # resolution 回退到模型默认
+    assert resolve_resolution(seedance, "720p") == "720p"
+    assert resolve_resolution(seedance, "1080p") == "720p"
+    assert resolve_resolution("opendesign/magi-2", "720p") == "1080p"
+    assert resolve_resolution("opendesign/wan-2.7", "1080p") == "1080p"
+
     jpg = tmp_path / "a.jpg"
     jpg.write_bytes(b"\xff\xd8\xff" + b"0" * 20)
     assert image_to_data_url(str(jpg)).startswith("data:image/jpeg;base64,")
+    assert build_image_reference(str(jpg)) == {
+        "image_url": image_to_data_url(str(jpg)),
+    }
     assert idempotency_key("a", 1) == idempotency_key("a", 1)
     assert idempotency_key("a", 1) != idempotency_key("a", 2)
+
+
+@pytest.mark.asyncio
+async def test_submit_includes_ratio_and_resolution(tmp_path, monkeypatch):
+    img = tmp_path / "shot.png"
+    img.write_bytes(_png())
+    transport = _Transport([httpx.Response(200, json={"id": "vid_r"})])
+    monkeypatch.setattr(mv, "_new_client", _client(transport))
+    from backend.app.core import config as cfgmod
+
+    monkeypatch.setattr(cfgmod.settings, "DRAMA_VIDEO_RATIO", "9:16")
+    monkeypatch.setattr(cfgmod.settings, "DRAMA_VIDEO_RESOLUTION", "1080p")
+    p = MagpieVideoProvider(model="opendesign/doubao-seedance-2-5-flash-261115",
+                            api_key="k", base_url="https://magpie.test/v1")
+    await p.submit("镜头", image_path=str(img), seconds=5)
+    body = json.loads(transport.requests[0].content)
+    assert body["ratio"] == "9:16"
+    # Seedance 不支持 1080p → 回退 720p
+    assert body["resolution"] == "720p"
+    assert body["duration"] == 5
 
 
 @pytest.mark.asyncio
@@ -213,6 +255,12 @@ async def test_get_video_none_when_model_unset(_isolate_data_dir, monkeypatch):
     assert isinstance(prov, MagpieVideoProvider)
     assert prov.model == "opendesign/magi-2" and prov.base_url == "https://magpie.test/v1"
 
+    # 激活视频厂商 id 是 opendesign、base_url 指向 magpie 时同样走该通道
+    monkeypatch.setattr(cfgmod, "get_active", lambda kind: ("opendesign", "m", {
+        "id": "opendesign", "base_url": "https://magpie.test/v1", "api_key": "k",
+    }))
+    assert isinstance(ai_factory.get_video(), MagpieVideoProvider)
+
 
 def test_settings_registered():
     from backend.app.api.routes import _EDITABLE_SETTINGS
@@ -220,8 +268,15 @@ def test_settings_registered():
 
     assert _EDITABLE_SETTINGS["DRAMA_VIDEO_MODEL"][1] == "AI漫剧"
     assert _EDITABLE_SETTINGS["DRAMA_VIDEO_POLL_INTERVAL_SEC"][0] == "int"
-    assert settings.DRAMA_VIDEO_MODEL == ""
-    assert settings.DRAMA_VIDEO_POLL_INTERVAL_SEC == 30
+    assert _EDITABLE_SETTINGS["DRAMA_VIDEO_RESOLUTION"][0] == "str"
+    assert _EDITABLE_SETTINGS["DRAMA_VIDEO_RATIO"][0] == "str"
+    # 默认用实测可用的 Seedance 2.5 Flash（720p、最快）
+    assert settings.DRAMA_VIDEO_MODEL == "opendesign/doubao-seedance-2-5-flash-261115"
+    assert settings.DRAMA_VIDEO_POLL_INTERVAL_SEC == 10
+    assert settings.DRAMA_VIDEO_RESOLUTION == "720p"
+    assert settings.DRAMA_VIDEO_RATIO == "9:16"
+    # 单镜超时上限 35 分钟
+    assert settings.DRAMA_VIDEO_TIMEOUT_SECONDS == 2100
 
 
 # ---------------------------------------------------------------------------
@@ -280,8 +335,8 @@ async def test_episode_video_ready_downloads_and_records_cost(_isolate_data_dir,
     assert res["ready"] == 1 and res["failed"] == 0
     prompt, seconds, key = prov.submits[0]
     assert "图生视频" in prompt and "林昭贴墙移动" in prompt and seconds == 5
-    # 退避：30s → 60s
-    assert patch_sleep == [30.0, 60.0]
+    # 退避：10s → 20s（封顶 30s）
+    assert patch_sleep == [10.0, 20.0]
     async with get_session_factory()() as s:
         shot = (await s.execute(select(DramaShot))).scalars().first()
         assert shot.video_status == "ready"

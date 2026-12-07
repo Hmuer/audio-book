@@ -706,14 +706,22 @@ MiniMax TTS 的 Token Plan 额度按 **5 小时滚动窗口**重置。日报不�
   `PATCH /api/drama/assets/{id}` 改过的字段记入 `_locked_by_user`，重跑不覆盖；道具不出定妆图。
 - **无视频降级**：`get_video()` 为空时 `video` stage 409「未配置视频模型」，
   集 `video_status=pending_model`；`compose` 在 `voiced` 状态直接出图文版（静帧 + 音轨 + 字幕）。
-- **视频模型（magpie 通道）**：激活厂商为 `magpie`（或 base_url 含 magpie）且
-  `DRAMA_VIDEO_MODEL` 非空时启用，走 `POST {base}/v1/videos` 异步任务制
-  （`MagpieVideoProvider`：首帧分镜图转 data URL 放入 `input_reference`，`duration` 夹到 4–5 秒，
-  提交带 `Idempotency-Key`，网络/5xx 同 key 重试最多 3 次）。出片为分钟级慢任务：轮询从
-  `DRAMA_VIDEO_POLL_INTERVAL_SEC`（默认 30s）指数退避到 2 分钟，单镜上限
-  `DRAMA_VIDEO_TIMEOUT_SECONDS`（默认 35 分钟），就绪后取回 MP4 落 `drama/{id}/video/`。
-  `DRAMA_VIDEO_MODEL` 默认空 = 未配置；模型 id 需在 magpie 侧被标记为视频模型
-  （否则网关返回 400「… can't make videos」）。当前通道畅用期成本按单价表记 0（`estimated`）。
+- **视频模型（magpie `/v1/videos` 通道）**：激活厂商为 `magpie`（或 base_url 含 magpie）时启用，
+  走 `POST {base}/v1/videos` 异步任务制（`MagpieVideoProvider`）。实测参数格式：
+  - 文生视频：`{model, prompt, duration, ratio, resolution}`；
+  - 图生视频：`input_reference` **必须是对象** `{"image_url": "data:image/png;base64,..."}`，
+    传字符串（data URL 或裸 base64）会被 400 拒绝；首帧图需真实尺寸，1x1 会提交成功但最终 failed；
+  - `duration` 按模型能力夹取：Seedance 2.5/Flash 4–30 秒，MAGI-2 只能 4–5 秒；
+  - `resolution`：Seedance Flash 720p/480p、MAGI-2 仅 1080p、Wan 2.7 720p/1080p，
+    配置了模型不支持的值时自动回退该模型默认分辨率；`ratio` 默认 9:16 竖屏；
+  - 提交带 `Idempotency-Key`，网络/5xx 同 key 重试最多 3 次，4xx 不重试并透传网关报文。
+
+  `DRAMA_VIDEO_MODEL` 默认 `opendesign/doubao-seedance-2-5-flash-261115`（实测可用、720p、最快），
+  可切换 `opendesign/magi-2` / `opendesign/wan-2.7`；置空 = 未配置（video 阶段 409）。
+  实测出片：Seedance 2.5 Flash 约 40–60 秒/5 秒镜头，MAGI-2 约 3.5 分钟（远快于早期文档）。
+  轮询从 `DRAMA_VIDEO_POLL_INTERVAL_SEC`（默认 10s）指数退避、封顶 30 秒；单镜上限
+  `DRAMA_VIDEO_TIMEOUT_SECONDS`（默认 2100s = 35 分钟），就绪后取回 MP4 落
+  `drama/{id}/video/`（约 6MB/5 秒）。畅用期成本按单价表记 0（`estimated`）。
 - **数据表**：`drama_projects` 扩展列 + `drama_episodes / drama_assets / drama_shots /
   drama_generation_task / drama_queue_items / drama_usage`；旧库启动自动补列/补索引。
 - **预算熔断**：每次模型调用写 `drama_usage` 明细并同事务累加 `spent_cny`；

@@ -483,10 +483,12 @@ class Settings(BaseSettings):
     DRAMA_MAX_EPISODES: int = 100  # 单项目集数上限
     DRAMA_IMAGE_CONCURRENCY: int = 2  # 分镜图 / 资产图生成并发
     DRAMA_IMAGE_TIMEOUT_SECONDS: int = 240  # 单图生成超时（与封面一致）
-    DRAMA_VIDEO_TIMEOUT_SECONDS: int = 1200  # 单镜视频轮询超时
-    # 视频模型 id（经 magpie /v1/videos 通道）；空 = 未配置，video 阶段返回 409「未配置视频模型」
-    DRAMA_VIDEO_MODEL: str = ""
-    DRAMA_VIDEO_POLL_INTERVAL_SEC: int = 30  # 单镜视频轮询起始间隔（指数退避到 2 分钟）
+    DRAMA_VIDEO_TIMEOUT_SECONDS: int = 2100  # 单镜视频轮询超时（35 分钟）
+    # 视频模型 id（经 magpie /v1/videos 通道）；空 = 未配置，video 阶段返回 409
+    DRAMA_VIDEO_MODEL: str = "opendesign/doubao-seedance-2-5-flash-261115"
+    DRAMA_VIDEO_POLL_INTERVAL_SEC: int = 10  # 首轮轮询间隔（指数退避，封顶 30 秒）
+    DRAMA_VIDEO_RESOLUTION: str = "720p"  # 输出分辨率（模型不支持时回退该模型默认值）
+    DRAMA_VIDEO_RATIO: str = "9:16"  # 画幅（漫剧默认竖屏）
     DRAMA_BUDGET_CNY_PER_PROJECT: float = 8.0  # 单项目成本熔断阈值（元）
     # 单价表（元 / 千token、元 / 张、元 / 千字、元 / 秒）
     DRAMA_MODEL_PRICES: str = _json.dumps({

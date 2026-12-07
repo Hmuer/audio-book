@@ -1,6 +1,7 @@
 """视频阶段编排：BaseVideoProvider submit/poll/download（§8.6）。无激活模型返回 pending_model。
 
-出片是分钟级慢任务：轮询从 `DRAMA_VIDEO_POLL_INTERVAL_SEC` 起指数退避到 2 分钟，
+出片是分钟级慢任务（实测 Seedance 2.5 Flash 约 40–60 秒/5 秒镜头，MAGI-2 约 3.5 分钟）：
+轮询从 `DRAMA_VIDEO_POLL_INTERVAL_SEC`（默认 10s）起指数退避、封顶 30 秒；
 单镜上限 `DRAMA_VIDEO_TIMEOUT_SECONDS`（默认 35 分钟）；提交失败用同一个
 Idempotency-Key 重试，不会重复建任务。产物取回后落 drama 产物目录。
 """
@@ -20,12 +21,12 @@ from .usage import check_budget, estimate_cost, record_usage
 
 logger = logging.getLogger(__name__)
 
-_POLL_MAX_SECONDS = 120.0
+_POLL_MAX_SECONDS = 30.0  # 实测 Seedance 40–60s 出片，30 秒封顶足够
 _DEFAULT_TIMEOUT_SECONDS = 35 * 60
 
 
 def _poll_start_seconds() -> float:
-    return max(5.0, float(settings.DRAMA_VIDEO_POLL_INTERVAL_SEC or 30))
+    return max(5.0, float(settings.DRAMA_VIDEO_POLL_INTERVAL_SEC or 10))
 
 
 def _timeout_seconds() -> int:
@@ -132,7 +133,7 @@ def _shot_idempotency_key(drama_id: str, episode_id: str, shot: DramaShot) -> st
 
 
 async def _poll_until_done(provider, task_id: str, timeout: int) -> dict:
-    """指数退避轮询：起始 DRAMA_VIDEO_POLL_INTERVAL_SEC，封顶 2 分钟；超时按失败处理。"""
+    """指数退避轮询：起始 DRAMA_VIDEO_POLL_INTERVAL_SEC（默认 10s），封顶 30s；超时按失败处理。"""
     deadline = time.monotonic() + timeout
     interval = _poll_start_seconds()
     result: dict = {"status": "pending"}
