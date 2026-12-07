@@ -109,8 +109,8 @@ function useMediaUrl(kind: 'shot-image' | 'shot-audio' | 'shot-video' | 'asset-i
   return { url, failed };
 }
 
-/** 分镜图（带失败占位与加载态） */
-function ShotImage({ shot, aspect }: { shot: DramaShot; aspect: string }) {
+/** 分镜图（带失败占位与加载态；有图时点击打开大图预览） */
+function ShotImage({ shot, aspect, onOpen }: { shot: DramaShot; aspect: string; onOpen?: () => void }) {
   const ready = shot.image_status === 'ready' || shot.image_status === 'stale';
   const { url, failed } = useMediaUrl('shot-image', shot.id, `${shot.image_status}:${shot.image_seed}`, ready);
   const box = aspect === '16:9' ? 'aspect-[16/9]' : 'aspect-[9/16]';
@@ -128,8 +128,13 @@ function ShotImage({ shot, aspect }: { shot: DramaShot; aspect: string }) {
       </div>
     );
   }
+  // 用 button 承载缩略图：Enter / Space 原生可打开，键盘可达
   return (
-    <div className={`${box} w-full overflow-hidden surface relative`} style={{ borderRadius: 'var(--radius-sm)' }}>
+    <button type="button" onClick={onOpen} disabled={!url || !onOpen}
+      aria-label={`查看第 ${shot.idx} 镜大图`}
+      title={url ? '点击查看大图' : undefined}
+      className={`${box} w-full overflow-hidden surface relative block p-0 border-0 text-left group focus-ring`}
+      style={{ borderRadius: 'var(--radius-sm)', cursor: url && onOpen ? 'zoom-in' : 'default' }}>
       {url
         ? <img src={url} alt={`分镜 ${shot.idx}`} className="w-full h-full object-cover" />
         : <div className="skeleton w-full h-full" />}
@@ -138,7 +143,77 @@ function ShotImage({ shot, aspect }: { shot: DramaShot; aspect: string }) {
           title="分镜表已改动，建议重新生成"
           style={{ background: 'rgb(var(--status-warn-dot))', boxShadow: '0 0 0 2px rgb(var(--ink-100))' }} />
       )}
-    </div>
+      {url && onOpen && (
+        <span className="pointer-events-none absolute inset-x-0 bottom-0 px-1.5 py-1 text-[9.5px] text-white opacity-0 group-hover:opacity-100 transition-opacity"
+          style={{ background: 'rgba(0,0,0,0.55)' }}>查看大图</span>
+      )}
+    </button>
+  );
+}
+
+/**
+ * 分镜大图预览（lightbox）。
+ * 关闭方式：点遮罩 / Esc / 右上角关闭按钮。竖图最大 90vh，移动端占满宽度。
+ * 不做任何质量自动判定（每镜一次模型调用，本轮不做）。
+ */
+function ShotLightbox({ shot, onClose }: { shot: DramaShot | null; onClose: () => void }) {
+  const ready = !!shot && (shot.image_status === 'ready' || shot.image_status === 'stale');
+  const { url, failed } = useMediaUrl(
+    'shot-image', shot?.id ?? 0, shot ? `${shot.image_status}:${shot.image_seed}` : '', ready,
+  );
+
+  useEffect(() => {
+    if (!shot) return;
+    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') onClose(); };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [shot, onClose]);
+
+  if (!shot || typeof document === 'undefined') return null;
+
+  const status = shot.image_status === 'stale'
+    ? { label: '建议重出', tone: 'warn' as const }
+    : shot.image_status === 'failed'
+      ? { label: '失败', tone: 'bad' as const }
+      : { label: '已出图', tone: 'ok' as const };
+
+  return createPortal(
+    <div className="fixed inset-0 z-[90] grid place-items-center p-3 sm:p-6"
+      style={{ background: 'rgba(0,0,0,0.82)' }}
+      onMouseDown={onClose}
+      role="dialog" aria-modal="true" aria-label={`第 ${shot.idx} 镜大图预览`}>
+      <div className="relative flex flex-col items-center gap-2 max-w-full"
+        onMouseDown={e => e.stopPropagation()}>
+        <button type="button" onClick={onClose} aria-label="关闭大图"
+          className="absolute -top-1 -right-1 z-10 w-7 h-7 grid place-items-center transition-all text-ink-700 hover:text-ink-900"
+          style={{ background: 'rgb(var(--ink-100))', border: '1px solid rgb(var(--ink-300))', borderRadius: 'var(--radius-xs)' }}>
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><line x1="18" y1="6" x2="6" y2="18" /><line x1="6" y1="6" x2="18" y2="18" /></svg>
+        </button>
+        {failed ? (
+          <div className="w-[min(92vw,420px)] h-40 grid place-items-center"
+            style={{ background: 'rgb(var(--ink-100))', border: '1px solid rgb(var(--ink-300))', borderRadius: 'var(--radius-sm)' }}>
+            <span className="text-[12px]" style={{ color: 'rgb(var(--status-error-fg))' }}>图片加载失败</span>
+          </div>
+        ) : url ? (
+          <img src={url} alt={`分镜 ${shot.idx} 大图`}
+            className="w-full sm:w-auto max-w-full max-h-[90vh] object-contain"
+            style={{ borderRadius: 'var(--radius-sm)' }} />
+        ) : (
+          <div className="w-[min(92vw,420px)] h-60 skeleton" />
+        )}
+        <div className="flex items-center gap-2 flex-wrap justify-center">
+          <span className="text-[12px] text-white tabular-nums">第 {shot.idx} 镜</span>
+          <Chip label={status.label} tone={status.tone} />
+          {shot.scene_no && <span className="text-[11px] text-ink-500 font-mono">{shot.scene_no}</span>}
+        </div>
+        {shot.scene_desc && (
+          <div className="text-[11.5px] text-ink-600 max-w-[min(92vw,560px)] text-center leading-5 break-words">
+            {shot.scene_desc}
+          </div>
+        )}
+      </div>
+    </div>,
+    document.body
   );
 }
 
@@ -292,6 +367,7 @@ export default function DramaWorkbenchPage({ id }: { id: string }) {
   const [busyStage, setBusyStage] = useState<DramaStage | null>(null);
   const [confirm, setConfirm] = useState<null | { title: string; desc?: string; danger?: boolean; confirmText: string; onConfirm: () => void }>(null);
   const [mobileActionOpen, setMobileActionOpen] = useState(false);
+  const [lightboxShot, setLightboxShot] = useState<DramaShot | null>(null);
 
   // ---- 分镜 HITL 编辑态 ----
   const [draftShots, setDraftShots] = useState<DramaShotInput[]>([]);
@@ -835,7 +911,7 @@ export default function DramaWorkbenchPage({ id }: { id: string }) {
           </div>
           <div className="flex items-center gap-2">
             {ratio.failed > 0 && (
-              <StageButton stage="shots" label="只补失败镜" compact />
+              <StageButton stage="shots" label="只补失败镜" compact variant="secondary" />
             )}
             <StageButton stage="shots" label={shots.length ? '重新生成本集分镜图' : '生成本集分镜图'} />
           </div>
@@ -852,7 +928,7 @@ export default function DramaWorkbenchPage({ id }: { id: string }) {
             <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 gap-2.5">
               {shots.map(s => (
                 <div key={s.id} className="space-y-1">
-                  <ShotImage shot={s} aspect={project.aspect_ratio} />
+                  <ShotImage shot={s} aspect={project.aspect_ratio} onOpen={() => setLightboxShot(s)} />
                   <div className="flex items-center justify-between gap-1">
                     <span className="text-[10.5px] text-ink-500 tabular-nums">#{s.idx}</span>
                     <Chip {...shotStatusMeta(s.image_status)} />
@@ -1284,6 +1360,8 @@ export default function DramaWorkbenchPage({ id }: { id: string }) {
         </div>
       </div>
 
+      <ShotLightbox shot={lightboxShot} onClose={() => setLightboxShot(null)} />
+
       <ConfirmDialog
         open={!!confirm}
         title={confirm?.title || ''}
@@ -1297,11 +1375,16 @@ export default function DramaWorkbenchPage({ id }: { id: string }) {
   );
 
   /* ---------------- 内部小组件（依赖当前状态） ---------------- */
-  function StageButton({ stage, label, compact }: { stage: DramaStage; label: string; compact?: boolean }) {
+  function StageButton({ stage, label, compact, variant = 'primary' }: {
+    stage: DramaStage; label: string; compact?: boolean; variant?: 'primary' | 'secondary';
+  }) {
     const s = stageEnabled(stage);
+    // §3.2：同一区域最多一个主按钮。次级操作用紧凑 ghost，避免并排两个 .btn-primary
+    const base = variant === 'secondary' ? 'btn-ghost' : 'btn-primary';
+    const size = compact || variant === 'secondary' ? '!py-1 !px-2.5 text-[11.5px]' : '';
     return (
       <button type="button"
-        className={`btn-primary ${compact ? '!py-1 !px-2.5 text-[11.5px]' : ''} shrink-0`}
+        className={`${base} ${size} shrink-0`}
         disabled={!s.ok || !!busyStage}
         title={s.why}
         onClick={() => submitStage(stage)}>
