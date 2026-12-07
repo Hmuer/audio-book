@@ -886,6 +886,20 @@ export const api = {
   dramaPreviewUrl: (epId: string, variant: 'storyboard' | 'full') =>
     fetchMediaObjectUrl(`/api/drama/episodes/${encodeURIComponent(epId)}/download?variant=${variant}`),
 
+  // 旁白音色列表（后端只读接口）。契约：[{id, name, gender, ...}]；
+  // 兼容 {items:[...]} 包裹形态，返回统一为数组。接口不可用时由调用方降级为「使用默认音色」。
+  dramaVoices: async (): Promise<DramaVoiceOption[]> => {
+    const d = await _fetch<any>('/api/drama/voices');
+    const list = Array.isArray(d) ? d : (Array.isArray(d?.items) ? d.items : []);
+    return list
+      .filter((v: any) => v && typeof v.id === 'string' && v.id)
+      .map((v: any) => ({
+        id: String(v.id),
+        name: String(v.name || v.id),
+        gender: v.gender ? String(v.gender) : null,
+      }));
+  },
+
   // ---------- 漫剧媒体（图片/音频/视频：需带鉴权头 → fetch 成 Blob URL） ----------
   // 契约：GET /api/drama/shots/{id}/image|audio|video、GET /api/drama/assets/{id}/image。
   // <img>/<audio>/<video> 无法带 Authorization 头，统一走 fetchMediaObjectUrl。
@@ -1805,6 +1819,13 @@ export interface DramaAsset {
   image_path: string | null;
   image_seed: number | null;
   status: string;
+}
+
+/** GET /api/drama/voices 的单个音色（字段以后端实际返回为准） */
+export interface DramaVoiceOption {
+  id: string;
+  name: string;
+  gender: string | null;
 }
 
 export interface DramaQueueEntry {

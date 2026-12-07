@@ -5,7 +5,7 @@ import { createPortal } from 'react-dom';
 import OutlineTab, { AssetGroup } from '@/components/DramaOutlineTab';
 import {
   api, errToLog, getToken,
-  type DramaAsset, type DramaEpisode, type DramaScene, type DramaEpisodeDetail, type DramaProjectDetail,
+  type DramaAsset, type DramaEpisode, type DramaScene, type DramaVoiceOption, type DramaEpisodeDetail, type DramaProjectDetail,
   type DramaShot, type DramaShotInput, type DramaStage, type DramaStatusResp,
   type DramaTask, type DramaUsageItem, type Voice,
 } from '@/lib/api';
@@ -358,6 +358,10 @@ export default function DramaWorkbenchPage({ id }: { id: string }) {
   const [usage, setUsage] = useState<DramaUsageItem[]>([]);
   const [tasks, setTasks] = useState<DramaTask[]>([]);
   const [voices, setVoices] = useState<Voice[]>([]);
+  // 旁白音色（speaker=0 的台词用）：来自 GET /api/drama/voices；不可用时只读展示
+  const [narratorVoices, setNarratorVoices] = useState<DramaVoiceOption[]>([]);
+  const [narratorUnavailable, setNarratorUnavailable] = useState(false);
+  const [narratorSaving, setNarratorSaving] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [epLoading, setEpLoading] = useState(false);
@@ -441,6 +445,10 @@ export default function DramaWorkbenchPage({ id }: { id: string }) {
   // 拉一次音色库（角色绑定音色用；失败不阻塞）
   useEffect(() => {
     api.voices().then(setVoices).catch(() => { /* 音色库不可用时仅隐藏下拉 */ });
+    // 旁白音色列表：为空或失败都降级为只读展示，不影响其它功能
+    api.dramaVoices()
+      .then(list => { setNarratorVoices(list); setNarratorUnavailable(list.length === 0); })
+      .catch(() => { setNarratorVoices([]); setNarratorUnavailable(true); });
   }, []);
 
   // 有任务在跑时轮询刷新（4s）
@@ -508,6 +516,21 @@ export default function DramaWorkbenchPage({ id }: { id: string }) {
     } catch (e) {
       push('error', '添加集失败', errMsg(e));
     }
+  };
+
+  /** 修改旁白音色：PATCH 项目；后端按「下次配音」读取，故提示下次生效 */
+  const saveNarratorVoice = async (voiceId: string) => {
+    if (!project) return;
+    setNarratorSaving(true);
+    try {
+      // 选「使用默认音色」时传空串：后端消费侧 `or ""` 与 None 等价，交给自动兜底
+      await api.dramaPatch(project.id, { narrator_voice_id: voiceId });
+      push('success', '已保存，下次配音生效');
+      await loadProject();
+    } catch (e) {
+      push('error', '保存旁白音色失败', errMsg(e));
+      await loadProject().catch(() => {});
+    } finally { setNarratorSaving(false); }
   };
 
   const unblock = async () => {
@@ -1291,6 +1314,41 @@ export default function DramaWorkbenchPage({ id }: { id: string }) {
             <Kv label="Prompt 版本" value={project.prompt_version || '—'} />
             <Kv label="创建时间" value={project.created_at ? formatDateTime(project.created_at) : '—'} />
             <Kv label="更新时间" value={project.updated_at ? relativeTime(project.updated_at) : '—'} />
+
+            {/* 旁白音色：speaker=0 的台词使用；修改后 PATCH 项目，下次配音生效 */}
+            <div className="pt-2">
+              <div className="text-[11px] text-ink-500 mb-1">旁白音色</div>
+              {narratorUnavailable ? (
+                <div className="text-[11.5px] text-ink-600 leading-5">
+                  {project.narrator_voice_id
+                    ? <span className="font-mono">{project.narrator_voice_id}</span>
+                    : '使用默认音色'}
+                  <span className="text-ink-500"> · 音色列表暂不可用，配音时自动分配</span>
+                </div>
+              ) : (
+                <>
+                  <select className="input !py-1.5 text-[12px]" value={project.narrator_voice_id || ''}
+                    disabled={narratorSaving}
+                    aria-label="旁白音色"
+                    onChange={e => saveNarratorVoice(e.target.value)}>
+                    <option value="">（使用默认音色）</option>
+                    {narratorVoices.map(v => (
+                      <option key={v.id} value={v.id}>
+                        {v.name}{v.gender ? ` · ${v.gender === 'female' ? '女' : v.gender === 'male' ? '男' : v.gender}` : ''}
+                      </option>
+                    ))}
+                    {/* 已有值不在列表里（音色已下架等）时保留原值，避免静默改掉 */}
+                    {project.narrator_voice_id
+                      && !narratorVoices.some(v => v.id === project.narrator_voice_id) && (
+                      <option value={project.narrator_voice_id}>{project.narrator_voice_id}（当前）</option>
+                    )}
+                  </select>
+                  <div className="text-[10.5px] text-ink-500 mt-1">
+                    {narratorSaving ? '保存中…' : '旁白台词使用；修改后下次配音生效'}
+                  </div>
+                </>
+              )}
+            </div>
           </div>
 
           <div className="glass-panel p-4 sm:p-5">

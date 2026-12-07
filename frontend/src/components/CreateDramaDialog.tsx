@@ -2,7 +2,7 @@
 
 import { useEffect, useMemo, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { api, type DramaProject, type InspirationListItem } from '@/lib/api';
+import { api, type DramaProject, type DramaVoiceOption, type InspirationListItem } from '@/lib/api';
 import { genresForAudience, subsOf, NOVEL_GENRES, type Audience } from '@/lib/novelGenres';
 import { dramaErrInfo } from '@/lib/drama';
 
@@ -47,6 +47,11 @@ export default function CreateDramaDialog({ open, onClose, onCreated, push }: Pr
   const [durationSec, setDurationSec] = useState(90);
   const [aspectRatio, setAspectRatio] = useState<'9:16' | '16:9'>('9:16');
   const [scriptText, setScriptText] = useState('');
+  // 旁白音色（speaker=0 的台词用）。接口为空/失败时降级为「使用默认音色」，不阻塞提交
+  const [voices, setVoices] = useState<DramaVoiceOption[]>([]);
+  const [voicesLoading, setVoicesLoading] = useState(false);
+  const [voicesUnavailable, setVoicesUnavailable] = useState(false);
+  const [narratorVoiceId, setNarratorVoiceId] = useState('');
 
   const [busy, setBusy] = useState(false);
   const [aiBusy, setAiBusy] = useState(false);
@@ -69,6 +74,19 @@ export default function CreateDramaDialog({ open, onClose, onCreated, push }: Pr
       .then(d => setInspList(d.items || []))
       .catch(e => setInspError(dramaErrInfo(e).detail || '灵感列表加载失败'))
       .finally(() => setInspLoading(false));
+
+    // 旁白音色：默认选第一个；接口为空或失败 → 降级提示，表单仍可提交（后端有兜底）
+    setVoicesLoading(true);
+    setVoicesUnavailable(false);
+    setNarratorVoiceId('');
+    api.dramaVoices()
+      .then(list => {
+        setVoices(list);
+        if (list.length > 0) setNarratorVoiceId(list[0].id);
+        else setVoicesUnavailable(true);
+      })
+      .catch(() => { setVoices([]); setVoicesUnavailable(true); })
+      .finally(() => setVoicesLoading(false));
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open]);
 
@@ -169,6 +187,7 @@ export default function CreateDramaDialog({ open, onClose, onCreated, push }: Pr
       aspect_ratio: aspectRatio,
       source_type: source === 'paste' ? 'manual' : source,
     };
+    if (narratorVoiceId) body.narrator_voice_id = narratorVoiceId;
     if (source === 'inspiration') body.source_inspiration_id = Number(inspId);
     if (source === 'paste' && scriptText.trim()) body.script_source_text = scriptText.trim();
 
@@ -359,6 +378,30 @@ export default function CreateDramaDialog({ open, onClose, onCreated, push }: Pr
               </select>
             </div>
           </div>
+          {/* 旁白音色：speaker=0 的台词用；接口不可用时降级提示，不阻塞提交 */}
+          <div>
+            <label className={label}>
+              旁白音色 <span className="text-ink-500 font-normal">旁白台词使用；留空则由系统自动分配</span>
+            </label>
+            {voicesUnavailable ? (
+              <div className="rounded-lg px-3 py-2 text-[11.5px] leading-5"
+                style={{ background: 'rgb(var(--ink-50))', border: '1px solid rgb(var(--ink-300))', color: 'rgb(var(--ink-500))' }}>
+                音色列表暂不可用，将使用默认音色（配音时自动分配）。
+              </div>
+            ) : (
+              <select className="input" value={narratorVoiceId} disabled={busy || voicesLoading}
+                onChange={e => setNarratorVoiceId(e.target.value)}>
+                {voicesLoading && <option value="">加载音色…</option>}
+                {!voicesLoading && <option value="">（使用默认音色）</option>}
+                {voices.map(v => (
+                  <option key={v.id} value={v.id}>
+                    {v.name}{v.gender ? ` · ${v.gender === 'female' ? '女' : v.gender === 'male' ? '男' : v.gender}` : ''}
+                  </option>
+                ))}
+              </select>
+            )}
+          </div>
+
           {style === STYLE_CUSTOM && (
             <div>
               <label className={label}>自定义风格描述</label>
