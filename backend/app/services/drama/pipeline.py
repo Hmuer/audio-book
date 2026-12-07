@@ -96,8 +96,15 @@ async def run_stage(
 
     elif stage == "video":
         await _progress(task_id, stage, {"step": "video"})
-        res = await video_mod.generate_episode_video(drama_id, owner_user_id, episode_id)
-        await _progress(task_id, stage, res)
+
+        async def _video_progress(state: dict) -> None:
+            # 每完成一镜更新一次：{"step":"video","done":n,"total":N,"ready":x,"failed":y}
+            await _progress(task_id, stage, {"step": "video", **state})
+
+        res = await video_mod.generate_episode_video(
+            drama_id, owner_user_id, episode_id, progress_cb=_video_progress,
+        )
+        await _progress(task_id, stage, {"step": "video", **res})
 
     elif stage == "compose":
         await _progress(task_id, stage, {"step": "ffmpeg"})

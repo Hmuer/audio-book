@@ -2437,6 +2437,7 @@ _EDITABLE_SETTINGS = {
     "DRAMA_VIDEO_MODEL": ("str", "AI漫剧", "视频模型 id（经 magpie 通道，默认 Seedance 2.5 Flash；空=未配置）"),
     "DRAMA_VIDEO_POLL_INTERVAL_SEC": ("int", "AI漫剧", "单镜视频首轮轮询间隔（秒，指数退避封顶 30 秒）"),
     "DRAMA_VIDEO_RESOLUTION": ("str", "AI漫剧", "视频输出分辨率（720p/1080p；模型不支持时回退该模型默认值）"),
+    "DRAMA_VIDEO_CONCURRENCY": ("int", "AI漫剧", "单集视频并发镜数（1–5，越界自动夹取）"),
     "DRAMA_BUDGET_CNY_PER_PROJECT": ("float", "AI漫剧", "单项目成本熔断阈值（元）"),
     "DRAMA_MODEL_PRICES": ("json", "AI漫剧", "漫剧单价表 JSON（元/千token、元/张、元/千字、元/秒）"),
     "DRAMA_LLM_TIMEOUT": ("int", "AI漫剧", "单次剧本/设定 LLM 超时（秒）"),

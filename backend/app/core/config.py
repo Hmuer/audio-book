@@ -488,6 +488,7 @@ class Settings(BaseSettings):
     DRAMA_VIDEO_MODEL: str = "opendesign/doubao-seedance-2-5-flash-261115"
     DRAMA_VIDEO_POLL_INTERVAL_SEC: int = 10  # 首轮轮询间隔（指数退避，封顶 30 秒）
     DRAMA_VIDEO_RESOLUTION: str = "720p"  # 输出分辨率（模型不支持时回退该模型默认值）
+    DRAMA_VIDEO_CONCURRENCY: int = 3  # 单集视频并发镜数（1–5，越界夹取）
     # 画幅不单独配置：网关不接受 ratio（带即 400），由首帧图比例决定
     DRAMA_BUDGET_CNY_PER_PROJECT: float = 8.0  # 单项目成本熔断阈值（元）
     # 单价表（元 / 千token、元 / 张、元 / 千字、元 / 秒）

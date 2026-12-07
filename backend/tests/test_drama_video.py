@@ -1,6 +1,7 @@
 """magpie 视频通道（/v1/videos）provider 与 video 阶段编排单测（mock httpx，离线）。"""
 from __future__ import annotations
 
+import asyncio
 import base64
 import json
 import struct
@@ -269,6 +270,9 @@ def test_settings_registered():
     assert _EDITABLE_SETTINGS["DRAMA_VIDEO_MODEL"][1] == "AI漫剧"
     assert _EDITABLE_SETTINGS["DRAMA_VIDEO_POLL_INTERVAL_SEC"][0] == "int"
     assert _EDITABLE_SETTINGS["DRAMA_VIDEO_RESOLUTION"][0] == "str"
+    assert _EDITABLE_SETTINGS["DRAMA_VIDEO_CONCURRENCY"] == (
+        "int", "AI漫剧", "单集视频并发镜数（1–5，越界自动夹取）")
+    assert settings.DRAMA_VIDEO_CONCURRENCY == 3
     assert "DRAMA_VIDEO_RATIO" not in _EDITABLE_SETTINGS
     # 默认用实测可用的 Seedance 2.5 Flash（720p、最快）
     assert settings.DRAMA_VIDEO_MODEL == "opendesign/doubao-seedance-2-5-flash-261115"
@@ -428,3 +432,286 @@ async def test_single_shot_regenerate_really_generates(_isolate_data_dir, db_ses
         assert shot.video_status == "ready" and Path(shot.video_path).read_bytes() == b"MP4DATA"
         ep = await s.get(DramaEpisode, "ep_v4")
         assert ep.video_status == "ready" and ep.status == "video_ready"
+
+
+# ---------------------------------------------------------------------------
+# 集内并发（W47）：并发上限 / 失败隔离 / 进度
+# ---------------------------------------------------------------------------
+
+def test_video_concurrency_clamped(monkeypatch):
+    from backend.app.core import config as cfgmod
+
+    for raw, want in ((9, 5), (0, 1), (2, 2), (-3, 1), (None, 3)):
+        monkeypatch.setattr(cfgmod.settings, "DRAMA_VIDEO_CONCURRENCY", raw)
+        assert video_mod._video_concurrency() == want, raw
+
+
+@pytest.mark.asyncio
+async def test_episode_video_respects_concurrency_limit(_isolate_data_dir, db_session,
+                                                        tmp_path, monkeypatch):
+    from backend.app.ai import factory as ai_factory
+    from backend.app.core import config as cfgmod
+
+    monkeypatch.setattr(cfgmod.settings, "DRAMA_VIDEO_CONCURRENCY", 2)
+    await _seed_episode("d_conc", "ep_conc", n_shots=5, tmp_path=tmp_path)
+
+    async def _fast_poll(provider, task_id, timeout):
+        return {"status": "ready"}
+
+    monkeypatch.setattr(video_mod, "_poll_until_done", _fast_poll)
+
+    class _Prov:
+        def __init__(self):
+            self.inflight = 0
+            self.max_inflight = 0
+            self.submits = 0
+
+        async def submit(self, prompt, image_path=None, seconds=5, *, idem_key=None):
+            self.submits += 1
+            self.inflight += 1
+            self.max_inflight = max(self.max_inflight, self.inflight)
+            await asyncio.sleep(0.02)
+            self.inflight -= 1
+            return f"vid_{self.submits}"
+
+        async def poll(self, task_id):
+            return {"status": "ready"}
+
+        async def download(self, task_id, dest_dir, filename=None):
+            p = Path(dest_dir) / filename
+            p.write_bytes(b"MP4")
+            return str(p)
+
+    prov = _Prov()
+    monkeypatch.setattr(ai_factory, "get_video", lambda: prov)
+
+    res = await video_mod.generate_episode_video("d_conc", 1, "ep_conc")
+    assert prov.submits == 5 and prov.max_inflight == 2, "并发上限必须是 2"
+    assert res["ready"] == 5 and res["failed"] == 0
+
+
+@pytest.mark.asyncio
+async def test_one_shot_failure_isolated(_isolate_data_dir, db_session, tmp_path, monkeypatch):
+    from backend.app.ai import factory as ai_factory
+
+    await _seed_episode("d_fail", "ep_fail", n_shots=3, tmp_path=tmp_path)
+
+    async def _fast_poll(provider, task_id, timeout):
+        return {"status": "ready"}
+
+    monkeypatch.setattr(video_mod, "_poll_until_done", _fast_poll)
+
+    class _Prov:
+        def __init__(self):
+            self.n = 0
+
+        async def submit(self, prompt, image_path=None, seconds=5, *, idem_key=None):
+            self.n += 1
+            if self.n == 2:
+                raise RuntimeError("boom on second shot")
+            return f"vid_{self.n}"
+
+        async def poll(self, task_id):
+            return {"status": "ready"}
+
+        async def download(self, task_id, dest_dir, filename=None):
+            p = Path(dest_dir) / filename
+            p.write_bytes(b"MP4")
+            return str(p)
+
+    monkeypatch.setattr(ai_factory, "get_video", lambda: _Prov())
+    res = await video_mod.generate_episode_video("d_fail", 1, "ep_fail")
+    assert res["failed"] == 1 and res["ready"] == 2
+
+
+@pytest.mark.asyncio
+async def test_episode_video_reports_progress_per_shot(_isolate_data_dir, db_session,
+                                                       tmp_path, monkeypatch):
+    from backend.app.ai import factory as ai_factory
+
+    await _seed_episode("d_prog", "ep_prog", n_shots=3, tmp_path=tmp_path)
+
+    async def _fast_poll(provider, task_id, timeout):
+        return {"status": "ready"}
+
+    monkeypatch.setattr(video_mod, "_poll_until_done", _fast_poll)
+
+    class _Prov:
+        async def submit(self, prompt, image_path=None, seconds=5, *, idem_key=None):
+            return "vid"
+
+        async def poll(self, task_id):
+            return {"status": "ready"}
+
+        async def download(self, task_id, dest_dir, filename=None):
+            p = Path(dest_dir) / filename
+            p.write_bytes(b"MP4")
+            return str(p)
+
+    monkeypatch.setattr(ai_factory, "get_video", lambda: _Prov())
+    states: list[dict] = []
+
+    async def _cb(state: dict) -> None:
+        states.append(dict(state))
+
+    await video_mod.generate_episode_video("d_prog", 1, "ep_prog", progress_cb=_cb)
+
+    assert states[0]["step"] == "video"
+    assert states[0]["done"] == 0 and states[0]["total"] == 3
+    done_seq = [s["done"] for s in states]
+    assert done_seq == sorted(done_seq), "done 必须单调递增"
+    assert states[-1]["done"] == 3 and states[-1]["ready"] == 3
+
+
+# ---------------------------------------------------------------------------
+# 断点续跑：复用已有 task_id（W47）
+# ---------------------------------------------------------------------------
+
+async def _seed_submitted(drama_id: str, ep_id: str, task_id: str, tmp_path: Path):
+    await _seed_episode(drama_id, ep_id, n_shots=1, tmp_path=tmp_path)
+    async with get_session_factory()() as s:
+        shot = (await s.execute(select(DramaShot))).scalars().first()
+        shot.video_task_id = task_id
+        shot.video_status = "submitted"
+        await s.commit()
+        return shot.id
+
+
+@pytest.mark.asyncio
+async def test_resume_ready_reuses_task_without_submit(_isolate_data_dir, db_session,
+                                                       tmp_path, monkeypatch, patch_sleep):
+    from backend.app.ai import factory as ai_factory
+
+    shot_id = await _seed_submitted("d_res", "ep_res", "vid_old", tmp_path)
+
+    class _Prov:
+        def __init__(self):
+            self.submits = 0
+
+        async def submit(self, prompt, image_path=None, seconds=5, *, idem_key=None):
+            self.submits += 1
+            return "vid_new"
+
+        async def poll(self, task_id):
+            assert task_id == "vid_old"
+            return {"status": "ready", "url": "https://x/v.mp4"}
+
+        async def download(self, task_id, dest_dir, filename=None):
+            p = Path(dest_dir) / filename
+            p.write_bytes(b"MP4")
+            return str(p)
+
+    prov = _Prov()
+    monkeypatch.setattr(ai_factory, "get_video", lambda: prov)
+    res = await video_mod.generate_episode_video("d_res", 1, "ep_res")
+
+    assert prov.submits == 0, "旧任务 ready 时不得重新提交"
+    assert res["ready"] == 1
+    async with get_session_factory()() as s:
+        shot = await s.get(DramaShot, shot_id)
+        assert shot.video_status == "ready" and shot.video_task_id == "vid_old"
+        assert Path(shot.video_path).read_bytes() == b"MP4"
+
+
+@pytest.mark.asyncio
+async def test_resume_failed_resubmits(_isolate_data_dir, db_session, tmp_path,
+                                       monkeypatch, patch_sleep):
+    from backend.app.ai import factory as ai_factory
+
+    await _seed_submitted("d_rf", "ep_rf", "vid_bad", tmp_path)
+
+    class _Prov:
+        def __init__(self):
+            self.submits = 0
+            self.polls = 0
+
+        async def submit(self, prompt, image_path=None, seconds=5, *, idem_key=None):
+            self.submits += 1
+            return "vid_new"
+
+        async def poll(self, task_id):
+            self.polls += 1
+            if task_id == "vid_bad":
+                return {"status": "failed", "error": "render failed"}
+            return {"status": "ready"}
+
+        async def download(self, task_id, dest_dir, filename=None):
+            p = Path(dest_dir) / filename
+            p.write_bytes(b"MP4")
+            return str(p)
+
+    prov = _Prov()
+    monkeypatch.setattr(ai_factory, "get_video", lambda: prov)
+    res = await video_mod.generate_episode_video("d_rf", 1, "ep_rf")
+    assert prov.submits == 1, "旧任务 failed 后应重新提交一次"
+    assert res["ready"] == 1
+
+
+@pytest.mark.asyncio
+async def test_resume_task_gone_resubmits(_isolate_data_dir, db_session, tmp_path,
+                                          monkeypatch, patch_sleep):
+    from backend.app.ai import factory as ai_factory
+
+    await _seed_submitted("d_rg", "ep_rg", "vid_gone", tmp_path)
+
+    class _Prov:
+        def __init__(self):
+            self.submits = 0
+
+        async def submit(self, prompt, image_path=None, seconds=5, *, idem_key=None):
+            self.submits += 1
+            return "vid_new"
+
+        async def poll(self, task_id):
+            if task_id == "vid_gone":
+                raise RuntimeError("视频模型请求失败（HTTP 404）：task not found")
+            return {"status": "ready"}
+
+        async def download(self, task_id, dest_dir, filename=None):
+            p = Path(dest_dir) / filename
+            p.write_bytes(b"MP4")
+            return str(p)
+
+    prov = _Prov()
+    monkeypatch.setattr(ai_factory, "get_video", lambda: prov)
+    res = await video_mod.generate_episode_video("d_rg", 1, "ep_rg")
+    assert prov.submits == 1, "旧任务 404 失效后应重新提交一次"
+    assert res["ready"] == 1
+
+
+# ---------------------------------------------------------------------------
+# pipeline：video 阶段每镜进度写入任务（保留 step 字段）
+# ---------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_pipeline_video_progress_keeps_step(_isolate_data_dir, db_session,
+                                                  tmp_path, monkeypatch):
+    from backend.app.db.models import DramaGenerationTask, DramaProject
+    from backend.app.services.drama import pipeline as pipeline_mod
+
+    await _seed_episode("d_pipe_v", "ep_pipe_v", n_shots=1, tmp_path=tmp_path)
+    async with get_session_factory()() as s:
+        s.add(DramaProject(id="d_pipe_v", owner_user_id=1, title="p", budget_cny=8.0,
+                           spent_cny=0.0, created_at=_now(), updated_at=_now()))
+        s.add(DramaGenerationTask(id="task_video", owner_user_id=1, drama_id="d_pipe_v",
+                                  episode_id="ep_pipe_v", stage="video", status="running",
+                                  created_at=_now(), updated_at=_now()))
+        await s.commit()
+
+    calls: list[dict] = []
+
+    async def _fake_generate(drama_id, owner, episode_id, *, progress_cb=None):
+        state = {"done": 1, "total": 1, "ready": 1, "failed": 0, "skipped": 0}
+        await progress_cb(state)
+        calls.append(state)
+        return {"ready": 1, "failed": 0, "skipped": 0, "total": 1}
+
+    monkeypatch.setattr(pipeline_mod.video_mod, "generate_episode_video", _fake_generate)
+    await pipeline_mod.run_stage("task_video", "d_pipe_v", "ep_pipe_v", "video", 1)
+
+    assert calls
+    async with get_session_factory()() as s:
+        task = await s.get(DramaGenerationTask, "task_video")
+        progress = json.loads(task.progress_json or "{}")
+        assert progress.get("step") == "video", "最终进度必须保留 step"
+        assert progress.get("ready") == 1 and progress.get("total") == 1

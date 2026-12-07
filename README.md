@@ -724,6 +724,11 @@ MiniMax TTS 的 Token Plan 额度按 **5 小时滚动窗口**重置。日报不�
   轮询从 `DRAMA_VIDEO_POLL_INTERVAL_SEC`（默认 10s）指数退避、封顶 30 秒；单镜上限
   `DRAMA_VIDEO_TIMEOUT_SECONDS`（默认 2100s = 35 分钟），就绪后取回 MP4 落
   `drama/{id}/video/`（约 6MB/5 秒）。畅用期成本按单价表记 0（`estimated`）。
+- **集内并发与断点续跑**：`DRAMA_VIDEO_CONCURRENCY`（默认 3，夹取 1–5）个镜同时
+  提交与轮询，单镜失败不中断整批；任务进度按「每完成一镜」更新
+  `{step:"video", done, total, ready, failed}`，前端不再长时间静止。服务重启/重跑时，
+  已 `submitted` 且带 `video_task_id` 的镜先 poll 旧任务：ready 直接取回落盘（不重复
+  提交、不重复扣费），failed 或任务失效（4xx/找不到）才用原幂等键重新提交。
 - **数据表**：`drama_projects` 扩展列 + `drama_episodes / drama_assets / drama_shots /
   drama_generation_task / drama_queue_items / drama_usage`；旧库启动自动补列/补索引。
 - **预算熔断**：每次模型调用写 `drama_usage` 明细并同事务累加 `spent_cny`；
