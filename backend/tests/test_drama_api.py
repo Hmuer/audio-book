@@ -624,3 +624,39 @@ async def test_patch_asset_locks_fields_and_prop_image_rejected(_isolate_data_di
         r = await c.post(f"/api/drama/assets/{prop_id}/regenerate-image")
         assert r.status_code == 422
         assert "道具不出定妆图" in r.json()["detail"]
+
+
+@pytest.mark.asyncio
+async def test_drama_voices_and_patch_voice_tuning(_isolate_data_dir, admin_token):
+    """GET /api/drama/voices 与 PATCH asset 的 voice_id/voice_speed/voice_pitch。"""
+    from backend.app.db.session import get_session_factory
+
+    async with _client(admin_token) as c:
+        proj = await _create_project(c)
+        async with get_session_factory()() as s:
+            char = DramaAsset(owner_user_id=1, drama_id=proj["id"], kind="character",
+                              name="老者", status="draft")
+            s.add(char)
+            await s.commit()
+            char_id = char.id
+
+        r = await c.get("/api/drama/voices")
+        assert r.status_code == 200, r.text
+        voices = r.json()
+        assert isinstance(voices, list) and voices
+        assert all(v.get("id") and "age_band" in v and "timbre" in v for v in voices)
+
+        r = await c.patch(f"/api/drama/assets/{char_id}", json={
+            "voice_id": "doubao:zh_male_m191_uranus_bigtts",
+            "voice_speed": 0.9,
+            "voice_pitch": -2.5,
+        })
+        assert r.status_code == 200, r.text
+        body = r.json()
+        assert body["voice_id"] == "doubao:zh_male_m191_uranus_bigtts"
+        assert body["voice_speed"] == 0.9
+        assert body["voice_pitch"] == -2.5
+
+        # 越界音高被 schema 拒绝
+        r = await c.patch(f"/api/drama/assets/{char_id}", json={"voice_pitch": 99})
+        assert r.status_code == 422
