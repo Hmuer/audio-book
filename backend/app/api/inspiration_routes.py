@@ -24,6 +24,7 @@ from ..db.session import get_session_factory
 from ..services.drama import create_drama_project
 from ..services.novel.create_job import create_job_row, find_by_idempotency_key
 from ..services.ownership import is_admin_user
+from ..services.inspiration import backoff as backoff_mod
 from ..services.inspiration import collect as collect_mod
 from ..services.inspiration import pipeline
 from ..services.inspiration.constants import (
@@ -184,7 +185,15 @@ def _item_detail(item: InspirationItem, sources: list[dict], gen: dict | None = 
     }
 
 
-def _source_public(s: InspirationSource) -> dict:
+def _source_public(
+    s: InspirationSource, backoff_state: dict[str, dict] | None = None,
+) -> dict:
+    """来源公开字段；`backoff_state` 为 backoff.load_state() 的结果（可省略）。
+
+    仅在原字段之后追加退避相关字段，不修改/删除任何既有字段（前端无需改动）。
+    """
+    entry = (backoff_state or {}).get(str(s.id)) or {}
+    next_at = backoff_mod.entry_next_at(entry)
     return {
         "id": s.id,
         "name": s.name,
@@ -197,6 +206,11 @@ def _source_public(s: InspirationSource) -> dict:
         "last_fetch_at": _dt(s.last_fetch_at),
         "last_status": s.last_status,
         "last_error": s.last_error,
+        # 退避状态（新增字段，旧前端可忽略）
+        "consecutive_failures": int(entry.get("failures") or 0),
+        "next_fetch_at": _dt(next_at),
+        "in_backoff": bool(next_at is not None and next_at > pipeline._utcnow()),
+        "last_error_kind": entry.get("kind") or None,
         "created_at": _dt(s.created_at),
         "updated_at": _dt(s.updated_at),
     }
@@ -355,13 +369,26 @@ async def status(user: User = Depends(get_current_user)):
 # 生成 / 重试 / 熔断
 # =====================================================================
 
+async def _backoff_notice() -> dict:
+    """手动触发前的退避说明：本次会强制重试这些来源（自动运行会跳过它们）。"""
+    forced = await backoff_mod.in_backoff_summary()
+    notice = ""
+    if forced:
+        names = "、".join(x["name"] or f"来源{x['id']}" for x in forced)
+        notice = (
+            f"以下来源处于退避中（连续抓取失败被降频），本次手动触发强制重试：{names}"
+        )
+    return {"backoff_bypassed": forced, "backoff_notice": notice}
+
+
 @router.post("/generate", status_code=202)
 async def generate(req: GenerateReq | None = None, user: User = Depends(get_current_user)):
+    extra = await _backoff_notice()
     try:
-        started = await pipeline.start_run("manual", owner_user_id=user.id)
+        started = await pipeline.start_run("manual", owner_user_id=user.id, force=True)
     except InspirationError as e:
         raise HTTPException(409, str(e))
-    return JSONResponse(status_code=202, content=started)
+    return JSONResponse(status_code=202, content={**started, **extra})
 
 
 @router.post("/reset-circuit")
@@ -374,11 +401,12 @@ async def reset_circuit(user: User = Depends(get_current_user)):
 
 @router.post("/runs/{run_id}/retry", status_code=202)
 async def retry_run(run_id: str, user: User = Depends(get_current_user)):
+    extra = await _backoff_notice()
     try:
         result = await pipeline.retry_run(run_id, owner_user_id=user.id)
     except InspirationError as e:
         raise HTTPException(409, str(e))
-    return JSONResponse(status_code=202, content=result)
+    return JSONResponse(status_code=202, content={**result, **extra})
 
 
 @router.get("/runs")
@@ -458,7 +486,8 @@ async def list_sources(user: User = Depends(get_current_user)):
         if not is_admin_user(user):
             stmt = stmt.where(InspirationSource.owner_user_id == user.id)
         rows = (await s.execute(stmt.order_by(InspirationSource.id))).scalars().all()
-        return {"items": [_source_public(r) for r in rows]}
+        state = await backoff_mod.load_state()
+        return {"items": [_source_public(r, state) for r in rows]}
 
 
 def _validate_source_in(req: SourceIn) -> None:
@@ -539,12 +568,20 @@ async def test_source(source_id: int, user: User = Depends(get_current_user)):
     error = (errors[0].get("error") or "") if errors else ""
     if not signals:
         return {"ok": False, "count": 0, "samples": [], "elapsed_ms": elapsed_ms, "error": error or "未抓取到条目"}
+    # 手动「测试抓取」成功 = 站点已恢复，清掉该来源的退避，让下一轮自动运行重新纳入
+    try:
+        cleared = await backoff_mod.clear_source(source_id)
+    except Exception as e:  # noqa: BLE001 - 清理失败不影响测试结果
+        logger.warning("[inspiration] 来源 %s 测试成功后清退避失败: %s: %s",
+                       source_id, type(e).__name__, e)
+        cleared = False
     return {
         "ok": True,
         "count": len(signals),
         "samples": [s.title for s in signals[:3]],
         "elapsed_ms": elapsed_ms,
         "error": error,
+        "backoff_cleared": cleared,
     }
 
 
@@ -661,14 +698,18 @@ async def regenerate_item(item_id: int, user: User = Depends(get_current_user)):
         genre_pref = (
             f"继承题材偏好：{item.genre_major}/{item.genre_minor}，受众 {item.audience}"
         )
+    extra = await _backoff_notice()
     try:
         started = await pipeline.start_run(
             "manual", owner_user_id=user.id,
-            genre_pref=genre_pref, regenerate_from_item_id=item_id,
+            genre_pref=genre_pref, regenerate_from_item_id=item_id, force=True,
         )
     except InspirationError as e:
         raise HTTPException(409, str(e))
-    return JSONResponse(status_code=202, content={"run_id": started["run_id"], "item_id": None})
+    return JSONResponse(
+        status_code=202,
+        content={"run_id": started["run_id"], "item_id": None, **extra},
+    )
 
 
 # =====================================================================

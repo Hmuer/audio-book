@@ -25,6 +25,7 @@ import httpx
 from bs4 import BeautifulSoup
 
 from ...core.config import get_active, list_providers, settings
+from .backoff import classify_status, parse_retry_after
 from .types import Signal, InspirationError
 
 logger = logging.getLogger(__name__)
@@ -45,6 +46,51 @@ ENRICH_TOTAL_BUDGET_SECONDS = 60.0  # 单次 api 来源补抓阶段的总时间�
 
 _WS_RE = re.compile(r"\s+")
 _UTM_RE = re.compile(r"utm_\w+=[^&]*&?", re.IGNORECASE)
+
+
+class SourceFetchError(InspirationError):
+    """带结构化失败类型的抓取错误，供「来源退避」分类。
+
+    - `kind`：http_429 / http_403 / http_5xx / http_4xx / timeout / network / other；
+    - `status`：HTTP 状态码（非 HTTP 失败为 None）；
+    - `retry_after`：429 时 `Retry-After` 解析出的秒数（优先用于设置等待）。
+    """
+
+    def __init__(
+        self, message: str, *, kind: str = "other",
+        status: int | None = None, retry_after: int | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.kind = kind
+        self.status = status
+        self.retry_after = retry_after
+
+
+def _http_failure(resp: httpx.Response, *, label: str = "HTTP") -> SourceFetchError:
+    """HTTP >=400 → 结构化失败；429 同时取出 Retry-After 秒数。"""
+    status = int(resp.status_code)
+    retry_after = None
+    if status == 429:
+        try:
+            retry_after = parse_retry_after(resp.headers.get("retry-after"))
+        except Exception:  # noqa: BLE001 - 头异常不影响失败分类
+            retry_after = None
+    return SourceFetchError(
+        f"{label} {status}", kind=classify_status(status), status=status,
+        retry_after=retry_after,
+    )
+
+
+def _exception_kind(e: BaseException) -> str:
+    """异常 → 失败类型标签（已知 kind 优先，其次按 httpx 异常分类）。"""
+    kind = getattr(e, "kind", None)
+    if isinstance(kind, str) and kind:
+        return kind
+    if isinstance(e, httpx.TimeoutException):
+        return "timeout"
+    if isinstance(e, httpx.TransportError):
+        return "network"
+    return "other"
 
 
 def _truncate(text: str, limit: int = EXCERPT_LIMIT) -> str:
@@ -377,7 +423,7 @@ async def fetch_title_and_description(
     """
     resp = await _safe_get(client, url, headers={"User-Agent": USER_AGENT}, timeout=timeout)
     if resp.status_code >= 400:
-        raise InspirationError(f"HTTP {resp.status_code}")
+        raise _http_failure(resp)
     soup = BeautifulSoup(_enforce_size(resp), "lxml")
     title = ""
     if soup.title is not None:
@@ -400,7 +446,7 @@ async def _fetch_rss(
     headers = _source_headers(source)
     resp = await _safe_get(client, url, headers=headers, timeout=timeout)
     if resp.status_code >= 400:
-        raise InspirationError(f"HTTP {resp.status_code}")
+        raise _http_failure(resp)
     items = parse_feed_xml(_enforce_size(resp), str(source.get("name") or url))
     return signals_from_rss_items(
         items,
@@ -457,7 +503,7 @@ async def _fetch_html(
     headers = _source_headers(source)
     resp = await _safe_get(client, url, headers=headers, timeout=timeout)
     if resp.status_code >= 400:
-        raise InspirationError(f"HTTP {resp.status_code}")
+        raise _http_failure(resp)
     signals = parse_html_signals(
         _enforce_size(resp),
         config=config,
@@ -573,9 +619,11 @@ async def _call_web_search(
             timeout=timeout,
         )
     except Exception as e:  # noqa: BLE001
-        raise InspirationError(f"magpie web_search 请求失败: {type(e).__name__}")
+        raise SourceFetchError(
+            f"magpie web_search 请求失败: {type(e).__name__}", kind=_exception_kind(e),
+        ) from e
     if resp.status_code >= 400:
-        raise InspirationError(f"magpie web_search HTTP {resp.status_code}")
+        raise _http_failure(resp, label="magpie web_search HTTP")
     return resp.json()
 
 
@@ -705,16 +753,22 @@ async def collect_sources(
         source_id = src.get("id")
         if isinstance(res, BaseException):
             # 理论上到不了这里（_fetch_one 已逐源容错），保险起见仍不阻断
-            res = ([], {"source": name, "error": f"{type(res).__name__}: {res}"})
+            res = ([], {
+                "source": name, "error": f"{type(res).__name__}: {res}",
+                "kind": _exception_kind(res), "retry_after": None,
+            })
         batch, err = res
         if err:
             errors.append(err)
             logger.warning("[inspiration] 来源失败 %s: %s", name, err.get("error"))
         if statuses is not None and source_id is not None:
+            # kind / retry_after 供「来源退避」分类（见 inspiration/backoff.py）
             statuses[int(source_id)] = {
                 "ok": err is None,
                 "error": (err or {}).get("error") or "",
                 "count": len(batch),
+                "kind": (err or {}).get("kind") or "",
+                "retry_after": (err or {}).get("retry_after"),
             }
         for s in batch:
             s.sid = _sid(s.url, start_idx)
@@ -764,6 +818,16 @@ async def _fetch_one(
             return await _fetch_html(client, source, timeout=timeout)
         if source_type == "api":
             return await _fetch_api(client, source, timeout=timeout)
-        return [], {"source": name, "error": f"未知来源类型 {source_type}"}
+        return [], {
+            "source": name, "error": f"未知来源类型 {source_type}",
+            "kind": "config", "retry_after": None,
+        }
     except Exception as e:  # noqa: BLE001 - 单源失败不阻断整次运行
-        return [], {"source": name, "error": f"{type(e).__name__}: {e}"}
+        retry_after = getattr(e, "retry_after", None)
+        return [], {
+            "source": name,
+            "error": f"{type(e).__name__}: {e}",
+            "kind": _exception_kind(e),
+            "status": getattr(e, "status", None),
+            "retry_after": retry_after if isinstance(retry_after, int) else None,
+        }

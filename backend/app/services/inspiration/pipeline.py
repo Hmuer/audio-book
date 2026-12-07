@@ -34,6 +34,7 @@ from ...db.models import (
     InspirationSource,
 )
 from ...db.session import get_session_factory
+from . import backoff as backoff_mod
 from . import collect as collect_mod
 from . import dedupe as dedupe_mod
 from . import distill as distill_mod
@@ -267,8 +268,12 @@ async def start_run(
     run_date: date | None = None,
     genre_pref: str = "",
     regenerate_from_item_id: int | None = None,
+    force: bool = False,
 ) -> dict[str, Any]:
     """启动一次运行（手动/自动/补跑）。已运行/熔断/禁用时抛 InspirationError。
+
+    `force=True`（手动触发/重试）会绕过「来源退避」，强制重试处于退避期的来源；
+    自动/补跑用默认值 False，退避期的来源直接跳过，不再打扰源站。
 
     幂等兜底：同一 run_date 已有 auto/auto_catchup 记录时，唯一索引
     ux_inspiration_runs_auto_date 会让插入抛 IntegrityError → 回滚并跳过，
@@ -312,8 +317,11 @@ async def start_run(
                 logger.info("[inspiration] %s 当天已有自动运行记录，跳过（run_date=%s）", trigger, run_date)
                 raise InspirationError("当天已存在自动运行记录，跳过")
         _current_run_id = run_id
-        asyncio.create_task(_run_guarded(run_id, owner_user_id, genre_pref))
-        logger.info("[inspiration] 运行已启动 run_id=%s trigger=%s run_date=%s", run_id, trigger, run_date)
+        asyncio.create_task(_run_guarded(run_id, owner_user_id, genre_pref, force=force))
+        logger.info(
+            "[inspiration] 运行已启动 run_id=%s trigger=%s run_date=%s force=%s",
+            run_id, trigger, run_date, force,
+        )
         return {"run_id": run_id, "started_at": now.isoformat()}
 
 
@@ -345,7 +353,7 @@ async def retry_run(run_id: str, *, owner_user_id: int | None) -> dict[str, Any]
             genre_pref = ""
             await s.commit()
         _current_run_id = run_id
-        asyncio.create_task(_run_guarded(run_id, owner, genre_pref))
+        asyncio.create_task(_run_guarded(run_id, owner, genre_pref, force=True))
         logger.info("[inspiration] 失败运行原地重跑 run_id=%s trigger=%s", run_id, trigger)
         return {"run_id": run_id, "started_at": _utcnow().isoformat()}
 
@@ -390,12 +398,14 @@ async def recover_stale_runs(*, startup: bool = True) -> int:
 # ---------------------------------------------------------------------------
 
 async def _run_guarded(
-    run_id: str, owner_user_id: int | None, genre_pref: str,
+    run_id: str, owner_user_id: int | None, genre_pref: str, *, force: bool = False,
 ) -> None:
     global _current_run_id
     progress = _Progress(run_id)
     try:
-        await run_pipeline(run_id, owner_user_id, genre_pref=genre_pref, progress=progress)
+        await run_pipeline(
+            run_id, owner_user_id, genre_pref=genre_pref, progress=progress, force=force,
+        )
     except InspirationError as e:
         logger.warning("[inspiration] 生成失败 run_id=%s：%s", run_id, e)
         await _mark_failed(run_id, str(e), progress=progress)
@@ -475,11 +485,49 @@ async def _topic_dedupe_keys() -> set[str]:
         return set(rows)
 
 
+async def _filter_backoff(
+    sources: list[dict[str, Any]], *, force: bool,
+) -> tuple[list[dict[str, Any]], str, int]:
+    """按来源退避状态过滤本轮要抓的来源（失败降频，见 inspiration/backoff.py）。
+
+    返回 (要抓的来源, 运行日志行, 被跳过/强制的来源数)。
+
+    - `force=False`（自动/补跑）：退避期内的来源直接跳过，不发起请求；
+      全部来源都在退避期时直接抛 InspirationError（不再空打源站）；
+    - `force=True`（手动「立即生成」/「重新生成」/「重试」）：全抓，日志写明「强制重试」。
+    """
+    available, blocked = await backoff_mod.split_by_backoff(sources)
+    if not blocked:
+        return (sources if force else available), "", 0
+    detail = "，".join(
+        f"{src.get('name')}（连续失败 {st.get('failures')} 次，下次可抓 {st.get('next_at')}）"
+        for src, st in blocked
+    )
+    if force:
+        logger.info("[inspiration] 手动触发，强制重试退避中的来源：%s", detail)
+        return sources, f"[collect] 手动强制重试：绕过 {len(blocked)} 个退避中的来源：{detail}", len(blocked)
+    for src, st in blocked:
+        logger.info(
+            "[inspiration] 退避跳过来源 %s（连续失败 %s 次，%s，下次可抓 %s）",
+            src.get("name"), st.get("failures"), st.get("kind"), st.get("next_at"),
+        )
+    if not available:
+        earliest = min(str(st.get("next_at") or "") for _, st in blocked)
+        raise InspirationError(
+            f"所有启用来源都处于退避中（连续失败过多，最早 {earliest} 可再抓），"
+            "本轮已跳过抓取；可在来源列表点「测试抓取」确认站点状态后手动重试"
+        )
+    return available, f"[collect] 退避跳过 {len(blocked)} 个来源：{detail}", len(blocked)
+
+
 async def run_pipeline(
     run_id: str, owner_user_id: int | None, *, genre_pref: str = "",
-    progress: _Progress | None = None,
+    progress: _Progress | None = None, force: bool = False,
 ) -> int:
-    """同步执行一次运行（后台任务与测试都直接调它）。返回灵感条目 id。"""
+    """同步执行一次运行（后台任务与测试都直接调它）。返回灵感条目 id。
+
+    `force=True` 绕过来源退避（手动触发），默认 False 遵循退避。
+    """
     factory = get_session_factory()
     async with factory() as s:
         run = await s.get(InspirationRun, run_id)
@@ -494,14 +542,25 @@ async def run_pipeline(
     # 1. collect（5–30）
     await progress.set("collect", progress=5, log="[collect] 开始采集")
     sources = await _load_sources()
+    sources, backoff_log, backoff_count = await _filter_backoff(sources, force=force)
+    if backoff_log:
+        await progress.set("collect", log=backoff_log)
     statuses: dict[int, dict[str, Any]] = {}
     signals, errors = await collect_mod.collect_sources(sources, statuses=statuses)
     await _update_source_status(statuses)
+    try:
+        await backoff_mod.record(statuses)
+    except Exception as e:  # noqa: BLE001 - 退避状态写失败不能拖垮整轮生成
+        logger.warning("[inspiration] 来源退避状态写入失败（不影响本轮）: %s: %s",
+                       type(e).__name__, e)
     for err in errors:
         logger.warning("[inspiration] 来源失败 %s: %s", err.get("source"), err.get("error"))
+    skipped_note = (
+        f"，退避跳过 {backoff_count} 个来源" if backoff_count and not force else ""
+    )
     await progress.set(
         "collect", progress=30, signals_fetched=len(signals),
-        log=f"[collect] {len(signals)} 条候选，失败源 {len(errors)}",
+        log=f"[collect] {len(signals)} 条候选，失败源 {len(errors)}" + skipped_note,
     )
 
     # 2. dedupe（30–45）

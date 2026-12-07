@@ -272,7 +272,7 @@ async def test_retry_reruns_in_place(_isolate_data_dir, db_session, monkeypatch)
     old_started = datetime(2026, 12, 6, 1, 0)
     await _seed_run(db_session, "run_auto", trigger="auto", status="failed", started_at=old_started)
 
-    async def _noop(run_id, owner, pref):
+    async def _noop(run_id, owner, pref, **kw):
         return None
 
     monkeypatch.setattr(pipeline, "_run_guarded", _noop)
