@@ -31,6 +31,13 @@ _PORTRAIT_BANDS = ("少年", "青年", "中年", "老年")
 
 _TIMBRES = ("低沉", "醇厚", "清亮", "沙哑", "温柔", "甜美", "威严")
 
+# 气质近义词：画像「冷峻」可接受目录里的「沉稳」，「书卷气」接受「儒雅」
+_VIBE_AFFINITY = {
+    "冷峻": {"沉稳", "威严"}, "沉稳": {"冷峻", "威严"},
+    "儒雅": {"书卷气"}, "书卷气": {"儒雅"},
+    "威严": {"沉稳"},
+}
+
 
 @dataclass
 class VoicePortrait:
@@ -85,10 +92,29 @@ def _age_from_field(raw_age: str) -> tuple[str, bool]:
     return "", False
 
 
-_CHILD_MARKERS = ("童声", "萌娃", "儿童", "正太", "萝莉", "奶气", "萌仔", "萌娃", "小孩", "童")
-_ELDER_MARKERS = ("老年", "老婆婆", "婆婆", "老翁", "翁", "苍老", "年迈", "古稀", "花甲", "长者", "长辈", "老爷")
-_TEEN_MARKERS = ("少年", "少女", "学妹", "学长", "学生", "邻家女", "邻家男", "正太")
-_MIDDLE_MARKERS = ("中年", "大叔", "叔", "婶", "成熟女", "成熟男", "妇人", "夫人", "妇人", "知天命")
+_CHILD_MARKERS = (
+    "童声", "萌娃", "儿童", "正太", "萝莉", "奶气", "萌仔", "小孩", "童", "男童", "女童",
+    "卡通", "萌兽", "宝宝",
+)
+_ELDER_MARKERS = (
+    "老年", "老婆婆", "婆婆", "老翁", "翁", "苍老", "年迈", "古稀", "花甲", "长者", "长辈",
+    "老爷", "爷爷", "奶奶", "大爷", "老妇", "老太", "老娘", "老爷子", "老妪",
+)
+_TEEN_MARKERS = (
+    "少年", "少女", "学妹", "学弟", "邻家女", "邻家男", "正太", "萝莉", "高中生", "初中",
+    "弟弟", "妹妹", "萌妹", "丫头",
+)
+_MIDDLE_MARKERS = (
+    "中年", "大叔", "叔", "婶", "大婶", "阿姨", "成熟女", "成熟男", "妇人", "夫人",
+    "知天命", "半百", "高管", "主播", "播报",
+)
+_YOUTH_MARKERS = ("青年", "大学生", "御姐", "学姐", "学长", "成年人")
+
+# 英文兜底（部分厂商音色只有英文名/描述时使用）
+_EN_CHILD = ("child", "kid", "little", "baby", "cartoon")
+_EN_ELDER = ("elder", "senior", "old", "granny", "grandpa", "grandma", "aged", "veteran")
+_EN_TEEN = ("teen", "boy", "girl", "youth", "student")
+_EN_MIDDLE = ("adult", "executive", "professional", "middle-aged", "mature", "uncle", "aunt", "announcer")
 
 
 def _age_from_text(text: str) -> tuple[str, bool]:
@@ -98,12 +124,22 @@ def _age_from_text(text: str) -> tuple[str, bool]:
         return "儿童", True
     if any(k in t for k in _ELDER_MARKERS):
         return "老年", False
+    # 「青年大学生」同时含「学生」与「青年」，青年优先
+    if any(k in t for k in _YOUTH_MARKERS):
+        return "青年", False
     if any(k in t for k in _TEEN_MARKERS):
         return "少年", False
     if any(k in t for k in _MIDDLE_MARKERS):
         return "中年", False
-    if "青年" in t or "御姐" in t or "大学生" in t:
-        return "青年", False
+    low = t.lower()
+    if any(k in low for k in _EN_CHILD):
+        return "儿童", True
+    if any(k in low for k in _EN_ELDER):
+        return "老年", False
+    if any(k in low for k in _EN_TEEN):
+        return "少年", False
+    if any(k in low for k in _EN_MIDDLE):
+        return "中年", False
     return "青年", False  # 兜底：默认青年
 
 
@@ -134,6 +170,9 @@ def _vibe_from_text(text: str) -> str:
         return "活泼"
     if "冷峻" in t or "阴冷" in t:
         return "冷峻"
+    if any(k in t for k in ("威严", "霸气", "霸道", "威压", "凌厉", "仗势", "嚣张", "跋扈",
+                            "居高临下", "威逼", "强横", "跋扈")):
+        return "威严"
     if "古风" in t or "庄周" in t or "唐僧" in t or "四郎" in t:
         return "古风"
     if "解说" in t or "播客" in t or "新闻" in t or "译制" in t:
@@ -173,15 +212,18 @@ def _clamp(v: float, lo: float, hi: float) -> float:
 
 
 def _detect_age_band(text: str) -> str:
-    """从角色档案文本推断 age_band（关键词规则）。"""
+    """从角色档案文本推断 age_band（关键词规则）。
+
+    注意：「师尊/掌门/师父」是身份不是年龄，不能据此判老年；只有明确的老态词、
+    年龄数字或外貌锚（白发/须发）才判老年。
+    """
     t = text or ""
-    # 老年：明确的老者/年龄词
-    if re.search(r"(苍老|年迈|白发|须发|古稀|花甲|耄耋|年过半百|老者|老翁|老人|老妇|老妪|婆婆|爷爷|奶奶|师尊|仙翁|老太爷|老太太)", t):
+    if re.search(r"(苍老|年迈|白发|须发|古稀|花甲|耄耋|年过半百|老者|老翁|老人|老妇|老妪|婆婆|爷爷|奶奶|老太爷|老太太|仙翁)", t):
         return "老年"
     if re.search(r"([五六七八九十]十[多岁]|[5-9][0-9]\s*岁|知天命|耳顺|杖朝)", t) and "老" in t:
         return "老年"
-    # 少年：年龄/身份
-    if re.search(r"(少年|少女|正太|萝莉|十六七|十七八|十[三四五六]岁|[1][0-9]\s*岁|初中|高中生?|少女感|稚气)", t):
+    # 少年：明确年龄/身份
+    if re.search(r"(少年|少女|正太|萝莉|十六七|十七八|十八九|十九岁|十[三四五六七]\s*岁|[1][0-9]\s*岁|初中|高中生?|稚气)", t):
         return "少年"
     # 中年
     if re.search(r"(中年|大叔|妇|父亲|母亲|师父|掌门|四十|五十岁|不惑|知天命|叔|婶|稳重|半百)", t):
@@ -216,8 +258,22 @@ def portrait_from_rules(item: dict[str, Any]) -> VoicePortrait:
 
 
 def _finalize_portrait(p: VoicePortrait, text: str) -> VoicePortrait:
-    """规范化 + 年龄下限校正（保证老年真的降调降速、少年真的偏高）。"""
+    """规范化 + 年龄安全网 + 年龄下限校正（老年真降调、少年真偏高）。"""
     band = p.age_band if p.age_band in _PORTRAIT_BANDS else _detect_age_band(text)
+    # 安全网：档案里有明确老态/年龄时，不允许被 LLM 判成青壮年（反之亦然）。
+    rule_band = _detect_age_band(text)
+    if rule_band == "老年" and band in ("少年", "青年"):
+        band = "老年"
+    elif rule_band == "少年" and band == "老年":
+        band = "少年"
+    elif rule_band == "少年" and band == "青年" and re.search(
+        r"(少年|少女|正太|萝莉|十六七|十七八|十八九|十[三四五六七]\s*岁|[1][0-9]\s*岁|初中|高中生)", text or ""
+    ):
+        band = "少年"
+    # 气质安全网：档案里有明确「仗势/居高临下/威压」等证据时，不接受 LLM 的活泼/温柔误判
+    rule_vibe = _vibe_from_text(text)
+    if rule_vibe in ("威严", "冷峻") and p.vibe in ("", "活泼", "温柔"):
+        p.vibe = rule_vibe
     speed = _clamp(p.speed, 0.85, 1.1)
     pitch = _clamp(p.pitch, -3.0, 3.0)
     if band == "老年":
@@ -262,7 +318,7 @@ def _render_portrait_prompt(items: list[dict[str, Any]]) -> str:
         "只依据档案信息，不要编造。输出字段：\n"
         "- age_band：少年/青年/中年/老年 四选一\n"
         "- timbre：低沉/醇厚/清亮/沙哑/温柔/甜美/威严 之一，无法判断留空\n"
-        "- vibe：沉稳/儒雅/活泼/冷峻/书卷气/古风 之一，无法判断留空\n"
+        "- vibe：沉稳/儒雅/活泼/冷峻/书卷气/古风/威严 之一，无法判断留空\n"
         "- speed：0.85~1.1 之间的语速倍率\n"
         "- pitch：-3~+3 的半音（负=更低沉）\n"
         "- index：必须与输入角色一一对应\n"
@@ -359,6 +415,8 @@ def _score(portrait: VoicePortrait, meta: VoiceMeta) -> float:
         s += 4.0
     if portrait.vibe and meta.vibe == portrait.vibe:
         s += 3.0
+    elif portrait.vibe and meta.vibe in _VIBE_AFFINITY.get(portrait.vibe, set()):
+        s += 2.0
     # 轻微偏好：有明确音色质感/气质的条目略加分
     if meta.timbre:
         s += 0.2
@@ -469,8 +527,11 @@ def cast_item_from_asset(asset: Any) -> dict[str, Any]:
         str(profile.get("speech_style") or ""),
         str(profile.get("under_pressure") or ""),
         str(profile.get("arc") or ""),
+        str(profile.get("memory_hook") or ""),
         " ".join(str(x) for x in (profile.get("tags") or [])),
         str(desc.get("desc") or ""),
+        # 定妆锚里常有年龄/体貌（如「五十岁上下清瘦男子」「白发白须老者」），必须参与画像
+        str(desc.get("locked_prompt") or ""),
         str(getattr(asset, "drama_function", "") or ""),
     ]
     text = " ".join(p for p in parts if p)

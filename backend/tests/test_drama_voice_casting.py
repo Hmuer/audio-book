@@ -112,12 +112,36 @@ def test_llm_partial_result_falls_back_per_item():
                  "speed": 1.02, "pitch": 0.5},
             ]})
     items = [
-        {"index": 1, "name": "少年甲", "gender": "male", "text": "少年"},
+        {"index": 1, "name": "青年甲", "gender": "male", "text": "二十岁青年，沉稳"},
         {"index": 2, "name": "老翁", "gender": "male", "text": "八十岁老翁，苍老"},
     ]
     out = asyncio.run(vc.build_portraits(items, llm=_PartialLLM()))
     assert out[1].source == "llm" and out[1].age_band == "青年"
     assert out[2].source == "rule" and out[2].age_band == "老年"
+
+
+def test_llm_misjudging_elder_as_youth_is_corrected():
+    """LLM 把白发老者判成青年时必须被档案关键词纠正（原 bug 的核心防线）。"""
+    class _BadLLM:
+        async def chat_structured(self, prompt, schema, **k):
+            return schema.model_validate({"portraits": [
+                {"index": 1, "age_band": "青年", "timbre": "清亮", "vibe": "活泼",
+                 "speed": 1.05, "pitch": 1.0},
+            ]})
+    items = [{"index": 1, "name": "玄尘", "gender": "male",
+              "text": "五十岁上下男子，白发白须，深青道袍"}]
+    out = asyncio.run(vc.build_portraits(items, llm=_BadLLM()))
+    p = out[1]
+    assert p.age_band == "老年"
+    assert p.pitch <= -2.0
+
+
+def test_master_title_is_not_elder_by_itself():
+    # 「师尊」是身份不是年龄：五十岁上下应为中年，不能判老年
+    p = vc.portrait_from_rules(
+        {"name": "玄尘师尊", "text": "张羽的师尊，宗门内地位稳固。五十岁上下清瘦男子，灰白长须"}
+    )
+    assert p.age_band == "中年"
 
 
 # ---------------------------------------------------------------------------
@@ -167,6 +191,40 @@ def test_narrator_prefers_steady_and_excludes_used():
     assert pick not in used
     meta = _meta_by_id(voices, pick)
     assert meta.child is False
+
+
+# ---------------------------------------------------------------------------
+# MiniMax 音色（英文 id / 中文描述）也要能分年龄
+# ---------------------------------------------------------------------------
+
+_MINIMAX = [
+    {"id": "minimax:male-qn-qingse", "name": "青涩青年音色", "gender": "male"},
+    {"id": "minimax:male-qn-daxuesheng", "name": "青年大学生音色", "gender": "male"},
+    {"id": "minimax:Chinese (Mandarin)_Reliable_Executive", "name": "沉稳高管", "gender": "male",
+     "description": "一位沉稳可靠的中年男性高管声音，标准普通话。"},
+    {"id": "minimax:Chinese (Mandarin)_Humorous_Elder", "name": "搞笑大爷", "gender": "male",
+     "description": "一位爽朗幽默的老年男性大爷声音，带有北方口音的中文。"},
+    {"id": "minimax:Chinese (Mandarin)_Pure-hearted_Boy", "name": "清澈邻家弟弟", "gender": "male",
+     "description": "一位认真清澈的邻家少年弟弟声音。"},
+    {"id": "minimax:Chinese (Mandarin)_Kind-hearted_Elder", "name": "花甲奶奶", "gender": "female",
+     "description": "一位慈祥和蔼的老年女性奶奶声音。"},
+]
+
+
+def test_minimax_voice_age_inference():
+    by_id = {v["id"]: vc.describe_voice(v) for v in _MINIMAX}
+    assert by_id["minimax:male-qn-daxuesheng"].age_band == "青年"  # 不是「学生→少年」
+    assert by_id["minimax:Chinese (Mandarin)_Reliable_Executive"].age_band == "中年"
+    assert by_id["minimax:Chinese (Mandarin)_Humorous_Elder"].age_band == "老年"
+    assert by_id["minimax:Chinese (Mandarin)_Pure-hearted_Boy"].age_band == "少年"
+
+
+def test_elder_male_picks_minimax_elder_not_boy():
+    port = vc.VoicePortrait(age_band="老年", speed=0.9, pitch=-2.0)
+    res = vc.cast_voice(port, "male", _MINIMAX, set())
+    meta = vc.describe_voice(next(v for v in _MINIMAX if v["id"] == res.voice_id))
+    assert meta.age_band == "老年"
+    assert "Boy" not in res.voice_id
 
 
 # ---------------------------------------------------------------------------
