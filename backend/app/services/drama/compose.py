@@ -126,7 +126,15 @@ async def compose_storyboard_mp4(
     if not out.is_file():
         raise RuntimeError("合成产物未生成")
 
-    # SRT + sidecar
+    _finalize_compose(out, drama_id, episode_id, variant, aspect_ratio, shots)
+    return str(out)
+
+
+def _finalize_compose(
+    out: Path, drama_id: str, episode_id: str, variant: str,
+    aspect_ratio: str, shots: list[DramaShot],
+) -> None:
+    """SRT + sidecar + 后台归档（图文版 / 完整版共用，行为与旧版一致）。"""
     cues = compute_cues(shots)
     srt = out.with_suffix(".srt")
     srt.write_text(render_srt(cues), encoding="utf-8")
@@ -141,4 +149,183 @@ async def compose_storyboard_mp4(
         drama_id, "compose", out, filename=out.name,
         on_key=lambda k: set_episode_key(episode_id, k),
     )
+
+
+# =====================================================================
+# 完整版合成：分镜视频（缺失/损坏回退静帧）+ TTS + 字幕（§8.7）
+# =====================================================================
+
+_COMPOSE_FPS = 24
+_AUDIO_MODES = ("mix", "tts_only", "video_only")
+
+
+def _compose_audio_mode() -> str:
+    mode = str(getattr(settings, "DRAMA_COMPOSE_AUDIO_MODE", "mix") or "mix").strip().lower()
+    if mode not in _AUDIO_MODES:
+        logger.warning("[drama] 未知 DRAMA_COMPOSE_AUDIO_MODE=%r，按 mix 处理", mode)
+        return "mix"
+    return mode
+
+
+def _ffprobe_media(path: Path) -> dict:
+    """探测媒体流与时长；损坏/不可解析时抛 RuntimeError。"""
+    proc = subprocess.run(
+        ["ffprobe", "-v", "error", "-show_entries", "stream=codec_type:format=duration",
+         "-of", "json", str(path)],
+        capture_output=True, text=True,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(proc.stderr.strip()[:200] or "ffprobe 失败")
+    data = json.loads(proc.stdout or "{}")
+    types = [s.get("codec_type") for s in (data.get("streams") or [])]
+    try:
+        dur = float((data.get("format") or {}).get("duration") or 0.0)
+    except (TypeError, ValueError):
+        dur = 0.0
+    return {"has_video": "video" in types, "has_audio": "audio" in types, "duration_s": dur}
+
+
+def _build_video_segment(
+    seg: Path, media: Path, *, is_image: bool, dur: int, has_video_audio: bool,
+    tts: Path | None, audio_mode: str, vf: str,
+) -> None:
+    """生成统一规格的完整版单镜片段（24fps / yuv420p / 时长=dur，音轨按模式）。"""
+    use_tts = bool(tts is not None and audio_mode != "video_only")
+    use_video_audio = bool(has_video_audio and audio_mode != "tts_only")
+    # mix 且有对白时视频环境声压到 0.2；无对白时保留原音轨音量（不静音）
+    video_vol = 0.2 if (audio_mode == "mix" and use_tts and has_video_audio) else 1.0
+
+    inputs: list[str] = (["-loop", "1", "-i", str(media)] if is_image else ["-i", str(media)])
+    if use_tts:
+        inputs += ["-i", str(tts)]
+
+    vchain = (
+        f"[0:v]{vf},fps={_COMPOSE_FPS},setsar=1,format=yuv420p,"
+        f"tpad=stop_mode=clone:stop_duration={dur},trim=duration={dur},setpts=PTS-STARTPTS[v]"
+    )
+    chains = [vchain]
+    labels: list[str] = []
+    if use_video_audio:
+        chains.append(
+            f"[0:a]aresample=44100,aformat=sample_fmts=fltp:channel_layouts=stereo,"
+            f"atrim=duration={dur},apad=whole_dur={dur},atrim=duration={dur},"
+            f"asetpts=N/SR/TB,volume={video_vol}[va]"
+        )
+        labels.append("[va]")
+    if use_tts:
+        chains.append(
+            f"[1:a]aresample=44100,aformat=sample_fmts=fltp:channel_layouts=stereo,"
+            f"atrim=duration={dur},apad=whole_dur={dur},atrim=duration={dur},"
+            f"asetpts=N/SR/TB,volume=1.0[ta]"
+        )
+        labels.append("[ta]")
+    if len(labels) == 2:
+        chains.append("[va][ta]amix=inputs=2:duration=longest:dropout_transition=0[a]")
+    elif labels:
+        chains.append(f"{labels[0]}anull[a]")
+    else:
+        chains.append(
+            f"anullsrc=channel_layout=stereo:sample_rate=44100,atrim=duration={dur}[a]"
+        )
+
+    args = [
+        *inputs,
+        "-filter_complex", ";".join(chains),
+        "-map", "[v]", "-map", "[a]",
+        "-c:v", "libx264", "-preset", "veryfast", "-crf", "20",
+        "-r", str(_COMPOSE_FPS), "-pix_fmt", "yuv420p",
+        "-c:a", "aac", "-b:a", "128k", "-ar", "44100", "-ac", "2",
+        "-t", str(dur),
+    ]
+    if is_image:
+        args += ["-tune", "stillimage"]
+    args.append(str(seg))
+    _run_ffmpeg(args, seg.parent)
+
+
+async def compose_video_mp4(
+    drama_id: str, episode_id: str, aspect_ratio: str, variant: str = "full",
+) -> str:
+    """完整版合成：每镜优先分镜视频，缺失/损坏回退静帧；音轨按 DRAMA_COMPOSE_AUDIO_MODE。"""
+    factory = get_session_factory()
+    async with factory() as s:
+        shots = (await s.execute(
+            select(DramaShot).where(DramaShot.episode_id == episode_id).order_by(DramaShot.idx)
+        )).scalars().all()
+
+    w, h = _aspect_size(aspect_ratio)
+    vf = f"scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2"
+    base = Path(settings.DATA_DIR) / "drama" / drama_id / "compose"
+    base.mkdir(parents=True, exist_ok=True)
+    seg_dir = base / f"ep{episode_id[:8]}_{variant}"
+    seg_dir.mkdir(parents=True, exist_ok=True)
+    audio_mode = _compose_audio_mode()
+
+    seg_files: list[str] = []
+    for i, shot in enumerate(shots):
+        seg = seg_dir / f"seg_{i:03d}.mp4"
+        dur = max(1, int(shot.duration_sec or 5))
+        audio = Path(shot.audio_path) if shot.audio_path else None
+        tts = audio if (audio is not None and audio.is_file()) else None
+        if tts is not None:
+            try:
+                tts_ms = mp3_duration_ms(tts.read_bytes())
+            except OSError:
+                tts_ms = 0
+            if tts_ms > dur * 1000 + 100:
+                logger.warning(
+                    "[drama] TTS 长于段长，已截断：shot=%s tts_ms=%d dur=%ds",
+                    shot.id, tts_ms, dur,
+                )
+
+        img = Path(shot.image_path) if shot.image_path else None
+        video = Path(shot.video_path) if shot.video_path else None
+        built = False
+
+        if video is not None and video.is_file():
+            try:
+                info = await asyncio.to_thread(_ffprobe_media, video)
+                if not info["has_video"]:
+                    raise RuntimeError("无视频流")
+                await asyncio.to_thread(
+                    _build_video_segment, seg, video, is_image=False, dur=dur,
+                    has_video_audio=bool(info["has_audio"]), tts=tts,
+                    audio_mode=audio_mode, vf=vf,
+                )
+                built = seg.is_file()
+            except Exception as e:  # noqa: BLE001
+                logger.warning(
+                    "[drama] 单镜视频损坏/不可用，回退静帧 shot=%s path=%s: %s: %s",
+                    shot.id, video, type(e).__name__, e,
+                )
+                built = False
+
+        if not built:
+            if img is None or not img.is_file():
+                logger.warning("[drama] 该镜既无可用视频也无分镜图，跳过 shot=%s", shot.id)
+                continue
+            await asyncio.to_thread(
+                _build_video_segment, seg, img, is_image=True, dur=dur,
+                has_video_audio=False, tts=tts, audio_mode=audio_mode, vf=vf,
+            )
+            built = seg.is_file()
+
+        if built:
+            seg_files.append(str(seg))
+
+    if not seg_files:
+        raise RuntimeError("没有可用于合成的分镜视频/图片")
+
+    list_file = seg_dir / "list.txt"
+    list_file.write_text("\n".join(f"file '{Path(f).name}'" for f in seg_files), encoding="utf-8")
+    out = base / f"ep{episode_id[:8]}_{variant}.mp4"
+    await asyncio.to_thread(
+        _run_ffmpeg,
+        ["-f", "concat", "-safe", "0", "-i", "list.txt", "-c", "copy", str(out)],
+        seg_dir,
+    )
+    if not out.is_file():
+        raise RuntimeError("合成产物未生成")
+
+    _finalize_compose(out, drama_id, episode_id, variant, aspect_ratio, shots)
     return str(out)

@@ -112,7 +112,15 @@ async def run_stage(
         async with factory() as s:
             ep = await s.get(DramaEpisode, episode_id)
             variant = "full" if (ep.video_status == "ready" if ep else False) else "storyboard"
-        out = await compose_mod.compose_storyboard_mp4(drama_id, episode_id, project_aspect, variant)
+        # 完整版：分镜视频 + 配音 + 字幕；无视频仍走图文版（静帧）
+        if variant == "full":
+            out = await compose_mod.compose_video_mp4(
+                drama_id, episode_id, project_aspect, variant,
+            )
+        else:
+            out = await compose_mod.compose_storyboard_mp4(
+                drama_id, episode_id, project_aspect, variant,
+            )
         async with factory() as s:
             ep = await s.get(DramaEpisode, episode_id)
             if ep is not None:

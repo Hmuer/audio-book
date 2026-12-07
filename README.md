@@ -769,11 +769,11 @@ NOVEL_TTS_HOME="${NOVEL_TTS_HOME:-$HOME/.novel-tts}" \
 
 ## AI 漫剧（drama）
 
-大纲设定 → 剧本 → 定妆图 → 分镜图 → 配音 → 图文版 MP4 的单集漫剧创作台；视频为预留接口（`BaseVideoProvider`，无视频模型时可跳过）。
+大纲设定 → 剧本 → 定妆图 → 分镜图 → 配音 → 完整版 MP4（分镜视频 + 配音 + 字幕）的单集漫剧创作台；无视频模型时 compose 自动回退图文版。
 
 - **流程（7 步）**：`outline`（项目级四层：故事大纲/人物/场景/道具，一次 LLM）→
   `script`（每集一次 LLM 产出分场正文 + 逐镜分镜）→ `assets`（只出定妆图，不再生成设定）
-  → `shots`（分镜图，一致性三锚定）→ `tts`（逐镜逐句配音）→ `video`（预留，未配置返回 409）
+  → `shots`（分镜图，一致性三锚定）→ `tts`（逐镜逐句配音）→ `video`（magpie 通道，未配置返回 409）
   → `compose`（ffmpeg 图文版 MP4 + SRT 字幕）；依赖链校验，阶段通过
   `POST /api/drama/projects/{id}/stage/{stage}` 入队（`outline` 为项目级任务、`episode_id` 可省），
   独立车道 `drama_queue_items` 串行执行。
@@ -796,6 +796,16 @@ NOVEL_TTS_HOME="${NOVEL_TTS_HOME:-$HOME/.novel-tts}" \
   `pitch_ratio`、豆包 v3 `post_process.pitch`、MiniMax `voice_setting.pitch`。
   ⚠️ **局限**：豆包 2.0 官方音色库没有真正的老年男声，老年男性只能用「中年男声 + pitch 下调 2~3 半音 +
   语速 0.9」逼近，`pitch` 不是真老年音色；追求更强区分度需接入音色复刻/老年音色资源。
+- **完整版成片（分镜视频 + 配音 + 字幕）**：`compose` 阶段按 `drama_episodes.video_status`
+  选版本——`ready` 走 `compose_video_mp4`，否则仍走 `compose_storyboard_mp4`（图文版，行为不变）。
+  完整版逐镜优先用 `drama_shots.video_path`；该镜无可用视频、或视频损坏/解码失败时回退该镜
+  `image_path` 静帧并记 warning，**不整集失败**。统一规格：按项目 `aspect_ratio` 缩放补边、
+  24fps、yuv420p；每段时长以 `shot.duration_sec` 为准——视频短则末帧冻结补齐、长则截断。
+  音轨由 `DRAMA_COMPOSE_AUDIO_MODE` 控制：`mix`（默认）= 视频环境声 0.2 + TTS 对白 1.0
+  `amix` 混合；`tts_only` = 丢弃视频音轨；`video_only` = 只留视频原音。该镜无 TTS 音频时
+  直接用视频原音轨（不静音）；TTS 短于段长补静音、长于段长截断并 warning 记 shot id。
+  拼接后总时长 = 各镜 `duration_sec` 之和（实测偏差 < 0.05s），产物仍为
+  `ep{episode_id[:8]}_full.mp4`，SRT/sidecar/归档照旧，字幕暂不烧录。
 - **无视频降级**：`get_video()` 为空时 `video` stage 409「未配置视频模型」，
   集 `video_status=pending_model`；`compose` 在 `voiced` 状态直接出图文版（静帧 + 音轨 + 字幕）。
 - **视频模型（magpie `/v1/videos` 通道）**：激活厂商为 `magpie`（或 base_url 含 magpie）时启用，

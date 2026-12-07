@@ -2443,6 +2443,10 @@ _EDITABLE_SETTINGS = {
     "DRAMA_VIDEO_POLL_INTERVAL_SEC": ("int", "AI漫剧", "单镜视频首轮轮询间隔（秒，指数退避封顶 30 秒）"),
     "DRAMA_VIDEO_RESOLUTION": ("str", "AI漫剧", "视频输出分辨率（720p/1080p；模型不支持时回退该模型默认值）"),
     "DRAMA_VIDEO_CONCURRENCY": ("int", "AI漫剧", "单集视频并发镜数（1–5，越界自动夹取）"),
+    "DRAMA_COMPOSE_AUDIO_MODE": (
+        "str", "AI漫剧",
+        "完整版音轨模式：mix=视频环境声0.2+TTS对白 / tts_only=仅配音 / video_only=仅视频原音",
+    ),
     "DRAMA_BUDGET_CNY_PER_PROJECT": ("float", "AI漫剧", "单项目成本熔断阈值（元）"),
     "DRAMA_MODEL_PRICES": (
         "json", "AI漫剧",
