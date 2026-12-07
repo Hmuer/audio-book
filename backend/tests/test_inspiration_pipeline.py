@@ -127,15 +127,41 @@ async def test_run_pipeline_end_to_end(_isolate_data_dir, db_session, monkeypatc
 
 
 @pytest.mark.asyncio
+async def test_run_pipeline_single_source_succeeds(_isolate_data_dir, db_session, monkeypatch):
+    """单来源（所有信号同一 source_id）不再被来源数门槛卡住，仍能生成。"""
+    await _seed_sources(db_session, n=1)
+    await _seed_run(db_session, "run_single")
+    _use_mock_llm(_isolate_data_dir, monkeypatch)
+    sigs = _signals(2)
+    for sig in sigs:
+        sig.source_id = 1
+    monkeypatch.setattr(pipeline.collect_mod, "collect_sources", await _fake_collect(sigs))
+
+    item_id = await pipeline.run_pipeline("run_single", owner_user_id=None)
+
+    async with get_session_factory()() as s:
+        run = await s.get(InspirationRun, "run_single")
+        assert run.status == "success"
+        assert run.stage == "done"
+        assert run.item_id == item_id
+        item = await s.get(InspirationItem, item_id)
+        assert item is not None
+        sources = (await s.execute(select(InspirationItemSource).where(
+            InspirationItemSource.item_id == item_id
+        ))).scalars().all()
+        assert len(sources) >= 1, "单来源至少 1 条证据"
+
+
+@pytest.mark.asyncio
 async def test_pipeline_fails_without_half_written_data(_isolate_data_dir, db_session, monkeypatch):
     await _seed_sources(db_session)
     await _seed_run(db_session)
     _use_mock_llm(_isolate_data_dir, monkeypatch)
-    monkeypatch.setattr(pipeline.collect_mod, "collect_sources", await _fake_collect(_signals(2)))
+    monkeypatch.setattr(pipeline.collect_mod, "collect_sources", await _fake_collect([]))
 
     with pytest.raises(InspirationError) as ei:
         await pipeline.run_pipeline("run_pipe", owner_user_id=None)
-    assert "有效信号不足" in str(ei.value)
+    assert "没有采集到任何信号" in str(ei.value)
 
     async with get_session_factory()() as s:
         run = await s.get(InspirationRun, "run_pipe")
@@ -157,7 +183,7 @@ async def test_run_guarded_marks_failed_and_counts_circuit(_isolate_data_dir, db
     async with get_session_factory()() as s:
         run = await s.get(InspirationRun, "run_pipe")
         assert run.status == "failed"
-        assert "有效信号不足" in run.error
+        assert "没有采集到任何信号" in run.error
         timings = json.loads(run.stage_timings_json)
         assert "collect" in timings, "失败阶段也结算耗时"
     assert await pipeline.consecutive_failures() == 1

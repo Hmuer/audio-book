@@ -41,7 +41,7 @@ DISTILL_SYSTEM = (
 DISTILL_PROMPT = """你是资深网文/漫剧主编。请根据下面一组「选题信号」（含 id、标题、摘录、来源），提炼出一条完整的灵感选题卡。
 
 硬性要求：
-1. 必须引用至少 {min_sources} 条信号的 id 填入 source_ids，且每个关键判断都能在对应信号里找到依据；
+1. 必须引用至少 1 条信号的 id 填入 source_ids（可引用多条，但不得少于 1 条），且每个关键判断都能在对应信号里找到依据；
 2. 不得编造具体数据（如"播放量 3 亿"），除非信号明确写出；
 3. 不得连续复制来源原文超过 30 字；
 4. audience 只能是 "male" 或 "female"；recommended_type 只能是 "drama" 或 "novel"；
@@ -97,13 +97,11 @@ def render_score_prompt(signals: list[dict]) -> str:
 def render_distill_prompt(
     signals: list[dict],
     *,
-    min_sources: int,
     genre_pref: str = "",
     genre_map: str = "",
 ) -> str:
     """渲染提炼 prompt。genre_pref 为继承的题材偏好提示（可为空）。"""
     return DISTILL_PROMPT.format(
-        min_sources=min_sources,
         genre_map=genre_map or render_genre_map(),
         genre_pref=genre_pref,
         signals_json=json.dumps(signals, ensure_ascii=False),

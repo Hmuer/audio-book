@@ -2420,7 +2420,6 @@ _EDITABLE_SETTINGS = {
     "INSPIRATION_SIGNAL_WINDOW_HOURS": ("int", "灵感", "信号时间窗口（小时）"),
     "INSPIRATION_MAX_SIGNALS": ("int", "灵感", "单次最多处理信号数"),
     "INSPIRATION_FETCH_TIMEOUT_SECONDS": ("int", "灵感", "单来源抓取超时（秒）"),
-    "INSPIRATION_MIN_SOURCES": ("int", "灵感", "生成所需最少来源数"),
     "INSPIRATION_LLM_MODEL": ("str", "灵感", "提炼/打分 LLM 模型（空=使用当前激活 LLM）"),
     "INSPIRATION_SEARCH_QUERIES_JSON": ("json", "灵感", "搜索查询词列表 JSON"),
     "INSPIRATION_CIRCUIT_FAILURES": ("int", "灵感", "连续失败熔断阈值"),

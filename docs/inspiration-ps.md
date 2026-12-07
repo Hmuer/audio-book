@@ -187,7 +187,7 @@
    - 综合推荐分与一句话理由
 5. **来源证据**
    - 每条：标题（可点击外链）、来源名称、发布时间、抓取时间、摘录（≤300 字；摘录为空时显示「（无摘录）」，见 §5.5）、可信度标签
-   - 至少 3 条，按相关度排序
+   - 至少 1 条（有多少引用多少），按相关度排序
 6. **生成信息**
    - Run ID、生成时间、模型名、Prompt 版本、触发方式
 
@@ -243,7 +243,8 @@ adopted（已采用）
 **失败与重试**
 
 - 单来源失败：记 `last_status/last_error`，不影响整次运行。
-- 可用信号 < 3 条：运行失败，错误写「有效信号不足（N 条），请检查来源配置」。
+- 可用信号为 0 条：运行失败，错误写「本次没有采集到任何信号，请检查来源是否可用」；
+  信号条数与来源数量均不设下限（单来源、少量信号都可继续）。
 - LLM 输出 JSON 校验失败：自动重试 2 次（指数退避 2s/8s），仍失败则运行失败。
 - 连续失败 2 次：熔断（`circuit_open=true`），顶部显示告警横幅，禁止自动运行；用户可点「重置熔断」。
 - 告警 webhook：复用 `DAILY_ALERT_WEBHOOK`，若 `INSPIRATION_ALERT_WEBHOOK` 非空则优先用它。
@@ -366,9 +367,8 @@ adopted（已采用）
 - 内置 **N 条 magpie 搜索来源，N = `INSPIRATION_SEARCH_QUERIES_JSON` 的默认查询词数**
   （当前 5 条），每条来源对应一个查询词：
   - name =「灵感搜索 · {词}」（截 128 字）、`config_json={"query": 词, "max_results": 20}`；
-  - 一源一词是为了让每个查询词拥有独立的 `source_id` —— 选题阶段 `select_topic`
-    按 source_id 去重统计主题簇来源数，硬性要求 ≥ `INSPIRATION_MIN_SOURCES`（默认 3），
-    只 seed 1 条来源会让 distinct 来源数=1、选题必然失败；
+  - 一源一词是为了让每个查询词拥有独立的 `source_id`。选题**不设来源数量门槛**
+    （单来源也能生成），多来源的作用是让信号覆盖更广、主题簇更稳；
 - 调用激活 LLM 厂商（magpie 网关）的 OpenAI Responses 格式 web_search，
   key/base_url/model 复用 `PROVIDERS_CONFIG`；未配置 magpie LLM 则该来源返回空信号并记录日志；
 - seed 时机：后端 lifespan 初始化时，若 `inspiration_sources` 表为空则插入 N 条，
@@ -421,7 +421,6 @@ adopted（已采用）
 | `INSPIRATION_SIGNAL_WINDOW_HOURS` | int | 72 | 信号时间窗口（小时） |
 | `INSPIRATION_MAX_SIGNALS` | int | 200 | 单次最多处理信号数 |
 | `INSPIRATION_FETCH_TIMEOUT_SECONDS` | int | 20 | 单来源抓取超时 |
-| `INSPIRATION_MIN_SOURCES` | int | 3 | 生成所需最少来源数 |
 | `INSPIRATION_LLM_MODEL` | str | `""` | 空 = 使用当前激活 LLM |
 | `INSPIRATION_SEARCH_QUERIES_JSON` | json | 见下 | 搜索查询词列表 |
 | `INSPIRATION_CIRCUIT_FAILURES` | int | 2 | 连续失败熔断阈值 |
@@ -785,8 +784,8 @@ score_total = round(0.35*heat + 0.30*gap + 0.20*(100-competition) + 0.15*feasibi
 ### 8.4 聚类与选题
 
 - 按关键词/题材聚类（可用 jieba 或简单关键词命中；若项目无 jieba，用 LLM 一次聚类）。
-- 取综合分最高且来源数 ≥ `INSPIRATION_MIN_SOURCES` 的 cluster 作为当日主题。
-- 若最高 cluster 来源不足，回退到下一个；全部不足则运行失败。
+- 取综合分最高的 cluster 作为当日主题，**不设来源数量门槛**（单来源、少量信号都可生成）。
+- 唯一的失败条件是采集/去重后 **0 条信号**（无内容可提炼）。
 
 ### 8.5 提炼
 
@@ -854,7 +853,7 @@ LLM 输出严格 JSON（Pydantic 校验），字段见 §6 `inspiration_items`�
 1. 侧边栏「创作中心」第一项为「灵感」，面包屑为 `灵感 · 灵感库` / `灵感 · 灵感详情`。
 2. 自动调度：将 `INSPIRATION_DAILY_TIME` 临时改为当前时间 +1 分钟，到点自动生成 1 条；同日重启不重复生成；当天自动运行失败后不再自动补跑，只能手动重试。
 3. 手动生成：点击「立即生成」产生新条目；运行中再次点击提示 409。
-4. 灵感详情：公共字段、小说 payload、漫剧 payload、四项评分、≥3 条来源全部展示，来源链接可点击。
+4. 灵感详情：公共字段、小说 payload、漫剧 payload、四项评分、全部引用来源（至少 1 条）展示，来源链接可点击。
 5. 一键创建小说：前端调用 `POST /api/inspirations/{id}/create`（`target_type=novel`），由灵感层校验并映射字段（`audience` 非 `male/female`、`theme` 不足 200 字等被 422 拦截；`target_chapters` 显式为 20）；第二次点击返回原项目，不重复创建。
 6. 一键创建漫剧：`drama_projects` 新增一条 `status='draft'`；重复点击不重复；跳转 `#/drama/:id` 可见只读详情。
 7. 来源管理：新增/编辑/删除/测试抓取均可工作；测试返回条数与样例标题。

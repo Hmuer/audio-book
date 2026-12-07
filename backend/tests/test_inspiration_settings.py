@@ -18,7 +18,6 @@ EXPECTED = {
     "INSPIRATION_SIGNAL_WINDOW_HOURS": "int",
     "INSPIRATION_MAX_SIGNALS": "int",
     "INSPIRATION_FETCH_TIMEOUT_SECONDS": "int",
-    "INSPIRATION_MIN_SOURCES": "int",
     "INSPIRATION_LLM_MODEL": "str",
     "INSPIRATION_SEARCH_QUERIES_JSON": "json",
     "INSPIRATION_CIRCUIT_FAILURES": "int",
@@ -34,6 +33,12 @@ def test_all_inspiration_settings_are_editable_in_group():
         assert entry[0] == typ, (key, entry[0])
         assert entry[1] == "灵感", (key, entry[1])
         assert hasattr(settings, key), key
+
+
+def test_min_sources_setting_removed():
+    """选题不再按来源数量设门槛：INSPIRATION_MIN_SOURCES 必须从设置项与 Settings 移除。"""
+    assert "INSPIRATION_MIN_SOURCES" not in _EDITABLE_SETTINGS
+    assert not hasattr(settings, "INSPIRATION_MIN_SOURCES")
 
 
 def test_search_provider_settings_removed():

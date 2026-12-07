@@ -456,7 +456,6 @@ class Settings(BaseSettings):
     INSPIRATION_SIGNAL_WINDOW_HOURS: int = 72  # 信号时间窗口（小时）
     INSPIRATION_MAX_SIGNALS: int = 200  # 单次最多处理信号数
     INSPIRATION_FETCH_TIMEOUT_SECONDS: int = 20  # 单来源抓取超时（秒）
-    INSPIRATION_MIN_SOURCES: int = 3  # 生成所需最少来源数
     INSPIRATION_LLM_MODEL: str = ""  # 空 = 使用当前激活 LLM
     # 搜索查询词列表（JSON 数组字符串）；api 来源复用激活 LLM（magpie）的 web_search
     INSPIRATION_SEARCH_QUERIES_JSON: str = _json.dumps(

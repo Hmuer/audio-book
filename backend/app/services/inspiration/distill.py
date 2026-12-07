@@ -50,9 +50,7 @@ def _normalize_genre(d: DistilledInspiration) -> None:
         d.genre_minor = fixed_minor
 
 
-def validate_distilled(
-    d: DistilledInspiration, cluster: TopicCluster, min_sources: int,
-) -> None:
+def validate_distilled(d: DistilledInspiration, cluster: TopicCluster) -> None:
     """校验提炼结果，非法则抛 InspirationError（触发重试）。"""
     audience = (d.audience or "").strip()
     if audience not in AUDIENCES:
@@ -69,13 +67,11 @@ def validate_distilled(
     if not (d.theme or "").strip():
         raise InspirationError("theme 为空")
 
-    # source_ids 必须引用簇内信号，且数量 ≥ min_sources
+    # source_ids 必须引用簇内信号（防编造），至少 1 条；不再要求来源数量下限
     valid_sids = {s.sid for s in cluster.signals}
     cited = [str(x) for x in (d.source_ids or []) if str(x) in valid_sids]
-    if len(cited) < min_sources:
-        raise InspirationError(
-            f"source_ids 引用不足（{len(cited)} < {min_sources}）"
-        )
+    if not cited:
+        raise InspirationError("source_ids 未引用任何簇内信号")
     d.source_ids = cited
 
     # novel_payload.theme 必须 200–4000 字
@@ -90,14 +86,12 @@ async def distill(
     cluster: TopicCluster,
     llm: BaseLLMProvider,
     *,
-    min_sources: int,
     model: str | None = None,
     genre_pref: str = "",
 ) -> DistilledInspiration:
     """LLM 提炼（校验失败重试 2 次，指数退避 2s/8s）。"""
     prompt = render_distill_prompt(
         [_signal_public(s) for s in cluster.signals],
-        min_sources=min_sources,
         genre_map=render_genre_map(),
         genre_pref=genre_pref,
     )
@@ -113,7 +107,7 @@ async def distill(
                 max_tokens=6000,
                 **extra,
             )
-            validate_distilled(parsed, cluster, min_sources)
+            validate_distilled(parsed, cluster)
             return parsed
         except Exception as e:  # noqa: BLE001
             last = e

@@ -490,7 +490,6 @@ async def run_pipeline(
 
     llm: BaseLLMProvider = get_llm()
     progress = progress if progress is not None else _Progress(run_id)
-    min_sources = max(1, int(settings.INSPIRATION_MIN_SOURCES))
 
     # 1. collect（5–30）
     await progress.set("collect", progress=5, log="[collect] 开始采集")
@@ -508,8 +507,9 @@ async def run_pipeline(
     # 2. dedupe（30–45）
     await progress.set("dedupe", progress=30, log="[dedupe] URL/标题去重")
     signals = dedupe_mod.dedupe_signals(signals)
-    if len(signals) < 3:
-        raise InspirationError(f"有效信号不足（{len(signals)} 条），请检查来源配置")
+    if not signals:
+        # 不设来源/条数门槛：单来源、少量信号都能继续；0 条才无法提炼
+        raise InspirationError("本次没有采集到任何信号，请检查来源是否可用")
     existing_keys = await _topic_dedupe_keys()
     await progress.set(
         "dedupe", progress=45, signals_after_dedupe=len(signals),
@@ -525,9 +525,9 @@ async def run_pipeline(
 
     # 4. distill（65–90）
     await progress.set("distill", progress=65, log="[distill] 聚类选题 + 提炼")
-    cluster = score_mod.select_topic(list(scored.values()), min_sources)
+    cluster = score_mod.select_topic(list(scored.values()))
     distilled = await distill_mod.distill(
-        cluster, llm, min_sources=min_sources, genre_pref=genre_pref, **_llm_kwargs(),
+        cluster, llm, genre_pref=genre_pref, **_llm_kwargs(),
     )
     # 主题去重：与近 N 天已有灵感的 dedupe_key 比对（§8.2）
     dkey = dedupe_mod.topic_dedupe_key(distilled.genre_major, distilled.theme)

@@ -730,8 +730,8 @@ MiniMax TTS 的 Token Plan 额度按 **5 小时滚动窗口**重置。日报不�
 
 - **内置 N 条 magpie 搜索来源（N = 5 个默认查询词）**：首次启动时若
   `inspiration_sources` 表为空则自动 seed（每条名称「灵感搜索 · {词}」、`query` 为对应词、
-  owner 取 seed admin）。一源一词让每个查询词有独立 `source_id`——选题阶段按来源数去重、
-  要求 ≥ `INSPIRATION_MIN_SOURCES`（默认 3），单条来源会因 distinct=1 而选题失败；
+  owner 取 seed admin）。一源一词让每个查询词有独立 `source_id`；选题**不按来源数量设门槛**
+  （单来源也能生成，多来源只是让信号覆盖更广），仅在采集/去重后 0 条信号时失败；
 - **另内置 2 条 HTML 榜单来源**（实测可稳定抓取）：
   - 起点月票榜（移动端）`https://m.qidian.com/rank/yuepiao/`，移动端 User-Agent 写在来源
     headers_json；实测稳定提取 20 本书名 + 链接 + ≤300 字简介（选择器 `[class*="..."]`

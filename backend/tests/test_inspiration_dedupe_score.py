@@ -72,27 +72,35 @@ def _scored(seed_signal, total):
     return ScoredSignal(seed_signal, heat=total, gap=total, competition=50, feasibility=total)
 
 
-def test_select_topic_picks_cluster_with_enough_sources():
+def test_select_topic_picks_top_scoring_cluster():
     signals = [
         _sig("s0", "某玄幻爆款一", "https://a.com/1", 1, genre="玄幻"),
         _sig("s1", "某玄幻爆款二", "https://b.com/2", 2, genre="玄幻"),
         _sig("s2", "某玄幻爆款三", "https://c.com/3", 3, genre="玄幻"),
         _sig("s3", "都市题材另一条", "https://d.com/4", 4, genre="都市"),
     ]
-    scored = [_scored(s, 80 + i) for i, s in enumerate(signals)]
-    cluster = select_topic(scored, min_sources=3)
-    assert len(cluster.source_ids) >= 3
+    # 玄幻三条分更高 → 最高分 seed 落在玄幻簇，按题材聚类带上同题材其他信号
+    scored = [_scored(s, 80 + i) for i, s in enumerate(signals[:3])]
+    scored.append(_scored(signals[3], 60))
+    cluster = select_topic(scored)
+    assert len(cluster.source_ids) == 3
+    assert {s.title for s in cluster.signals} == {
+        "玄幻 某玄幻爆款一", "玄幻 某玄幻爆款二", "玄幻 某玄幻爆款三",
+    }
     assert cluster.primary is not None
 
 
-def test_select_topic_fails_when_sources_insufficient():
+def test_select_topic_single_source_succeeds():
+    """单来源（同一 source_id）不再被卡：直接返回最高分主题簇。"""
     signals = [
         _sig("s0", "某玄幻一", "https://a.com/1", 1, genre="玄幻"),
         _sig("s1", "某玄幻二", "https://a.com/2", 1, genre="玄幻"),
     ]
     scored = [_scored(s, 80) for s in signals]
-    with pytest.raises(InspirationError):
-        select_topic(scored, min_sources=3)
+    cluster = select_topic(scored)
+    assert cluster.source_ids == [1]
+    assert len(cluster.signals) >= 1
+    assert cluster.primary is not None
 
 
 # ---------------------------------------------------------------------------
@@ -125,32 +133,32 @@ def _cluster():
 
 
 def test_validate_distilled_ok():
-    validate_distilled(_distilled(), _cluster(), min_sources=3)
+    validate_distilled(_distilled(), _cluster())
 
 
 def test_validate_distilled_bad_audience():
     with pytest.raises(InspirationError):
-        validate_distilled(_distilled(audience="general"), _cluster(), 3)
+        validate_distilled(_distilled(audience="general"), _cluster())
 
 
 def test_validate_distilled_bad_genre_falls_back():
     """一级题材非法 → 从标题文本扫描合法题材，扫不到取第一个题材大类，不 raise。"""
     d = _distilled(genre_major="不存在题材")
-    validate_distilled(d, _cluster(), 3)
+    validate_distilled(d, _cluster())
     assert d.genre_major in NOVEL_GENRES
 
 
 def test_validate_distilled_bad_genre_hint_from_title():
     """标题含题材词时，修正为该题材。"""
     d = _distilled(title="某科幻爆款", genre_major="不存在题材")
-    validate_distilled(d, _cluster(), 3)
+    validate_distilled(d, _cluster())
     assert d.genre_major == "科幻"
 
 
 def test_validate_distilled_bad_subgenre_falls_back():
     """细分题材非法 → 修正为该一级的合法细分，不 raise。"""
     d = _distilled(genre_minor="错误细分")
-    validate_distilled(d, _cluster(), 3)
+    validate_distilled(d, _cluster())
     assert d.genre_major == "玄幻"
     assert d.genre_minor in NOVEL_GENRES["玄幻"]
 
@@ -158,7 +166,7 @@ def test_validate_distilled_bad_subgenre_falls_back():
 def test_validate_distilled_subgenre_fuzzy_match():
     """LLM 措辞波动（乡村年代）→ difflib 修正到最接近的合法细分。"""
     d = _distilled(genre_major="年代种田", genre_minor="乡村年代")
-    validate_distilled(d, _cluster(), 3)
+    validate_distilled(d, _cluster())
     assert d.genre_major == "年代种田"
     assert d.genre_minor in NOVEL_GENRES["年代种田"]
     # 乡村年代 与 年代文 最接近（共享「年代」），与乡村生活共享「乡村」
@@ -167,20 +175,22 @@ def test_validate_distilled_subgenre_fuzzy_match():
 
 def test_validate_distilled_empty_subgenre_falls_back_to_first():
     d = _distilled(genre_major="玄幻", genre_minor="")
-    validate_distilled(d, _cluster(), 3)
+    validate_distilled(d, _cluster())
     assert d.genre_minor == NOVEL_GENRES["玄幻"][0]
 
 
-def test_validate_distilled_insufficient_source_ids():
+def test_validate_distilled_requires_half_source_ids():
+    """不再要求 ≥ min_sources：引用 1 条即可，0 条才失败。"""
+    validate_distilled(_distilled(source_ids=["s0"]), _cluster())
     with pytest.raises(InspirationError):
-        validate_distilled(_distilled(source_ids=["s0"]), _cluster(), 3)
+        validate_distilled(_distilled(source_ids=[]), _cluster())
 
 
 def test_validate_distilled_theme_too_short():
     with pytest.raises(InspirationError):
         validate_distilled(
             _distilled(novel_payload={"theme": "太短", "genre": "玄幻"}),
-            _cluster(), 3,
+            _cluster(),
         )
 
 

@@ -127,32 +127,22 @@ def _belongs(seed: Signal, other: Signal, hint: str) -> bool:
     return difflib.SequenceMatcher(None, a, b).ratio() >= 0.5
 
 
-def select_topic(
-    scored: list[ScoredSignal],
-    min_sources: int,
-) -> TopicCluster:
-    """按综合分降序，取「来源数 ≥ min_sources」的最高分主题簇。"""
+def select_topic(scored: list[ScoredSignal]) -> TopicCluster:
+    """按综合分降序，取最高分主题簇（不设来源数量门槛，单来源也能选题）。"""
     ordered = sorted(
         scored,
         key=lambda x: (x.total, len(x.signal.excerpt)),
         reverse=True,
     )
-    for seed in ordered:
-        hint = genre_hint(seed.signal.title + " " + seed.signal.excerpt)
-        members = [seed.signal]
-        for other in ordered:
-            if other is seed:
-                continue
-            if _belongs(seed.signal, other.signal, hint):
-                members.append(other.signal)
-        cluster = TopicCluster(signals=members)
-        if len(cluster.source_ids) >= min_sources:
-            return cluster
-
-    distinct = len({s.signal.source_id for s in ordered if s.signal.source_id is not None})
-    raise InspirationError(
-        f"有效信号不足（去重后 {distinct} 个来源），请检查来源配置"
-    )
+    if not ordered:
+        raise InspirationError("本次没有可用的打分结果，请检查来源是否可用")
+    seed = ordered[0]
+    hint = genre_hint(seed.signal.title + " " + seed.signal.excerpt)
+    members = [seed.signal]
+    for other in ordered[1:]:
+        if _belongs(seed.signal, other.signal, hint):
+            members.append(other.signal)
+    return TopicCluster(signals=members)
 
 
 def total_score(heat: int, gap: int, competition: int, feasibility: int) -> int:

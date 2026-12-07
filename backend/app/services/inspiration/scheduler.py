@@ -194,7 +194,7 @@ async def seed_default_sources() -> int:
     """首次启动 seed：inspiration_sources 表为空时插入默认来源。
 
     - N 条 api 搜索来源（N=默认查询词数，一源一词）——每个查询词独立 source_id，
-      满足 select_topic 的来源数下限（≥ INSPIRATION_MIN_SOURCES，默认 3）；
+      覆盖全部默认查询词（选题已不设来源数量门槛，多源仍便于信号互补）；
     - 追加实测可抓的 HTML 榜单来源（HTML_RANK_SOURCES，当前为起点月票榜移动端）；
     - 每条：owner 取 seed admin、enabled=True、weight=1.0；
     - 幂等：表已有任意来源（含手动预置）则不重复插入。
