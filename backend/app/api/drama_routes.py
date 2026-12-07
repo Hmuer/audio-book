@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+import shutil
 import urllib.parse
 from datetime import UTC, datetime
 from pathlib import Path
@@ -9,7 +10,7 @@ from pathlib import Path
 from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import FileResponse, RedirectResponse, Response
 from pydantic import BaseModel, Field
-from sqlalchemy import func, select
+from sqlalchemy import delete, func, select, update
 
 from ..core.config import get_active, settings
 from ..db.models import (
@@ -17,6 +18,7 @@ from ..db.models import (
     DramaEpisode,
     DramaGenerationTask,
     DramaProject,
+    DramaQueueItem,
     DramaShot,
     DramaUsage,
     User,
@@ -260,6 +262,50 @@ async def add_episode(drama_id: str, user: User = Depends(get_current_user)):
         await s.commit()
         await s.refresh(ep)
         return _episode_public(ep)
+
+
+@router.delete("/projects/{drama_id}")
+async def delete_project(drama_id: str, user: User = Depends(get_current_user)):
+    """删除漫剧项目：显式级联删 6 张子表 + 项目（SQLite 未开 FK），再清本地目录。
+
+    未完成的队列项/任务先置 cancelled，避免 worker 继续跑已删项目。
+    本地目录清理失败只记 warning，不回滚已提交的数据库删除。
+    """
+    factory = get_session_factory()
+    async with factory() as s:
+        project = await _get_checked(s, drama_id, user)
+        now = _utcnow()
+        # 1) 让车道停止推进已删项目
+        await s.execute(
+            update(DramaQueueItem).where(
+                DramaQueueItem.drama_id == drama_id,
+                DramaQueueItem.status.in_(("queued", "running")),
+            ).values(status="cancelled", finished_at=now)
+        )
+        await s.execute(
+            update(DramaGenerationTask).where(
+                DramaGenerationTask.drama_id == drama_id,
+                DramaGenerationTask.status.in_(("queued", "running", "blocked")),
+            ).values(status="cancelled", finished_at=now, updated_at=now)
+        )
+        # 2) 显式级联删除（先子后父；shots 依赖 episodes，故在前）
+        for model in (
+            DramaShot, DramaAsset, DramaEpisode,
+            DramaGenerationTask, DramaQueueItem, DramaUsage,
+        ):
+            await s.execute(delete(model).where(model.drama_id == drama_id))
+        await s.delete(project)
+        await s.commit()
+
+    # 3) 本地产物目录（shots/audio/assets/compose 都在这里）
+    base = Path(settings.DATA_DIR) / "drama" / drama_id
+    try:
+        if base.is_dir():
+            shutil.rmtree(base)
+    except OSError as e:  # noqa: BLE001
+        logger.warning("[drama] 删除本地产物目录失败 path=%s: %s", base, e)
+    logger.info("[drama] 已删除项目 drama=%s by user=%s", drama_id[:8], user.id)
+    return {"ok": True, "drama_id": drama_id}
 
 
 # =====================================================================

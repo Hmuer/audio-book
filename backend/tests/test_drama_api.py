@@ -234,9 +234,10 @@ async def test_cross_user_forbidden(_isolate_data_dir, admin_token):
 async def _make_user(username: str) -> str:
     """建一个普通用户并返回 JWT。"""
     from backend.app.db.models import User
-    from backend.app.db.session import get_session_factory
+    from backend.app.db.session import get_session_factory, init_db
     from backend.app.services.auth import create_access_token, hash_password
 
+    await init_db()
     async with get_session_factory()() as s:
         s.add(User(username=username, password_hash=hash_password("pw123456"),
                    is_active=True, must_change_password=False))
@@ -405,4 +406,129 @@ async def test_media_owner_check_and_admin(_isolate_data_dir, admin_token):
         r = await admin.get("/api/drama/shots/999999/image")
         assert r.status_code == 404
         r = await admin.get("/api/drama/assets/999999/image")
+        assert r.status_code == 404
+
+
+# =====================================================================
+# 项目删除（级联）
+# =====================================================================
+
+async def _seed_delete_related(drama_id: str, ep_id: str) -> None:
+    """建齐 6 张子表数据 + 本地产物文件，供级联删除断言。"""
+    from backend.app.core import config as cfgmod
+    from backend.app.db.models import (
+        DramaGenerationTask,
+        DramaQueueItem,
+        DramaUsage,
+    )
+    from backend.app.db.session import get_session_factory
+
+    async with get_session_factory()() as s:
+        s.add_all([
+            DramaAsset(owner_user_id=None, drama_id=drama_id, kind="character",
+                       name="角色A", desc_json="{}", status="imaged"),
+            DramaShot(owner_user_id=None, drama_id=drama_id, episode_id=ep_id, idx=1,
+                      scene_desc="镜一", asset_ids_json="[]", lines_json="[]"),
+            DramaGenerationTask(id="task_del", owner_user_id=1, drama_id=drama_id,
+                                episode_id=ep_id, stage="script", status="running",
+                                created_at=_now(), updated_at=_now()),
+            DramaQueueItem(task_id="task_del", drama_id=drama_id, status="running",
+                           created_at=_now(), started_at=_now()),
+            DramaUsage(owner_user_id=1, drama_id=drama_id, stage="script", kind="llm",
+                       calls=1, chars=10, cost_cny=0.1, estimated=True, created_at=_now()),
+        ])
+        await s.commit()
+
+    media = Path(cfgmod.settings.DATA_DIR) / "drama" / drama_id / "shots"
+    media.mkdir(parents=True, exist_ok=True)
+    (media / "shot_1.png").write_bytes(b"PNG")
+    (Path(cfgmod.settings.DATA_DIR) / "drama" / drama_id / "compose").mkdir(
+        parents=True, exist_ok=True)
+
+
+async def _count_deleted_rows(drama_id: str) -> dict:
+    from backend.app.db.models import (
+        DramaGenerationTask,
+        DramaQueueItem,
+        DramaUsage,
+    )
+    from backend.app.db.session import get_session_factory
+
+    async with get_session_factory()() as s:
+        return {
+            "episodes": len((await s.execute(
+                select(DramaEpisode).where(DramaEpisode.drama_id == drama_id))).scalars().all()),
+            "assets": len((await s.execute(
+                select(DramaAsset).where(DramaAsset.drama_id == drama_id))).scalars().all()),
+            "shots": len((await s.execute(
+                select(DramaShot).where(DramaShot.drama_id == drama_id))).scalars().all()),
+            "tasks": len((await s.execute(
+                select(DramaGenerationTask).where(
+                    DramaGenerationTask.drama_id == drama_id))).scalars().all()),
+            "queue": len((await s.execute(
+                select(DramaQueueItem).where(DramaQueueItem.drama_id == drama_id))).scalars().all()),
+            "usage": len((await s.execute(
+                select(DramaUsage).where(DramaUsage.drama_id == drama_id))).scalars().all()),
+            "project": await s.get(DramaProject, drama_id),
+        }
+
+
+@pytest.mark.asyncio
+async def test_delete_project_cascade_owner(_isolate_data_dir):
+    """owner 可删：6 张子表全清 + 项目删除 + 本地产物目录清理。"""
+    from backend.app.core import config as cfgmod
+
+    token = await _make_user("owner_del")
+    async with _client(token) as c:
+        proj = await _create_project(c, title="待删项目")
+        ep = await _add_episode(c, proj["id"])
+        await _seed_delete_related(proj["id"], ep["id"])
+
+        r = await c.delete(f"/api/drama/projects/{proj['id']}")
+        assert r.status_code == 200, r.text
+        assert r.json() == {"ok": True, "drama_id": proj["id"]}
+
+    counts = await _count_deleted_rows(proj["id"])
+    assert counts["project"] is None
+    assert counts == {"episodes": 0, "assets": 0, "shots": 0,
+                      "tasks": 0, "queue": 0, "usage": 0, "project": None}
+    assert not (Path(cfgmod.settings.DATA_DIR) / "drama" / proj["id"]).exists()
+
+    # 幂等：再删 → 404
+    async with _client(token) as c:
+        r = await c.delete(f"/api/drama/projects/{proj['id']}")
+        assert r.status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_delete_project_cross_user_403(_isolate_data_dir, admin_token):
+    other_token = await _make_user("other_del")
+    async with _client(admin_token) as admin:
+        proj = await _create_project(admin)
+        async with _client(other_token) as other:
+            r = await other.delete(f"/api/drama/projects/{proj['id']}")
+            assert r.status_code == 403
+        # 项目仍在
+        r = await admin.get(f"/api/drama/projects/{proj['id']}")
+        assert r.status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_delete_project_admin_can_delete_others(_isolate_data_dir, admin_token):
+    from backend.app.db.session import get_session_factory
+
+    token = await _make_user("owner2_del")
+    async with _client(token) as c:
+        proj = await _create_project(c, title="他人项目")
+    async with _client(admin_token) as admin:
+        r = await admin.delete(f"/api/drama/projects/{proj['id']}")
+        assert r.status_code == 200
+    async with get_session_factory()() as s:
+        assert await s.get(DramaProject, proj["id"]) is None
+
+
+@pytest.mark.asyncio
+async def test_delete_missing_project_404(_isolate_data_dir, admin_token):
+    async with _client(admin_token) as c:
+        r = await c.delete("/api/drama/projects/does_not_exist")
         assert r.status_code == 404
