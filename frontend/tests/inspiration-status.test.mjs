@@ -22,8 +22,6 @@ function parseInspirationRoute(hash) {
   if (h === '/inspiration' || h === '/inspiration/') return { name: 'inspiration-list' };
   const mInsp = h.match(/^\/inspiration\/([^/]+)$/);
   if (mInsp) return { name: 'inspiration-detail', id: decodeURIComponent(mInsp[1]) };
-  const mDrama = h.match(/^\/drama\/([^/]+)$/);
-  if (mDrama) return { name: 'drama-detail', id: decodeURIComponent(mDrama[1]) };
   return null;
 }
 
@@ -76,8 +74,9 @@ test('路由：#/inspiration/:id 解析为灵感详情', () => {
   deepStrictEqual(parseInspirationRoute('#/inspiration/abc-123'), { name: 'inspiration-detail', id: 'abc-123' });
 });
 
-test('路由：#/drama/:id 解析为漫剧草稿详情', () => {
-  deepStrictEqual(parseInspirationRoute('#/drama/dp_x9'), { name: 'drama-detail', id: 'dp_x9' });
+test('路由：#/drama 已移交 AI 漫剧模块（本解析器返回 null）', () => {
+  strictEqual(parseInspirationRoute('#/drama/dp_x9'), null);
+  strictEqual(parseInspirationRoute('#/drama'), null);
 });
 
 test('路由：非灵感 hash 返回 null，不影响既有路由', () => {

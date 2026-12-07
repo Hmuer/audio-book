@@ -141,6 +141,20 @@ function BrainIcon({ size = 12 }: { size?: number }) {
   );
 }
 
+function FilmIcon({ size = 12 }: { size?: number }) {
+  const c = {
+    width: size, height: size, viewBox: '0 0 24 24', fill: 'none',
+    stroke: 'currentColor', strokeWidth: 1.9,
+    strokeLinecap: 'round' as const, strokeLinejoin: 'round' as const,
+  };
+  return (
+    <svg {...c}>
+      <rect x="3" y="4" width="18" height="16" rx="2" />
+      <path d="M7 4v16M17 4v16M3 9h4M3 15h4M17 9h4M17 15h4" />
+    </svg>
+  );
+}
+
 function genId(prefix: string) {
   return `${prefix}_${Math.random().toString(36).slice(2, 8)}`;
 }
@@ -156,7 +170,8 @@ function makeEmptyProvider(label?: string): ProviderConfig {
   };
 }
 
-function getModelsOfKind(p: ProviderConfig, kind: 'tts' | 'llm' | 'image'): ProviderModel[] {
+type ModelKind = 'tts' | 'llm' | 'image' | 'video';
+function getModelsOfKind(p: ProviderConfig, kind: ModelKind): ProviderModel[] {
   return p.models.filter(m => m.kind === kind);
 }
 
@@ -242,6 +257,9 @@ export default function ProviderModelsEditor() {
     if (newActive.image?.provider_id === removed.id) {
       newActive.image = { provider_id: null, model_id: null };
     }
+    if (newActive.video?.provider_id === removed.id) {
+      newActive.video = { provider_id: null, model_id: null };
+    }
     setDraft({ ...draft, providers: next, active: newActive });
   };
 
@@ -268,16 +286,19 @@ export default function ProviderModelsEditor() {
       if (newActive.image?.provider_id === p.id && newActive.image.model_id === m.id && m.kind !== 'image') {
         newActive.image = { provider_id: null, model_id: null };
       }
+      if (newActive.video?.provider_id === p.id && newActive.video.model_id === m.id && m.kind !== 'video') {
+        newActive.video = { provider_id: null, model_id: null };
+      }
     }
     setDraft({ ...draft, providers: next, active: newActive });
   };
 
-  const addModel = (pIdx: number, kind: 'tts' | 'llm' | 'image') => {
+  const addModel = (pIdx: number, kind: ModelKind) => {
     const next = [...draft.providers];
     const p = { ...next[pIdx] };
     const newModel: ProviderModel = {
       id: '',
-      label: kind === 'tts' ? '新语音模型' : kind === 'llm' ? '新语言模型' : '新图片模型',
+      label: kind === 'tts' ? '新语音模型' : kind === 'llm' ? '新语言模型' : kind === 'video' ? '新视频模型' : '新图片模型',
       kind,
       ...(kind === 'llm' ? { thinking: false } : {}),
     };
@@ -303,11 +324,14 @@ export default function ProviderModelsEditor() {
     if (newActive.image?.provider_id === p.id && newActive.image.model_id === removed.id) {
       newActive.image = { provider_id: null, model_id: null };
     }
+    if (newActive.video?.provider_id === p.id && newActive.video.model_id === removed.id) {
+      newActive.video = { provider_id: null, model_id: null };
+    }
     setDraft({ ...draft, providers: next, active: newActive });
   };
 
   // ---------- active 操作 ----------
-  const setActive = (kind: 'tts' | 'llm' | 'image', provider_id: string | null, model_id: string | null) => {
+  const setActive = (kind: ModelKind, provider_id: string | null, model_id: string | null) => {
     setDraft({
       ...draft,
       active: { ...draft.active, [kind]: { provider_id, model_id } },
@@ -321,7 +345,7 @@ export default function ProviderModelsEditor() {
     setMsg(null);
     try {
       // 校验：激活项必须能找到对应模型且 kind 匹配
-      for (const kind of ['tts', 'llm', 'image'] as const) {
+      for (const kind of ['tts', 'llm', 'image', 'video'] as const) {
         const a = draft.active[kind];
         if (!a?.provider_id || !a?.model_id) continue;
         const p = draft.providers.find(x => x.id === a.provider_id);
@@ -351,6 +375,7 @@ export default function ProviderModelsEditor() {
   const ttsProviders = draft.providers.filter(p => p.enabled && getModelsOfKind(p, 'tts').length > 0);
   const llmProviders = draft.providers.filter(p => p.enabled && getModelsOfKind(p, 'llm').length > 0);
   const imageProviders = draft.providers.filter(p => p.enabled && getModelsOfKind(p, 'image').length > 0);
+  const videoProviders = draft.providers.filter(p => p.enabled && getModelsOfKind(p, 'video').length > 0);
 
   return (
     <div className="space-y-5">
@@ -359,7 +384,7 @@ export default function ProviderModelsEditor() {
         <div>
           <h2 className="text-[22px] font-semibold text-white leading-tight">模型厂商</h2>
           <p className="mt1 text-sm text-ink-500">
-            配置多家 AI 厂商的 API Key 与模型 · 选择激活的 TTS / LLM / 图片模型
+            配置多家 AI 厂商的 API Key 与模型 · 选择激活的 TTS / LLM / 图片 / 视频模型
           </p>
         </div>
         <div className="flex items-center gap-2">
@@ -390,10 +415,10 @@ export default function ProviderModelsEditor() {
           </span>
           <div>
             <div className="text-sm font-semibold text-white">当前激活</div>
-            <div className="text-xs text-ink-500">选择项目实际使用的 TTS / LLM / 图片模型（仅启用且含对应类型模型的厂商可选）</div>
+            <div className="text-xs text-ink-500">选择项目实际使用的 TTS / LLM / 图片 / 视频模型（仅启用且含对应类型模型的厂商可选）</div>
           </div>
         </div>
-        <div className="p-4 grid gap-4 md:grid-cols-3">
+        <div className="p-4 grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
           <ActiveSelector
             kind="tts"
             icon={<MicIcon />}
@@ -417,6 +442,15 @@ export default function ProviderModelsEditor() {
             providers={imageProviders}
             value={draft.active.image || { provider_id: null, model_id: null }}
             onChange={(pid, mid) => setActive('image', pid, mid)}
+          />
+          <ActiveSelector
+            kind="video"
+            icon={<FilmIcon />}
+            label="激活视频"
+            providers={videoProviders}
+            value={draft.active.video || { provider_id: null, model_id: null }}
+            onChange={(pid, mid) => setActive('video', pid, mid)}
+            hint="未激活时 AI 漫剧视频阶段显示「待配置视频模型」，仍可合成图文版"
           />
         </div>
       </div>
@@ -548,7 +582,7 @@ function ProviderCard({
   onUpdateProvider: (idx: number, patch: Partial<ProviderConfig>) => void;
   onRemove: (idx: number) => void;
   onUpdateModel: (pIdx: number, globalMIdx: number, patch: Partial<ProviderModel>) => void;
-  onAddModel: (pIdx: number, kind: 'tts' | 'llm' | 'image') => void;
+  onAddModel: (pIdx: number, kind: ModelKind) => void;
   onRemoveModel: (pIdx: number, globalMIdx: number) => void;
   /** 豆包 TTS 模型下拉选项（已存在的官方 resource_id）。未提供时回退到自由文本。 */
   doubaoTtsOptions?: { id: string; label: string; description: string }[];
@@ -560,6 +594,7 @@ function ProviderCard({
   const ttsModels = getModelsOfKind(p, 'tts');
   const llmModels = getModelsOfKind(p, 'llm');
   const imageModels = getModelsOfKind(p, 'image');
+  const videoModels = getModelsOfKind(p, 'video');
 
   /** 已配置的敏感字段徽标（脱敏值与 configured 标记由后端 GET 提供） */
   const configuredBadge = (field: string, raw: string | undefined) => {
@@ -746,6 +781,19 @@ function ProviderCard({
           }}
           allModels={p.models}
         />
+        <ModelSection
+          title="视频模型（AI 漫剧用；OpenAI 兼容 /videos 草案）"
+          icon={<FilmIcon />}
+          accent="text-violet-300 bg-violet-500/10 border-violet-500/20"
+          models={videoModels}
+          onAdd={() => onAddModel(pIdx, 'video')}
+          onUpdate={(globalMIdx, patch) => onUpdateModel(pIdx, globalMIdx, patch)}
+          onRemove={(mIdxInSection) => {
+            const m = videoModels[mIdxInSection];
+            onRemoveModel(pIdx, p.models.indexOf(m));
+          }}
+          allModels={p.models}
+        />
       </div>
     </div>
   );
@@ -755,14 +803,16 @@ function ProviderCard({
 // 子组件：激活选择器
 // =====================================================================
 function ActiveSelector({
-  kind, icon, label, providers, value, onChange,
+  kind, icon, label, providers, value, onChange, hint,
 }: {
-  kind: 'tts' | 'llm' | 'image';
+  kind: ModelKind;
   icon: React.ReactNode;
   label: string;
   providers: ProviderConfig[];
   value: ActiveModel;
   onChange: (provider_id: string | null, model_id: string | null) => void;
+  /** 底部补充说明（如「未激活时降级」） */
+  hint?: string;
 }) {
   const pid = value?.provider_id ?? null;
   const mid = value?.model_id ?? null;
@@ -809,9 +859,10 @@ function ActiveSelector({
       )}
       {providers.length === 0 && (
         <div className="mt-2 text-[11px] text-amber-300">
-          暂无可用 {kind.toUpperCase()} 厂商：请在下方启用至少一个厂商并添加 {kind} 模型
+          暂无可用 {kind === 'video' ? '视频' : kind.toUpperCase()} 厂商：请在下方启用至少一个厂商并添加 {kind === 'video' ? '视频' : kind} 模型
         </div>
       )}
+      {hint && <div className="mt-1.5 text-[10.5px] text-ink-500 leading-relaxed">{hint}</div>}
     </div>
   );
 }

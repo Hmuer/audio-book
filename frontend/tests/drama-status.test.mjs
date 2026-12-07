@@ -1,0 +1,293 @@
+/**
+ * AI 漫剧（drama）前端纯逻辑回归测试（PS §5.1 / §5.3 / §7 / §14.1）。
+ * 纯 node，无需 jest：`node --test tests/drama-status.test.mjs`
+ *
+ * 映射逻辑与 frontend/src/lib/drama.ts 同源（plain node 不能直接 import TS，
+ * 与 tests/inspiration-status.test.mjs 采用同一内联做法）。
+ *
+ * 覆盖：
+ *   1. parseDramaRoute：#/drama、#/drama/:id、非匹配
+ *   2. 项目/集/视频/镜/任务状态映射
+ *   3. stageReachedIndex 与步骤条状态
+ *   4. canRunStage 依赖链（与后端 _STAGE_DEP 对齐）
+ *   5. 项目进度 / 分镜就绪率 / 预算熔断
+ *   6. 409 vs 422 语义解析与冲突说明
+ */
+import { deepStrictEqual, ok, strictEqual } from 'node:assert';
+import { test } from 'node:test';
+
+// --- mirror: parseDramaRoute ---
+function parseDramaRoute(hash) {
+  const h = hash.replace(/^#/, '');
+  if (h === '/drama' || h === '/drama/') return { name: 'drama-list' };
+  const m = h.match(/^\/drama\/([^/]+)$/);
+  if (m) return { name: 'drama-workbench', id: decodeURIComponent(m[1]) };
+  return null;
+}
+
+// --- mirror: 状态映射 ---
+const PROJECT_STATUS = {
+  draft: { label: '草稿', tone: 'muted' },
+  in_production: { label: '制作中', tone: 'cold' },
+  ready: { label: '已合成', tone: 'ok' },
+  exported: { label: '已导出', tone: 'ok' },
+  blocked: { label: '预算熔断', tone: 'warn' },
+};
+const EPISODE_STATUS = {
+  draft: { label: '未开始', tone: 'muted' },
+  scripted: { label: '已出剧本', tone: 'cold' },
+  assets_ready: { label: '设定完成', tone: 'cold' },
+  shots_ready: { label: '分镜图完成', tone: 'cold' },
+  voiced: { label: '已配音', tone: 'cold' },
+  video_ready: { label: '视频就绪', tone: 'ok' },
+  composed: { label: '已合成', tone: 'ok' },
+  exported: { label: '已导出', tone: 'ok' },
+  failed: { label: '失败', tone: 'bad' },
+};
+const VIDEO_STATUS = {
+  pending_model: { label: '待视频', tone: 'warn' },
+  partial: { label: '部分视频', tone: 'warn' },
+  ready: { label: '视频就绪', tone: 'ok' },
+  skipped: { label: '已跳过视频', tone: 'muted' },
+};
+function shotStatusMeta(s) {
+  if (s === 'ready') return { label: '已生成', tone: 'ok' };
+  if (s === 'failed') return { label: '失败', tone: 'bad' };
+  if (s === 'stale') return { label: '待重生成', tone: 'warn' };
+  if (s === 'skipped') return { label: '已跳过', tone: 'muted' };
+  return { label: '未生成', tone: 'muted' };
+}
+function taskStatusMeta(s) {
+  if (s === 'success') return { label: '已完成', tone: 'ok' };
+  if (s === 'failed') return { label: '失败', tone: 'bad' };
+  if (s === 'queued') return { label: '排队中', tone: 'cold' };
+  if (s === 'running') return { label: '运行中', tone: 'synth' };
+  if (s === 'cancelled') return { label: '已取消', tone: 'muted' };
+  if (s === 'blocked') return { label: '预算熔断', tone: 'warn' };
+  return { label: s || '—', tone: 'muted' };
+}
+
+// --- mirror: 步骤/依赖链 ---
+function stageReachedIndex(status) {
+  switch (status) {
+    case 'draft': return 0;
+    case 'scripted': return 1;
+    case 'assets_ready': return 2;
+    case 'shots_ready': return 3;
+    case 'voiced': return 4;
+    case 'video_ready': return 5;
+    case 'composed':
+    case 'exported': return 6;
+    case 'failed': return 0;
+    default: return 0;
+  }
+}
+const STAGE_PREV_STATUS = {
+  script: 'draft', assets: 'scripted', shots: 'assets_ready',
+  tts: 'shots_ready', video: 'voiced', compose: 'voiced',
+};
+function canRunStage(stage, ep) {
+  if (!ep) return false;
+  const st = String(ep.status || '');
+  if (stage === 'video') return st === 'voiced';
+  if (stage === 'compose') return st === 'voiced' || st === 'video_ready';
+  return st === STAGE_PREV_STATUS[stage];
+}
+
+// --- mirror: 进度/成本 ---
+function projectProgressPct(done, target) {
+  const t = Number(target);
+  if (!Number.isFinite(t) || t <= 0) return 0;
+  const d = Number(done);
+  if (!Number.isFinite(d)) return 0;
+  return Math.max(0, Math.min(100, Math.round(d * 100 / t)));
+}
+function shotsReadyRatio(shots) {
+  const list = Array.isArray(shots) ? shots : [];
+  const total = list.length;
+  const ready = list.filter(s => s.image_status === 'ready').length;
+  const failed = list.filter(s => s.image_status === 'failed').length;
+  const pct = total ? Math.round(ready * 100 / total) : 0;
+  return { ready, total, pct, ok: total > 0 && pct >= 90 && failed === 0, failed };
+}
+function isBudgetExhausted(spent, budget) {
+  const s = Number(spent); const b = Number(budget);
+  if (!Number.isFinite(s) || !Number.isFinite(b)) return false;
+  return b > 0 && s >= b;
+}
+
+// --- mirror: 错误语义 ---
+function dramaErrInfo(e) {
+  const err = e;
+  const status = Number(err?.status) || 0;
+  const raw = String(err?.detail || err?.message || e || '未知错误');
+  return { status, detail: raw.replace(/^HTTP \d+:\s*/, '') };
+}
+function explainConflict(detail) {
+  const d = String(detail || '');
+  if (d.includes('分镜表已被修改')) return '分镜表已在别处被修改，已为你刷新最新版本，请重新编辑后保存。';
+  if (d.includes('未配置视频模型')) return '尚未配置并激活视频模型，可在「系统 → 设置」的模型配置中激活。';
+  if (d.includes('已有任务在运行')) return '本集该阶段已有任务在运行，请等待完成后再试。';
+  return d || '操作冲突，请刷新后重试。';
+}
+
+// ============ 1. 路由 ============
+test('路由：#/drama 解析为作品库', () => {
+  deepStrictEqual(parseDramaRoute('#/drama'), { name: 'drama-list' });
+  deepStrictEqual(parseDramaRoute('#/drama/'), { name: 'drama-list' });
+});
+
+test('路由：#/drama/:id 解析为工作台', () => {
+  deepStrictEqual(parseDramaRoute('#/drama/dp_abc'), { name: 'drama-workbench', id: 'dp_abc' });
+});
+
+test('路由：非漫剧 hash 不匹配', () => {
+  strictEqual(parseDramaRoute('#/inspiration'), null);
+  strictEqual(parseDramaRoute('#/novel/job_1'), null);
+  strictEqual(parseDramaRoute('#/audiobooks'), null);
+  strictEqual(parseDramaRoute(''), null);
+});
+
+// ============ 2. 状态映射 ============
+test('项目状态：blocked=预算熔断(warn)、ready/exported=ok', () => {
+  strictEqual(PROJECT_STATUS.blocked.label, '预算熔断');
+  strictEqual(PROJECT_STATUS.blocked.tone, 'warn');
+  strictEqual(PROJECT_STATUS.ready.tone, 'ok');
+  strictEqual(PROJECT_STATUS.exported.tone, 'ok');
+  strictEqual(PROJECT_STATUS.draft.tone, 'muted');
+});
+
+test('集状态九值齐全且语义正确', () => {
+  strictEqual(Object.keys(EPISODE_STATUS).length, 9);
+  strictEqual(EPISODE_STATUS.voiced.label, '已配音');
+  strictEqual(EPISODE_STATUS.failed.tone, 'bad');
+  strictEqual(EPISODE_STATUS.composed.tone, 'ok');
+});
+
+test('video_status：pending_model 是「待视频」，不是失败', () => {
+  strictEqual(VIDEO_STATUS.pending_model.label, '待视频');
+  strictEqual(VIDEO_STATUS.pending_model.tone, 'warn');
+  strictEqual(VIDEO_STATUS.skipped.tone, 'muted');
+});
+
+test('镜产物状态：stale 提示重新生成(warn)', () => {
+  strictEqual(shotStatusMeta('stale').label, '待重生成');
+  strictEqual(shotStatusMeta('stale').tone, 'warn');
+  strictEqual(shotStatusMeta('failed').tone, 'bad');
+  strictEqual(shotStatusMeta('pending').label, '未生成');
+});
+
+test('任务状态：blocked=预算熔断、running=synth', () => {
+  strictEqual(taskStatusMeta('blocked').label, '预算熔断');
+  strictEqual(taskStatusMeta('running').tone, 'synth');
+  strictEqual(taskStatusMeta('queued').label, '排队中');
+});
+
+// ============ 3. 步骤推导 ============
+test('stageReachedIndex：集状态 → 已完成步骤数', () => {
+  strictEqual(stageReachedIndex('draft'), 0);
+  strictEqual(stageReachedIndex('scripted'), 1);
+  strictEqual(stageReachedIndex('assets_ready'), 2);
+  strictEqual(stageReachedIndex('shots_ready'), 3);
+  strictEqual(stageReachedIndex('voiced'), 4);
+  strictEqual(stageReachedIndex('video_ready'), 5);
+  strictEqual(stageReachedIndex('composed'), 6);
+  strictEqual(stageReachedIndex('failed'), 0);
+});
+
+test('阶段推进单调：状态越靠后，已完成步骤数不减', () => {
+  const order = ['draft', 'scripted', 'assets_ready', 'shots_ready', 'voiced', 'video_ready', 'composed', 'exported'];
+  for (let i = 1; i < order.length; i++) {
+    ok(stageReachedIndex(order[i]) >= stageReachedIndex(order[i - 1]), `${order[i]} 不应倒退`);
+  }
+});
+
+// ============ 4. 依赖链 ============
+test('canRunStage：各阶段前置状态与后端 _STAGE_DEP 一致', () => {
+  ok(canRunStage('script', { status: 'draft' }));
+  ok(!canRunStage('script', { status: 'scripted' }));
+
+  ok(canRunStage('assets', { status: 'scripted' }));
+  ok(!canRunStage('assets', { status: 'draft' }));
+
+  ok(canRunStage('shots', { status: 'assets_ready' }));
+  ok(!canRunStage('shots', { status: 'scripted' }));
+
+  ok(canRunStage('tts', { status: 'shots_ready' }));
+  ok(!canRunStage('tts', { status: 'assets_ready' }));
+
+  ok(canRunStage('video', { status: 'voiced' }));
+  ok(!canRunStage('video', { status: 'shots_ready' }));
+});
+
+test('canRunStage：compose 允许 voiced（图文版）与 video_ready（完整版）', () => {
+  ok(canRunStage('compose', { status: 'voiced' }));
+  ok(canRunStage('compose', { status: 'video_ready' }));
+  ok(!canRunStage('compose', { status: 'shots_ready' }));
+});
+
+test('canRunStage：无当前集时一律不可执行', () => {
+  ok(!canRunStage('script', null));
+});
+
+// ============ 5. 进度 / 就绪率 / 预算 ============
+test('项目进度 = 已合成集数 ÷ 目标集数（单调、clamp）', () => {
+  strictEqual(projectProgressPct(0, 10), 0);
+  strictEqual(projectProgressPct(5, 10), 50);
+  strictEqual(projectProgressPct(10, 10), 100);
+  strictEqual(projectProgressPct(12, 10), 100);
+  strictEqual(projectProgressPct(3, 0), 0);
+});
+
+test('分镜就绪率：≥90% 且无失败镜才算达标', () => {
+  const allReady = Array.from({ length: 10 }, () => ({ image_status: 'ready' }));
+  deepStrictEqual(shotsReadyRatio(allReady), { ready: 10, total: 10, pct: 100, ok: true, failed: 0 });
+
+  // 9/10 = 90%，但含失败镜 → 未达标
+  const withFail = [...Array.from({ length: 9 }, () => ({ image_status: 'ready' })), { image_status: 'failed' }];
+  const r = shotsReadyRatio(withFail);
+  strictEqual(r.pct, 90);
+  strictEqual(r.ok, false);
+  strictEqual(r.failed, 1);
+
+  // 8/10 = 80% → 未达标
+  const eight = [...Array.from({ length: 8 }, () => ({ image_status: 'ready' })), ...Array.from({ length: 2 }, () => ({ image_status: 'pending' }))];
+  strictEqual(shotsReadyRatio(eight).ok, false);
+
+  strictEqual(shotsReadyRatio([]).ok, false);
+});
+
+test('预算熔断：spent >= budget 且 budget > 0 才熔断', () => {
+  ok(isBudgetExhausted(8, 8));
+  ok(isBudgetExhausted(8.5, 8));
+  ok(!isBudgetExhausted(7.9, 8));
+  ok(!isBudgetExhausted(1, 0), 'budget 为 0 视为未配置，不熔断');
+  ok(!isBudgetExhausted(undefined, 8));
+});
+
+// ============ 6. 错误语义 ============
+test('dramaErrInfo：409 保留状态码与 detail', () => {
+  const e = new Error('HTTP 409: 分镜表已被修改，请刷新后重试');
+  e.status = 409;
+  e.detail = '分镜表已被修改，请刷新后重试';
+  const info = dramaErrInfo(e);
+  strictEqual(info.status, 409);
+  strictEqual(info.detail, '分镜表已被修改，请刷新后重试');
+});
+
+test('dramaErrInfo：422 与纯文本错误降级', () => {
+  const e = new Error('HTTP 422: shots 阶段需集状态为 assets_ready，当前为 scripted');
+  e.status = 422;
+  const info = dramaErrInfo(e);
+  strictEqual(info.status, 422);
+  ok(info.detail.startsWith('shots 阶段需集状态为 assets_ready'));
+
+  strictEqual(dramaErrInfo(new Error('网络异常')).status, 0);
+});
+
+test('explainConflict：三类 409 都有可读中文指引', () => {
+  ok(explainConflict('分镜表已被修改，请刷新后重试').includes('刷新最新版本'));
+  ok(explainConflict('未配置视频模型').includes('激活'));
+  ok(explainConflict('本集该阶段已有任务在运行').includes('等待'));
+  strictEqual(explainConflict(''), '操作冲突，请刷新后重试。');
+});

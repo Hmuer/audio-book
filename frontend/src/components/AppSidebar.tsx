@@ -32,7 +32,7 @@ const MODULES: Module[] = [
   { key: 'inspiration', label: '灵感',       icon: 'sparkles', href: '#/inspiration' },
   { key: 'novel',      label: 'AI小说创作', icon: 'pen',     href: '#/novel' },
   { key: 'audiobooks', label: 'AI有声书',   icon: 'speaker', href: '#/audiobooks' },
-  { key: 'comic',      label: 'AI漫剧',     icon: 'palette', disabled: true },
+  { key: 'comic',      label: 'AI漫剧',     icon: 'palette', href: '#/drama' },
   { key: 'drama',      label: 'AI短剧',     icon: 'clapper', disabled: true },
   { key: 'daily',      label: '科技前沿日报', icon: 'news',    href: '#/daily' },
 ];
@@ -48,7 +48,7 @@ const SETTINGS_ITEM: MenuItem = {
 // 所有拥有独立菜单项的路径（去掉 # 前缀）。
 // 用于消歧：currentPath 精确命中其中某项时，仅有那一项激活。
 const EXACT_NAV_PATHS: Set<string> = new Set<string>(
-  [SETTINGS_ITEM.href, VOICES_ITEM.href, '#/daily', '#/audiobooks', '#/novel', '#/inspiration']
+  [SETTINGS_ITEM.href, VOICES_ITEM.href, '#/daily', '#/audiobooks', '#/novel', '#/inspiration', '#/drama']
     .map(h => h.replace(/^#/, ''))
 );
 

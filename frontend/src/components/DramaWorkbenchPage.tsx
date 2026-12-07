@@ -1,0 +1,1554 @@
+'use client';
+
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { createPortal } from 'react-dom';
+import {
+  api, errToLog, getToken,
+  type DramaAsset, type DramaEpisode, type DramaEpisodeDetail, type DramaProjectDetail,
+  type DramaShot, type DramaShotInput, type DramaStage, type DramaStatusResp,
+  type DramaTask, type DramaUsageItem, type Voice,
+} from '@/lib/api';
+import { formatDateTime, relativeTime } from '@/lib/time';
+import {
+  STEPS, canRunStage, dramaErrInfo, episodeStatusMeta, explainConflict, fmtMoney,
+  isBudgetExhausted, projectProgressPct, projectStatusMeta, shotStatusMeta,
+  shotsReadyRatio, stageLabel, stageReachedIndex, taskStatusMeta, toneChipStyle, videoStatusMeta,
+} from '@/lib/drama';
+
+/* ============================================================
+   AI 漫剧 · 工作台（#/drama/:id）
+   §5.3：步骤条 → 集选择器 → 状态横幅 → 阶段 Tab
+   桌面左 2/3 内容 + 右 1/3 项目/成本/任务；移动端单栏 + 操作吸底
+   ============================================================ */
+
+function goto(hash: string) {
+  if (typeof window !== 'undefined') window.location.hash = hash;
+}
+function errMsg(e: unknown): string {
+  return dramaErrInfo(e).detail;
+}
+function notifyDramaRefreshed() {
+  window.dispatchEvent(new CustomEvent('app:drama-refreshed'));
+}
+
+// ---------------- Toast ----------------
+type Toast = { id: number; type: 'success' | 'error' | 'info'; title: string; desc?: string };
+function useToasts() {
+  const [items, setItems] = useState<Toast[]>([]);
+  const push = useCallback((type: Toast['type'], title: string, desc?: string) => {
+    const id = Date.now() + Math.random();
+    setItems(x => [...x, { id, type, title, desc }]);
+    setTimeout(() => setItems(x => x.filter(i => i.id !== id)), 4500);
+  }, []);
+  const tone = (t: Toast['type']) =>
+    t === 'success' ? { b: 'var(--status-success-bg)', c: 'var(--status-success-fg)' }
+      : t === 'error' ? { b: 'var(--status-error-bg)', c: 'var(--status-error-fg)' }
+        : { b: 'var(--brand-500)', c: 'var(--brand-300)' };
+  const view = (
+    <div className="fixed right-5 bottom-5 z-[70] flex flex-col gap-2 w-[340px]">
+      {items.map(t => (
+        <div key={t.id} className="animate-slide-in-right rounded-lg px-3.5 py-2.5 text-[12.5px] flex items-start gap-2.5"
+          style={{ background: 'rgb(var(--ink-100))', border: `1px solid rgba(${tone(t.type).b},0.5)`, boxShadow: '0 16px 40px -18px rgba(0,0,0,0.8)' }}>
+          <span className="mt-1 shrink-0 w-2 h-2 rounded-full" style={{ background: `rgb(${tone(t.type).c})` }} />
+          <div className="min-w-0">
+            <div style={{ color: `rgb(${tone(t.type).c})` }} className="font-medium leading-snug">{t.title}</div>
+            {t.desc && <div className="text-ink-500 mt-0.5 leading-snug break-words">{t.desc}</div>}
+          </div>
+        </div>
+      ))}
+    </div>
+  );
+  return { push, view };
+}
+
+// ---------------- 通用小组件 ----------------
+function Chip({ label, tone, pulse, title }: { label: string; tone: Parameters<typeof toneChipStyle>[0]; pulse?: boolean; title?: string }) {
+  const s = toneChipStyle(tone);
+  return (
+    <span className={`chip ${pulse ? 'animate-pulse-soft' : ''}`} style={{ background: s.background, color: s.color }} title={title}>
+      <span className="badge-dot" style={{ backgroundColor: s.color }} />
+      {label}
+    </span>
+  );
+}
+
+function Bar({ percent, indeterminate }: { percent: number; indeterminate?: boolean }) {
+  return (
+    <div className="progress-track">
+      <div className={`progress-fill ${indeterminate ? 'animate-pulse-soft' : ''}`}
+        style={{ width: indeterminate ? '38%' : `${Math.max(0, Math.min(100, percent))}%` }} />
+    </div>
+  );
+}
+
+/** 媒体（图片/音频/视频）需带鉴权头 → 取 Blob URL。key 变化时重新拉取并回收旧 URL。 */
+function useMediaUrl(kind: 'shot-image' | 'shot-audio' | 'shot-video' | 'asset-image', id: number, key: string, enabled = true) {
+  const [url, setUrl] = useState<string | null>(null);
+  const [failed, setFailed] = useState(false);
+  useEffect(() => {
+    if (!enabled) { setUrl(null); setFailed(false); return; }
+    let alive = true;
+    let created: string | null = null;
+    setFailed(false);
+    api.dramaMedia(kind, id)
+      .then(u => {
+        if (!alive) { URL.revokeObjectURL(u); return; }
+        created = u;
+        setUrl(u);
+      })
+      .catch(() => { if (alive) setFailed(true); });
+    return () => {
+      alive = false;
+      if (created) URL.revokeObjectURL(created);
+    };
+    // key 里含状态/seed，重新生成后会自动重取
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [kind, id, key, enabled]);
+  return { url, failed };
+}
+
+/** 分镜图（带失败占位与加载态） */
+function ShotImage({ shot, aspect }: { shot: DramaShot; aspect: string }) {
+  const ready = shot.image_status === 'ready' || shot.image_status === 'stale';
+  const { url, failed } = useMediaUrl('shot-image', shot.id, `${shot.image_status}:${shot.image_seed}`, ready);
+  const box = aspect === '16:9' ? 'aspect-[16/9]' : 'aspect-[9/16]';
+  if (!ready) {
+    return (
+      <div className={`${box} w-full grid place-items-center surface`} style={{ borderRadius: 'var(--radius-sm)' }}>
+        <span className="text-[11px] text-ink-500">{shot.image_status === 'failed' ? '生成失败' : '未生成'}</span>
+      </div>
+    );
+  }
+  if (failed) {
+    return (
+      <div className={`${box} w-full grid place-items-center surface`} style={{ borderRadius: 'var(--radius-sm)' }}>
+        <span className="text-[11px]" style={{ color: 'rgb(var(--status-error-fg))' }}>图片加载失败</span>
+      </div>
+    );
+  }
+  return (
+    <div className={`${box} w-full overflow-hidden surface relative`} style={{ borderRadius: 'var(--radius-sm)' }}>
+      {url
+        ? <img src={url} alt={`分镜 ${shot.idx}`} className="w-full h-full object-cover" />
+        : <div className="skeleton w-full h-full" />}
+      {shot.image_status === 'stale' && (
+        <span className="absolute top-1.5 right-1.5 w-2.5 h-2.5 rounded-full"
+          title="分镜表已改动，建议重新生成"
+          style={{ background: 'rgb(var(--status-warn-dot))', boxShadow: '0 0 0 2px rgb(var(--ink-100))' }} />
+      )}
+    </div>
+  );
+}
+
+/** 资产定妆图 */
+function AssetImage({ asset, aspect }: { asset: DramaAsset; aspect: string }) {
+  const ready = asset.status === 'imaged' && !!asset.image_path;
+  const { url, failed } = useMediaUrl('asset-image', asset.id, `${asset.status}:${asset.image_seed}`, ready);
+  const box = aspect === '16:9' ? 'aspect-[16/9]' : 'aspect-[3/4]';
+  if (!ready) {
+    return (
+      <div className={`${box} w-full grid place-items-center surface`} style={{ borderRadius: 'var(--radius-sm)' }}>
+        <span className="text-[11px] text-ink-500">{asset.status === 'failed' ? '生成失败' : '未出图'}</span>
+      </div>
+    );
+  }
+  if (failed) {
+    return (
+      <div className={`${box} w-full grid place-items-center surface`} style={{ borderRadius: 'var(--radius-sm)' }}>
+        <span className="text-[11px]" style={{ color: 'rgb(var(--status-error-fg))' }}>加载失败</span>
+      </div>
+    );
+  }
+  return (
+    <div className={`${box} w-full overflow-hidden surface`} style={{ borderRadius: 'var(--radius-sm)' }}>
+      {url ? <img src={url} alt={asset.name} className="w-full h-full object-cover" /> : <div className="skeleton w-full h-full" />}
+    </div>
+  );
+}
+
+/** 点击才签发 / 拉取的音频播放器（逐镜试听） */
+function AudioOnce({ shotId, revision }: { shotId: number; revision: string }) {
+  const [open, setOpen] = useState(false);
+  const [url, setUrl] = useState<string | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [err, setErr] = useState('');
+  const ref = useRef<string | null>(null);
+
+  useEffect(() => () => { if (ref.current) URL.revokeObjectURL(ref.current); }, []);
+  useEffect(() => { setOpen(false); setUrl(null); setErr(''); }, [revision]);
+
+  const load = async () => {
+    setLoading(true); setErr('');
+    try {
+      const u = await api.dramaMedia('shot-audio', shotId);
+      if (ref.current) URL.revokeObjectURL(ref.current);
+      ref.current = u;
+      setUrl(u);
+      setOpen(true);
+    } catch (e) {
+      setErr(errMsg(e));
+    } finally { setLoading(false); }
+  };
+
+  return (
+    <div className="space-y-1.5">
+      <button type="button" className="btn-ghost !py-1 !px-2 text-[11px]"
+        onClick={load} disabled={loading}>
+        {loading ? '加载中…' : url ? '重新试听' : '试听'}
+      </button>
+      {err && <div className="text-[10.5px]" style={{ color: 'rgb(var(--status-error-fg))' }}>{err}</div>}
+      {open && url && <audio src={url} controls className="w-full h-8" />}
+    </div>
+  );
+}
+
+// ---------------- 确认弹窗（portal） ----------------
+function ConfirmDialog({ open, title, desc, confirmText = '确认', danger, onConfirm, onCancel }: {
+  open: boolean; title: string; desc?: string; confirmText?: string; danger?: boolean;
+  onConfirm: () => void; onCancel: () => void;
+}) {
+  if (!open || typeof document === 'undefined') return null;
+  return createPortal(
+    <div className="fixed inset-0 z-[80] grid place-items-center p-4" style={{ background: 'rgba(0,0,0,0.6)' }}
+      onMouseDown={onCancel}>
+      <div className="bg-ink-100 border border-ink-300 w-full max-w-[420px] p-5 animate-scale-in"
+        style={{ borderRadius: 'var(--radius-lg)' }} onMouseDown={e => e.stopPropagation()}>
+        <div className="text-[15px] font-semibold text-white">{title}</div>
+        {desc && <div className="text-[13px] text-ink-500 mt-2 leading-relaxed">{desc}</div>}
+        <div className="flex justify-end gap-2 mt-5">
+          <button className="btn-ghost" onClick={onCancel}>取消</button>
+          <button className={danger ? 'btn-danger' : 'btn-primary'} onClick={onConfirm}>{confirmText}</button>
+        </div>
+      </div>
+    </div>,
+    document.body
+  );
+}
+
+// ---------------- 步骤条 ----------------
+function StepBar({ episode, videoActive }: { episode: DramaEpisode | null; videoActive: boolean }) {
+  const reached = stageReachedIndex(episode?.status);
+  // 当前步骤：还有下一阶段可做时 = reached+1；已全部完成则末步为完成
+  const activeIdx = reached >= STEPS.length ? -1 : reached + 1;
+  const gapPct = 100 / STEPS.length / 2;
+  return (
+    <div className="w-full overflow-x-auto pb-1">
+      <div className="relative w-full min-w-[640px] pt-1">
+        <div className="absolute top-[17px] h-px" style={{ left: `${gapPct}%`, right: `${gapPct}%`, background: 'rgb(var(--ink-300))' }} />
+        <div className="relative grid" style={{ gridTemplateColumns: `repeat(${STEPS.length}, minmax(0, 1fr))` }}>
+          {STEPS.map((s, i) => {
+            const n = i + 1;
+            const state = n <= reached ? 'done' : n === activeIdx ? 'active' : '';
+            const isVideo = s.stage === 'video';
+            return (
+              <div key={s.stage} className="flex flex-col items-center gap-1.5 px-1">
+                <div className={`step-dot ${state} ${state === 'active' ? 'animate-pulse-soft' : ''}`}
+                  style={{ background: state === '' ? 'rgb(var(--ink-100))' : undefined }}>
+                  {state === 'done'
+                    ? <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="3" strokeLinecap="round" strokeLinejoin="round"><polyline points="20 6 9 17 4 12" /></svg>
+                    : n}
+                </div>
+                <div className={`text-[10.5px] whitespace-nowrap ${state === 'active' ? 'text-white font-medium' : 'text-ink-500'}`}>
+                  {s.label}
+                </div>
+                {isVideo && !videoActive && (
+                  <span className="chip !py-0.5 !px-1.5 text-[9.5px]"
+                    style={{ background: 'rgba(var(--status-muted-bg),0.14)', color: 'rgb(var(--status-muted-fg))' }}>
+                    待配置视频模型
+                  </span>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/* ============================ 工作台主体 ============================ */
+type TabKey = DramaStage;
+const TABS: { key: TabKey; label: string }[] = STEPS.map(s => ({ key: s.stage, label: s.tab }));
+
+export default function DramaWorkbenchPage({ id }: { id: string }) {
+  const { push, view } = useToasts();
+  const [project, setProject] = useState<DramaProjectDetail | null>(null);
+  const [epDetail, setEpDetail] = useState<DramaEpisodeDetail | null>(null);
+  const [status, setStatus] = useState<DramaStatusResp | null>(null);
+  const [usage, setUsage] = useState<DramaUsageItem[]>([]);
+  const [tasks, setTasks] = useState<DramaTask[]>([]);
+  const [voices, setVoices] = useState<Voice[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState('');
+  const [epLoading, setEpLoading] = useState(false);
+  const [epId, setEpId] = useState<string>('');
+  const [tab, setTab] = useState<TabKey>('script');
+  const [busyStage, setBusyStage] = useState<DramaStage | null>(null);
+  const [confirm, setConfirm] = useState<null | { title: string; desc?: string; danger?: boolean; confirmText: string; onConfirm: () => void }>(null);
+  const [mobileActionOpen, setMobileActionOpen] = useState(false);
+
+  // ---- 分镜 HITL 编辑态 ----
+  const [draftShots, setDraftShots] = useState<DramaShotInput[]>([]);
+  const [shotsVersion, setShotsVersion] = useState(0);
+  const [shotsDirty, setShotsDirty] = useState(false);
+  const [savingShots, setSavingShots] = useState(false);
+
+  const runningTask = useMemo(() => {
+    const q = project?.queue || [];
+    return q.find(x => x.status === 'running') || q.find(x => x.status === 'queued') || null;
+  }, [project]);
+  const runningForThisEpisode = useMemo(() => {
+    if (!runningTask) return null;
+    return runningTask.episode_id && runningTask.episode_id === epId ? runningTask : null;
+  }, [runningTask, epId]);
+  const anyRunning = !!runningTask;
+
+  /* ---------------- 数据加载 ---------------- */
+  const loadProject = useCallback(async () => {
+    const d = await api.dramaProject(id);
+    setProject(d);
+    return d;
+  }, [id]);
+
+  const loadEpisode = useCallback(async (targetEpId: string) => {
+    if (!targetEpId) { setEpDetail(null); setDraftShots([]); return null; }
+    setEpLoading(true);
+    try {
+      const d = await api.dramaEpisode(targetEpId);
+      setEpDetail(d);
+      setShotsVersion(Number(d.shots_version || 0));
+      setDraftShots((d.shots || []).map(s => toShotInput(s)));
+      setShotsDirty(false);
+      return d;
+    } finally { setEpLoading(false); }
+  }, []);
+
+  const loadSide = useCallback(async () => {
+    const [u, t] = await Promise.all([
+      api.dramaUsage(id).catch(() => ({ items: [] as DramaUsageItem[] })),
+      api.dramaTasks(id, 1).catch(() => ({ items: [] as DramaTask[], total: 0, page: 1, page_size: 20 })),
+    ]);
+    setUsage(u.items || []);
+    setTasks(t.items || []);
+  }, [id]);
+
+  const loadAll = useCallback(async () => {
+    setError('');
+    try {
+      const [d, st] = await Promise.all([loadProject(), api.dramaStatus().catch(() => null)]);
+      if (st) setStatus(st);
+      const eps = d.episodes || [];
+      // 默认选中：有首集选首集，否则为空（提示创建第 1 集）
+      const wanted = epId && eps.some(e => e.id === epId) ? epId : (eps[0]?.id || '');
+      setEpId(wanted);
+      await loadEpisode(wanted);
+      loadSide();
+    } catch (e) {
+      setError(errMsg(e));
+    } finally { setLoading(false); }
+  }, [loadProject, loadEpisode, loadSide, epId]);
+
+  useEffect(() => { setLoading(true); loadAll(); /* eslint-disable-next-line react-hooks/exhaustive-deps */ }, [id]);
+
+  // 拉一次音色库（角色绑定音色用；失败不阻塞）
+  useEffect(() => {
+    api.voices().then(setVoices).catch(() => { /* 音色库不可用时仅隐藏下拉 */ });
+  }, []);
+
+  // 有任务在跑时轮询刷新（4s）
+  useEffect(() => {
+    if (!anyRunning) return;
+    const t = setInterval(() => {
+      loadProject().catch(() => {});
+      if (epId) loadEpisode(epId).catch(() => {});
+    }, 4000);
+    return () => clearInterval(t);
+  }, [anyRunning, loadProject, loadEpisode, epId]);
+
+  const switchEpisode = async (nextId: string) => {
+    if (shotsDirty && !window.confirm('分镜表有未保存的修改，切换集会丢弃这些修改。继续？')) return;
+    setEpId(nextId);
+    await loadEpisode(nextId);
+    notifyDramaRefreshed();
+  };
+
+  /* ---------------- 阶段提交 ---------------- */
+  const submitStage = useCallback(async (stage: DramaStage) => {
+    if (!epId) { push('error', '请先创建一集'); return; }
+    if (shotsDirty) { push('error', '分镜表有未保存的修改', '请先保存分镜再执行该阶段'); return; }
+    setBusyStage(stage);
+    try {
+      await api.dramaStage(id, stage, epId);
+      push('info', `已提交「${stageLabel(stage)}」`, '任务已入队，可在下方任务记录查看进度');
+      await loadProject();
+      await loadEpisode(epId);
+      loadSide();
+      notifyDramaRefreshed();
+    } catch (e) {
+      const info = dramaErrInfo(e);
+      if (info.status === 409) {
+        push('error', '无法提交该阶段', explainConflict(info.detail));
+        // 乐观锁：阶段已在运行 → 刷新状态
+        loadProject().catch(() => {});
+      } else if (info.status === 422) {
+        push('error', '依赖未满足', info.detail);
+      } else {
+        push('error', `提交「${stageLabel(stage)}」失败`, info.detail);
+      }
+    } finally { setBusyStage(null); }
+  }, [id, epId, shotsDirty, push, loadProject, loadEpisode, loadSide]);
+
+  const addEpisode = async () => {
+    try {
+      const ep = await api.dramaAddEpisode(id);
+      push('success', `已添加第 ${ep.idx} 集`);
+      const d = await loadProject();
+      const eps = d.episodes || [];
+      const target = eps.find(e => e.id === ep.id)?.id || ep.id;
+      setEpId(target);
+      await loadEpisode(target);
+      notifyDramaRefreshed();
+    } catch (e) {
+      push('error', '添加集失败', errMsg(e));
+    }
+  };
+
+  const unblock = async () => {
+    try {
+      await api.dramaUnblock(id);
+      push('success', '已解除预算熔断');
+      loadAll();
+    } catch (e) {
+      const info = dramaErrInfo(e);
+      push('error', '解除失败', info.detail);
+    }
+  };
+
+  /* ---------------- 分镜 HITL ---------------- */
+  const patchShotDraft = (idxInList: number, patch: Partial<DramaShotInput>) => {
+    setDraftShots(prev => prev.map((s, i) => i === idxInList ? { ...s, ...patch } : s));
+    setShotsDirty(true);
+  };
+
+  const saveShots = async () => {
+    if (!epDetail) return;
+    setSavingShots(true);
+    try {
+      await api.dramaPatchShots(epDetail.id, shotsVersion, draftShots.map((s, i) => ({ ...s, idx: i + 1 })));
+      push('success', '分镜表已保存', '改动过的镜会在下次生成图/配音时优先重做');
+      await loadEpisode(epDetail.id);
+      await loadProject();
+    } catch (e) {
+      const info = dramaErrInfo(e);
+      if (info.status === 409) {
+        push('error', '保存冲突', explainConflict(info.detail));
+        // 乐观锁冲突：拉取服务端最新版本，丢弃本地草稿
+        await loadEpisode(epDetail.id);
+      } else {
+        push('error', '保存分镜失败', info.detail);
+      }
+    } finally { setSavingShots(false); }
+  };
+
+  const regen = async (kind: 'image' | 'audio' | 'video', shot: DramaShot) => {
+    try {
+      if (kind === 'image') await api.dramaRegenShotImage(shot.id);
+      else if (kind === 'audio') await api.dramaRegenShotAudio(shot.id);
+      else await api.dramaRegenShotVideo(shot.id);
+      push('info', `已提交第 ${shot.idx} 镜${kind === 'image' ? '重生成图' : kind === 'audio' ? '重配音' : '重生成视频'}`);
+      await loadProject();
+      if (epDetail) await loadEpisode(epDetail.id);
+      loadSide();
+    } catch (e) {
+      const info = dramaErrInfo(e);
+      push('error', '提交失败', info.status === 409 ? explainConflict(info.detail) : info.detail);
+    }
+  };
+
+  const skipVideo = async (shot: DramaShot) => {
+    try {
+      await api.dramaSkipShotVideo(shot.id);
+      push('success', `第 ${shot.idx} 镜已跳过视频`, '合成时将回退为静帧');
+      if (epDetail) await loadEpisode(epDetail.id);
+    } catch (e) {
+      push('error', '跳过失败', errMsg(e));
+    }
+  };
+
+  /* ---------------- 渲染前判空 ---------------- */
+  if (loading) {
+    return (
+      <div className="space-y-5">
+        <div className="skeleton h-9 w-64" />
+        <div className="skeleton h-6 w-2/3" />
+        <div className="glass-panel p-5 space-y-3">{[1, 2, 3].map(i => <div key={i} className="skeleton h-6 w-full" />)}</div>
+        <div className="glass-panel p-5 space-y-3">{[1, 2, 3, 4].map(i => <div key={i} className="skeleton h-10 w-full" />)}</div>
+      </div>
+    );
+  }
+  if (error || !project) {
+    return (
+      <div className="glass-panel p-10 text-center">
+        <div className="text-[14px] text-ink-700 font-medium">漫剧项目加载失败</div>
+        <div className="text-[12px] text-ink-500 mt-1 break-words">{error || '项目不存在或已被删除'}</div>
+        <div className="mt-4 flex items-center justify-center gap-2">
+          <button className="btn-ghost" onClick={() => { setLoading(true); loadAll(); }}>重试</button>
+          <button className="btn-ghost" onClick={() => goto('#/drama')}>返回作品库</button>
+        </div>
+      </div>
+    );
+  }
+
+  const episodes = project.episodes || [];
+  const currentEp = episodes.find(e => e.id === epId) || null;
+  const shots = epDetail?.shots || [];
+  const assets = project.assets || [];
+  const characters = assets.filter(a => a.kind === 'character');
+  const scenes = assets.filter(a => a.kind === 'scene');
+  const videoActive = !!status?.video_active;
+  const imageActive = status ? !!status.image_active : true;
+  const budgetOut = isBudgetExhausted(project.spent_cny, project.budget_cny) || project.status === 'blocked';
+  const projPct = projectProgressPct(project.episodes_done, project.episodes_target);
+  const ratio = shotsReadyRatio(shots);
+  const activeTask = project.queue || [];
+  const epStatus = String(currentEp?.status || '');
+  const canComposeStoryboard = epStatus === 'voiced' || epStatus === 'video_ready' || epStatus === 'composed' || epStatus === 'exported';
+  const canComposeFull = epStatus === 'video_ready' || epStatus === 'composed' || epStatus === 'exported';
+
+  // 各阶段按钮可用性
+  const stageEnabled = (stage: DramaStage): { ok: boolean; why?: string } => {
+    if (!currentEp) return { ok: false, why: '请先创建一集' };
+    if (anyRunning) return { ok: false, why: '已有任务在运行' };
+    if (budgetOut) return { ok: false, why: '预算已用尽，请先调整预算并解除熔断' };
+    if (stage === 'video') {
+      if (!videoActive) return { ok: false, why: '未配置视频模型' };
+      if (epStatus !== 'voiced') return { ok: false, why: '需先完成配音' };
+      return { ok: true };
+    }
+    if (stage === 'compose') {
+      // 已合成后允许「重新合成」（后端按集状态决定图文版 / 完整版）
+      if (!canComposeStoryboard) return { ok: false, why: '需先完成配音' };
+      return { ok: true };
+    }
+    if ((stage === 'assets' || stage === 'shots') && !imageActive) {
+      return { ok: false, why: '请先在设置激活图片模型' };
+    }
+    if (!canRunStage(stage, currentEp)) {
+      const need = stage === 'assets' ? '剧本' : stage === 'shots' ? '设定' : stage === 'tts' ? '分镜图' : '—';
+      return { ok: false, why: need === '—' ? '前置阶段未完成' : `需先完成「${need}」` };
+    }
+    return { ok: true };
+  };
+
+  /* ---------------- 各 Tab 内容 ---------------- */
+  const tabScript = (
+    <div className="space-y-4">
+      <div className="glass-panel p-4 sm:p-5 space-y-3">
+        <div className="flex items-start justify-between gap-3 flex-wrap">
+          <div className="min-w-0">
+            <div className="text-[12.5px] font-semibold text-white">本集剧本</div>
+            <div className="text-[11px] text-ink-500 mt-0.5">
+              {currentEp ? `第 ${currentEp.idx} 集` : '尚未创建集'}
+              {currentEp?.duration_actual_sec ? ` · 实际时长 ${currentEp.duration_actual_sec}s` : ''}
+              {' · '}镜数 {shots.length}
+            </div>
+          </div>
+          <StageButton stage="script" label={epStatus === 'draft' ? '生成本集剧本' : '重新生成剧本'} />
+        </div>
+        {currentEp?.title && <div className="text-[13.5px] text-white">{currentEp.title}</div>}
+        {currentEp?.synopsis && <div className="text-[12.5px] text-ink-600 leading-6 whitespace-pre-wrap">{currentEp.synopsis}</div>}
+        {currentEp?.prev_summary && (
+          <div className="text-[11.5px] text-ink-500 leading-6">
+            <span className="text-ink-600">前情摘要：</span>{currentEp.prev_summary}
+          </div>
+        )}
+        {currentEp?.error && <ErrorLine text={currentEp.error} />}
+        {shots.length === 0 && (
+          <div className="py-8 text-center text-[12.5px] text-ink-500">还没有分镜，点击右上「生成本集剧本」</div>
+        )}
+      </div>
+      {shots.length > 0 && (
+        <div className="glass-panel !p-0 overflow-hidden">
+          <table className="w-full text-[12.5px]">
+            <thead>
+              <tr className="text-left text-ink-500 border-b border-ink-300/70">
+                <th className="px-3 py-2 font-medium w-12">#</th>
+                <th className="px-3 py-2 font-medium">画面描述</th>
+                <th className="px-3 py-2 font-medium w-16 hidden sm:table-cell">时长</th>
+                <th className="px-3 py-2 font-medium w-20 hidden md:table-cell">情绪</th>
+                <th className="px-3 py-2 font-medium w-20 hidden md:table-cell">运镜</th>
+                <th className="px-3 py-2 font-medium w-16">台词</th>
+              </tr>
+            </thead>
+            <tbody>
+              {shots.map(s => (
+                <tr key={s.id} className="border-b border-ink-300/40">
+                  <td className="px-3 py-2 text-ink-500 tabular-nums">{s.idx}</td>
+                  <td className="px-3 py-2 text-ink-700 max-w-[420px] truncate" title={s.scene_desc}>{s.scene_desc}</td>
+                  <td className="px-3 py-2 text-ink-600 tabular-nums hidden sm:table-cell">{s.duration_sec}s</td>
+                  <td className="px-3 py-2 text-ink-600 hidden md:table-cell">{s.emotion || '—'}</td>
+                  <td className="px-3 py-2 text-ink-600 hidden md:table-cell">{s.camera_move || '—'}</td>
+                  <td className="px-3 py-2 text-ink-600 tabular-nums">{s.lines?.length || 0}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+          <div className="px-3 py-2 text-[10.5px] text-ink-500 border-t border-ink-300/70">
+            编辑分镜请到「分镜」Tab（支持行内修改与保存）
+          </div>
+        </div>
+      )}
+    </div>
+  );
+
+  const tabAssets = (
+    <div className="space-y-4">
+      <div className="glass-panel p-4 sm:p-5">
+        <div className="flex items-start justify-between gap-3 flex-wrap">
+          <div className="min-w-0">
+            <div className="text-[12.5px] font-semibold text-white">角色与场景设定</div>
+            <div className="text-[11px] text-ink-500 mt-0.5">
+              角色 {characters.length} · 场景 {scenes.length} · 定妆图作为分镜一致性锚
+            </div>
+          </div>
+          <StageButton stage="assets" label={assets.length ? '重新生成设定与定妆图' : '生成设定与定妆图'} />
+        </div>
+        {!imageActive && <WarnLine text="请先在「系统 → 设置」激活图片模型，否则无法生成定妆图。" />}
+        {assets.length === 0 && (
+          <div className="py-8 text-center text-[12.5px] text-ink-500">还没有角色与场景设定</div>
+        )}
+      </div>
+
+      {assets.length > 0 && (
+        <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-3 gap-3">
+          {assets.map(a => (
+            <AssetCard
+              key={a.id}
+              asset={a}
+              aspect={project.aspect_ratio}
+              voices={voices}
+              onRegen={() => setConfirm({
+                title: `重新生成「${a.name}」定妆图？`,
+                desc: '会换一个 seed 重新出图（不影响其他资产）。',
+                confirmText: '重新生成',
+                onConfirm: async () => {
+                  setConfirm(null);
+                  try {
+                    await api.dramaRegenAssetImage(a.id);
+                    push('info', '已提交重新出图', '稍后刷新查看');
+                    setTimeout(() => { loadProject().catch(() => {}); }, 2500);
+                  } catch (e) { push('error', '提交失败', errMsg(e)); }
+                },
+              })}
+              onSaveVoice={async v => {
+                try {
+                  await api.dramaPatchAsset(a.id, { voice_id: v || '' });
+                  push('success', `已绑定音色：${v || '默认'}`);
+                  loadProject();
+                } catch (e) { push('error', '保存音色失败', errMsg(e)); }
+              }}
+              push={push}
+            />
+          ))}
+        </div>
+      )}
+    </div>
+  );
+
+  const tabShots = (
+    <div className="space-y-4">
+      <div className="glass-panel p-4 sm:p-5">
+        <div className="flex items-start justify-between gap-3 flex-wrap">
+          <div className="min-w-0">
+            <div className="text-[12.5px] font-semibold text-white">分镜图</div>
+            <div className="text-[11px] text-ink-500 mt-0.5">
+              已出图 {ratio.ready} / {ratio.total}（{ratio.pct}%）
+              {ratio.failed > 0 && ` · 失败 ${ratio.failed} 镜`}
+              {ratio.total > 0 && !ratio.ok && ' · 未达 90% 标准'}
+            </div>
+          </div>
+          <div className="flex items-center gap-2">
+            {ratio.failed > 0 && (
+              <StageButton stage="shots" label="只补失败镜" compact />
+            )}
+            <StageButton stage="shots" label={shots.length ? '重新生成本集分镜图' : '生成本集分镜图'} />
+          </div>
+        </div>
+        {!imageActive && <WarnLine text="请先在「系统 → 设置」激活图片模型，否则无法生成分镜图。" />}
+        {shots.length === 0 && <div className="py-8 text-center text-[12.5px] text-ink-500">还没有分镜，请先生成剧本</div>}
+      </div>
+
+      {shots.length > 0 && (
+        <>
+          {/* 画廊 */}
+          <div className="glass-panel p-3.5">
+            <div className="text-[12px] font-semibold text-white mb-2.5">画廊</div>
+            <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 gap-2.5">
+              {shots.map(s => (
+                <div key={s.id} className="space-y-1">
+                  <ShotImage shot={s} aspect={project.aspect_ratio} />
+                  <div className="flex items-center justify-between gap-1">
+                    <span className="text-[10.5px] text-ink-500 tabular-nums">#{s.idx}</span>
+                    <Chip {...shotStatusMeta(s.image_status)} />
+                  </div>
+                  <button type="button" className="btn-ghost w-full !py-0.5 !px-1.5 text-[10.5px]"
+                    onClick={() => regen('image', s)}>重生成此镜</button>
+                </div>
+              ))}
+            </div>
+          </div>
+
+          {/* HITL 分镜表 */}
+          <ShotEditor
+            shots={draftShots}
+            assets={assets}
+            dirty={shotsDirty}
+            saving={savingShots}
+            onChange={patchShotDraft}
+            onSave={saveShots}
+            onReset={() => { if (epDetail) loadEpisode(epDetail.id); }}
+            onMove={(from, to) => {
+              setDraftShots(prev => {
+                const next = [...prev];
+                const [item] = next.splice(from, 1);
+                next.splice(to, 0, item);
+                return next;
+              });
+              setShotsDirty(true);
+            }}
+            onDelete={i => { setDraftShots(prev => prev.filter((_, k) => k !== i)); setShotsDirty(true); }}
+            onInsert={i => {
+              setDraftShots(prev => {
+                const next = [...prev];
+                next.splice(i, 0, emptyShot());
+                return next;
+              });
+              setShotsDirty(true);
+            }}
+            version={shotsVersion}
+          />
+        </>
+      )}
+    </div>
+  );
+
+  const tabTts = (
+    <div className="space-y-4">
+      <div className="glass-panel p-4 sm:p-5">
+        <div className="flex items-start justify-between gap-3 flex-wrap">
+          <div className="min-w-0">
+            <div className="text-[12.5px] font-semibold text-white">配音</div>
+            <div className="text-[11px] text-ink-500 mt-0.5">
+              已配音 {shots.filter(s => s.audio_status === 'ready' || s.audio_status === 'stale').length} / {shots.length} 镜
+              {currentEp?.duration_actual_sec ? ` · 集时长 ${currentEp.duration_actual_sec}s` : ''}
+            </div>
+          </div>
+          <StageButton stage="tts" label={shots.some(s => s.audio_status === 'ready') ? '重新生成本集配音' : '生成本集配音'} />
+        </div>
+        <div className="text-[10.5px] text-ink-500 mt-1">台词按角色绑定音色合成；旁白用项目旁白音色。改动台词后重跑只重配 stale 镜。</div>
+      </div>
+
+      {shots.length === 0 ? (
+        <div className="glass-panel py-10 text-center text-[12.5px] text-ink-500">还没有分镜，请先生成剧本与分镜图</div>
+      ) : (
+        <div className="space-y-2">
+          {shots.map(s => (
+            <div key={s.id} className="glass-panel px-3.5 py-2.5 flex items-center gap-3 flex-wrap">
+              <span className="text-[11px] text-ink-500 tabular-nums w-8">#{s.idx}</span>
+              <Chip {...shotStatusMeta(s.audio_status)} />
+              <span className="text-[12px] text-ink-600 min-w-0 flex-1 truncate" title={s.scene_desc}>
+                {s.lines?.map(l => l.text).join(' / ') || '（无台词）'}
+              </span>
+              {(s.audio_status === 'ready' || s.audio_status === 'stale') && (
+                <AudioOnce shotId={s.id} revision={`${s.audio_status}:${s.audio_path || ''}`} />
+              )}
+              <button type="button" className="btn-ghost !py-1 !px-2 text-[11px]" onClick={() => regen('audio', s)}>重配本镜</button>
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+
+  const tabVideo = (
+    <div className="space-y-4">
+      <div className="glass-panel p-4 sm:p-5">
+        <div className="flex items-start justify-between gap-3 flex-wrap">
+          <div className="min-w-0">
+            <div className="text-[12.5px] font-semibold text-white">视频</div>
+            <div className="text-[11px] text-ink-500 mt-0.5">
+              {videoActive
+                ? `视频就绪 ${shots.filter(s => s.video_status === 'ready').length} / ${shots.length} 镜`
+                : '未配置视频模型：可先出图文版，配置后可对已配音的集补跑'}
+            </div>
+          </div>
+          {videoActive ? (
+            <StageButton stage="video" label="生成本集视频" />
+          ) : (
+            <span className="chip" style={toneChipStyle('muted')} title="在系统 → 设置激活视频模型后可补跑">
+              <span className="badge-dot" style={{ background: 'rgb(var(--status-muted-fg))' }} />
+              待配置视频模型
+            </span>
+          )}
+        </div>
+        {!videoActive && (
+          <div className="mt-2 rounded-lg px-3 py-2 text-[11.5px] leading-6"
+            style={{ background: 'rgba(var(--status-info-bg),0.07)', border: '1px solid rgba(var(--status-info-bg),0.3)', color: 'rgb(var(--ink-600))' }}>
+            在「系统 → 设置」的模型配置里添加并激活视频模型后，可对本集补跑视频；不会重跑剧本 / 分镜图 / 配音。
+          </div>
+        )}
+      </div>
+
+      {shots.length === 0 ? (
+        <div className="glass-panel py-10 text-center text-[12.5px] text-ink-500">还没有分镜</div>
+      ) : (
+        <div className="space-y-2">
+          {shots.map(s => (
+            <div key={s.id} className="glass-panel px-3.5 py-2.5 flex items-center gap-3 flex-wrap">
+              <span className="text-[11px] text-ink-500 tabular-nums w-8">#{s.idx}</span>
+              <Chip {...shotStatusMeta(s.video_status)} />
+              <span className="text-[12px] text-ink-600 min-w-0 flex-1 truncate" title={s.scene_desc}>{s.scene_desc}</span>
+              {videoActive && (
+                <>
+                  <button type="button" className="btn-ghost !py-1 !px-2 text-[11px]" onClick={() => regen('video', s)}>重试此镜</button>
+                  <button type="button" className="btn-ghost !py-1 !px-2 text-[11px]"
+                    onClick={() => skipVideo(s)} disabled={s.video_status === 'skipped'}>跳过此镜</button>
+                </>
+              )}
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+
+  const tabCompose = (
+    <div className="space-y-4">
+      <div className="glass-panel p-4 sm:p-5">
+        <div className="flex items-start justify-between gap-3 flex-wrap">
+          <div className="min-w-0">
+            <div className="text-[12.5px] font-semibold text-white">合成与导出</div>
+            <div className="text-[11px] text-ink-500 mt-0.5">
+              图文版 = 分镜图静帧 + 配音 + 字幕
+              {videoActive ? '；完整版 = 分镜视频 + 配音 + 字幕' : '；完整版需先配置视频模型'}
+            </div>
+          </div>
+          <div className="flex items-center gap-2 flex-wrap">
+            <StageButton stage="compose" label={epStatus === 'composed' || epStatus === 'exported' ? '重新合成图文版' : '合成图文版'} />
+            <button type="button"
+              className="btn-ghost"
+              disabled={!videoActive || !canComposeFull || anyRunning || budgetOut}
+              title={!videoActive ? '未配置视频模型' : !canComposeFull ? '需先完成视频阶段' : budgetOut ? '预算已用尽' : undefined}
+              onClick={() => submitStage('compose')}>
+              合成完整版
+            </button>
+          </div>
+        </div>
+        <div className="mt-2 flex items-center gap-2 flex-wrap text-[11px] text-ink-500">
+          <span>集状态</span>
+          <Chip {...episodeStatusMeta(epStatus)} />
+          <span>视频</span>
+          <Chip {...videoStatusMeta(currentEp?.video_status)} />
+        </div>
+      </div>
+
+      {/* 产物预览与下载 */}
+      <ComposeOutputs
+        ep={currentEp}
+        videoActive={videoActive}
+        canFull={canComposeFull}
+        push={push}
+      />
+
+      {/* 成本 */}
+      <div className="glass-panel p-4 sm:p-5">
+        <div className="text-[12.5px] font-semibold text-white mb-2">成本</div>
+        <div className="flex items-center gap-3 flex-wrap text-[12px] text-ink-600">
+          <span>已花费 <b className="text-white tabular-nums">{fmtMoney(project.spent_cny)}</b></span>
+          <span>预算 <b className="text-white tabular-nums">{fmtMoney(project.budget_cny)}</b></span>
+          {budgetOut && <Chip label="预算已用尽" tone="warn" />}
+        </div>
+        <div className="mt-2"><Bar percent={project.budget_cny ? Math.min(100, Number(project.spent_cny) * 100 / Number(project.budget_cny)) : 0} /></div>
+        {usage.length > 0 && (
+          <div className="mt-3 overflow-x-auto">
+            <table className="w-full text-[12px]">
+              <thead>
+                <tr className="text-left text-ink-500 border-b border-ink-300/70">
+                  <th className="py-1.5 pr-3 font-medium">阶段</th>
+                  <th className="py-1.5 pr-3 font-medium">调用</th>
+                  <th className="py-1.5 pr-3 font-medium">量</th>
+                  <th className="py-1.5 font-medium">费用</th>
+                </tr>
+              </thead>
+              <tbody>
+                {usage.map((u, i) => (
+                  <tr key={`${u.stage}-${i}`} className="border-b border-ink-300/30">
+                    <td className="py-1.5 pr-3 text-ink-700">{stageLabel(u.stage)}</td>
+                    <td className="py-1.5 pr-3 text-ink-600 tabular-nums">{u.calls}</td>
+                    <td className="py-1.5 pr-3 text-ink-600 tabular-nums">{u.chars.toLocaleString()}</td>
+                    <td className="py-1.5 text-ink-600 tabular-nums">
+                      {fmtMoney(u.cost_cny)}{u.estimated ? <span className="text-ink-500 ml-1 text-[10.5px]">估</span> : null}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+
+  const tabBody: Record<TabKey, ReactNode> = {
+    script: tabScript, assets: tabAssets, shots: tabShots,
+    tts: tabTts, video: tabVideo, compose: tabCompose,
+  };
+
+  // 移动吸底：当前 Tab 的阶段主操作
+  const primaryStage: DramaStage = tab === 'compose' ? 'compose' : tab;
+
+  return (
+    <div className="space-y-5 pb-20 lg:pb-0">
+      {view}
+
+      {/* 顶部 */}
+      <div className="animate-fade-in">
+        <button className="btn-ghost !py-1 !px-2.5 text-[12px]" onClick={() => goto('#/drama')}>← 返回作品库</button>
+        <div className="mt-3 flex items-center gap-2.5 flex-wrap min-w-0">
+          <h1 className="headline-lg text-[20px] sm:text-[22px] break-words">{project.title || '(未命名)'}</h1>
+          <Chip {...projectStatusMeta(project.status)} />
+          <span className="chip-soft chip !py-0.5">{project.genre_major || '—'}{project.genre_minor ? ` · ${project.genre_minor}` : ''}</span>
+          <span className="chip-soft chip !py-0.5">{project.aspect_ratio} · {project.duration_target_sec}s/集</span>
+        </div>
+        <div className="text-[11.5px] text-ink-500 mt-1.5">
+          已合成 {project.episodes_done} / {project.episodes_target} 集（{projPct}%）
+          {project.source_inspiration_id ? <> · 来源 <a className="underline underline-offset-2" style={{ color: 'rgb(var(--brand-300))' }} href={`#/inspiration/${project.source_inspiration_id}`}>灵感 #{project.source_inspiration_id}</a></> : null}
+          {' · '}花费 {fmtMoney(project.spent_cny)} / {fmtMoney(project.budget_cny)}
+        </div>
+      </div>
+
+      {/* 状态横幅 */}
+      {runningTask && (
+        <div className="glass-panel px-4 py-3 flex items-center gap-3 flex-wrap"
+          style={{ background: 'rgba(var(--status-info-bg),0.06)', borderColor: 'rgba(var(--status-info-bg),0.35)' }}>
+          <span className="inline-flex items-center gap-2 text-[13px] text-white shrink-0">
+            <span className="w-3.5 h-3.5 border-2 border-brand-400 border-t-transparent rounded-full animate-spin" />
+            正在{stageLabel(runningTask.stage)}
+            {runningTask.episode_id && episodes.some(e => e.id === runningTask.episode_id)
+              ? ` · 第 ${episodes.find(e => e.id === runningTask.episode_id)!.idx} 集` : ''}
+            {runningTask.status === 'queued' ? '（排队中）' : ''}
+          </span>
+          <div className="flex-1 min-w-[120px] max-w-[260px]"><Bar percent={0} indeterminate /></div>
+        </div>
+      )}
+
+      {budgetOut && (
+        <div className="glass-panel px-4 py-3 flex items-center gap-2.5 flex-wrap"
+          style={{ background: 'rgba(var(--status-warn-bg),0.07)', borderColor: 'rgba(var(--status-warn-bg),0.4)' }}>
+          <span className="badge-dot shrink-0" style={{ background: 'rgb(var(--status-warn-dot))' }} />
+          <span className="text-[13px] text-ink-700 flex-1 min-w-0">
+            本项目预算已用尽（已花费 {fmtMoney(project.spent_cny)} / {fmtMoney(project.budget_cny)}），已暂停生成。
+          </span>
+          <button className="btn-ghost !py-1 !px-2.5 text-[11.5px]" onClick={() => goto('#/settings')}>调整预算</button>
+          <button className="btn-ghost !py-1 !px-2.5 text-[11.5px]" onClick={unblock}>解除熔断</button>
+        </div>
+      )}
+
+      {!videoActive && (
+        <div className="glass-panel px-4 py-3 flex items-center gap-2.5 text-[13px]"
+          style={{ background: 'rgba(var(--status-muted-bg),0.08)', borderColor: 'rgba(var(--status-muted-bg),0.4)' }}>
+          <span className="badge-dot shrink-0" style={{ background: 'rgb(var(--status-muted-fg))' }} />
+          <span className="text-ink-600">
+            未配置视频模型：视频阶段暂停，可先合成图文版（静态画面 + 配音 + 字幕）出片；配置后能补跑视频并合成完整版。
+          </span>
+        </div>
+      )}
+
+      {!imageActive && (
+        <div className="glass-panel px-4 py-3 flex items-center gap-2.5 text-[13px]"
+          style={{ background: 'rgba(var(--status-warn-bg),0.07)', borderColor: 'rgba(var(--status-warn-bg),0.4)' }}>
+          <span className="badge-dot shrink-0" style={{ background: 'rgb(var(--status-warn-dot))' }} />
+          <span className="text-ink-700">请先在「系统 → 设置」激活图片模型：角色定妆图与分镜图依赖它。</span>
+        </div>
+      )}
+
+      {/* 步骤条 + 集选择器 */}
+      <div className="glass-panel p-4 sm:p-5 space-y-4">
+        <StepBar episode={currentEp} videoActive={videoActive} />
+        <div className="flex items-center gap-2 flex-wrap">
+          <span className="text-[11px] text-ink-500 shrink-0">集</span>
+          {episodes.length === 0 ? (
+            <button className="btn-ghost !py-1 !px-2.5 text-[11.5px]" onClick={addEpisode}>＋ 创建第 1 集</button>
+          ) : (
+            episodes.map(e => {
+              const active = e.id === epId;
+              const m = episodeStatusMeta(e.status);
+              return (
+                <button key={e.id} type="button" onClick={() => switchEpisode(e.id)}
+                  className={`relative px-2.5 py-1 text-[12px] transition-all ${active ? 'text-white' : 'text-ink-600 hover:text-ink-900'}`}
+                  style={{
+                    borderRadius: 'var(--radius-sm)',
+                    background: active ? 'rgb(var(--brand-600))' : 'rgb(var(--ink-200))',
+                    border: `1px solid ${active ? 'rgba(var(--brand-400),0.7)' : 'rgb(var(--ink-300))'}`,
+                  }}
+                  title={`第 ${e.idx} 集 · ${m.label}`}>
+                  {e.idx}
+                  {e.status === 'failed' && <span className="absolute -top-0.5 -right-0.5 w-1.5 h-1.5 rounded-full" style={{ background: 'rgb(var(--status-error-dot))' }} />}
+                </button>
+              );
+            })
+          )}
+          {episodes.length > 0 && episodes.length < (project.episodes_target || 0) && (
+            <button className="btn-ghost !py-1 !px-2.5 text-[11.5px]" onClick={addEpisode}>＋ 加一集</button>
+          )}
+          {currentEp && (
+            <span className="ml-auto text-[11px] text-ink-500">
+              第 {currentEp.idx} 集 · <Chip {...episodeStatusMeta(epStatus)} />
+              {currentEp.status !== 'draft' && currentEp.video_status === 'pending_model' && (
+                <span className="ml-1.5"><Chip {...videoStatusMeta('pending_model')} /></span>
+              )}
+            </span>
+          )}
+        </div>
+      </div>
+
+      {/* 阶段 Tab + 内容（桌面左 2/3）+ 右栏 */}
+      <div className="grid grid-cols-1 lg:grid-cols-3 gap-5 items-start">
+        <div className="lg:col-span-2 space-y-4 min-w-0">
+          <div className="glass-panel !p-1.5 overflow-x-auto">
+            <div className="flex items-center gap-1 py-0.5">
+              {TABS.map(t => (
+                <button key={t.key} onClick={() => setTab(t.key)}
+                  className={`tab-indicator ${tab === t.key ? 'text-white' : 'text-ink-500 hover:text-ink-800'}`}
+                  style={tab === t.key ? { background: 'rgb(var(--brand-600))' } : undefined}>
+                  {t.label}
+                  {t.key === 'video' && !videoActive && (
+                    <span className="ml-1.5 text-[9.5px]" style={{ color: tab === t.key ? 'inherit' : 'rgb(var(--status-muted-fg))' }}>·待配置</span>
+                  )}
+                </button>
+              ))}
+            </div>
+          </div>
+          {epLoading && !epDetail ? (
+            <div className="glass-panel p-5 space-y-3">{[1, 2, 3].map(i => <div key={i} className="skeleton h-8 w-full" />)}</div>
+          ) : (
+            tabBody[tab]
+          )}
+        </div>
+
+        {/* 右栏：项目信息 / 任务 */}
+        <div className="space-y-4 min-w-0">
+          <div className="glass-panel p-4 sm:p-5 space-y-1.5">
+            <div className="text-[12.5px] font-semibold text-white mb-1.5">项目信息</div>
+            <Kv label="一句话卖点" value={project.logline || '—'} />
+            <Kv label="受众" value={project.audience === 'female' ? '女频' : project.audience === 'male' ? '男频' : '—'} />
+            <Kv label="题材" value={`${project.genre_major || '—'}${project.genre_minor ? ` · ${project.genre_minor}` : ''}`} />
+            <Kv label="视觉风格" value={project.style || '—'} />
+            <Kv label="目标集数" value={`${project.episodes_target} 集 × ${project.duration_target_sec}s`} />
+            <Kv label="画幅" value={project.aspect_ratio} />
+            <Kv label="Prompt 版本" value={project.prompt_version || '—'} />
+            <Kv label="创建时间" value={project.created_at ? formatDateTime(project.created_at) : '—'} />
+            <Kv label="更新时间" value={project.updated_at ? relativeTime(project.updated_at) : '—'} />
+          </div>
+
+          <div className="glass-panel p-4 sm:p-5">
+            <div className="flex items-center justify-between gap-2 mb-2">
+              <div className="text-[12.5px] font-semibold text-white">任务记录</div>
+              <button className="btn-ghost !py-0.5 !px-2 text-[10.5px]" onClick={() => { loadProject(); loadSide(); }}>刷新</button>
+            </div>
+            {tasks.length === 0 ? (
+              <div className="text-[11.5px] text-ink-500 py-2">还没有阶段任务</div>
+            ) : (
+              <div className="space-y-1.5 max-h-[280px] overflow-y-auto">
+                {tasks.slice(0, 12).map(t => {
+                  const m = taskStatusMeta(t.status);
+                  return (
+                    <div key={t.task_id} className="flex items-center gap-2 text-[11.5px]">
+                      <Chip {...m} />
+                      <span className="text-ink-600">{stageLabel(t.stage)}</span>
+                      <span className="text-ink-500 ml-auto tabular-nums">{fmtMoney(t.cost_cny)}</span>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+            {activeTask.length > 0 && (
+              <div className="mt-2 text-[10.5px] text-ink-500">队列中 {activeTask.length} 个任务</div>
+            )}
+          </div>
+
+          <div className="glass-panel p-4 sm:p-5">
+            <div className="text-[12.5px] font-semibold text-white mb-2">操作</div>
+            <button className="btn-ghost w-full mb-2" onClick={() => { loadProject().catch(() => {}); if (epId) loadEpisode(epId).catch(() => {}); loadSide(); }}>
+              刷新状态
+            </button>
+            <div className="text-[10.5px] text-ink-500 leading-relaxed">
+              阶段操作作用于当前选中的集；已完成产物会跳过，不重复扣费。
+            </div>
+          </div>
+        </div>
+      </div>
+
+      {/* 移动端吸底操作 */}
+      <div className="fixed bottom-0 inset-x-0 z-40 lg:hidden"
+        style={{ background: 'rgb(var(--ink-50))', borderTop: '1px solid rgb(var(--ink-300))' }}>
+        <div className="relative px-4 py-2.5 flex items-center gap-2 max-w-[1280px] mx-auto">
+          <button className="btn-ghost shrink-0 !px-2.5" onClick={() => setMobileActionOpen(v => !v)}>阶段</button>
+          <div className="flex-1 min-w-0 text-[11.5px] text-ink-600 truncate">
+            {currentEp ? `第 ${currentEp.idx} 集 · ${episodeStatusMeta(epStatus).label}` : '尚未创建集'}
+          </div>
+          <button className="btn-primary shrink-0 !px-3 text-[12px]"
+            disabled={!stageEnabled(primaryStage).ok || !!busyStage}
+            title={stageEnabled(primaryStage).why}
+            onClick={() => submitStage(primaryStage)}>
+            {busyStage === primaryStage ? '提交中…'
+              : primaryStage === 'script' ? '生成剧本'
+                : primaryStage === 'assets' ? '生成设定'
+                  : primaryStage === 'shots' ? '生成分镜图'
+                    : primaryStage === 'tts' ? '生成配音'
+                      : primaryStage === 'video' ? '生成视频' : '合成'}
+          </button>
+          {mobileActionOpen && (
+            <div className="absolute right-4 bottom-[calc(100%+6px)] min-w-[160px] p-1.5 z-50 animate-scale-in"
+              style={{ background: 'rgb(var(--ink-100))', border: '1px solid rgb(var(--ink-300))', borderRadius: 'var(--radius-md)', boxShadow: '0 20px 50px -16px rgba(0,0,0,0.85)' }}>
+              {STEPS.map(s => (
+                <button key={s.stage} type="button"
+                  className="w-full text-left px-3 py-1.5 text-[12.5px] hover:bg-ink-200"
+                  style={{ borderRadius: 'var(--radius-xs)', color: 'rgb(var(--ink-800))' }}
+                  onClick={() => { setTab(s.stage); setMobileActionOpen(false); }}>{s.tab}</button>
+              ))}
+            </div>
+          )}
+        </div>
+      </div>
+
+      <ConfirmDialog
+        open={!!confirm}
+        title={confirm?.title || ''}
+        desc={confirm?.desc}
+        confirmText={confirm?.confirmText || '确认'}
+        danger={confirm?.danger}
+        onConfirm={() => confirm?.onConfirm()}
+        onCancel={() => setConfirm(null)}
+      />
+    </div>
+  );
+
+  /* ---------------- 内部小组件（依赖当前状态） ---------------- */
+  function StageButton({ stage, label, compact }: { stage: DramaStage; label: string; compact?: boolean }) {
+    const s = stageEnabled(stage);
+    return (
+      <button type="button"
+        className={`btn-primary ${compact ? '!py-1 !px-2.5 text-[11.5px]' : ''} shrink-0`}
+        disabled={!s.ok || !!busyStage}
+        title={s.why}
+        onClick={() => submitStage(stage)}>
+        {busyStage === stage ? '提交中…' : label}
+      </button>
+    );
+  }
+}
+
+/* ============================ 分镜编辑表 ============================ */
+function toShotInput(s: DramaShot): DramaShotInput {
+  return {
+    id: s.id, idx: s.idx, scene_desc: s.scene_desc,
+    lines: (s.lines || []).map(l => ({ speaker_asset_id: Number(l.speaker_asset_id) || 0, text: String(l.text || ''), emotion: l.emotion })),
+    emotion: s.emotion || 'calm', camera_move: s.camera_move || 'static',
+    duration_sec: Number(s.duration_sec) || 5,
+    asset_ids: Array.isArray(s.asset_ids) ? s.asset_ids : [],
+    scene_asset_id: s.scene_asset_id ?? null,
+  };
+}
+function emptyShot(): DramaShotInput {
+  return {
+    id: null, idx: 0, scene_desc: '', lines: [],
+    emotion: 'calm', camera_move: 'static', duration_sec: 5,
+    asset_ids: [], scene_asset_id: null,
+  };
+}
+
+const EMOTIONS = ['calm', 'happy', 'sad', 'angry', 'fearful', 'surprised', 'disgusted', 'tense'];
+const CAMERAS = ['static', 'push_in', 'pull_out', 'pan', 'tilt', 'shake'];
+const EMOTION_LABEL: Record<string, string> = {
+  calm: '平静', happy: '喜悦', sad: '悲伤', angry: '愤怒',
+  fearful: '恐惧', surprised: '惊讶', disgusted: '厌恶', tense: '紧张',
+};
+const CAMERA_LABEL: Record<string, string> = {
+  static: '固定', push_in: '推近', pull_out: '拉远', pan: '横移', tilt: '俯仰', shake: '晃动',
+};
+
+function ShotEditor({ shots, assets, dirty, saving, onChange, onSave, onReset, onMove, onDelete, onInsert, version }: {
+  shots: DramaShotInput[];
+  assets: DramaAsset[];
+  dirty: boolean;
+  saving: boolean;
+  onChange: (idx: number, patch: Partial<DramaShotInput>) => void;
+  onSave: () => void;
+  onReset: () => void;
+  onMove: (from: number, to: number) => void;
+  onDelete: (idx: number) => void;
+  onInsert: (idx: number) => void;
+  version: number;
+}) {
+  const [expanded, setExpanded] = useState<number | null>(null);
+  const characters = assets.filter(a => a.kind === 'character');
+  const scenes = assets.filter(a => a.kind === 'scene');
+
+  return (
+    <div className="glass-panel !p-0 overflow-hidden">
+      <div className="px-4 py-2.5 flex items-center gap-2 flex-wrap border-b border-ink-300/70">
+        <div className="text-[12.5px] font-semibold text-white">分镜表编辑</div>
+        <span className="chip-soft chip !py-0.5" title="乐观锁版本号，保存时校验">v{version}</span>
+        {dirty && <Chip label="未保存" tone="warn" />}
+        <div className="flex-1" />
+        <button className="btn-ghost !py-1 !px-2.5 text-[11.5px]" onClick={() => onInsert(shots.length)}>＋ 末尾加镜</button>
+        <button className="btn-ghost !py-1 !px-2.5 text-[11.5px]" onClick={onReset} disabled={!dirty || saving}>放弃修改</button>
+        <button className="btn-primary !py-1 !px-2.5 text-[11.5px]" onClick={onSave} disabled={!dirty || saving}>
+          {saving ? '保存中…' : '保存分镜'}
+        </button>
+      </div>
+
+      <div className="divide-y divide-ink-300/40">
+        {shots.map((s, i) => {
+          const open = expanded === i;
+          return (
+            <div key={`${s.id ?? 'new'}-${i}`} className="px-3.5 py-2.5">
+              <div className="flex items-center gap-2 flex-wrap">
+                <span className="text-[11px] text-ink-500 tabular-nums w-7">{i + 1}</span>
+                <input className="input !py-1 text-[12px] flex-1 min-w-[200px]" value={s.scene_desc}
+                  placeholder="画面描述（出图主输入）"
+                  onChange={e => onChange(i, { scene_desc: e.target.value })} />
+                <select className="input !py-1 !px-2 text-[11px] w-[86px]" value={s.emotion}
+                  onChange={e => onChange(i, { emotion: e.target.value })}>
+                  {EMOTIONS.map(x => <option key={x} value={x}>{EMOTION_LABEL[x] || x}</option>)}
+                </select>
+                <select className="input !py-1 !px-2 text-[11px] w-[86px]" value={s.camera_move}
+                  onChange={e => onChange(i, { camera_move: e.target.value })}>
+                  {CAMERAS.map(x => <option key={x} value={x}>{CAMERA_LABEL[x] || x}</option>)}
+                </select>
+                <input type="number" className="input !py-1 !px-2 text-[11px] w-[68px]" min={1} max={60} value={s.duration_sec}
+                  onChange={e => onChange(i, { duration_sec: Number(e.target.value) || 5 })} title="时长（秒）" />
+                <button type="button" className="btn-ghost !py-1 !px-2 text-[11px]"
+                  onClick={() => setExpanded(open ? null : i)}>{open ? '收起' : '台词/角色'}</button>
+                <div className="flex items-center gap-1">
+                  <button type="button" className="btn-ghost !py-0.5 !px-1.5 text-[11px]" title="上移"
+                    disabled={i === 0} onClick={() => onMove(i, i - 1)}>↑</button>
+                  <button type="button" className="btn-ghost !py-0.5 !px-1.5 text-[11px]" title="下移"
+                    disabled={i === shots.length - 1} onClick={() => onMove(i, i + 1)}>↓</button>
+                  <button type="button" className="btn-ghost !py-0.5 !px-1.5 text-[11px]" title="上方插入一镜"
+                    onClick={() => onInsert(i)}>插</button>
+                  <button type="button" className="btn-ghost !py-0.5 !px-1.5 text-[11px]"
+                    style={{ color: 'rgb(var(--status-error-fg))' }} title="删除此镜"
+                    onClick={() => onDelete(i)}>删</button>
+                </div>
+              </div>
+
+              {open && (
+                <div className="mt-2.5 pl-9 space-y-2.5">
+                  {/* 出场角色 / 场景 */}
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <span className="text-[10.5px] text-ink-500">出场角色</span>
+                    {characters.length === 0 && <span className="text-[10.5px] text-ink-500">（尚未生成角色设定）</span>}
+                    {characters.map(c => {
+                      const on = s.asset_ids.includes(c.id);
+                      return (
+                        <button key={c.id} type="button"
+                          className="px-2 py-0.5 text-[11px] transition-all"
+                          style={{
+                            borderRadius: 'var(--radius-xs)',
+                            background: on ? 'rgba(var(--brand-600),0.9)' : 'rgb(var(--ink-200))',
+                            color: on ? 'rgb(var(--color-white))' : 'rgb(var(--ink-700))',
+                            border: `1px solid ${on ? 'rgba(var(--brand-400),0.7)' : 'rgb(var(--ink-300))'}`,
+                          }}
+                          onClick={() => onChange(i, {
+                            asset_ids: on ? s.asset_ids.filter(x => x !== c.id) : [...s.asset_ids, c.id],
+                          })}>{c.name}</button>
+                      );
+                    })}
+                    <span className="text-[10.5px] text-ink-500 ml-2">主场景</span>
+                    <select className="input !py-0.5 !px-2 text-[11px] w-[120px]" value={s.scene_asset_id ?? ''}
+                      onChange={e => onChange(i, { scene_asset_id: e.target.value ? Number(e.target.value) : null })}>
+                      <option value="">（不指定）</option>
+                      {scenes.map(sc => <option key={sc.id} value={sc.id}>{sc.name}</option>)}
+                    </select>
+                  </div>
+
+                  {/* 台词 */}
+                  <div className="space-y-1.5">
+                    <div className="flex items-center gap-2">
+                      <span className="text-[10.5px] text-ink-500">台词</span>
+                      <button type="button" className="btn-ghost !py-0.5 !px-2 text-[10.5px]"
+                        onClick={() => onChange(i, { lines: [...s.lines, { speaker_asset_id: 0, text: '', emotion: 'calm' }] })}>
+                        ＋ 加一句
+                      </button>
+                    </div>
+                    {s.lines.length === 0 && <div className="text-[10.5px] text-ink-500">（无台词，静默镜）</div>}
+                    {s.lines.map((l, li) => (
+                      <div key={li} className="flex items-center gap-1.5">
+                        <select className="input !py-0.5 !px-2 text-[11px] w-[110px]" value={l.speaker_asset_id}
+                          onChange={e => {
+                            const next = [...s.lines];
+                            next[li] = { ...next[li], speaker_asset_id: Number(e.target.value) };
+                            onChange(i, { lines: next });
+                          }}>
+                          <option value={0}>旁白</option>
+                          {characters.map(c => <option key={c.id} value={c.id}>{c.name}</option>)}
+                        </select>
+                        <input className="input !py-0.5 text-[11.5px] flex-1 min-w-[160px]" value={l.text}
+                          placeholder="台词文本"
+                          onChange={e => {
+                            const next = [...s.lines];
+                            next[li] = { ...next[li], text: e.target.value };
+                            onChange(i, { lines: next });
+                          }} />
+                        <select className="input !py-0.5 !px-2 text-[11px] w-[80px]" value={l.emotion || 'calm'}
+                          onChange={e => {
+                            const next = [...s.lines];
+                            next[li] = { ...next[li], emotion: e.target.value };
+                            onChange(i, { lines: next });
+                          }}>
+                          {EMOTIONS.map(x => <option key={x} value={x}>{EMOTION_LABEL[x] || x}</option>)}
+                        </select>
+                        <button type="button" className="btn-ghost !py-0.5 !px-1.5 text-[10.5px]"
+                          onClick={() => onChange(i, { lines: s.lines.filter((_, k) => k !== li) })}>×</button>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </div>
+          );
+        })}
+        {shots.length === 0 && <div className="px-4 py-8 text-center text-[12px] text-ink-500">暂无分镜</div>}
+      </div>
+    </div>
+  );
+}
+
+/* ============================ 成片产物 ============================ */
+function ComposeOutputs({ ep, videoActive, canFull, push }: {
+  ep: DramaEpisode | null;
+  videoActive: boolean;
+  canFull: boolean;
+  push: (t: Toast['type'], title: string, desc?: string) => void;
+}) {
+  const composed = ep?.status === 'composed' || ep?.status === 'exported';
+  const [sbUrl, setSbUrl] = useState<string | null>(null);
+  const [fullUrl, setFullUrl] = useState<string | null>(null);
+  const [err, setErr] = useState('');
+  const refs = useRef<{ sb: string | null; full: string | null }>({ sb: null, full: null });
+
+  useEffect(() => () => {
+    if (refs.current.sb) URL.revokeObjectURL(refs.current.sb);
+    if (refs.current.full) URL.revokeObjectURL(refs.current.full);
+  }, []);
+
+  // 集或状态变化后清空旧预览
+  useEffect(() => { setSbUrl(null); setFullUrl(null); setErr(''); }, [ep?.id, ep?.status, ep?.video_status]);
+
+  const loadPreview = async (variant: 'storyboard' | 'full') => {
+    if (!ep) return;
+    setErr('');
+    try {
+      const u = await api.dramaPreviewUrl(ep.id, variant);
+      if (variant === 'storyboard') {
+        if (refs.current.sb) URL.revokeObjectURL(refs.current.sb);
+        refs.current.sb = u; setSbUrl(u);
+      } else {
+        if (refs.current.full) URL.revokeObjectURL(refs.current.full);
+        refs.current.full = u; setFullUrl(u);
+      }
+    } catch (e) {
+      setErr(errMsg(e));
+    }
+  };
+
+  const download = async (variant: 'storyboard' | 'full') => {
+    if (!ep) return;
+    try {
+      await api.dramaDownload(ep.id, variant, `第${ep.idx}集_${variant === 'storyboard' ? '图文版' : '完整版'}.mp4`);
+      push('success', '已开始下载');
+    } catch (e) {
+      push('error', '下载失败', errMsg(e));
+    }
+  };
+
+  if (!ep) return null;
+
+  return (
+    <div className="glass-panel p-4 sm:p-5 space-y-3">
+      <div className="text-[12.5px] font-semibold text-white">成片</div>
+      {!composed && (
+        <div className="text-[11.5px] text-ink-500">尚未合成。完成配音后点击「合成图文版」生成 MP4。</div>
+      )}
+      {err && <ErrorLine text={err} />}
+
+      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+        {/* 图文版 */}
+        <div className="surface p-3 space-y-2" style={{ borderRadius: 'var(--radius-sm)' }}>
+          <div className="flex items-center gap-2">
+            <span className="text-[12px] font-medium text-white">图文版</span>
+            <Chip label="静帧 + 配音 + 字幕" tone="cold" />
+          </div>
+          {composed ? (
+            <>
+              {sbUrl
+                ? <video src={sbUrl} controls className="w-full max-h-[320px] bg-black" style={{ borderRadius: 'var(--radius-xs)' }} />
+                : <button className="btn-ghost w-full !py-1.5 text-[11.5px]" onClick={() => loadPreview('storyboard')}>加载预览</button>}
+              <button className="btn-primary w-full !py-1.5 text-[11.5px]" onClick={() => download('storyboard')}>下载图文版 MP4</button>
+            </>
+          ) : (
+            <div className="py-4 text-center text-[11px] text-ink-500">合成后可预览与下载</div>
+          )}
+        </div>
+
+        {/* 完整版 */}
+        <div className="surface p-3 space-y-2" style={{ borderRadius: 'var(--radius-sm)' }}>
+          <div className="flex items-center gap-2">
+            <span className="text-[12px] font-medium text-white">完整版</span>
+            {!videoActive && <Chip label="待配置视频模型" tone="muted" />}
+          </div>
+          {!videoActive ? (
+            <div className="py-4 text-center text-[11px] text-ink-500">配置并激活视频模型后可生成</div>
+          ) : !canFull ? (
+            <div className="py-4 text-center text-[11px] text-ink-500">需先完成视频阶段</div>
+          ) : (
+            <>
+              {fullUrl
+                ? <video src={fullUrl} controls className="w-full max-h-[320px] bg-black" style={{ borderRadius: 'var(--radius-xs)' }} />
+                : <button className="btn-ghost w-full !py-1.5 text-[11.5px]" onClick={() => loadPreview('full')}>加载预览</button>}
+              <button className="btn-primary w-full !py-1.5 text-[11.5px]" onClick={() => download('full')}>下载完整版 MP4</button>
+            </>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/* ============================ 资产卡片 ============================ */
+function AssetCard({ asset, aspect, voices, onRegen, onSaveVoice, push }: {
+  asset: DramaAsset;
+  aspect: string;
+  voices: Voice[];
+  onRegen: () => void;
+  onSaveVoice: (voiceId: string) => Promise<void>;
+  push: (t: Toast['type'], title: string, desc?: string) => void;
+}) {
+  const [voice, setVoice] = useState(asset.voice_id || '');
+  const [desc, setDesc] = useState(String(asset.desc_json?.locked_prompt || ''));
+  const [savingDesc, setSavingDesc] = useState(false);
+  const [showDesc, setShowDesc] = useState(false);
+  const [ttsBusy, setTtsBusy] = useState(false);
+  const [audioUrl, setAudioUrl] = useState<string | null>(null);
+  const audioRef = useRef<string | null>(null);
+
+  useEffect(() => () => { if (audioRef.current) URL.revokeObjectURL(audioRef.current); }, []);
+
+  const preview = async () => {
+    if (!voice) { push('error', '请先绑定音色'); return; }
+    setTtsBusy(true);
+    try {
+      const r = await api.preview('我是' + (asset.name || '角色') + '，今日便要他们记住我的名字。', voice);
+      const u = await fetchAudioAsBlobUrl(r.audio_url);
+      if (audioRef.current) URL.revokeObjectURL(audioRef.current);
+      audioRef.current = u;
+      setAudioUrl(u);
+    } catch (e) {
+      push('error', '试听失败', errMsg(e));
+    } finally { setTtsBusy(false); }
+  };
+
+  return (
+    <div className="glass-panel p-3.5 space-y-2.5">
+      <AssetImage asset={asset} aspect={aspect} />
+      <div className="flex items-center gap-2 min-w-0">
+        <span className="text-[13px] font-medium text-white truncate">{asset.name}</span>
+        <Chip label={asset.kind === 'character' ? '角色' : '场景'} tone={asset.kind === 'character' ? 'cold' : 'muted'} />
+        {asset.gender && <span className="text-[10.5px] text-ink-500">{asset.gender === 'female' ? '女' : asset.gender === 'male' ? '男' : ''}</span>}
+      </div>
+
+      {showDesc ? (
+        <div className="space-y-1.5">
+          <textarea className="textarea w-full !min-h-[70px] text-[11px] leading-5" value={desc}
+            onChange={e => setDesc(e.target.value)} placeholder="外观锚描述（locked_prompt），用于分镜一致性" />
+          <div className="flex items-center gap-2">
+            <button className="btn-ghost !py-0.5 !px-2 text-[10.5px]" onClick={() => setShowDesc(false)}>收起</button>
+            <button className="btn-primary !py-0.5 !px-2 text-[10.5px]" disabled={savingDesc}
+              onClick={async () => {
+                setSavingDesc(true);
+                try {
+                  await api.dramaPatchAsset(asset.id, { desc_json: { locked_prompt: desc } });
+                  push('success', '设定已保存');
+                  setShowDesc(false);
+                } catch (e) { push('error', '保存失败', errMsg(e)); }
+                finally { setSavingDesc(false); }
+              }}>{savingDesc ? '保存中…' : '保存'}</button>
+          </div>
+        </div>
+      ) : (
+        <button className="text-[11px] text-left w-full truncate underline underline-offset-2"
+          style={{ color: 'rgb(var(--ink-500))' }} onClick={() => setShowDesc(true)}
+          title={String(asset.desc_json?.locked_prompt || '')}>
+          {String(asset.desc_json?.locked_prompt || '（无设定描述，点击添加）')}
+        </button>
+      )}
+
+      {asset.kind === 'character' && (
+        <div className="space-y-1.5">
+          <div className="flex items-center gap-1.5">
+            <select className="input !py-1 !px-2 text-[11px] flex-1 min-w-0" value={voice}
+              onChange={e => { setVoice(e.target.value); onSaveVoice(e.target.value); }}>
+              <option value="">（默认音色）</option>
+              {voices.map(v => <option key={v.id} value={v.id}>{v.name}{v.gender ? ` · ${v.gender}` : ''}</option>)}
+            </select>
+            <button className="btn-ghost !py-1 !px-2 text-[11px] shrink-0" onClick={preview} disabled={ttsBusy || !voice}>
+              {ttsBusy ? '合成中…' : '试听'}
+            </button>
+          </div>
+          {audioUrl && <audio src={audioUrl} controls className="w-full h-8" />}
+        </div>
+      )}
+
+      <button className="btn-ghost w-full !py-1 text-[11.5px]" onClick={onRegen}>重新生成定妆图</button>
+    </div>
+  );
+}
+
+/** TTS 试听返回的是带 token 的直链或相对路径：统一转 Blob URL 以便 <audio> 播放 */
+async function fetchAudioAsBlobUrl(url: string): Promise<string> {
+  if (url.startsWith('blob:')) return url;
+  const token = getToken();
+  const r = await fetch(url, { headers: token ? { Authorization: `Bearer ${token}` } : undefined });
+  if (!r.ok) throw new Error(`音频获取失败 HTTP ${r.status}`);
+  return URL.createObjectURL(await r.blob());
+}
+
+/* ============================ 小构件 ============================ */
+function Kv({ label, value }: { label: string; value: string }) {
+  return (
+    <div className="flex gap-2 text-[11.5px] leading-6">
+      <span className="text-ink-500 shrink-0 w-[72px]">{label}</span>
+      <span className="text-ink-700 min-w-0 break-words">{value}</span>
+    </div>
+  );
+}
+
+function WarnLine({ text }: { text: string }) {
+  return (
+    <div className="mt-2 rounded-lg px-3 py-2 text-[11.5px]"
+      style={{ background: 'rgba(var(--status-warn-bg),0.08)', border: '1px solid rgba(var(--status-warn-bg),0.3)', color: 'rgb(var(--status-warn-fg))' }}>
+      {text}
+    </div>
+  );
+}
+
+function ErrorLine({ text }: { text: string }) {
+  return (
+    <div className="rounded-lg px-3 py-2 text-[11.5px] break-words"
+      style={{ background: 'rgba(var(--status-error-bg),0.08)', border: '1px solid rgba(var(--status-error-bg),0.3)', color: 'rgb(var(--status-error-fg))' }}>
+      {text}
+    </div>
+  );
+}

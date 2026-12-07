@@ -96,12 +96,15 @@ async function _fetch<T>(path: string, init?: RequestInit): Promise<T> {
   if (!res.ok) {
     let msg = `HTTP ${res.status}`;
     let logid: string | undefined;
+    // 原始 detail 文案（不含 HTTP 前缀），供 409/422 的语义化提示复用
+    let rawDetail = '';
     try {
       const j = await res.json();
       const d = (j as any)?.detail;
       // FastAPI 的 HTTPException.detail 可能是 string / {message,logid} / 校验错误数组
       if (typeof d === 'string') {
         msg += `: ${d}`;
+        rawDetail = d;
       } else if (Array.isArray(d)) {
         const FIELD: Record<string, string> = {
           theme: '主题', genre: '题材', subgenre: '二级题材', audience: '受众',
@@ -119,6 +122,7 @@ async function _fetch<T>(path: string, init?: RequestInit): Promise<T> {
           else if (e?.type === 'int_parsing' || e?.type === 'float_parsing') m = '必须是数字';
           return `${label}${m}`;
         }).join('；');
+        rawDetail = msg.replace(/^HTTP \d+:\s*/, '');
       } else if (d && typeof d === 'object') {
         if (typeof d.message === 'string') msg += `: ${d.message}`;
         else msg += `: ${JSON.stringify(d)}`;
@@ -126,7 +130,12 @@ async function _fetch<T>(path: string, init?: RequestInit): Promise<T> {
       }
     } catch {}
     if (logid) msg += ` (logid=${logid})`;
-    throw new Error(msg);
+    // 把 HTTP 状态码与原始 detail 挂到 Error 上：调用方需要区分 409（乐观锁冲突 /
+    // 未配置视频模型 / 该阶段已在运行）与 422（依赖链未满足）等语义，不能只靠字符串匹配。
+    const err = new Error(msg) as Error & { status?: number; detail?: string };
+    err.status = res.status;
+    err.detail = rawDetail;
+    throw err;
   }
   return (await res.json()) as T;
 }
@@ -802,7 +811,88 @@ export const api = {
       `/api/inspirations/sources/${id}/test`, { method: 'POST' }
     ),
 
-  // ---------- 漫剧草稿（drama，PS §7.13 最小契约） ----------
+  // ---------- AI 漫剧（drama，PS docs/ai-manga-ps.md §7） ----------
+  // 阶段/任务接口返回 202 + task_id；409 表示乐观锁冲突 / 未配置视频模型 / 该阶段已在运行；
+  // 422 表示依赖链未满足。错误对象已带 status/detail（见 _fetch），调用方据此提示。
+  dramaStatus: () => _fetch<DramaStatusResp>('/api/drama/status'),
+  dramaList: (params: { page?: number; page_size?: number; status?: string; genre_major?: string; q?: string } = {}) => {
+    const qs = new URLSearchParams();
+    qs.set('page', String(params.page ?? 1));
+    qs.set('page_size', String(params.page_size ?? 20));
+    if (params.status) qs.set('status', params.status);
+    if (params.genre_major) qs.set('genre_major', params.genre_major);
+    if (params.q) qs.set('q', params.q);
+    return _fetch<DramaListResp>(`/api/drama/projects?${qs.toString()}`);
+  },
+  dramaCreate: (body: Record<string, unknown>) =>
+    _fetch<DramaProject & { idempotent?: boolean }>('/api/drama/projects', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  dramaPatch: (id: string, body: Record<string, unknown>) =>
+    _fetch<DramaProject>(`/api/drama/projects/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(body),
+    }),
+  dramaAddEpisode: (id: string) =>
+    _fetch<DramaEpisode>(`/api/drama/projects/${encodeURIComponent(id)}/episodes`, { method: 'POST' }),
+  // 项目详情：含 episodes / assets / episodes_done / queue / 预算与花费
+  dramaProject: (id: string) => _fetch<DramaProjectDetail>(`/api/drama/projects/${encodeURIComponent(id)}`),
+  // 集详情：含 shots（分镜表 + 图/音/视频状态与 shots_version）
+  dramaEpisode: (epId: string) => _fetch<DramaEpisodeDetail>(`/api/drama/episodes/${encodeURIComponent(epId)}`),
+  dramaAssets: (id: string) =>
+    _fetch<{ items: DramaAsset[] }>(`/api/drama/projects/${encodeURIComponent(id)}/assets`),
+  dramaPatchAsset: (assetId: number, body: Record<string, unknown>) =>
+    _fetch<DramaAsset>(`/api/drama/assets/${assetId}`, { method: 'PATCH', body: JSON.stringify(body) }),
+  dramaRegenAssetImage: (assetId: number) =>
+    _fetch<{ asset_id: number; status: string }>(`/api/drama/assets/${assetId}/regenerate-image`, { method: 'POST' }),
+  // 阶段执行：202 { task_id, status? }
+  dramaStage: (id: string, stage: DramaStage, episodeId: string) =>
+    _fetch<{ task_id: string; status?: string }>(`/api/drama/projects/${encodeURIComponent(id)}/stage/${stage}`, {
+      method: 'POST',
+      body: JSON.stringify({ episode_id: episodeId }),
+    }),
+  // 分镜表 HITL 保存（乐观锁：shots_version 不匹配 → 409）
+  dramaPatchShots: (epId: string, shotsVersion: number, shots: DramaShotInput[]) =>
+    _fetch<{ shots_version?: number }>(`/api/drama/episodes/${encodeURIComponent(epId)}/shots`, {
+      method: 'PATCH',
+      body: JSON.stringify({ shots_version: shotsVersion, shots }),
+    }),
+  dramaRegenShotImage: (shotId: number) =>
+    _fetch<{ task_id: string }>(`/api/drama/shots/${shotId}/regenerate-image`, { method: 'POST' }),
+  dramaRegenShotAudio: (shotId: number) =>
+    _fetch<{ task_id: string }>(`/api/drama/shots/${shotId}/regenerate-audio`, { method: 'POST' }),
+  dramaRegenShotVideo: (shotId: number) =>
+    _fetch<{ task_id: string }>(`/api/drama/shots/${shotId}/regenerate-video`, { method: 'POST' }),
+  dramaSkipShotVideo: (shotId: number) =>
+    _fetch<{ ok?: boolean; status?: string }>(`/api/drama/shots/${shotId}/skip-video`, { method: 'POST' }),
+  dramaTasks: (id: string, page = 1) =>
+    _fetch<DramaTaskListResp>(`/api/drama/projects/${encodeURIComponent(id)}/tasks?page=${page}&page_size=20`),
+  dramaUsage: (id: string) =>
+    _fetch<{ items: DramaUsageItem[] }>(`/api/drama/projects/${encodeURIComponent(id)}/usage`),
+  dramaUnblock: (id: string) =>
+    _fetch<DramaProject>(`/api/drama/projects/${encodeURIComponent(id)}/unblock`, { method: 'POST' }),
+  dramaCancelTask: (taskId: string) =>
+    _fetch<{ task_id: string; status: string }>(`/api/drama/tasks/${encodeURIComponent(taskId)}/cancel`, { method: 'POST' }),
+  // 成片下载（本地 FileResponse / 对象存储 302）：必须带鉴权头，走 blob 保存
+  dramaDownload: (epId: string, variant: 'storyboard' | 'full', fallbackName: string) =>
+    downloadAuthed(`/api/drama/episodes/${encodeURIComponent(epId)}/download?variant=${variant}`, fallbackName),
+  // 成片内联预览：同一个 download 接口取字节转 Blob URL，交给 <video> 播放
+  dramaPreviewUrl: (epId: string, variant: 'storyboard' | 'full') =>
+    fetchMediaObjectUrl(`/api/drama/episodes/${encodeURIComponent(epId)}/download?variant=${variant}`),
+
+  // ---------- 漫剧媒体（图片/音频/视频：需带鉴权头 → fetch 成 Blob URL） ----------
+  // 契约：GET /api/drama/shots/{id}/image|audio|video、GET /api/drama/assets/{id}/image。
+  // <img>/<audio>/<video> 无法带 Authorization 头，统一走 fetchMediaObjectUrl。
+  dramaMedia: (kind: 'shot-image' | 'shot-audio' | 'shot-video' | 'asset-image', id: number) => {
+    const path =
+      kind === 'shot-image' ? `/api/drama/shots/${id}/image`
+        : kind === 'shot-audio' ? `/api/drama/shots/${id}/audio`
+          : kind === 'shot-video' ? `/api/drama/shots/${id}/video`
+            : `/api/drama/assets/${id}/image`;
+    return fetchMediaObjectUrl(path);
+  },
+  // 兼容旧调用（灵感一键创建后跳转的占位页已下线，保留别名避免其他模块引用失效）
   dramaGet: (id: string) => _fetch<any>(`/api/drama/projects/${encodeURIComponent(id)}`),
 };
 
@@ -1310,7 +1400,8 @@ export interface SettingItem {
 export interface ProviderModel {
   id: string;
   label: string;
-  kind: 'tts' | 'llm' | 'image';
+  /** 视频模型 kind=video（AI 漫剧用；无 key 时也可配置，激活指针为空即降级） */
+  kind: 'tts' | 'llm' | 'image' | 'video';
   /** 仅 LLM：是否开启思考模式（默认关闭）。 */
   thinking?: boolean;
 }
@@ -1343,6 +1434,8 @@ export interface ProvidersConfig {
     tts: ActiveModel;
     llm: ActiveModel;
     image: ActiveModel;
+    /** 视频模型激活指针（可选：老配置里可能没有该键） */
+    video?: ActiveModel;
   };
 }
 
@@ -1575,4 +1668,172 @@ export interface InspirationCreateResp {
   project_type: 'novel' | 'drama';
   project_id: string;
   redirect: string;
+}
+
+// =====================================================================
+// AI 漫剧（drama，PS docs/ai-manga-ps.md §6/§7）
+// =====================================================================
+
+export type DramaStage = 'script' | 'assets' | 'shots' | 'tts' | 'video' | 'compose';
+export type DramaProjectStatus = 'draft' | 'in_production' | 'ready' | 'exported' | 'blocked';
+export type DramaEpisodeStatus =
+  | 'draft' | 'scripted' | 'assets_ready' | 'shots_ready' | 'voiced'
+  | 'video_ready' | 'composed' | 'exported' | 'failed';
+export type DramaVideoStatus = 'pending_model' | 'partial' | 'ready' | 'skipped';
+export type DramaShotStatus = 'pending' | 'ready' | 'failed' | 'stale';
+
+/** 漫剧项目（drama_public + episodes_done） */
+export interface DramaProject {
+  id: string;
+  title: string;
+  logline: string | null;
+  audience: string | null;
+  genre_major: string | null;
+  genre_minor: string | null;
+  theme: string | null;
+  hook: string | null;
+  protagonist_json: string;
+  style: string | null;
+  episodes_target: number;
+  duration_target_sec: number;
+  aspect_ratio: string;
+  status: DramaProjectStatus | string;
+  source_inspiration_id: number | null;
+  source_type?: string | null;
+  narrator_voice_id: string | null;
+  budget_cny: number;
+  spent_cny: number;
+  prompt_version?: string | null;
+  created_at: string | null;
+  updated_at: string | null;
+  episodes_done?: number;
+}
+
+export interface DramaEpisode {
+  id: string;
+  idx: number;
+  title: string;
+  status: DramaEpisodeStatus | string;
+  duration_actual_sec: number | null;
+  video_status: DramaVideoStatus | string;
+  shots_version: number;
+  error: string | null;
+  synopsis: string | null;
+  prev_summary: string | null;
+}
+
+/** 分镜台词：speaker_asset_id=0 表示旁白 */
+export interface DramaLine {
+  speaker_asset_id: number;
+  text: string;
+  emotion?: string;
+}
+
+export interface DramaShot {
+  id: number;
+  idx: number;
+  scene_desc: string;
+  asset_ids: number[];
+  scene_asset_id: number | null;
+  emotion: string | null;
+  camera_move: string | null;
+  duration_sec: number;
+  lines: DramaLine[];
+  image_path: string | null;
+  image_status: DramaShotStatus | string;
+  image_seed: number | null;
+  audio_path: string | null;
+  audio_status: DramaShotStatus | string;
+  video_path: string | null;
+  video_status: string;
+  video_task_id: string | null;
+  error: string | null;
+}
+
+/** PATCH /api/drama/episodes/{ep_id}/shots 的镜头入参（id 为空表示新增镜） */
+export interface DramaShotInput {
+  id: number | null;
+  idx: number;
+  scene_desc: string;
+  lines: DramaLine[];
+  emotion: string;
+  camera_move: string;
+  duration_sec: number;
+  asset_ids: number[];
+  scene_asset_id: number | null;
+}
+
+export interface DramaEpisodeDetail extends DramaEpisode {
+  shots: DramaShot[];
+}
+
+export interface DramaAsset {
+  id: number;
+  kind: 'character' | 'scene' | string;
+  name: string;
+  gender: string | null;
+  desc_json: Record<string, any>;
+  voice_id: string | null;
+  image_path: string | null;
+  image_seed: number | null;
+  status: string;
+}
+
+export interface DramaQueueEntry {
+  task_id: string;
+  stage: DramaStage | string;
+  status: string;
+  episode_id: string | null;
+}
+
+export interface DramaProjectDetail extends DramaProject {
+  episodes: DramaEpisode[];
+  assets: DramaAsset[];
+  episodes_done: number;
+  queue: DramaQueueEntry[];
+}
+
+export interface DramaListResp {
+  items: DramaProject[];
+  total: number;
+  page: number;
+  page_size: number;
+}
+
+/** GET /api/drama/status：决定横幅与「待配置视频模型」徽标 */
+export interface DramaStatusResp {
+  enabled: boolean;
+  video_active: boolean;
+  image_active: boolean;
+  queued: number;
+  running: any;
+}
+
+export interface DramaTask {
+  task_id: string;
+  drama_id: string;
+  episode_id: string | null;
+  stage: DramaStage | string;
+  status: string;
+  cost_cny: number;
+  error: string | null;
+  progress: Record<string, any>;
+  started_at: string | null;
+  finished_at: string | null;
+  created_at: string | null;
+}
+
+export interface DramaTaskListResp {
+  items: DramaTask[];
+  total: number;
+  page: number;
+  page_size: number;
+}
+
+export interface DramaUsageItem {
+  stage: DramaStage | string;
+  calls: number;
+  chars: number;
+  cost_cny: number;
+  estimated: boolean;
 }

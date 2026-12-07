@@ -84,12 +84,11 @@ export function credibilityMeta(c?: string | null): { label: string; tone: Tone 
  */
 export function parseInspirationRoute(
   hash: string
-): { name: 'inspiration-list' } | { name: 'inspiration-detail'; id: string } | { name: 'drama-detail'; id: string } | null {
+): { name: 'inspiration-list' } | { name: 'inspiration-detail'; id: string } | null {
   const h = hash.replace(/^#/, '');
   if (h === '/inspiration' || h === '/inspiration/') return { name: 'inspiration-list' };
   const mInsp = h.match(/^\/inspiration\/([^/]+)$/);
   if (mInsp) return { name: 'inspiration-detail', id: decodeURIComponent(mInsp[1]) };
-  const mDrama = h.match(/^\/drama\/([^/]+)$/);
-  if (mDrama) return { name: 'drama-detail', id: decodeURIComponent(mDrama[1]) };
+  // /drama 路由由 lib/drama.parseDramaRoute 接管（AI 漫剧模块）
   return null;
 }

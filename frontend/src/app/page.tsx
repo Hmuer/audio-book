@@ -11,10 +11,12 @@ import DailyPage from '@/components/DailyPage';
 import NovelPage from '@/components/NovelPage';
 import InspirationPage from '@/components/InspirationPage';
 import InspirationDetailPage from '@/components/InspirationDetailPage';
-import DramaDraftPage from '@/components/DramaDraftPage';
+import DramaPage from '@/components/DramaPage';
+import DramaWorkbenchPage from '@/components/DramaWorkbenchPage';
 import LoginPage from '@/components/LoginPage';
 import { api, errToLog, Voice, ProjectListItem, QueueSnapshot } from '@/lib/api';
 import { parseInspirationRoute } from '@/lib/inspiration';
+import { parseDramaRoute } from '@/lib/drama';
 import { voiceProvider } from '@/lib/voiceUtils';
 
 // ---- 新路由结构 ----
@@ -30,7 +32,8 @@ type Route =
   | { name: 'novel-detail'; id: string } // #/novel/:id          小说创作工作台
   | { name: 'inspiration-list' }         // #/inspiration        灵感库（三 Tab）
   | { name: 'inspiration-detail'; id: string } // #/inspiration/:id 灵感详情
-  | { name: 'drama-detail'; id: string } // #/drama/:id          漫剧草稿只读页
+  | { name: 'drama-list' }              // #/drama              AI 漫剧作品库
+  | { name: 'drama-workbench'; id: string } // #/drama/:id       漫剧工作台
   | { name: 'unknown' };                 // fallback
 
 // 旧路由 → 新路由重定向表
@@ -75,7 +78,10 @@ function parseHash(): { route: Route; path: string } {
     const date = decodeURIComponent(mDaily[1]);
     return { route: { name: 'daily-detail', date }, path: `/daily/${mDaily[1]}` };
   }
-  // 灵感：#/inspiration 列表 / #/inspiration/:id 详情；#/drama/:id 漫剧草稿
+  // AI 漫剧：#/drama 作品库 / #/drama/:id 工作台
+  const drama = parseDramaRoute(h);
+  if (drama) return { route: drama as Route, path: drama.name === 'drama-list' ? '/drama' : h };
+  // 灵感：#/inspiration 列表 / #/inspiration/:id 详情
   const insp = parseInspirationRoute(h);
   if (insp) return { route: insp as Route, path: insp.name === 'inspiration-list' ? '/inspiration' : h };
   // 详情
@@ -134,7 +140,7 @@ export default function HomePage() {
   const [inspCounts, setInspCounts] = useState<{ total: number; fresh: number; adopted: number } | null>(null);
   useEffect(() => {
     const r = routeInfo.route;
-    const onInspRoute = r.name === 'inspiration-list' || r.name === 'inspiration-detail' || r.name === 'drama-detail';
+    const onInspRoute = r.name === 'inspiration-list' || r.name === 'inspiration-detail';
     if (!user || !onInspRoute) return;
     let alive = true;
     const loadCounts = () => api.inspirationList({ page: 1, page_size: 500 })
@@ -153,6 +159,33 @@ export default function HomePage() {
     return () => {
       alive = false;
       window.removeEventListener('app:inspiration-refreshed', loadCounts);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [user, routeInfo.route.name]);
+
+  // 漫剧计数同步给顶栏状态胶囊（作品 / 进行中 / 已合成）
+  const [dramaCounts, setDramaCounts] = useState<{ total: number; running: number; done: number } | null>(null);
+  useEffect(() => {
+    const r = routeInfo.route;
+    const onDramaRoute = r.name === 'drama-list' || r.name === 'drama-workbench';
+    if (!user || !onDramaRoute) return;
+    let alive = true;
+    const loadDrama = () => api.dramaList({ page: 1, page_size: 500 })
+      .then(d => {
+        if (!alive) return;
+        const items = d.items || [];
+        setDramaCounts({
+          total: Number(d.total ?? items.length),
+          running: items.filter(p => p.status === 'in_production' || p.status === 'blocked').length,
+          done: items.filter(p => p.status === 'ready' || p.status === 'exported').length,
+        });
+      })
+      .catch(e => console.error('drama(header) 加载失败:', errToLog(e)));
+    loadDrama();
+    window.addEventListener('app:drama-refreshed', loadDrama);
+    return () => {
+      alive = false;
+      window.removeEventListener('app:drama-refreshed', loadDrama);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [user, routeInfo.route.name]);
@@ -228,7 +261,7 @@ export default function HomePage() {
         ] : []),
       ];
     }
-    if (R.name === 'inspiration-list' || R.name === 'inspiration-detail' || R.name === 'drama-detail') {
+    if (R.name === 'inspiration-list' || R.name === 'inspiration-detail') {
       const total = inspCounts?.total ?? 0;
       // 没有数据时只显示总数，不显示 0 的细分胶囊（design-language §1.2）
       return [
@@ -236,6 +269,16 @@ export default function HomePage() {
         ...(total > 0 ? [
           { label: '待评估', value: String(inspCounts?.fresh ?? 0).padStart(2, '0'), tone: 'cold' as const },
           { label: '已采用', value: String(inspCounts?.adopted ?? 0).padStart(2, '0'), tone: 'ok' as const },
+        ] : []),
+      ];
+    }
+    if (R.name === 'drama-list' || R.name === 'drama-workbench') {
+      const total = dramaCounts?.total ?? 0;
+      return [
+        { label: '作品',   value: String(total).padStart(2, '0'), tone: 'brand' as const },
+        ...(total > 0 ? [
+          { label: '进行中', value: String(dramaCounts?.running ?? 0).padStart(2, '0'), tone: 'cold' as const },
+          { label: '已合成', value: String(dramaCounts?.done ?? 0).padStart(2, '0'), tone: 'ok' as const },
         ] : []),
       ];
     }
@@ -274,7 +317,8 @@ export default function HomePage() {
               {R.name === 'novel-detail' && 'AI 小说创作 · 工作台'}
               {R.name === 'inspiration-list' && '灵感 · 灵感库'}
               {R.name === 'inspiration-detail' && '灵感 · 灵感详情'}
-              {R.name === 'drama-detail' && '灵感 · 漫剧草稿'}
+              {R.name === 'drama-list' && 'AI漫剧 · 我的作品库'}
+              {R.name === 'drama-workbench' && 'AI漫剧 · 工作台'}
             </div>
             {/* 状态胶囊组 */}
             <div className="hidden sm:flex items-center gap-1.5 pl-3 ml-1 border-l border-ink-300/60">
@@ -305,7 +349,8 @@ export default function HomePage() {
           {R.name === 'novel-detail' && <NovelPage jobId={R.id} />}
           {R.name === 'inspiration-list' && <InspirationPage />}
           {R.name === 'inspiration-detail' && <InspirationDetailPage id={R.id} />}
-          {R.name === 'drama-detail' && <DramaDraftPage id={R.id} />}
+          {R.name === 'drama-list' && <DramaPage />}
+          {R.name === 'drama-workbench' && <DramaWorkbenchPage id={R.id} />}
           {R.name === 'unknown' && (
             <PlaceholderPage title="页面不存在" desc="该路由暂未实现" iconName="unknown" actionHref="#/audiobooks" actionLabel="返回有声书列表" />
           )}
