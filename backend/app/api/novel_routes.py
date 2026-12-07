@@ -36,6 +36,7 @@ from ..services.novel import files as novel_files
 from ..services import artifacts
 from ..services.novel.audiobook_bridge import to_audiobook
 from ..services import novel_queue
+from ..services.purge import purge_novel_job
 from .routes import get_current_user
 
 logger = logging.getLogger("novel.api")
@@ -845,7 +846,17 @@ async def delete_job(job_id: str, user: User = Depends(get_current_user)):
         shutil.rmtree(Path(settings.DATA_DIR) / "novel" / job_id, ignore_errors=True)
     except Exception:
         pass
-    return {"deleted": True}
+    # 云端孤儿清理：DB 删除已提交；对象存储失败只记 warning，不回滚（可手动重试）。
+    failed = 0
+    try:
+        purge_res = await purge_novel_job(job_id)
+        failed = int(purge_res.get("failed") or 0)
+    except Exception as e:  # noqa: BLE001
+        logger.warning("[novel] 清理对象存储失败 job=%s: %s: %s（DB 已删除）",
+                       job_id[:8], type(e).__name__, e)
+        failed = 1
+    logger.info("[novel] 已删除任务 job=%s 云端清理失败前缀=%d", job_id[:8], failed)
+    return {"deleted": True, "remote_failed": failed}
 
 
 @router.get("/jobs/{job_id}/payload")

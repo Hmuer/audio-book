@@ -562,19 +562,26 @@ async def test_delete_project_removes_remote_and_untracked_local_products(
             prefixes.append(prefix)
             return 1
 
-    monkeypatch.setattr(project_mod, "get_storage", lambda: Remote())
+    from backend.app.services import purge as purge_mod
+    from backend.app.services.storage import media_key
+
+    monkeypatch.setattr(purge_mod, "get_storage", lambda: Remote())
+    monkeypatch.setattr(project_mod.settings, "S3_PREFIX", "")
     await project_mod.delete_project(pid)
-    assert prefixes == [project_mod.media_key(pid, "", "") + "/"]
+    # W53 删除语义：音频前缀 + 源文件前缀都清；本地未跟踪产物也删
+    assert prefixes == [media_key(pid, "", "") + "/", f"projects/{pid}/source/"]
     assert not orphan.exists()
     async with get_session_factory()() as session:
         assert await session.get(Project, pid) is None
 
 
 @pytest.mark.asyncio
-async def test_delete_project_remote_failure_keeps_record_and_local_files(
-    build_for_sign, monkeypatch, tmp_path
+async def test_delete_project_remote_failure_still_deletes_record(
+    build_for_sign, monkeypatch, tmp_path, caplog
 ):
+    """W53：先提交 DB 删除再清 COS；COS 失败只记 warning，不回滚、不抛。"""
     from backend.app.services import project as project_mod
+    from backend.app.services import purge as purge_mod
     from backend.app.db.session import get_session_factory
     from backend.app.db.models import Project
 
@@ -582,6 +589,7 @@ async def test_delete_project_remote_failure_keeps_record_and_local_files(
     local = tmp_path / f"build_{bid}_ch0000.mp3"
     local.write_bytes(b"audio")
     monkeypatch.setattr(project_mod.settings, "AUDIO_DIR", tmp_path)
+    monkeypatch.setattr(project_mod.settings, "S3_PREFIX", "")
 
     class Remote:
         archives_remotely = True
@@ -589,9 +597,10 @@ async def test_delete_project_remote_failure_keeps_record_and_local_files(
         async def delete_prefix(self, prefix):
             raise RuntimeError("COS 暂时不可用")
 
-    monkeypatch.setattr(project_mod, "get_storage", lambda: Remote())
-    with pytest.raises(RuntimeError, match="COS 暂时不可用"):
-        await project_mod.delete_project(pid)
+    monkeypatch.setattr(purge_mod, "get_storage", lambda: Remote())
+    with caplog.at_level("WARNING"):
+        await project_mod.delete_project(pid)  # 不得抛
     async with get_session_factory()() as session:
-        assert await session.get(Project, pid) is not None
-    assert local.is_file()
+        assert await session.get(Project, pid) is None
+    assert not local.exists()
+    assert any("清理对象存储失败" in r.message for r in caplog.records)

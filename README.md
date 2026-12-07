@@ -716,6 +716,57 @@ MiniMax TTS 的 Token Plan 额度按 **5 小时滚动窗口**重置。日报不�
 从 COS 回源到原路径；不需要手工下载。若 COS 中也没有（归档失败时本地会保留，不会只剩远端），
 接口返回 404/空内容，需重新生成该产物。归档失败只记 warning、不影响主流程，本地文件始终保留。
 
+### 存量回填（一次性）
+
+归档机制只覆盖「上线后的新写入」。升级前已存在的章节正文、成稿、项目源文件只有本地副本
+（DB 里没有 key），需要跑一次回填：
+
+```bash
+# 1) 先看数字：只统计，不上传、不写 key
+NOVEL_TTS_HOME="${NOVEL_TTS_HOME:-$HOME/.novel-tts}" \
+  "$NOVEL_TTS_HOME/.venv/bin/python" backend/scripts/artifacts.py backfill --dry-run
+
+# 2) 真实回填（可中断续跑；重复执行不会重复上传）
+... backend/scripts/artifacts.py backfill
+
+# 分批（每类本次最多上传 N 个；已归档的不计入，反复执行可推进）
+... backend/scripts/artifacts.py backfill --limit 200
+# 只回填某一类
+... backend/scripts/artifacts.py backfill --kinds chapters,final
+```
+
+- 覆盖三类：`novel/{job}/chapters/*.txt` → `novel_chapter_draft.body_key`、
+  `novel/{job}/final.md` → `creation_jobs.final_md_key`、`uploads/proj_*.txt` →
+  `projects.source_file_key`。
+- **幂等**：已有 key 且远端对象存在 → 跳过；上传成功才写 key；单文件失败只记日志并继续，
+  结束时汇总「扫描 / 已归档跳过 / 新归档 / 失败 / 本地缺失 / 字节 / 耗时」。
+- **回填不是清理**：本地文件一律保留。
+- `STORAGE_BACKEND=local` 时直接跳过并提示，不会报错。
+
+### 删除语义（删项目 = 删云端）
+
+用户确认的语义：**删除项目/任务同时删除云端产物，不可恢复**。
+
+| 删除入口 | 清理的对象存储前缀 |
+|---|---|
+| `DELETE /api/drama/projects/{id}` | `drama/{drama_id}/`（分镜图/配音/视频/定妆图/成片） |
+| `DELETE /api/novel/jobs/{id}` | `novel/{job_id}/`（章节正文、成稿） |
+| `DELETE /api/projects/{id}` | `{prefix}/{project_id}/`（章节 MP3/LRC/SRT/ZIP、封面、构建产物）+ `projects/{project_id}/source/`（源文件） |
+
+- 执行顺序：**先提交数据库删除，再清对象存储**。DB 删除成功即视为用户意图确认；
+  COS 清理失败只记 warning（日志含 id、前缀与失败数），**不回滚数据库**。
+- 手动重试（清理失败时日志里给出同一条命令）：
+
+```bash
+... backend/scripts/artifacts.py purge --kind project --id <project_id>
+... backend/scripts/artifacts.py purge --kind novel  --id <job_id>
+... backend/scripts/artifacts.py purge --kind drama  --id <drama_id>
+```
+
+- 防误删：清理前缀由代码按 id 生成，id 只允许单段安全字符（禁止 `/`、`..`、空值，
+  以及与 `novel`/`projects`/`drama` 等顶层前缀重名）；`STORAGE_BACKEND=local` 时整段跳过。
+- 与漫剧的 `cleanup-local`（只删本地、保留 COS）相反：这里删的是云端，本地文件随删除一起清掉。
+
 ## AI 漫剧（drama）
 
 大纲设定 → 剧本 → 定妆图 → 分镜图 → 配音 → 图文版 MP4 的单集漫剧创作台；视频为预留接口（`BaseVideoProvider`，无视频模型时可跳过）。

@@ -55,7 +55,7 @@ from .dialogue import (
 from .voice_recommender import VoiceRecommendation, recommend_voices_with_llm
 from . import artifacts
 from .voice_instruction import generate_dialogue_instructions
-from .storage import get_storage, media_key
+from .purge import purge_project
 
 logger = logging.getLogger(__name__)
 
@@ -412,6 +412,11 @@ async def _ensure_source_local(p) -> bool:
         logger.info("[project] 源文件已从对象存储回源 project=%s", str(p.project_id)[:8])
         return True
     return False
+
+
+async def set_source_file_key(project_id: str, key: str) -> None:
+    """公开入口：归档 / 回填成功后回写 ``projects.source_file_key``。"""
+    await _set_source_file_key(project_id, key)
 
 
 async def _set_source_file_key(project_id: str, key: str) -> None:
@@ -4224,11 +4229,6 @@ async def delete_project(project_id: str) -> None:
 
         source_path = p.source_file_path
 
-        # 先删远端，失败时保留项目与构建记录，避免桶内文件变成无主对象。
-        st = get_storage()
-        if st.archives_remotely:
-            await st.delete_prefix(media_key(project_id, "", "") + "/")
-
         # F-4：章节正文是独立表，用**批量 DELETE** 清理（不加 relationship 级联，
         # 否则会话会先把数千行正文全 load 进内存再逐行删，反而更慢更占内存）
         await session.execute(
@@ -4260,6 +4260,18 @@ async def delete_project(project_id: str) -> None:
         except OSError as e:
             logger.warning(f"[project_delete] 删源文件失败: {source_path} -> {e}")
 
+    # 云端孤儿清理：DB 删除已提交、本地文件已删；对象存储失败只记 warning，
+    # 不回滚 DB（W53 删除语义：删项目 = 删云端，失败可手动重试）。
+    purge_res = {"objects": 0, "failed": 0, "skipped": True}
+    try:
+        purge_res = await purge_project(project_id)
+    except Exception as e:  # noqa: BLE001
+        logger.warning(
+            "[project_delete] 清理对象存储失败 project=%s: %s: %s（DB 已删除）",
+            project_id, type(e).__name__, e,
+        )
+        purge_res = {"objects": 0, "failed": 1, "skipped": False}
+
     # H-18：润色 checkpoint 现在跨 prepare 成功保留（重跑补录用），项目删除必须清理
     try:
         (Path(settings.DATA_DIR) / f"polish_{project_id}.json").unlink(missing_ok=True)
@@ -4268,7 +4280,9 @@ async def delete_project(project_id: str) -> None:
 
     logger.info(
         f"[project_delete] project_id={project_id[:8]}... "
-        f"deleted audio_files={len(art_filenames)} zips={len(zip_filenames)}"
+        f"deleted audio_files={len(art_filenames)} zips={len(zip_filenames)} "
+        f"remote_objects={purge_res.get('objects', 0)} "
+        f"remote_failed={purge_res.get('failed', 0)}"
     )
 
 

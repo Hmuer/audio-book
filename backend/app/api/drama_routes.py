@@ -30,6 +30,7 @@ from ..services.drama import queue as drama_queue
 from ..services.drama.util import jdump, jload
 from ..services.ownership import is_admin_user
 from ..services.storage import get_storage, media_key
+from ..services.purge import purge_drama
 from .routes import get_current_user
 
 logger = logging.getLogger(__name__)
@@ -318,12 +319,17 @@ async def delete_project(drama_id: str, user: User = Depends(get_current_user)):
             shutil.rmtree(base)
     except OSError as e:  # noqa: BLE001
         logger.warning("[drama] 删除本地产物目录失败 path=%s: %s", base, e)
-    # 归档产物随之清理；对象存储失败不阻塞项目删除（本地已删，DB 已提交）
+    # 归档产物随之清理；对象存储失败不阻塞项目删除（本地已删，DB 已提交）。
+    # 与小说任务 / 有声书项目共用同一套 purge（前缀由代码生成、失败可重试）。
+    purge_failed = 0
     try:
-        await get_storage().delete_prefix(f"drama/{drama_id}/")
+        purge_res = await purge_drama(drama_id)
+        purge_failed = int(purge_res.get("failed") or 0)
     except Exception as e:  # noqa: BLE001
         logger.warning("[drama] 清理对象存储产物失败 drama=%s: %s", drama_id[:8], e)
-    logger.info("[drama] 已删除项目 drama=%s by user=%s", drama_id[:8], user.id)
+        purge_failed = 1
+    logger.info("[drama] 已删除项目 drama=%s by user=%s cloud_failed=%d",
+                drama_id[:8], user.id, purge_failed)
     return {"ok": True, "drama_id": drama_id}
 
 
