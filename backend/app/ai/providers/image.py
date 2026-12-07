@@ -18,6 +18,7 @@ from ..base import BaseImageProvider
 logger = logging.getLogger(__name__)
 
 MAX_IMAGE_BYTES = 8 * 1024 * 1024
+_DOWNLOAD_TIMEOUT_SECONDS = 120.0
 
 # OpenAI 兼容分支 size 映射：封面 1:1 原值；分镜画幅参数化
 _SIZE_BY_ASPECT = {
@@ -30,6 +31,13 @@ _IMAGE_MIME = {
     b"\x89PNG\r\n\x1a\n": "image/png",
     b"\xff\xd8\xff": "image/jpeg",
 }
+
+
+def _looks_like_image(data: bytes) -> bool:
+    """按文件头判断是否 PNG / JPEG / WebP。"""
+    if any(data.startswith(magic) for magic in _IMAGE_MIME):
+        return True
+    return data[:4] == b"RIFF" and data[8:12] == b"WEBP"
 
 
 def _mime(data: bytes) -> str:
@@ -203,13 +211,56 @@ class OpenAIImageProvider(_BaseHttpImage):
         body = {
             "model": self.model, "prompt": prompt,
             "size": _SIZE_BY_ASPECT.get(aspect_ratio, "1024x1024"),
-            "response_format": "b64_json", "n": 1,
+            "n": 1,
         }
         payload = await self._post_stream(f"{self.base_url}/images/generations", headers, body)
         images = payload.get("data") or []
-        if not images or not images[0].get("b64_json"):
-            raise RuntimeError("图片模型未返回有效的 Base64 图片")
-        return self._decode(images[0].get("b64_json"))
+        if not images:
+            raise RuntimeError("图片模型未返回图片数据")
+        item = images[0] if isinstance(images[0], dict) else {}
+        encoded = item.get("b64_json")
+        if encoded:
+            return self._decode(encoded)
+        url = item.get("url")
+        if not url:
+            raise RuntimeError("图片模型未返回图片数据（响应既无 b64_json 也无 url）")
+        return await self._download_image(str(url))
+
+    async def _download_image(self, url: str) -> bytes:
+        """下载 url 形式的生成图（magpie/opendesign 等只返回 url）。
+
+        只允许 http/https；限制 8MB 与格式；失败文案明确是「下载生成图失败」，
+        不要与「模型未返回图片」混淆。
+        """
+        parsed = urlparse(url)
+        if parsed.scheme not in ("http", "https"):
+            raise ValueError(f"图片模型返回的图片 URL 协议不受支持：{parsed.scheme or '空'}")
+        try:
+            async with httpx.AsyncClient(
+                timeout=httpx.Timeout(_DOWNLOAD_TIMEOUT_SECONDS, connect=15.0),
+            ) as client:
+                async with client.stream("GET", url) as response:
+                    if response.status_code >= 400:
+                        raise RuntimeError(
+                            f"下载生成图失败（HTTP {response.status_code}）"
+                        )
+                    parts: list[bytes] = []
+                    total = 0
+                    async for part in response.aiter_bytes():
+                        total += len(part)
+                        if total > MAX_IMAGE_BYTES:
+                            raise ValueError("下载生成图失败：图片超过 8MB 限制")
+                        parts.append(part)
+        except httpx.TimeoutException as exc:
+            raise RuntimeError("下载生成图失败：请求超时") from exc
+        except httpx.HTTPError as exc:
+            raise RuntimeError(f"下载生成图失败：{type(exc).__name__}") from exc
+        data = b"".join(parts)
+        if not data:
+            raise RuntimeError("下载生成图失败：内容为空")
+        if not _looks_like_image(data):
+            raise ValueError("下载生成图失败：不是有效的图片格式")
+        return data
 
 
 def build_image_provider(provider_id: str, model: str, provider_cfg: dict) -> BaseImageProvider:
