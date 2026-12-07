@@ -75,8 +75,9 @@ export function taskStatusMeta(s?: string | null): { label: string; tone: Tone }
   return { label: s || '—', tone: 'muted' };
 }
 
-/** 六个阶段（§5.3）：步骤条与阶段 Tab 同源 */
+/** 七个阶段（§5.3 v1.1）：步骤条与阶段 Tab 同源；outline 为项目级，其余按集 */
 export const STEPS: { stage: DramaStage; label: string; tab: string }[] = [
+  { stage: 'outline', label: '大纲设定', tab: '大纲' },
   { stage: 'script', label: '剧本分镜', tab: '剧本' },
   { stage: 'assets', label: '角色场景', tab: '设定' },
   { stage: 'shots', label: '分镜图', tab: '分镜' },
@@ -86,34 +87,41 @@ export const STEPS: { stage: DramaStage; label: string; tab: string }[] = [
 ];
 
 export const STAGE_LABEL: Record<string, string> = {
-  script: '剧本分镜', assets: '角色场景', shots: '分镜图',
+  outline: '大纲设定', script: '剧本分镜', assets: '角色场景', shots: '分镜图',
   tts: '配音', video: '视频', compose: '合成导出',
 };
 export function stageLabel(s?: string | null): string {
   return s ? (STAGE_LABEL[s] ?? s) : '—';
 }
 
+/** 项目级阶段（无 episode_id）：提交时不带集号 */
+export function isProjectStage(stage: DramaStage): boolean {
+  return stage === 'outline';
+}
+
 /**
- * 集状态 → 已完成到第几个阶段（1..6，0=未开始）。
- * 用于步骤条：≤ 该值的步骤为「完成」，下一段为「当前」。
+ * 已完成到第几个步骤（0..7），用于步骤条：≤ 该值的步骤为「完成」，下一段为「当前」。
+ * outline 是项目级：hasOutline=false 时其余步骤一律未完成（后端 script 会 422）。
  */
-export function stageReachedIndex(status?: string | null): number {
+export function stageReachedIndex(status?: string | null, hasOutline = true): number {
+  if (!hasOutline) return 0;
   switch (status) {
-    case 'draft': return 0;
-    case 'scripted': return 1;
-    case 'assets_ready': return 2;
-    case 'shots_ready': return 3;
-    case 'voiced': return 4;
-    case 'video_ready': return 5;
+    case 'draft': return 1;        // 仅 outline 完成
+    case 'scripted': return 2;
+    case 'assets_ready': return 3;
+    case 'shots_ready': return 4;
+    case 'voiced': return 5;
+    case 'video_ready': return 6;
     case 'composed':
-    case 'exported': return 6;
-    case 'failed': return 0;
-    default: return 0;
+    case 'exported': return 7;
+    case 'failed': return 1;
+    default: return 1;
   }
 }
 
-/** 阶段 → 该阶段完成后集应进入的状态（用于前端预判下一个可执行阶段） */
+/** 阶段 → 该阶段完成后集应进入的状态（outline 为项目级，不改集状态） */
 export const STAGE_DONE_STATUS: Record<DramaStage, string> = {
+  outline: 'draft',
   script: 'scripted',
   assets: 'assets_ready',
   shots: 'shots_ready',
@@ -122,8 +130,9 @@ export const STAGE_DONE_STATUS: Record<DramaStage, string> = {
   compose: 'composed',
 };
 
-/** 各阶段的前置集状态（与后端 _STAGE_DEP 对齐） */
+/** 各阶段的前置集状态（与后端 _check_stage_dep 对齐） */
 const STAGE_PREV_STATUS: Record<DramaStage, string> = {
+  outline: 'draft',
   script: 'draft',
   assets: 'scripted',
   shots: 'assets_ready',
@@ -133,16 +142,58 @@ const STAGE_PREV_STATUS: Record<DramaStage, string> = {
 };
 
 /**
- * 阶段前置条件（与后端 _STAGE_DEP 对齐）：
- * script←draft；assets←scripted；shots←assets_ready；tts←shots_ready；
+ * 阶段前置条件（与后端 _check_stage_dep 对齐）：
+ * outline 为项目级（不依赖集）；script 需已有 outline 且集为 draft；
+ * assets←scripted；shots←assets_ready；tts←shots_ready；
  * video←voiced（且需激活视频模型）；compose←voiced 或 video_ready。
  */
-export function canRunStage(stage: DramaStage, ep: { status?: string | null } | null | undefined): boolean {
+export function canRunStage(
+  stage: DramaStage,
+  ep: { status?: string | null } | null | undefined,
+  hasOutline = true,
+): boolean {
+  if (stage === 'outline') return true; // 项目级：是否需 force 由 UI/后端闸门判断
+  if (!hasOutline) return false;        // 未生成大纲：script 及其后全部不可执行
   if (!ep) return false;
   const st = String(ep.status || '');
   if (stage === 'video') return st === 'voiced';
   if (stage === 'compose') return st === 'voiced' || st === 'video_ready';
   return st === STAGE_PREV_STATUS[stage];
+}
+
+/** 字段来源标注（§8.1.8 `_sources`）：user=用户指定 / agent=Agent 判断 */
+export function sourceLabel(v?: string | null): { label: string; tone: Tone } {
+  if (v === 'user') return { label: '用户指定', tone: 'cold' };
+  return { label: 'Agent 判断', tone: 'muted' };
+}
+
+/** 资产字段是否已被用户编辑锁定（`profile_json._locked_by_user`） */
+export function isFieldLocked(profile: Record<string, any> | null | undefined, field: string): boolean {
+  const locked = profile?._locked_by_user;
+  return Array.isArray(locked) && locked.map(String).includes(field);
+}
+
+/** 资产 kind → 中文 */
+export function assetKindLabel(kind?: string | null): string {
+  if (kind === 'character') return '角色';
+  if (kind === 'scene') return '场景';
+  if (kind === 'prop') return '道具';
+  return kind || '—';
+}
+
+/** role_type / scene_type / prop_type 枚举中文 */
+export function roleTypeLabel(kind: string | null | undefined, v?: string | null): string {
+  if (!v) return '—';
+  if (kind === 'character') {
+    return ({ protagonist: '主角', antagonist: '对手', supporting: '配角', functional: '功能性' } as Record<string, string>)[v] || v;
+  }
+  if (kind === 'scene') {
+    return ({ interior: '内景', exterior: '外景' } as Record<string, string>)[v] || v;
+  }
+  if (kind === 'prop') {
+    return ({ key: '关键道具', ambience: '氛围道具' } as Record<string, string>)[v] || v;
+  }
+  return v;
 }
 
 /** 项目级进度 = 已完成集数 ÷ 目标集数（单调，不倒退） */

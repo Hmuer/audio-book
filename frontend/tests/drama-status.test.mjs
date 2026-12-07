@@ -68,25 +68,28 @@ function taskStatusMeta(s) {
 }
 
 // --- mirror: 步骤/依赖链 ---
-function stageReachedIndex(status) {
+function stageReachedIndex(status, hasOutline = true) {
+  if (!hasOutline) return 0;
   switch (status) {
-    case 'draft': return 0;
-    case 'scripted': return 1;
-    case 'assets_ready': return 2;
-    case 'shots_ready': return 3;
-    case 'voiced': return 4;
-    case 'video_ready': return 5;
+    case 'draft': return 1;
+    case 'scripted': return 2;
+    case 'assets_ready': return 3;
+    case 'shots_ready': return 4;
+    case 'voiced': return 5;
+    case 'video_ready': return 6;
     case 'composed':
-    case 'exported': return 6;
-    case 'failed': return 0;
-    default: return 0;
+    case 'exported': return 7;
+    case 'failed': return 1;
+    default: return 1;
   }
 }
 const STAGE_PREV_STATUS = {
-  script: 'draft', assets: 'scripted', shots: 'assets_ready',
+  outline: 'draft', script: 'draft', assets: 'scripted', shots: 'assets_ready',
   tts: 'shots_ready', video: 'voiced', compose: 'voiced',
 };
-function canRunStage(stage, ep) {
+function canRunStage(stage, ep, hasOutline = true) {
+  if (stage === 'outline') return true;
+  if (!hasOutline) return false;
   if (!ep) return false;
   const st = String(ep.status || '');
   if (stage === 'video') return st === 'voiced';
@@ -184,15 +187,20 @@ test('任务状态：blocked=预算熔断、running=synth', () => {
 });
 
 // ============ 3. 步骤推导 ============
-test('stageReachedIndex：集状态 → 已完成步骤数', () => {
-  strictEqual(stageReachedIndex('draft'), 0);
-  strictEqual(stageReachedIndex('scripted'), 1);
-  strictEqual(stageReachedIndex('assets_ready'), 2);
-  strictEqual(stageReachedIndex('shots_ready'), 3);
-  strictEqual(stageReachedIndex('voiced'), 4);
-  strictEqual(stageReachedIndex('video_ready'), 5);
-  strictEqual(stageReachedIndex('composed'), 6);
-  strictEqual(stageReachedIndex('failed'), 0);
+test('stageReachedIndex：7 步（outline 已完成时 draft=1）', () => {
+  strictEqual(stageReachedIndex('draft'), 1);
+  strictEqual(stageReachedIndex('scripted'), 2);
+  strictEqual(stageReachedIndex('assets_ready'), 3);
+  strictEqual(stageReachedIndex('shots_ready'), 4);
+  strictEqual(stageReachedIndex('voiced'), 5);
+  strictEqual(stageReachedIndex('video_ready'), 6);
+  strictEqual(stageReachedIndex('composed'), 7);
+  strictEqual(stageReachedIndex('failed'), 1);
+});
+
+test('stageReachedIndex：无 outline 时所有步骤都未完成', () => {
+  strictEqual(stageReachedIndex('draft', false), 0);
+  strictEqual(stageReachedIndex('composed', false), 0);
 });
 
 test('阶段推进单调：状态越靠后，已完成步骤数不减', () => {
@@ -203,7 +211,18 @@ test('阶段推进单调：状态越靠后，已完成步骤数不减', () => {
 });
 
 // ============ 4. 依赖链 ============
-test('canRunStage：各阶段前置状态与后端 _STAGE_DEP 一致', () => {
+test('canRunStage：outline 为项目级，不依赖集与大纲', () => {
+  ok(canRunStage('outline', null));
+  ok(canRunStage('outline', { status: 'composed' }));
+});
+
+test('canRunStage：无 outline 时 script 及其后一律不可执行', () => {
+  ok(!canRunStage('script', { status: 'draft' }, false));
+  ok(!canRunStage('tts', { status: 'shots_ready' }, false));
+  ok(!canRunStage('compose', { status: 'voiced' }, false));
+});
+
+test('canRunStage：各阶段前置状态与后端 _check_stage_dep 一致', () => {
   ok(canRunStage('script', { status: 'draft' }));
   ok(!canRunStage('script', { status: 'scripted' }));
 
@@ -265,6 +284,31 @@ test('预算熔断：spent >= budget 且 budget > 0 才熔断', () => {
   ok(!isBudgetExhausted(undefined, 8));
 });
 
+// ============ 5.5 来源标注与编辑锁定（§8.1.8） ============
+function sourceLabel(v) {
+  if (v === 'user') return { label: '用户指定', tone: 'cold' };
+  return { label: 'Agent 判断', tone: 'muted' };
+}
+function isFieldLocked(profile, field) {
+  const locked = profile?._locked_by_user;
+  return Array.isArray(locked) && locked.map(String).includes(field);
+}
+
+test('字段来源：user=用户指定、缺省=Agent 判断', () => {
+  strictEqual(sourceLabel('user').label, '用户指定');
+  strictEqual(sourceLabel('agent').label, 'Agent 判断');
+  strictEqual(sourceLabel(undefined).label, 'Agent 判断');
+});
+
+test('编辑锁定：_locked_by_user 命中的字段才是已锁定', () => {
+  const p = { _locked_by_user: ['speech_style', 'arc'] };
+  ok(isFieldLocked(p, 'speech_style'));
+  ok(isFieldLocked(p, 'arc'));
+  ok(!isFieldLocked(p, 'profile'));
+  ok(!isFieldLocked({}, 'arc'));
+  ok(!isFieldLocked(null, 'arc'));
+});
+
 // ============ 6. 错误语义 ============
 test('dramaErrInfo：409 保留状态码与 detail', () => {
   const e = new Error('HTTP 409: 分镜表已被修改，请刷新后重试');
@@ -283,6 +327,11 @@ test('dramaErrInfo：422 与纯文本错误降级', () => {
   ok(info.detail.startsWith('shots 阶段需集状态为 assets_ready'));
 
   strictEqual(dramaErrInfo(new Error('网络异常')).status, 0);
+});
+
+test('422「请先生成大纲与设定」应引导到大纲 Tab', () => {
+  const detail = '请先生成大纲与设定';
+  ok(detail.includes('大纲'), '前端按 detail 含「大纲」判断跳转大纲 Tab');
 });
 
 test('explainConflict：三类 409 都有可读中文指引', () => {

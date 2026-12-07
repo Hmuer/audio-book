@@ -847,11 +847,16 @@ export const api = {
   dramaRegenAssetImage: (assetId: number) =>
     _fetch<{ asset_id: number; status: string }>(`/api/drama/assets/${assetId}/regenerate-image`, { method: 'POST' }),
   // 阶段执行：202 { task_id, status? }
-  dramaStage: (id: string, stage: DramaStage, episodeId: string) =>
-    _fetch<{ task_id: string; status?: string }>(`/api/drama/projects/${encodeURIComponent(id)}/stage/${stage}`, {
-      method: 'POST',
-      body: JSON.stringify({ episode_id: episodeId }),
-    }),
+  // 阶段执行：202 { task_id, status?, notice? }
+  // outline 为项目级（不带 episode_id）；已有设定时须带 ?force=true（后端 409 人工闸门）
+  dramaStage: (id: string, stage: DramaStage, episodeId?: string, opts?: { force?: boolean }) =>
+    _fetch<{ task_id: string; status?: string; notice?: string }>(
+      `/api/drama/projects/${encodeURIComponent(id)}/stage/${stage}${opts?.force ? '?force=true' : ''}`,
+      {
+        method: 'POST',
+        body: JSON.stringify(episodeId ? { episode_id: episodeId } : {}),
+      },
+    ),
   // 分镜表 HITL 保存（乐观锁：shots_version 不匹配 → 409）
   dramaPatchShots: (epId: string, shotsVersion: number, shots: DramaShotInput[]) =>
     _fetch<{ shots_version?: number }>(`/api/drama/episodes/${encodeURIComponent(epId)}/shots`, {
@@ -1674,7 +1679,7 @@ export interface InspirationCreateResp {
 // AI 漫剧（drama，PS docs/ai-manga-ps.md §6/§7）
 // =====================================================================
 
-export type DramaStage = 'script' | 'assets' | 'shots' | 'tts' | 'video' | 'compose';
+export type DramaStage = 'outline' | 'script' | 'assets' | 'shots' | 'tts' | 'video' | 'compose';
 export type DramaProjectStatus = 'draft' | 'in_production' | 'ready' | 'exported' | 'blocked';
 export type DramaEpisodeStatus =
   | 'draft' | 'scripted' | 'assets_ready' | 'shots_ready' | 'voiced'
@@ -1720,6 +1725,19 @@ export interface DramaEpisode {
   error: string | null;
   synopsis: string | null;
   prev_summary: string | null;
+  /** ⑤ 本集元信息（beats / atmosphere / carry_over / hook / asset_refs / _sources） */
+  script_json?: Record<string, any> | null;
+  /** ⑤ 分场正文（scene_no / scene_asset_id / time / characters / content） */
+  scenes_json?: DramaScene[] | null;
+}
+
+/** ⑤ 分场正文单场 */
+export interface DramaScene {
+  scene_no: string;
+  scene_asset_id: number;
+  time: string;
+  characters: number[];
+  content: string;
 }
 
 /** 分镜台词：speaker_asset_id=0 表示旁白 */
@@ -1732,6 +1750,8 @@ export interface DramaLine {
 export interface DramaShot {
   id: number;
   idx: number;
+  /** 所属分场场号（如 1-1），可空 */
+  scene_no?: string | null;
   scene_desc: string;
   asset_ids: number[];
   scene_asset_id: number | null;
@@ -1769,11 +1789,19 @@ export interface DramaEpisodeDetail extends DramaEpisode {
 
 export interface DramaAsset {
   id: number;
-  kind: 'character' | 'scene' | string;
+  kind: 'character' | 'scene' | 'prop' | string;
   name: string;
   gender: string | null;
+  /** 角色 role_type / 场景 scene_type / 道具 prop_type（按 kind 解释） */
+  role_type?: string | null;
+  drama_function?: string | null;
+  /** 出图文字锚（desc_json.locked_prompt）；profile_json 是完整设定的权威来源 */
   desc_json: Record<string, any>;
+  /** 五层结构化设定 + `_sources`（字段来源）+ `_locked_by_user`（用户编辑锁定） */
+  profile_json?: Record<string, any>;
   voice_id: string | null;
+  first_episode?: number | null;
+  key_episodes?: number[];
   image_path: string | null;
   image_seed: number | null;
   status: string;
@@ -1787,6 +1815,8 @@ export interface DramaQueueEntry {
 }
 
 export interface DramaProjectDetail extends DramaProject {
+  /** ① 故事大纲（含 `_sources`）；null = 尚未生成 outline */
+  outline_json?: Record<string, any> | null;
   episodes: DramaEpisode[];
   assets: DramaAsset[];
   episodes_done: number;
