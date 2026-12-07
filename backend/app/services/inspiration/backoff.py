@@ -279,11 +279,12 @@ async def record(
             "updated_at": now.isoformat(timespec="seconds"),
         }
         changed = True
+        wait = f"{delay // 3600} 小时" if delay >= 3600 else f"{delay} 秒"
         logger.warning(
             "[inspiration] 来源 %s 进入退避：连续失败 %d 次（%s），"
-            "推迟 %.1f 小时后重试（下次可抓 %s）",
+            "推迟 %s重试（下次可抓 %s）",
             key, failures, "Retry-After" if retry_after is not None else kind,
-            delay / 3600.0, next_at.isoformat(sep=" ", timespec="seconds"),
+            wait, next_at.isoformat(sep=" ", timespec="seconds"),
         )
     if changed:
         await _save_state(state)
