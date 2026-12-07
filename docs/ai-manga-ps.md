@@ -241,7 +241,7 @@
 | `DRAMA_IMAGE_TIMEOUT_SECONDS` | int | 240 | 单图生成超时（与封面一致） |
 | `DRAMA_VIDEO_TIMEOUT_SECONDS` | int | 1200 | 单镜视频轮询超时 |
 | `DRAMA_BUDGET_CNY_PER_PROJECT` | float | 8.0 | 单项目成本熔断阈值（元）；覆盖单集图文版 ¥5–7 并留余量，避免第一集刚完成即熔断 |
-| `DRAMA_MODEL_PRICES` | json | 见 §11.2 | 单价表（元 / 千token、元 / 张、元 / 千字、元 / 秒） |
+| `DRAMA_MODEL_PRICES` | json | 见 §11.2 | 单价表（元 / 千token、元 / 张、元 / 千字、元 / 秒）；`image_per_call_by_model` / `video_per_sec_by_model` 按模型 id 覆盖 |
 | `DRAMA_LLM_TIMEOUT` | int | 300 | 单次剧本 / 设定 LLM 调用超时（`outline` 输出四层、`script` 输出分场加分镜，均较长） |
 | `DRAMA_PROMPT_VERSION` | str | `v1` | Prompt 版本号（写入账本） |
 | `DRAMA_TASK_TIMEOUT_HOURS` | int | 6 | 单阶段任务超时（孤儿判定） |
@@ -908,11 +908,13 @@ CREATE INDEX ix_drama_usage_episode ON drama_usage(episode_id);
 
 - 全接口登录；数据按 `owner_user_id` 过滤（owner 或 admin）；图片/资产沿用封面签名直链模式，MP4 走 drama 专属 sign/download 接口（§7.8）。
 - `script_source_text` 仅存文本，不入 prompt 时做长度截断；LLM / 图片输出不自动对外发布。
-- 视频厂商 key 走现有厂商卡片脱敏机制（`***LAST4`）。
+- 视频厂商 key 走现有厂商卡片脱敏机制（`***LAST4`）；`GET /api/settings` 的 `PROVIDERS_CONFIG` 同样脱敏（`api_key` / `secret` / `app_id` → `***`），`PUT` 收到掩码视为不修改。
 
 ### 11.2 成本口径与预算
 
-- `DRAMA_MODEL_PRICES` 默认（元）：`{"llm_per_1k_tokens_in": 0.004, "llm_per_1k_tokens_out": 0.012, "image_per_call": 0.2, "tts_per_1k_chars": 2.0, "video_per_sec": 0.5}`（校准方式：有真实账单后改 JSON，无需改代码）。
+- `DRAMA_MODEL_PRICES` 默认（元）：`{"llm_per_1k_tokens_in": 0.004, "llm_per_1k_tokens_out": 0.012, "image_per_call": 0.57, "image_per_call_by_model": {"opendesign/nano-banana-2": 0.57}, "tts_per_1k_chars": 2.0, "video_per_sec": 1.3, "video_per_sec_by_model": {"opendesign/magi-2": 0.0, "opendesign/doubao-seedance-2-5-flash-261115": 1.3}}`（校准方式：有真实账单后改 JSON，无需改代码）。
+- 查找规则：图片 / 视频先按实际 model id 在 `*_by_model` 精确匹配，未命中回退全局 `image_per_call` / `video_per_sec`。
+- ⚠️ MAGI-2 的 0 元/秒仅限 7 天畅用期（至 2026-12-14 07:18），到期必须把它改成实测价，否则账本低估、预算熔断失效。
 - 参考量级（默认参数单集）：剧本 LLM ≈ 一次长上下文调用（≤2 万 token 级）；分镜图 18 张 × 0.2 = ¥3.6；TTS 约 600–900 字 ≈ ¥1.8；**单集图文版全流程估 ¥5–7** → 默认项目预算 8.0 元，覆盖单集并留余量（避免第一集刚完成即熔断），跑飞仍被挡在第一集内。视频 18 × 5s × 0.5 ≈ ¥45/集，**必须先手动调预算再开视频**（UI 在激活视频模型后的首次 video 提交前弹预算确认）。
 - 账本：`drama_usage`（DramaUsage，§6.2）+ 项目 `spent_cny` 聚合；`GET /api/drama/projects/{id}/usage` 聚合展示。
 

@@ -24,18 +24,42 @@ def model_prices() -> dict:
     return prices if isinstance(prices, dict) else {}
 
 
-def estimate_cost(kind: str, chars: int, calls: int = 1) -> float:
-    """按 DRAMA_MODEL_PRICES 单价估算成本（元）。缺单价按 0 估。"""
+def _by_model_price(prices: dict, table_key: str, model: str | None) -> float | None:
+    """按 model id 精确匹配 `*_by_model` 覆盖表；没命中/表不合法返回 None。"""
+    table = prices.get(table_key)
+    if not isinstance(table, dict) or not model:
+        return None
+    if model not in table:
+        return None
+    try:
+        return float(table[model])
+    except (TypeError, ValueError):
+        return None
+
+
+def estimate_cost(kind: str, chars: int, calls: int = 1, model: str | None = None) -> float:
+    """按 DRAMA_MODEL_PRICES 单价估算成本（元）。缺单价按 0 估。
+
+    图片/视频支持按模型覆盖：先查 `image_per_call_by_model` / `video_per_sec_by_model`
+    里 model id 的精确匹配，未命中再回退全局 `image_per_call` / `video_per_sec`。
+    不同模型差价很大（MAGI-2 畅用期 0 元/秒、Seedance 1.3 元/秒），一刀切会算错账。
+    """
     prices = model_prices()
     if kind == "llm":
         # chars 取 token 量纲近似：入+出合并，用 in 价估算
         return round(chars / 1000.0 * float(prices.get("llm_per_1k_tokens_in", 0) or 0), 6)
     if kind == "image":
-        return round(calls * float(prices.get("image_per_call", 0) or 0), 6)
+        per_call = _by_model_price(prices, "image_per_call_by_model", model)
+        if per_call is None:
+            per_call = float(prices.get("image_per_call", 0) or 0)
+        return round(calls * per_call, 6)
     if kind == "tts":
         return round(chars / 1000.0 * float(prices.get("tts_per_1k_chars", 0) or 0), 6)
     if kind == "video":
-        return round(chars * float(prices.get("video_per_sec", 0) or 0), 6)
+        per_sec = _by_model_price(prices, "video_per_sec_by_model", model)
+        if per_sec is None:
+            per_sec = float(prices.get("video_per_sec", 0) or 0)
+        return round(chars * per_sec, 6)
     return 0.0
 
 

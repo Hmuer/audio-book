@@ -86,9 +86,10 @@ async def generate_asset_image(
         asset.image_path = path
         asset.image_seed = seed
         asset.status = "imaged"
-        cost = estimate_cost("image", chars=0, calls=1)
+        image_model = getattr(image_provider, "model", "") or "image"
+        cost = estimate_cost("image", chars=0, calls=1, model=image_model)
         await record_usage(
-            s, drama_id=drama_id, episode_id=None, stage="assets", model="image",
+            s, drama_id=drama_id, episode_id=None, stage="assets", model=image_model,
             kind="image", calls=1, chars=1, cost_cny=cost, owner_user_id=owner_user_id,
         )
         await s.commit()

@@ -326,15 +326,17 @@ async def _fetch_video(provider, task_id: str, video_dir: Path, shot: DramaShot)
 
 async def _record_video_cost(drama_id: str, episode_id: str, owner_user_id: int | None,
                              shot: DramaShot) -> None:
-    """视频成本：按 DRAMA_MODEL_PRICES.video_per_sec 计；当前通道无限畅用时单价为 0（estimated）。"""
+    """视频成本：先按模型 id 查 DRAMA_MODEL_PRICES.video_per_sec_by_model，未命中回退全局
+    video_per_sec（estimated）。MAGI-2 畅用期单价 0，Seedance 按实测 1.3 元/秒。"""
     seconds = int(shot.duration_sec or 5)
-    cost = estimate_cost("video", chars=seconds, calls=1)
+    model = settings.DRAMA_VIDEO_MODEL or "video"
+    cost = estimate_cost("video", chars=seconds, calls=1, model=model)
     for attempt in range(_DB_RETRIES):
         try:
             async with get_session_factory()() as s:
                 await record_usage(
                     s, drama_id=drama_id, episode_id=episode_id, stage="video",
-                    model=(settings.DRAMA_VIDEO_MODEL or "video"), kind="video",
+                    model=model, kind="video",
                     calls=1, chars=seconds, cost_cny=cost, owner_user_id=owner_user_id,
                 )
                 await s.commit()

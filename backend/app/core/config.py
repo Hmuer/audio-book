@@ -492,12 +492,21 @@ class Settings(BaseSettings):
     # 画幅不单独配置：网关不接受 ratio（带即 400），由首帧图比例决定
     DRAMA_BUDGET_CNY_PER_PROJECT: float = 8.0  # 单项目成本熔断阈值（元）
     # 单价表（元 / 千token、元 / 张、元 / 千字、元 / 秒）
+    # 图片 / 视频支持按模型覆盖：*_by_model 里按 model id 精确匹配，未命中回退全局值。
+    # 注意：MAGI-2 的 0 元/秒只是 7 天畅用期（到 2026-12-14 07:18），到期必须改成实测价。
     DRAMA_MODEL_PRICES: str = _json.dumps({
         "llm_per_1k_tokens_in": 0.004,
         "llm_per_1k_tokens_out": 0.012,
-        "image_per_call": 0.2,
+        "image_per_call": 0.57,
+        "image_per_call_by_model": {
+            "opendesign/nano-banana-2": 0.57,
+        },
         "tts_per_1k_chars": 2.0,
-        "video_per_sec": 0.5,
+        "video_per_sec": 1.3,
+        "video_per_sec_by_model": {
+            "opendesign/magi-2": 0.0,
+            "opendesign/doubao-seedance-2-5-flash-261115": 1.3,
+        },
     }, ensure_ascii=False)
     DRAMA_LLM_TIMEOUT: int = 300  # 单次剧本 / 设定 LLM 调用超时
     DRAMA_PROMPT_VERSION: str = "v1"  # Prompt 版本号（写入账本）

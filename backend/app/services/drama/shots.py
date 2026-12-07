@@ -157,9 +157,10 @@ async def generate_shot_image(
         shot.image_path = str(path)
         shot.image_status = "ready"
         shot.error = None
-        cost = estimate_cost("image", chars=0, calls=1)
+        image_model = getattr(image_provider, "model", "") or "image"
+        cost = estimate_cost("image", chars=0, calls=1, model=image_model)
         await record_usage(
-            s, drama_id=drama_id, episode_id=shot.episode_id, stage="shots", model="image",
+            s, drama_id=drama_id, episode_id=shot.episode_id, stage="shots", model=image_model,
             kind="image", calls=1, chars=1, cost_cny=cost, owner_user_id=owner_user_id,
         )
         await s.commit()

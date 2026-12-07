@@ -1,4 +1,5 @@
 from __future__ import annotations
+import json as _json
 import logging
 import time as _time
 import urllib.parse
@@ -2439,7 +2440,11 @@ _EDITABLE_SETTINGS = {
     "DRAMA_VIDEO_RESOLUTION": ("str", "AI漫剧", "视频输出分辨率（720p/1080p；模型不支持时回退该模型默认值）"),
     "DRAMA_VIDEO_CONCURRENCY": ("int", "AI漫剧", "单集视频并发镜数（1–5，越界自动夹取）"),
     "DRAMA_BUDGET_CNY_PER_PROJECT": ("float", "AI漫剧", "单项目成本熔断阈值（元）"),
-    "DRAMA_MODEL_PRICES": ("json", "AI漫剧", "漫剧单价表 JSON（元/千token、元/张、元/千字、元/秒）"),
+    "DRAMA_MODEL_PRICES": (
+        "json", "AI漫剧",
+        "漫剧单价表 JSON（元/千token、元/张、元/千字、元/秒；"
+        "image_per_call_by_model / video_per_sec_by_model 可按模型 id 覆盖）",
+    ),
     "DRAMA_LLM_TIMEOUT": ("int", "AI漫剧", "单次剧本/设定 LLM 超时（秒）"),
     "DRAMA_PROMPT_VERSION": ("str", "AI漫剧", "Prompt 版本号"),
     "DRAMA_TASK_TIMEOUT_HOURS": ("int", "AI漫剧", "单阶段任务超时（小时，孤儿判定）"),
@@ -2645,6 +2650,73 @@ async def update_providers(
     }
 
 
+_PROVIDER_SECRET_FIELDS = ("api_key", "secret", "app_id")
+_PROVIDER_MASK = "***"
+
+
+def _mask_providers_config_json(raw: str) -> str:
+    """GET /settings 回显：厂商 api_key / secret / app_id 换成固定掩码，其它字段原样。
+
+    `/api/providers` 已用 `_redact_provider` 脱敏，但设置页的 `PROVIDERS_CONFIG` 是
+    同一份明文 JSON，管理员 token 泄露会直接暴露全部厂商 key，因此这里同样脱敏。
+    """
+    try:
+        cfg = _json.loads(raw or "{}")
+    except (TypeError, ValueError):
+        return raw
+    if not isinstance(cfg, dict) or not isinstance(cfg.get("providers"), list):
+        return raw
+    masked = []
+    for prov in cfg["providers"]:
+        if not isinstance(prov, dict):
+            masked.append(prov)
+            continue
+        item = dict(prov)
+        for field in _PROVIDER_SECRET_FIELDS:
+            val = item.get(field)
+            if isinstance(val, str) and val.strip():
+                item[field] = _PROVIDER_MASK
+        masked.append(item)
+    out = dict(cfg)
+    out["providers"] = masked
+    return _json.dumps(out, ensure_ascii=False)
+
+
+def _restore_providers_config_json(incoming: str, existing: str) -> str:
+    """PUT /settings：厂商敏感字段收到掩码时保留库里原值，收到真实值才覆盖。
+
+    按 provider id 匹配原配置；新增厂商的掩码字段无法还原，回落为空串。
+    """
+    try:
+        new_cfg = _json.loads(incoming or "{}")
+        old_cfg = _json.loads(existing or "{}")
+    except (TypeError, ValueError):
+        return incoming
+    if not isinstance(new_cfg, dict) or not isinstance(new_cfg.get("providers"), list):
+        return incoming
+    old_by_id: dict[str, dict] = {}
+    if isinstance(old_cfg, dict) and isinstance(old_cfg.get("providers"), list):
+        for prov in old_cfg["providers"]:
+            if isinstance(prov, dict) and prov.get("id"):
+                old_by_id[str(prov["id"])] = prov
+    restored = []
+    for prov in new_cfg["providers"]:
+        if not isinstance(prov, dict):
+            restored.append(prov)
+            continue
+        item = dict(prov)
+        old = old_by_id.get(str(item.get("id"))) or {}
+        for field in _PROVIDER_SECRET_FIELDS:
+            val = item.get(field)
+            if not (isinstance(val, str) and val.startswith(_PROVIDER_MASK)):
+                continue
+            item[field] = old.get(field) if isinstance(old.get(field), str) else ""
+        restored.append(item)
+    out = dict(new_cfg)
+    out["providers"] = restored
+    return _json.dumps(out, ensure_ascii=False)
+
+
 def _mask_secret(raw) -> str:
     """脱敏设置值：非空回显「***」+ 末 4 位，空回显空串。"""
     s = (raw or "").strip()
@@ -2668,6 +2740,8 @@ async def get_settings(
         val = getattr(settings, key, None)
         if key in _SENSITIVE_SETTING_KEYS:
             val = _mask_secret(val)
+        elif key == "PROVIDERS_CONFIG" and isinstance(val, str):
+            val = _mask_providers_config_json(val)
         result.append(SettingsResp(
             key=key, value=val, type=typ, group=group, label=label, readonly=False,
         ))
@@ -2741,6 +2815,10 @@ async def update_settings(
         except (ValueError, TypeError) as e:
             skipped.append(f"{key}(类型转换失败: {e})")
             continue
+
+        # 厂商配置：api_key / secret / app_id 收到掩码 → 保留库里原值（GET 回显的就是掩码）
+        if key == "PROVIDERS_CONFIG" and isinstance(val, str):
+            val = _restore_providers_config_json(val, getattr(settings, key, "") or "")
 
         # 脱敏键：前端回传「***xxxx」占位符时保留现有值，不覆盖
         if key in _SENSITIVE_SETTING_KEYS and isinstance(val, str) and val.startswith("***"):

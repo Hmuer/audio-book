@@ -114,7 +114,7 @@ cp .env.example "${NOVEL_TTS_HOME:-$HOME/.novel-tts}/.env"
 
 **思考模式开关（默认关闭）**：每个 LLM 模型条目带 `thinking` 布尔字段，设置页 LLM 模型行内显示「思考·开/关」按钮，默认关闭。关闭时统一向网关下发 `thinking: {"type":"disabled"}`（对 MiniMax 直连与 magpie 等 OpenAI 兼容网关通用；实测 magpie 不认 `enable_thinking:false`，会仍思考并把 `<think>` 泄进正文导致非法 JSON），并使用 `response_format=json_object`（schema 写入 system prompt 约束）。开启思考则不强制关闭、保留模型默认推理行为（更慢、更耗 token）。任意 OpenAI 兼容端点（如 **Magpie**：Base URL `https://magpie.ls-lh.cn/v1`、LLM 模型 `group/book`）都可直接作为一个厂商卡片添加，并在「激活 LLM」中选用；切换后 `PUT /providers` 会即时清空 LLM 实例缓存生效，无需重启。
 
-具体厂商卡片配置请在「设置」页按厂商填写 API Key（仅管理员可见明文；其他用户只能看到脱敏后的 `***LAST4`）。
+具体厂商卡片配置请在「设置」页按厂商填写 API Key。接口**一律不回显明文**：`GET /api/providers` 返回 `***` + 末 4 位（`api_key_configured` 表示是否已配置），`GET /api/settings` 里的 `PROVIDERS_CONFIG` 也把各厂商 `api_key` / `secret` / `app_id` 换成 `***`；`PUT /api/settings` 收到掩码时视为「不修改」，保留库里原值，收到真实值才覆盖（新增厂商无法还原掩码，按空值处理）。
 
 ### TTS 厂商与音色
 
@@ -750,7 +750,17 @@ MiniMax TTS 的 Token Plan 额度按 **5 小时滚动窗口**重置。日报不�
   实测出片：Seedance 2.5 Flash 约 40–60 秒/5 秒镜头，MAGI-2 约 3.5 分钟（远快于早期文档）。
   轮询从 `DRAMA_VIDEO_POLL_INTERVAL_SEC`（默认 10s）指数退避、封顶 30 秒；单镜上限
   `DRAMA_VIDEO_TIMEOUT_SECONDS`（默认 2100s = 35 分钟），就绪后取回 MP4 落
-  `drama/{id}/video/`（约 6MB/5 秒）。畅用期成本按单价表记 0（`estimated`）。
+  `drama/{id}/video/`（约 6MB/5 秒）。
+- **单价按模型区分**：`DRAMA_MODEL_PRICES` 保留全局单价，并新增
+  `video_per_sec_by_model` / `image_per_call_by_model` 按 model id **精确匹配**覆盖，
+  未命中才回退全局 `video_per_sec` / `image_per_call`。默认值为实测价：
+  `video_per_sec` 1.3 元/秒、`opendesign/magi-2` 0.0（畅用期）、
+  `opendesign/doubao-seedance-2-5-flash-261115` 1.3 元/秒；`image_per_call` 0.57 元/张、
+  `opendesign/nano-banana-2` 0.57 元/张。记账写 `drama_usage.model` 的实际模型 id 与
+  对应单价（`estimated=1`）。
+  ⚠️ **MAGI-2 的 0 元/秒只到 2026-12-14 07:18（7 天畅用期）**；到期必须把
+  `video_per_sec_by_model["opendesign/magi-2"]` 改成实测价，否则账本会低估实际支出、
+  预算熔断也不会及时触发。
 - **产物归档与回源**：分镜图 / 配音 / 视频 / 定妆图 / 成片落盘后在后台异步归档到对象存储，
   key 规范 `drama/{drama_id}/{kind}/{filename}`（kind = image/audio/video/compose/asset），
   成功后把 key 写入 `drama_shots.image_key|audio_key|video_key`、`drama_assets.image_key`、
