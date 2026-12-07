@@ -95,18 +95,31 @@ def _drama_enabled() -> None:
         raise HTTPException(404, "AI 漫剧功能未启用")
 
 
+def _json_or_none(raw: str | None):
+    if not raw:
+        return None
+    try:
+        import json as _json
+
+        return _json.loads(raw)
+    except (TypeError, ValueError):
+        return None
+
+
 def _episode_public(ep: DramaEpisode) -> dict:
     return {
         "id": ep.id, "idx": ep.idx, "title": ep.title, "status": ep.status,
         "duration_actual_sec": ep.duration_actual_sec, "video_status": ep.video_status,
         "shots_version": ep.shots_version, "error": ep.error,
         "synopsis": ep.synopsis, "prev_summary": ep.prev_summary,
+        "script_json": _json_or_none(ep.script_json),
+        "scenes_json": _json_or_none(ep.scenes_json),
     }
 
 
 def _shot_public(s: DramaShot) -> dict:
     return {
-        "id": s.id, "idx": s.idx, "scene_desc": s.scene_desc,
+        "id": s.id, "idx": s.idx, "scene_no": s.scene_no, "scene_desc": s.scene_desc,
         "asset_ids": jload(s.asset_ids_json, []), "scene_asset_id": s.scene_asset_id,
         "emotion": s.emotion, "camera_move": s.camera_move, "duration_sec": s.duration_sec,
         "lines": jload(s.lines_json, []),
@@ -330,6 +343,7 @@ async def get_project(drama_id: str, user: User = Depends(get_current_user)):
             ).order_by(DramaGenerationTask.created_at.desc())
         )).scalars().all()
         pub = drama_service.drama_public(project)
+        pub["outline_json"] = _json_or_none(project.outline_json)
         pub["episodes"] = [_episode_public(e) for e in episodes]
         pub["assets"] = [_asset_public(a) for a in assets]
         pub["episodes_done"] = sum(1 for e in episodes if e.status in ("composed", "exported"))
@@ -343,7 +357,10 @@ async def get_project(drama_id: str, user: User = Depends(get_current_user)):
 def _asset_public(a: DramaAsset) -> dict:
     return {
         "id": a.id, "kind": a.kind, "name": a.name, "gender": a.gender,
-        "desc_json": jload(a.desc_json, {}), "voice_id": a.voice_id,
+        "role_type": a.role_type, "drama_function": a.drama_function,
+        "desc_json": jload(a.desc_json, {}), "profile_json": jload(a.profile_json, {}),
+        "voice_id": a.voice_id, "first_episode": a.first_episode,
+        "key_episodes": jload(a.key_episodes_json, []),
         "image_path": a.image_path, "image_seed": a.image_seed, "status": a.status,
     }
 
@@ -373,9 +390,17 @@ async def list_assets(drama_id: str, user: User = Depends(get_current_user)):
 
 
 class PatchAssetReq(BaseModel):
+    """资产编辑：顶层额外字段（如 speech_style / memory_hook）合并进 profile_json。
+
+    被写入的字段名记入 `profile_json._locked_by_user`，重跑 outline 时不会覆盖。
+    """
+
     name: str | None = Field(default=None, max_length=128)
     desc_json: dict | None = None
     voice_id: str | None = Field(default=None, max_length=64)
+    profile_json: dict | None = None
+
+    model_config = {"extra": "allow"}
 
 
 @router.patch("/assets/{asset_id}")
@@ -389,6 +414,38 @@ async def patch_asset(asset_id: int, req: PatchAssetReq, user: User = Depends(ge
             merged = jload(asset.desc_json, {})
             merged.update(req.desc_json)
             asset.desc_json = jdump(merged)
+
+        updates: dict = {}
+        if req.profile_json:
+            updates.update({
+                k: v for k, v in req.profile_json.items()
+                if not str(k).startswith("_")
+            })
+        for key, value in (req.model_extra or {}).items():
+            if key in ("name", "desc_json", "voice_id", "profile_json"):
+                continue
+            updates[key] = value
+        if updates:
+            profile = jload(asset.profile_json, {})
+            locked = {str(x) for x in (profile.get("_locked_by_user") or []) if isinstance(x, str)}
+            profile.update(updates)
+            locked |= set(updates)
+            profile["_locked_by_user"] = sorted(locked)
+            asset.profile_json = jdump(profile)
+            # 出图文字锚同步：角色 memory_hook / 场景与道具 locked_prompt
+            anchor = "memory_hook" if asset.kind == "character" else "locked_prompt"
+            if isinstance(updates.get(anchor), str) and updates[anchor].strip():
+                desc = jload(asset.desc_json, {})
+                desc["locked_prompt"] = updates[anchor].strip()
+                asset.desc_json = jdump(desc)
+            if asset.kind == "character" and isinstance(updates.get("role_type"), str):
+                asset.role_type = updates["role_type"]
+            if asset.kind in ("scene", "prop") and isinstance(
+                updates.get("scene_type" if asset.kind == "scene" else "prop_type"), str
+            ):
+                asset.role_type = updates[
+                    "scene_type" if asset.kind == "scene" else "prop_type"
+                ]
         if req.voice_id is not None:
             asset.voice_id = req.voice_id or None
         await s.commit()
@@ -400,66 +457,94 @@ async def patch_asset(asset_id: int, req: PatchAssetReq, user: User = Depends(ge
 # 7.4 阶段执行
 # =====================================================================
 
-_STAGE_DEP = {
-    "script": ("draft",),
-    "assets": ("scripted",),
-    "shots": ("assets_ready",),
-    "tts": ("shots_ready",),
-    "video": ("voiced",),
-    "compose": ("voiced", "video_ready"),
-}
+_STAGE_ORDER = ("outline", "script", "assets", "shots", "tts", "video", "compose")
+
+
+async def _check_stage_dep(session, project: DramaProject, ep: DramaEpisode, stage: str) -> None:
+    """阶段依赖链校验（§7.4，7 步）：outline → script → assets → shots → tts → video → compose。"""
+    if stage == "script":
+        if not (project.outline_json or "").strip():
+            raise HTTPException(422, "请先生成大纲与设定")
+        if ep.status != "draft":
+            raise HTTPException(422, f"script 阶段需集状态为 draft，当前为 {ep.status}")
+    elif stage == "assets":
+        if ep.status != "scripted":
+            raise HTTPException(422, f"assets 阶段需集状态为 scripted，当前为 {ep.status}")
+    elif stage == "shots":
+        if ep.status != "assets_ready":
+            raise HTTPException(422, f"shots 阶段需集状态为 assets_ready，当前为 {ep.status}")
+    elif stage == "tts":
+        if ep.status != "shots_ready":
+            raise HTTPException(422, f"tts 阶段需集状态为 shots_ready，当前为 {ep.status}")
+    elif stage == "video":
+        pid, _mid, _prov = get_active("video")
+        if not pid:
+            raise HTTPException(409, "未配置视频模型")
+        if ep.status != "voiced":
+            raise HTTPException(422, "video 阶段需集状态为 voiced")
+    elif stage == "compose":
+        if ep.status not in ("voiced", "video_ready"):
+            raise HTTPException(
+                422, "compose 阶段需集状态为 voiced（图文版）或 video_ready（完整版）"
+            )
 
 
 @router.post("/projects/{drama_id}/stage/{stage}", status_code=202)
-async def submit_stage(drama_id: str, stage: str, body: dict, user: User = Depends(get_current_user)):
+async def submit_stage(
+    drama_id: str, stage: str, body: dict | None = None,
+    force: bool = Query(default=False),
+    user: User = Depends(get_current_user),
+):
     _drama_enabled()
-    if stage not in ("script", "assets", "shots", "tts", "video", "compose"):
+    if stage not in _STAGE_ORDER:
         raise HTTPException(422, "未知阶段")
-    episode_id = str(body.get("episode_id") or "")
-    if not episode_id:
-        raise HTTPException(422, "episode_id 必填")
+    episode_id = str((body or {}).get("episode_id") or "") or None
 
     factory = get_session_factory()
+    notice: str | None = None
     async with factory() as s:
-        await _get_checked(s, drama_id, user)
-        ep = await _get_episode_checked(s, episode_id, user)
-        if ep.drama_id != drama_id:
-            raise HTTPException(422, "该集不属于此项目")
-
-        # 依赖链校验
-        allowed = _STAGE_DEP[stage]
-        if stage == "video":
-            pid, _mid, _prov = get_active("video")
-            if not pid:
-                raise HTTPException(409, "未配置视频模型")
-            if ep.status != "voiced":
-                raise HTTPException(422, "video 阶段需集状态为 voiced")
-        elif stage == "compose":
-            if ep.status == "video_ready":
-                pass  # 完整版
-            elif ep.status == "voiced":
-                pass  # 图文版
-            else:
-                raise HTTPException(422, "compose 阶段需集状态为 voiced（图文版）或 video_ready（完整版）")
-        else:
-            if ep.status not in allowed:
-                raise HTTPException(
-                    422,
-                    f"{stage} 阶段需集状态为 {'/'.join(allowed)}，当前为 {ep.status}",
+        project = await _get_checked(s, drama_id, user)
+        if stage == "outline":
+            # 人工闸门：已有 outline 需显式 force
+            if project.outline_json and not force:
+                raise HTTPException(409, "项目设定已存在，如需重新生成请显式确认")
+            if not project.outline_json:
+                legacy = (await s.execute(
+                    select(DramaShot.id).where(DramaShot.drama_id == drama_id).limit(1)
+                )).first()
+                if legacy:
+                    notice = "该项目为旧结构：生成大纲后需重新生成本集剧本，旧分镜将被覆盖"
+            running = (await s.execute(
+                select(DramaGenerationTask.id).where(
+                    DramaGenerationTask.drama_id == drama_id,
+                    DramaGenerationTask.episode_id.is_(None),
+                    DramaGenerationTask.stage == "outline",
+                    DramaGenerationTask.status.in_(("queued", "running")),
                 )
-        # 同一集同一阶段已排队
-        running = (await s.execute(
-            select(DramaGenerationTask.id).where(
-                DramaGenerationTask.drama_id == drama_id,
-                DramaGenerationTask.episode_id == episode_id,
-                DramaGenerationTask.stage == stage,
-                DramaGenerationTask.status.in_(("queued", "running")),
-            )
-        )).first()
-        if running:
-            raise HTTPException(409, "本集该阶段已有任务在运行")
+            )).first()
+            if running:
+                raise HTTPException(409, "该项目大纲设定正在生成中")
+        else:
+            if not episode_id:
+                raise HTTPException(422, "episode_id 必填")
+            ep = await _get_episode_checked(s, episode_id, user)
+            if ep.drama_id != drama_id:
+                raise HTTPException(422, "该集不属于此项目")
+            await _check_stage_dep(s, project, ep, stage)
+            running = (await s.execute(
+                select(DramaGenerationTask.id).where(
+                    DramaGenerationTask.drama_id == drama_id,
+                    DramaGenerationTask.episode_id == episode_id,
+                    DramaGenerationTask.stage == stage,
+                    DramaGenerationTask.status.in_(("queued", "running")),
+                )
+            )).first()
+            if running:
+                raise HTTPException(409, "本集该阶段已有任务在运行")
 
     res = await drama_queue.submit(drama_id, episode_id, stage, user.id)
+    if notice:
+        res = {**res, "notice": notice}
     return res
 
 
@@ -470,6 +555,7 @@ async def submit_stage(drama_id: str, stage: str, body: dict, user: User = Depen
 class ShotPatch(BaseModel):
     id: int | None = None
     idx: int = 0
+    scene_no: str | None = None
     scene_desc: str = ""
     lines: list = Field(default_factory=list)
     emotion: str = "calm"
@@ -503,6 +589,7 @@ async def patch_shots(ep_id: str, req: ShotsPatchReq, user: User = Depends(get_c
             old = old_by_id.get(spec.id) if spec.id else None
             shot = DramaShot(
                 owner_user_id=user.id, drama_id=ep.drama_id, episode_id=ep_id, idx=i,
+                scene_no=(spec.scene_no or None),
                 scene_desc=(spec.scene_desc or "")[:1024],
                 asset_ids_json=jdump(spec.asset_ids or []),
                 scene_asset_id=spec.scene_asset_id,
@@ -738,6 +825,8 @@ async def regen_asset_image(asset_id: int, user: User = Depends(get_current_user
     factory = get_session_factory()
     async with factory() as s:
         asset = await _get_asset_checked(s, asset_id, user)
+        if asset.kind == "prop":
+            raise HTTPException(422, "道具不出定妆图")
         project = await s.get(DramaProject, asset.drama_id)
         asset.status = "draft"
         await s.commit()

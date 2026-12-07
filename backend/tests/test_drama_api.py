@@ -81,7 +81,17 @@ async def test_stage_dependency_chain(_isolate_data_dir, admin_token, monkeypatc
         proj = await _create_project(c)
         ep = await _add_episode(c, proj["id"])
 
-        # script on draft → 202
+        # 未生成大纲 → script 422「请先生成大纲与设定」
+        r = await c.post(f"/api/drama/projects/{proj['id']}/stage/script", json={"episode_id": ep["id"]})
+        assert r.status_code == 422
+        assert "请先生成大纲与设定" in r.json()["detail"]
+
+        # 生成 outline 后（直接写 outline_json 模拟）script on draft → 202
+        from backend.app.db.session import get_session_factory
+        async with get_session_factory()() as s:
+            p_row = await s.get(DramaProject, proj["id"])
+            p_row.outline_json = '{"synopsis": "测试大纲"}'
+            await s.commit()
         r = await c.post(f"/api/drama/projects/{proj['id']}/stage/script", json={"episode_id": ep["id"]})
         assert r.status_code == 202
 
@@ -90,7 +100,6 @@ async def test_stage_dependency_chain(_isolate_data_dir, admin_token, monkeypatc
         assert r.status_code == 422
 
         # 手动把 episode 置 scripted 后 assets → 202
-        from backend.app.db.session import get_session_factory
         async with get_session_factory()() as s:
             e = await s.get(DramaEpisode, ep["id"])
             e.status = "scripted"
@@ -121,6 +130,8 @@ async def test_stage_conflict_when_running(_isolate_data_dir, admin_token):
         proj = await _create_project(c)
         ep = await _add_episode(c, proj["id"])
         async with get_session_factory()() as s:
+            p_row = await s.get(DramaProject, proj["id"])
+            p_row.outline_json = '{"synopsis": "测试大纲"}'
             s.add(DramaGenerationTask(
                 id="task_run", owner_user_id=1, drama_id=proj["id"], episode_id=ep["id"],
                 stage="script", status="running", created_at=_now(), updated_at=_now(),
@@ -532,3 +543,82 @@ async def test_delete_missing_project_404(_isolate_data_dir, admin_token):
     async with _client(admin_token) as c:
         r = await c.delete("/api/drama/projects/does_not_exist")
         assert r.status_code == 404
+
+
+# =====================================================================
+# 五层结构读取（§7.3）
+# =====================================================================
+
+@pytest.mark.asyncio
+async def test_read_returns_five_layer_fields(_isolate_data_dir, admin_token):
+    from backend.app.db.session import get_session_factory
+
+    async with _client(admin_token) as c:
+        proj = await _create_project(c)
+        ep = await _add_episode(c, proj["id"])
+        async with get_session_factory()() as s:
+            p = await s.get(DramaProject, proj["id"])
+            p.outline_json = '{"synopsis": "五层大纲", "total_episodes": 10}'
+            s.add(DramaAsset(
+                owner_user_id=1, drama_id=proj["id"], kind="prop", name="缺口铜钱",
+                role_type="key", drama_function="身份伏笔",
+                profile_json='{"usage_boundary": "不能许愿", "_sources": {"name": "agent"}}',
+                desc_json='{"locked_prompt": "黄铜古钱"}', first_episode=1,
+                key_episodes_json="[1, 5]",
+            ))
+            s.add(DramaShot(
+                owner_user_id=1, drama_id=proj["id"], episode_id=ep["id"], idx=1,
+                scene_no="1-2", scene_desc="镜", asset_ids_json="[]", lines_json="[]",
+            ))
+            e = await s.get(DramaEpisode, ep["id"])
+            e.script_json = '{"hook": "悬念", "beats": ["a", "b", "c"]}'
+            e.scenes_json = '[{"scene_no": "1-2", "content": "本场"}]'
+            await s.commit()
+
+        r = await c.get(f"/api/drama/projects/{proj['id']}")
+        assert r.status_code == 200
+        body = r.json()
+        assert body["outline_json"]["synopsis"] == "五层大纲"
+        prop = next(a for a in body["assets"] if a["kind"] == "prop")
+        assert prop["role_type"] == "key"
+        assert prop["profile_json"]["usage_boundary"] == "不能许愿"
+        assert prop["first_episode"] == 1 and prop["key_episodes"] == [1, 5]
+
+        r = await c.get(f"/api/drama/episodes/{ep['id']}")
+        assert r.status_code == 200
+        detail = r.json()
+        assert detail["script_json"]["hook"] == "悬念"
+        assert detail["scenes_json"][0]["scene_no"] == "1-2"
+        assert detail["shots"][0]["scene_no"] == "1-2"
+
+
+@pytest.mark.asyncio
+async def test_patch_asset_locks_fields_and_prop_image_rejected(_isolate_data_dir, admin_token):
+    from backend.app.db.session import get_session_factory
+
+    async with _client(admin_token) as c:
+        proj = await _create_project(c)
+        async with get_session_factory()() as s:
+            char = DramaAsset(owner_user_id=1, drama_id=proj["id"], kind="character",
+                              name="林昭", profile_json='{"speech_style": "旧风格"}',
+                              desc_json='{"locked_prompt": "旧锚描述"}', status="imaged")
+            prop = DramaAsset(owner_user_id=1, drama_id=proj["id"], kind="prop",
+                              name="缺口铜钱", status="draft")
+            s.add_all([char, prop])
+            await s.commit()
+            char_id, prop_id = char.id, prop.id
+
+        r = await c.patch(f"/api/drama/assets/{char_id}", json={
+            "speech_style": "用户指定的新风格",
+            "memory_hook": "清瘦少年，粗布麻衣，左眉旧疤，腰间挂一枚缺口铜钱，袖口磨破。",
+        })
+        assert r.status_code == 200, r.text
+        body = r.json()
+        assert body["profile_json"]["speech_style"] == "用户指定的新风格"
+        assert set(body["profile_json"]["_locked_by_user"]) == {"speech_style", "memory_hook"}
+        assert body["desc_json"]["locked_prompt"] == body["profile_json"]["memory_hook"]
+
+        # 道具不出定妆图
+        r = await c.post(f"/api/drama/assets/{prop_id}/regenerate-image")
+        assert r.status_code == 422
+        assert "道具不出定妆图" in r.json()["detail"]

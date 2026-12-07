@@ -17,33 +17,77 @@ from .util import jload, stable_hash
 logger = logging.getLogger(__name__)
 
 
+_SCENE_TYPE_HINT = {
+    "interior": "内景：室内光源，注意门窗与室内陈设的空间关系",
+    "exterior": "外景：自然光与天气，注意环境纵深与背景层次",
+}
+
+
+def _locked(asset: DramaAsset) -> str:
+    return jload(asset.desc_json, {}).get("locked_prompt") or asset.name
+
+
 def build_image_prompt(
     project: DramaProject, shot: DramaShot, assets: dict[int, DramaAsset],
 ) -> str:
-    """文字锚：风格基底 + 场景 desc + 出场角色 locked_prompt + 情绪/运镜映射。"""
+    """文字锚（§8.3）：风格基底 + 画面描述 + 场景约束 + 角色/道具锁定描述 + 情绪/运镜。
+
+    场景约束取主场景 `profile_json.action_constraints` / `reusable_positions`，按
+    `scene_type` 追加内景/外景光线提示；道具只拼 `locked_prompt`，不附参考图。
+    字段为空时跳过，兼容 outline 之前生成的旧资产。
+    """
     parts = [STYLE_BASE.format(style=project.style or "2D国漫厚涂")]
     parts.append("画面：" + (shot.scene_desc or ""))
+
+    scene = assets.get(shot.scene_asset_id) if shot.scene_asset_id else None
+    if scene is not None and scene.kind == "scene":
+        profile = jload(scene.profile_json, {})
+        parts.append(f"场景「{scene.name}」：{_locked(scene)}")
+        constraints = (profile.get("action_constraints") or "").strip()
+        if constraints:
+            parts.append("空间限制：" + constraints)
+        positions = (profile.get("reusable_positions") or "").strip()
+        if positions:
+            parts.append("可复用位置：" + positions)
+        hint = _SCENE_TYPE_HINT.get(profile.get("scene_type") or scene.role_type or "")
+        if hint:
+            parts.append(hint)
+
+    seen: set[int] = {scene.id} if scene is not None else set()
     for aid in jload(shot.asset_ids_json, []) or []:
-        asset = assets.get(int(aid))
-        if asset is not None:
-            locked = jload(asset.desc_json, {}).get("locked_prompt") or asset.name
-            parts.append(f"角色「{asset.name}」外观：{locked}")
-    if shot.scene_asset_id:
-        scene = assets.get(shot.scene_asset_id)
-        if scene is not None:
-            locked = jload(scene.desc_json, {}).get("locked_prompt") or scene.name
-            parts.append(f"场景「{scene.name}」：{locked}")
+        try:
+            key = int(aid)
+        except (TypeError, ValueError):
+            continue
+        if key in seen:
+            continue
+        asset = assets.get(key)
+        if asset is None:
+            continue
+        seen.add(key)
+        if asset.kind == "character":
+            parts.append(f"角色「{asset.name}」外观：{_locked(asset)}")
+        elif asset.kind == "prop":
+            # 道具只拼文字锚，不附参考图
+            parts.append(f"道具「{asset.name}」：{_locked(asset)}")
+        elif asset.kind == "scene":
+            parts.append(f"场景「{asset.name}」：{_locked(asset)}")
+
     parts.append("情绪：" + EMOTION_MAP.get(shot.emotion or "calm", "平静"))
     parts.append("镜头：" + CAMERA_MAP.get(shot.camera_move or "static", "固定机位"))
     return "。".join(p for p in parts if p)
 
 
 def ref_images_for_shot(shot: DramaShot, assets: dict[int, DramaAsset]) -> list[bytes]:
-    """参考图锚：出场角色的定妆图 bytes（本地文件读取；对象存储/失败则跳过）。"""
+    """参考图锚：只取出场角色（character）的定妆图 bytes（场景/道具不作参考图）。"""
     out: list[bytes] = []
     for aid in jload(shot.asset_ids_json, []) or []:
-        asset = assets.get(int(aid))
-        if asset is None or not asset.image_path:
+        try:
+            key = int(aid)
+        except (TypeError, ValueError):
+            continue
+        asset = assets.get(key)
+        if asset is None or asset.kind != "character" or not asset.image_path:
             continue
         try:
             p = Path(asset.image_path)

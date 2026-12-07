@@ -53,15 +53,22 @@ def _claim_guard() -> asyncio.Lock:
 
 
 async def submit(
-    drama_id: str, episode_id: str, stage: str, owner_user_id: int | None,
+    drama_id: str, episode_id: str | None, stage: str, owner_user_id: int | None,
 ) -> dict:
-    """入队（幂等）：同 drama+episode+stage 有 queued/running 复用；终态重置为 queued 重跑。"""
+    """入队（幂等）：同 drama+episode+stage 有 queued/running 复用；终态重置为 queued 重跑。
+
+    `episode_id=None` 表示项目级任务（如 outline），与集级任务互不冲突。
+    """
     factory = get_session_factory()
     async with factory() as s:
+        episode_match = (
+            DramaGenerationTask.episode_id.is_(None) if episode_id is None
+            else DramaGenerationTask.episode_id == episode_id
+        )
         row = (await s.execute(
             select(DramaGenerationTask).where(
                 DramaGenerationTask.drama_id == drama_id,
-                DramaGenerationTask.episode_id == episode_id,
+                episode_match,
                 DramaGenerationTask.stage == stage,
             ).order_by(DramaGenerationTask.created_at.desc()).limit(1)
         )).scalar_one_or_none()
@@ -95,7 +102,8 @@ async def submit(
             await s.commit()
             task_id = task.id
     _wake()
-    logger.info("[drama.queue] enqueue drama=%s episode=%s stage=%s", drama_id[:8], episode_id[:8], stage)
+    logger.info("[drama.queue] enqueue drama=%s episode=%s stage=%s",
+                drama_id[:8], (episode_id or "-")[:8], stage)
     return {"task_id": task_id, "status": "queued"}
 
 
@@ -171,7 +179,8 @@ async def _loop() -> None:
                     continue
                 timeout_hours = max(1, int(settings.DRAMA_TASK_TIMEOUT_HOURS))
                 await asyncio.wait_for(
-                    run_stage(task.id, task.drama_id, task.episode_id or "", task.stage, task.owner_user_id),
+                    run_stage(task.id, task.drama_id, task.episode_id, task.stage,
+                              task.owner_user_id),
                     timeout=timeout_hours * 3600,
                 )
                 await _finish(item.id, task.id, "success")

@@ -111,32 +111,126 @@ class MockLLMProvider(BaseLLMProvider):
                 "source_ids": sids[:3] if len(sids) >= 3 else sids,
             })
 
-        # 「AI 漫剧」：剧本分镜 / 资产设定
-        if schema_name == "ScriptResult":
-            shots = [
-                {"idx": i, "scene_desc": f"第 {i} 镜画面描述", "asset_ids": [1],
-                 "scene_asset_id": 9, "emotion": "calm", "camera_move": "static",
-                 "duration_sec": 5,
-                 "lines": [{"speaker_asset_id": 0, "text": f"第 {i} 句台词", "emotion": "calm"}]}
-                for i in range(1, 13)
+        # 「AI 漫剧」：项目级四层（outline）
+        if schema_name == "OutlineResult":
+            import re as _re
+
+            mode = _re.search(r"创作模式：(\w+)", prompt)
+            characters = [
+                {
+                    "name": "林昭", "role_type": "protagonist", "gender": "male",
+                    "profile": "被逐出宗门的杂役弟子，冷静克制，靠观察与算计活下来。",
+                    "drama_function": "承担底层逆袭主线，所有冲突围绕他展开。",
+                    "tags": ["隐忍", "聪明"],
+                    "speech_style": "话少、短句、不解释，情绪压在字缝里。",
+                    "speech_flaw": "紧张时会停顿半拍，用「嗯」拖时间。",
+                    "memory_hook": "清瘦少年，粗布麻衣，左眉一道旧疤，腰间挂一枚缺口铜钱，袖口磨破。",
+                    "arc": "从被驱逐的杂役到主动设局反杀，学会利用规则而不是硬碰。",
+                    "under_pressure": "越危险越安静，先退半步再突然出手。",
+                    "addressing_rules": "称长老为「师叔」，对仇人只叫名字不称兄。",
+                    "first_episode": 1, "key_episodes": [1, 5],
+                },
+                {
+                    "name": "沈砚", "role_type": "antagonist", "gender": "male",
+                    "profile": "宗门执法堂首座，体面而冷酷，把规矩当刀使。",
+                    "drama_function": "前半程的压迫来源，逼主角一步步破局。",
+                    "tags": ["伪善", "强势"],
+                    "speech_style": "慢条斯理、爱用反问句，句尾常带笑意。",
+                    "speech_flaw": "说到关键处会捻一下袖口，暴露心虚。",
+                    "memory_hook": "高冠广袖，玄色长袍绣银纹，右手常握一卷竹简，指节泛白，目光冷硬。",
+                    "arc": "从掌控局面的执法者到被自己定的规矩反噬。",
+                    "under_pressure": "先搬出宗规压人，压不住就动手。",
+                    "addressing_rules": "称主角「林师弟」，心里称他「杂役」。",
+                    "first_episode": 1, "key_episodes": [3, 6],
+                },
+            ]
+            scenes = [
+                {
+                    "name": "老宅客厅", "scene_type": "interior",
+                    "drama_function": "主角与沈砚第一次正面交锋的封闭空间。",
+                    "action_constraints": "沙发与电视之间留一条窄通道，主角只能贴着墙走。",
+                    "reusable_positions": "门口逆光位、沙发前对峙位、窗边退守位三个固定机位。",
+                    "locked_prompt": "旧式客厅，掉漆木沙发靠墙，电视柜歪斜，窗外阴天，地面有灰，墙面受潮。",
+                    "first_episode": 1, "key_episodes": [1],
+                },
+            ]
+            props = [
+                {
+                    "name": "缺口铜钱", "prop_type": "key",
+                    "drama_function": "主角身份的唯一物证，也是翻盘伏笔。",
+                    "usage_boundary": "只作为身份线索出现，不能凭空解决冲突，也不能许愿。",
+                    "locked_prompt": "黄铜色古钱，边缘缺一角，表面磨得发亮，穿一根旧麻绳，绳结发黑。",
+                    "first_episode": 1, "key_episodes": [1, 5],
+                },
             ]
             return output_schema.model_validate({
-                "title": "除名之日", "synopsis": "杂役弟子被逐出宗门，一头会说话的猪开口叫他主人。",
-                "prev_summary": "少年与猪踏上修仙路。", "shots": shots,
+                "outline": {
+                    "synopsis": "被逐出宗门的杂役弟子林昭，凭一枚缺口铜钱与过人的观察力，"
+                                "在老宅与执法堂首座沈砚层层周旋，最终利用宗规反噬对手。",
+                    "selling_points": ["底层逆袭", "规则反杀", "身份悬念"],
+                    "protagonist": "被逐出宗门、只剩一枚缺口铜钱的杂役弟子林昭。",
+                    "antagonist_force": "以宗规为刀、掌控执法堂的沈砚。",
+                    "genre_taste": "玄幻/东方玄幻，男频，快节奏打脸与智斗。",
+                    "creation_mode": mode.group(1) if mode else "original",
+                    "source_note": "",
+                },
+                "characters": characters,
+                "scenes": scenes,
+                "props": props,
             })
 
-        if schema_name == "AssetResult":
+        # 「AI 漫剧」：每集 ⑤（分场正文 + 逐镜分镜），引用 prompt 里的真实资产 id
+        if schema_name == "ScriptResult":
+            import re as _re
+
+            idx_match = _re.search(r"第 (\d+) 集", prompt)
+            dur_match = _re.search(r"目标时长：(\d+) 秒", prompt)
+            idx = int(idx_match.group(1)) if idx_match else 1
+            duration = int(dur_match.group(1)) if dur_match else 90
+            char_ids = [int(x) for x in _re.findall(r"角色 id=(\d+)", prompt)] or [1]
+            scene_ids = [int(x) for x in _re.findall(r"场景 id=(\d+)", prompt)] or [1]
+            prop_ids = [int(x) for x in _re.findall(r"道具 id=(\d+)", prompt)]
+            char = char_ids[0]
+            scene = scene_ids[0]
+            prop = prop_ids[0] if prop_ids else None
+            scenes = [
+                {
+                    "scene_no": f"{idx}-{i}", "scene_asset_id": scene, "time": "夜",
+                    "characters": char_ids[:1],
+                    "content": f"第 {i} 场：林昭在老宅与沈砚对峙，局势逐步收紧。",
+                }
+                for i in range(1, 4)
+            ]
+            shots = []
+            for i in range(1, 7):
+                asset_ids = [char] + ([prop] if prop else [])
+                shots.append({
+                    "idx": i,
+                    "scene_no": f"{idx}-{(i - 1) // 2 + 1}",
+                    "scene_desc": f"第 {i} 镜：林昭贴着墙移动，沈砚步步逼近。",
+                    "asset_ids": asset_ids,
+                    "scene_asset_id": scene,
+                    "emotion": "tense",
+                    "camera_move": "push_in" if i % 2 else "static",
+                    "duration_sec": max(3, round(duration / 6)),
+                    "lines": [{"speaker_asset_id": char, "text": f"第 {i} 句台词。",
+                               "emotion": "tense"}],
+                })
             return output_schema.model_validate({
-                "characters": [
-                    {"name": "林小凡", "gender": "male", "desc": "被逐杂役弟子",
-                     "locked_prompt": "清秀少年，粗布麻衣，眼神坚毅，腰间别着一把生锈柴刀"},
-                    {"name": "猪九戒", "gender": "unknown", "desc": "会说话的猪",
-                     "locked_prompt": "金色毛发的猪，体型圆润，眼睛闪着金光，神态灵动"},
-                ],
-                "scenes": [
-                    {"name": "青云宗大殿外", "desc": "暴雨中的宗门广场",
-                     "locked_prompt": "暴雨如注的宗门广场，青石板路，远处巍峨殿宇，阴云压顶"},
-                ],
+                "idx": idx,
+                "title": f"第 {idx} 集 · 老宅对峙",
+                "target_duration_sec": duration,
+                "genre_taste": "玄幻/东方玄幻，快节奏智斗。",
+                "beats": ["沈砚上门问罪", "林昭示弱退让", "铜钱暴露身份"],
+                "atmosphere": "压抑、逼仄、暗流涌动",
+                "carry_over": "承接上集被逐出宗门的钩子" if idx > 1 else "",
+                "hook": "沈砚认出那枚缺口铜钱，脸色第一次变了。",
+                "asset_refs": {"character_ids": char_ids[:2], "scene_ids": [scene],
+                               "prop_ids": [prop] if prop else []},
+                "synopsis": "沈砚上门问罪，林昭以退为进，缺口铜钱意外暴露身份。",
+                "scenes": scenes,
+                "shots": shots,
+                "prev_summary": "林昭身份存疑，沈砚决定亲自盯住他。",
             })
 
         if schema_name == "BookMetadata":

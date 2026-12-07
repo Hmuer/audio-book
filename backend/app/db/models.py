@@ -985,6 +985,8 @@ class DramaProject(Base):
     budget_cny: Mapped[float] = mapped_column(Float, default=8.0)
     spent_cny: Mapped[float] = mapped_column(Float, default=0.0)
     prompt_version: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    # ① 故事大纲（JSON，含 _sources；§8.1.1）；NULL = 尚未生成 outline
+    outline_json: Mapped[str | None] = mapped_column(Text, nullable=True)
 
 
 # =====================================================================
@@ -1007,6 +1009,10 @@ class DramaEpisode(Base):
     title: Mapped[str] = mapped_column(String(256), default="")
     synopsis: Mapped[str | None] = mapped_column(Text, nullable=True)
     prev_summary: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # ⑤ 本集元信息 JSON（genre_taste/beats/atmosphere/carry_over/hook/asset_refs + _sources）
+    script_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # ⑤ 分场正文数组 JSON（供人阅读校对）
+    scenes_json: Mapped[str | None] = mapped_column(Text, nullable=True)
     duration_actual_sec: Mapped[int | None] = mapped_column(Integer, nullable=True)
     status: Mapped[str] = mapped_column(String(24), default="draft")  # 9 值
     video_status: Mapped[str] = mapped_column(String(24), default="pending_model")
@@ -1021,9 +1027,13 @@ class DramaEpisode(Base):
 
 
 class DramaAsset(Base):
-    """角色 / 场景资产：文字设定 + 定妆图 + 固定 seed + 音色（角色）。"""
+    """角色 / 场景 / 道具资产：结构化设定 + 定妆图（道具无图）+ 固定 seed + 音色（角色）。"""
     __tablename__ = "drama_assets"
-    __table_args__ = (Index("ix_drama_assets_drama", "drama_id"),)
+    __table_args__ = (
+        Index("ix_drama_assets_drama", "drama_id"),
+        # 业务键 utf8：id 稳定性依赖（重跑 outline 按 kind+name upsert，不删重建）
+        Index("ux_drama_assets_drama_kind_name", "drama_id", "kind", "name", unique=True),
+    )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     owner_user_id: Mapped[int | None] = mapped_column(
@@ -1033,10 +1043,17 @@ class DramaAsset(Base):
     kind: Mapped[str] = mapped_column(String(16))  # character | scene
     name: Mapped[str] = mapped_column(String(128))
     gender: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    # 按 kind 解释：角色 protagonist|antagonist|supporting|functional；场景 interior|exterior；道具 key|ambience
+    role_type: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    drama_function: Mapped[str | None] = mapped_column(String(256), nullable=True)
+    # 完整结构化设定 + _sources + _locked_by_user（§8.1.2–8.1.4）
+    profile_json: Mapped[str] = mapped_column(Text, default="{}")
     desc_json: Mapped[str] = mapped_column(Text, default="{}")
     voice_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
     image_path: Mapped[str | None] = mapped_column(String(512), nullable=True)
     image_seed: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    first_episode: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    key_episodes_json: Mapped[str] = mapped_column(Text, default="[]")
     status: Mapped[str] = mapped_column(String(16), default="draft")  # draft | imaged | failed
     created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow, onupdate=_utcnow)
@@ -1059,6 +1076,8 @@ class DramaShot(Base):
         String(64), ForeignKey("drama_episodes.id", ondelete="CASCADE")
     )
     idx: Mapped[int] = mapped_column(Integer)
+    # 所属分场号（如 1-1），可空；与 drama_episodes.scenes_json 对照
+    scene_no: Mapped[str | None] = mapped_column(String(16), nullable=True)
     scene_desc: Mapped[str] = mapped_column(String(1024))
     asset_ids_json: Mapped[str] = mapped_column(Text, default="[]")
     scene_asset_id: Mapped[int | None] = mapped_column(Integer, nullable=True)

@@ -691,11 +691,19 @@ MiniMax TTS 的 Token Plan 额度按 **5 小时滚动窗口**重置。日报不�
 
 ## AI 漫剧（drama）
 
-剧本 → 设定 → 分镜图 → 配音 → 图文版 MP4 的单集漫剧创作台；视频为预留接口（`BaseVideoProvider`，无视频模型时可跳过）。
+大纲设定 → 剧本 → 定妆图 → 分镜图 → 配音 → 图文版 MP4 的单集漫剧创作台；视频为预留接口（`BaseVideoProvider`，无视频模型时可跳过）。
 
-- **流程**：`script`（LLM 剧本分镜）→ `assets`（角色/场景设定）→ `shots`（分镜图，一致性三锚定）
-  → `tts`（逐镜逐句配音）→ `video`（预留，未配置返回 409）→ `compose`（ffmpeg 图文版 MP4 + SRT 字幕）；
-  依赖链校验，阶段通过 `POST /api/drama/projects/{id}/stage/{stage}` 入队，独立车道 `drama_queue_items` 串行执行。
+- **流程（7 步）**：`outline`（项目级四层：故事大纲/人物/场景/道具，一次 LLM）→
+  `script`（每集一次 LLM 产出分场正文 + 逐镜分镜）→ `assets`（只出定妆图，不再生成设定）
+  → `shots`（分镜图，一致性三锚定）→ `tts`（逐镜逐句配音）→ `video`（预留，未配置返回 409）
+  → `compose`（ffmpeg 图文版 MP4 + SRT 字幕）；依赖链校验，阶段通过
+  `POST /api/drama/projects/{id}/stage/{stage}` 入队（`outline` 为项目级任务、`episode_id` 可省），
+  独立车道 `drama_queue_items` 串行执行。
+- **五层剧本**：项目级 ①大纲/②人物/③场景/④道具落 `drama_projects.outline_json` +
+  `drama_assets(kind=character|scene|prop)`；每集 ⑤落 `drama_episodes.script_json` /
+  `scenes_json` + `drama_shots`（新增 `scene_no`）。资产按 `(drama_id, kind, name)` 业务键
+  upsert，重跑保留 id；已有 `outline_json` 再次提交返回 409，需 `?force=true`；用户经
+  `PATCH /api/drama/assets/{id}` 改过的字段记入 `_locked_by_user`，重跑不覆盖；道具不出定妆图。
 - **无视频降级**：`get_active("video")` 为空时 `video` stage 409「未配置视频模型」，
   集 `video_status=pending_model`；`compose` 在 `voiced` 状态直接出图文版（静帧 + 音轨 + 字幕）。
 - **数据表**：`drama_projects` 扩展列 + `drama_episodes / drama_assets / drama_shots /

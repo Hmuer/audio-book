@@ -1,117 +1,29 @@
-"""角色 / 场景资产设定 + 定妆图 + 音色推荐（§8.2）。"""
+"""资产定妆图（§8.2）：本阶段不再调用 LLM，也不再增删 `drama_assets` 行。
+
+资产设定由 `outline` 阶段生成（§8.1.2–8.1.4）；这里只读取已有资产出定妆图：
+- 出图范围：`kind=character` 与 `kind=scene` 且 `image_path` 为空的资产；
+- `kind=prop` 不出图（`image_path` 恒为空，分镜图只用 locked_prompt 文字锚）；
+- 角色音色推荐：只对 `voice_id` 为空的角色执行，不覆盖用户已选音色。
+"""
 from __future__ import annotations
 
-import asyncio
 import logging
 
-from pydantic import BaseModel, Field
+from sqlalchemy import select
 
 from ...core.config import settings
-from ...db.models import DramaAsset, DramaProject
+from ...db.models import DramaAsset, DramaEpisode, DramaProject
 from ...db.session import get_session_factory
-from .prompts import ASSET_PROMPT, ASSET_SYSTEM
-from .util import jdump, stable_hash
 from .usage import check_budget, estimate_cost, record_usage
+from .util import jload, stable_hash
 
 logger = logging.getLogger(__name__)
 
-
-class AssetSpec(BaseModel):
-    name: str = ""
-    gender: str = "unknown"
-    desc: str = ""
-    locked_prompt: str = ""
-
-
-class AssetResult(BaseModel):
-    characters: list[AssetSpec] = Field(default_factory=list)
-    scenes: list[AssetSpec] = Field(default_factory=list)
-
-
-def build_asset_prompt(project: DramaProject, synopsis: str, shots_brief: str) -> str:
-    from .util import jload
-
-    protagonist = jdump(jload(project.protagonist_json, {}))
-    return ASSET_PROMPT.format(
-        title=project.title or "",
-        genre_major=project.genre_major or "",
-        genre_minor=project.genre_minor or "",
-        style=project.style or "2D国漫厚涂",
-        protagonist=protagonist[:2000],
-        synopsis=(synopsis or "")[:2000],
-        shots_brief=shots_brief[:4000],
-    )
-
-
-def _validate_locked(prompt: str) -> bool:
-    return 30 <= len((prompt or "").strip()) <= 80
-
-
-async def generate_assets(llm, project: DramaProject, synopsis: str, shots_brief: str) -> AssetResult:
-    prompt = build_asset_prompt(project, synopsis, shots_brief)
-    last: Exception | None = None
-    for attempt in range(3):
-        try:
-            result = await llm.chat_structured(
-                prompt, AssetResult, system_prompt=ASSET_SYSTEM,
-                temperature=0.5, max_tokens=6000, max_retries=1,
-            )
-            for a in result.characters + result.scenes:
-                if not a.name.strip():
-                    raise ValueError("资产名称为空")
-                if not _validate_locked(a.locked_prompt):
-                    a.locked_prompt = (a.desc or a.name or "未设定")[:80].strip() or "外观锚定描述占位，请编辑补充。"
-            return result
-        except Exception as e:  # noqa: BLE001
-            last = e
-            if attempt >= 2:
-                break
-            await asyncio.sleep((2.0, 8.0)[attempt])
-    assert last is not None
-    raise RuntimeError(f"资产设定生成失败：{type(last).__name__}: {last}")
-
-
-async def persist_assets(
-    drama_id: str, owner_user_id: int | None, project: DramaProject, result: AssetResult,
-) -> int:
-    """落资产（先删旧资产整批替换），并登记 LLM 成本。"""
-    from sqlalchemy import select
-
-    factory = get_session_factory()
-    async with factory() as s:
-        await check_budget(s, drama_id)
-        old = (await s.execute(select(DramaAsset).where(DramaAsset.drama_id == drama_id))).scalars().all()
-        for a in old:
-            await s.delete(a)
-        total = 0
-        for spec in result.characters:
-            s.add(DramaAsset(
-                owner_user_id=owner_user_id, drama_id=drama_id, kind="character",
-                name=(spec.name or "")[:128], gender=spec.gender,
-                desc_json=jdump({"desc": spec.desc, "locked_prompt": spec.locked_prompt}),
-                status="draft",
-            ))
-            total += 1
-        for spec in result.scenes:
-            s.add(DramaAsset(
-                owner_user_id=owner_user_id, drama_id=drama_id, kind="scene",
-                name=(spec.name or "")[:128], gender=None,
-                desc_json=jdump({"desc": spec.desc, "locked_prompt": spec.locked_prompt}),
-                status="draft",
-            ))
-            total += 1
-        cost = estimate_cost("llm", chars=len(result.model_dump_json()))
-        await record_usage(
-            s, drama_id=drama_id, episode_id=None, stage="assets", model="llm",
-            kind="llm", calls=1, chars=len(result.model_dump_json()), cost_cny=cost,
-            owner_user_id=owner_user_id,
-        )
-        await s.commit()
-    return total
+_IMAGE_KINDS = ("character", "scene")
 
 
 async def recommend_voice(gender: str, exclude: set[str]) -> str:
-    """按性别从当前激活 TTS 音色库推荐一个音色（排除已用），复用 voice_recommender 思路但不调 LLM。"""
+    """按性别从当前激活 TTS 音色库推荐一个音色（排除已用），不调 LLM。"""
     from ...ai.factory import get_tts
 
     try:
@@ -133,7 +45,7 @@ async def generate_asset_image(
     drama_id: str, owner_user_id: int | None, asset_id: int, project: DramaProject,
     seed_offset: int = 0,
 ) -> None:
-    """生成单条资产定妆图（seed 固定；重生成增 seed_offset）。"""
+    """生成单条资产定妆图（seed 固定；重生成增 seed_offset）。道具不出图。"""
     from ...ai.factory import get_image_provider
 
     factory = get_session_factory()
@@ -141,11 +53,11 @@ async def generate_asset_image(
         asset = await s.get(DramaAsset, asset_id)
         if asset is None:
             return
+        if asset.kind == "prop":
+            raise ValueError("道具不出定妆图")
         await check_budget(s, drama_id)
-        from .util import jload
         locked = jload(asset.desc_json, {}).get("locked_prompt") or asset.name
         prompt = f"动漫风格：{project.style or '2D国漫厚涂'}。角色/场景设定图：{locked}。干净背景、细节完整。"
-        seed = asset.image_seed if asset.image_seed is not None else stable_hash(drama_id, "asset", asset_id)
         seed = stable_hash(drama_id, "asset", asset_id, seed_offset)
         await s.commit()
 
@@ -178,6 +90,64 @@ async def generate_asset_image(
             kind="image", calls=1, chars=1, cost_cny=cost, owner_user_id=owner_user_id,
         )
         await s.commit()
+
+
+async def generate_episode_assets(
+    drama_id: str, owner_user_id: int | None, episode_id: str, project: DramaProject,
+) -> dict:
+    """`assets` 阶段：为角色/场景出定妆图（跳过已有图与道具）+ 角色音色推荐。"""
+    factory = get_session_factory()
+    async with factory() as s:
+        rows = (await s.execute(
+            select(DramaAsset).where(DramaAsset.drama_id == drama_id)
+        )).scalars().all()
+        await check_budget(s, drama_id)
+
+    todo = [a for a in rows if a.kind in _IMAGE_KINDS and not a.image_path]
+    imaged = failed = 0
+    for asset in todo:
+        try:
+            await generate_asset_image(drama_id, owner_user_id, asset.id, project)
+            imaged += 1
+        except Exception as e:  # noqa: BLE001
+            failed += 1
+            logger.warning("[drama] 资产定妆图失败 asset=%s kind=%s: %s: %s",
+                           asset.id, asset.kind, type(e).__name__, e)
+
+    # 角色音色推荐（不覆盖用户已选音色；旁白音色排除）
+    used: set[str] = {project.narrator_voice_id or ""} - {""}
+    voice_assigned = 0
+    async with factory() as s:
+        chars = (await s.execute(
+            select(DramaAsset).where(
+                DramaAsset.drama_id == drama_id, DramaAsset.kind == "character",
+            )
+        )).scalars().all()
+        used |= {a.voice_id for a in chars if a.voice_id}
+        for a in chars:
+            if a.voice_id:
+                continue
+            vid = await recommend_voice(a.gender or "unknown", used)
+            if vid:
+                a.voice_id = vid
+                used.add(vid)
+                voice_assigned += 1
+        await s.commit()
+
+    async with factory() as s:
+        ep = await s.get(DramaEpisode, episode_id)
+        if ep is not None:
+            ep.status = "assets_ready"
+            ep.error = None
+            await s.commit()
+
+    logger.info("[drama] assets 完成 drama=%s imaged=%d failed=%d voices=%d",
+                drama_id[:8], imaged, failed, voice_assigned)
+    return {
+        "imaged": imaged, "failed": failed,
+        "skipped_props": sum(1 for a in rows if a.kind == "prop"),
+        "voice_assigned": voice_assigned,
+    }
 
 
 async def _save_local_image(drama_id: str, sub: str, asset_id: int, data: bytes) -> str:

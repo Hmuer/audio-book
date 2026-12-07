@@ -1,4 +1,8 @@
-"""AI 漫剧 · Prompt 与风格/情绪/运镜映射模板（§8.1/§8.3/§8.4）。"""
+"""AI 漫剧 · Prompt 与风格/情绪/运镜映射模板（§8.1/§8.3/§8.4）。
+
+五层结构：`OUTLINE_PROMPT` 产出 ①②③④（项目级一次）；`SCRIPT_PROMPT` 每集只出 ⑤
+（分场正文 + 逐镜分镜，一次调用）。资产设定不再由 LLM 汇总生成。
+"""
 from __future__ import annotations
 
 # 风格基底模板：改风格只改这里一处；{style} 由项目 style 字段注入。
@@ -29,79 +33,189 @@ CAMERA_MAP = {
 # 台词 → TTS 情绪（与 MiniMax 情绪参数对齐）
 TTS_EMOTIONS = ("calm", "happy", "sad", "angry", "fearful", "surprised", "disgusted")
 
-SCRIPT_SYSTEM = (
-    "你是资深漫剧编剧与分镜导演。你输出必须严格 JSON，字段完整可执行，"
-    "不编造信号里没有的事实；台词口语化、有钩子、每 30 秒一个钩子、结尾留钩。"
+# =====================================================================
+# outline：项目级四层（①②③④）
+# =====================================================================
+
+OUTLINE_SYSTEM = (
+    "你是资深网文/漫剧主编与设定师。你的输出必须严格 JSON，字段完整可执行；"
+    "每个字段都要能被下游直接消费（配音、出图、分镜、道具一致性），不是给人读的文章。"
+    "不编造用户没有提供的事实；用户指定的题材、集数、时长、创作模式不得改写。"
 )
 
-SCRIPT_PROMPT = """你是资深漫剧编剧与分镜导演。请为一集漫剧产出标题、梗概、前情摘要与完整分镜表。
+OUTLINE_PROMPT = """你是资深网文/漫剧主编与设定师。请为下面这部剧产出项目级设定：
+① 故事大纲、② 人物小传、③ 场景设计、④ 道具设计。
 
-项目信息：
+项目信息（用户指定，不得改写）：
 - 标题：{title}
 - 卖点：{logline}
 - 受众：{audience}
 - 题材：{genre_major} / {genre_minor}
 - 主题：{theme}
 - 钩子：{hook}
-- 主角设定：{protagonist}
 - 视觉风格：{style}
+- 总集数：{episodes_target}（由代码写入，不向你要）
+- 单集时长：{duration_target_sec} 秒（由代码写入，不向你要）
+- 创作模式：{creation_mode}（{creation_mode_note}，必须原样回填）
 
+主角设定（如有，请并入人物小传）：
+{protagonist}
 {source_block}
-
-本集：
-- 集号：第 {idx} 集
-- 目标时长：{duration_sec} 秒，按每 {shot_seconds} 秒一镜推导，镜数约 {shot_count} 个，硬上限 {max_shots} 个
-- 前情摘要：{prev_summary}
-
-节奏规则：每 5 秒一个信息点、每 30 秒一个钩子、结尾留钩；台词口语化，单句不超过 40 字。
-
 输出 JSON 结构（不要输出任何其它文字/注释/markdown）：
 {{
-  "title": "本集标题",
-  "synopsis": "本集梗概",
-  "prev_summary": "本集结尾的前情摘要（供下一集用，可空）",
-  "shots": [
+  "outline": {{
+    "synopsis": "故事简介（≤800 字）",
+    "selling_points": ["核心看点1", "核心看点2"],
+    "protagonist": "主角一句话（≤80 字）",
+    "antagonist_force": "主要阻力一句话（≤80 字）",
+    "genre_taste": "题材与口味（≤120 字）",
+    "creation_mode": "{creation_mode}",
+    "source_note": "来源说明，原创为空"
+  }},
+  "characters": [
     {{
-      "idx": 1,
-      "scene_desc": "画面描述（供出图，含角色动作与场景）",
-      "asset_ids": [1, 2],
-      "scene_asset_id": 9,
-      "emotion": "calm",
-      "camera_move": "push_in",
-      "duration_sec": 5,
-      "lines": [{{"speaker_asset_id": 0, "text": "台词", "emotion": "calm"}}]
+      "name": "角色名（≤40 字）",
+      "role_type": "protagonist|antagonist|supporting|functional",
+      "gender": "male|female|unknown",
+      "profile": "人物设定（≤300 字）",
+      "drama_function": "在本剧的作用（≤120 字）",
+      "tags": ["标签（≤12 字）"],
+      "speech_style": "语言风格（≤120 字，下游 TTS 表演提示）",
+      "speech_flaw": "说话的破绽（≤80 字，如口头禅/结巴/用词习惯）",
+      "memory_hook": "设定记忆点（30–80 字，出图一致性锚点，必须具体可画）",
+      "arc": "弧光（≤150 字）",
+      "under_pressure": "被逼急时怎么做（≤100 字）",
+      "addressing_rules": "称呼规则（≤120 字，谁叫谁什么）",
+      "first_episode": 1,
+      "key_episodes": [1]
+    }}
+  ],
+  "scenes": [
+    {{
+      "name": "场景名（≤40 字）",
+      "scene_type": "interior|exterior",
+      "drama_function": "戏剧作用（≤120 字）",
+      "action_constraints": "空间对行动的限制（≤150 字，如沙发与电视之间留有通道）",
+      "reusable_positions": "可复用动作位置（≤150 字，同一场景不同镜头复用以避免漂移）",
+      "locked_prompt": "场景外观锚描述（30–80 字）",
+      "first_episode": 1,
+      "key_episodes": []
+    }}
+  ],
+  "props": [
+    {{
+      "name": "道具名（≤40 字）",
+      "prop_type": "key|ambience",
+      "drama_function": "戏剧作用（≤120 字）",
+      "usage_boundary": "使用边界（≤150 字，防止下游滥用，如手机只接收现实约束不能联系外界）",
+      "locked_prompt": "道具外观锚描述（30–80 字）",
+      "first_episode": 1,
+      "key_episodes": []
     }}
   ]
 }}
 
 约束：
-1. 镜数 = round(duration_sec / {shot_seconds})，夹在 6 ~ {max_shots} 之间；
-2. emotion 只能是 {emotions}；camera_move 只能是 {camera_moves}；
-3. asset_ids 是出场角色/场景资产 id 数组（本集尚无资产 id 时按角色名占位：1=主角，2=第二角色，0=旁白不占用 asset id）；scene_asset_id 是主场景资产 id（可空）；
-4. 每个有台词的镜至少一条 lines；旁白 speaker_asset_id=0。
+1. characters 至少 1 个、scenes 至少 1 个、props 可为 0 个；同一项目内角色名、场景名、道具名各自唯一；
+2. role_type / scene_type / prop_type / gender / creation_mode 只能取上面列出的枚举值；
+3. memory_hook、场景与道具的 locked_prompt 必须 30–80 字，写具体可画的外观；
+4. 每层每个字段都要有实质内容，不得留空字符串、空数组或 null；
+5. 所有推断内容都是「Agent 判断」，不得声称是用户要求；用户提供的信息逐字保留。
 """
 
-ASSET_SYSTEM = (
-    "你是漫剧角色设定师与场景美术。输出必须严格 JSON，"
-    "为每个角色/场景写一段可复用的固定外观锚描述（30–80 字），保证跨镜一致性。"
+
+def render_outline_prompt(
+    *, title: str, logline: str, audience: str, genre_major: str, genre_minor: str,
+    theme: str, hook: str, style: str, episodes_target: int, duration_target_sec: int,
+    creation_mode: str, protagonist: str, source_block: str,
+) -> str:
+    return OUTLINE_PROMPT.format(
+        title=title or "",
+        logline=logline or "",
+        audience=audience or "男频",
+        genre_major=genre_major or "",
+        genre_minor=genre_minor or "",
+        theme=theme or "",
+        hook=hook or "",
+        style=style or "2D国漫厚涂",
+        episodes_target=episodes_target,
+        duration_target_sec=duration_target_sec,
+        creation_mode=creation_mode,
+        creation_mode_note=(
+            "用户提供了原著文本，本剧为改编" if creation_mode == "adaptation"
+            else "原创，无原著文本"
+        ),
+        protagonist=protagonist or "（未提供）",
+        source_block=source_block or "",
+    )
+
+
+# =====================================================================
+# script：每集只出 ⑤（分场正文 + 逐镜分镜，一次调用）
+# =====================================================================
+
+SCRIPT_SYSTEM = (
+    "你是资深漫剧编剧与分镜导演。你输出必须严格 JSON，字段完整可执行；"
+    "台词口语化、有钩子、每 30 秒一个钩子、结尾留钩。"
+    "必须使用给定的真实资产 id 引用角色/场景/道具，禁止编造 id 或使用占位数字。"
 )
 
-ASSET_PROMPT = """你是漫剧角色设定师与场景美术。请根据剧本汇总角色与场景清单，并为每条写文字设定。
+SCRIPT_PROMPT = """你是资深漫剧编剧与分镜导演。请为第 {idx} 集产出：本集元信息 + 分场正文 + 逐镜分镜。
 
-项目信息：标题 {title}，题材 {genre_major}/{genre_minor}，风格 {style}。
-主角设定（如有，请并入角色清单）：{protagonist}
-剧本梗概：{synopsis}
-分镜出场信息（scene_desc / lines）：{shots_brief}
+项目级设定（只读，不得改写）：
+{outline_block}
 
-输出 JSON（不要输出其它文字）：
+可用资产（引用时必须使用这里的真实 id）：
+{assets_block}
+
+本集要求：
+- 集号：第 {idx} 集
+- 目标时长：{duration_sec} 秒，按每 {shot_seconds} 秒一镜推导，镜数约 {shot_count} 个，硬上限 {max_shots} 个（不得少于 6 个）
+- 前情摘要：{prev_summary}
+- 上集钩子（本集 carry_over 的依据）：{prev_hook}
+
+节奏规则：每 5 秒一个信息点、每 30 秒一个钩子、结尾留钩；台词口语化，单句不超过 40 字。
+
+{source_block}
+输出 JSON 结构（不要输出任何其它文字/注释/markdown）：
 {{
-  "characters": [
-    {{"name": "角色名", "gender": "male|female|unknown", "desc": "外观、服装、气质（可编辑正文）", "locked_prompt": "30–80 字外观锚描述，每次出图原样拼接"}}
-  ],
+  "idx": {idx},
+  "title": "本集标题（≤60 字）",
+  "target_duration_sec": {duration_sec},
+  "genre_taste": "本集题材与口味（≤120 字）",
+  "beats": ["节拍1", "节拍2", "节拍3"],
+  "atmosphere": "核心氛围（≤80 字）",
+  "carry_over": "上集钩子回收（首集为空字符串）",
+  "hook": "本集钩子（≤150 字）",
+  "asset_refs": {{"character_ids": [1], "scene_ids": [2], "prop_ids": [3]}},
+  "synopsis": "剧情梗概（≤300 字）",
   "scenes": [
-    {{"name": "场景名", "desc": "场景描述", "locked_prompt": "30–80 字场景锚描述"}}
-  ]
+    {{"scene_no": "{idx}-1", "scene_asset_id": 2, "time": "夜", "characters": [1], "content": "本场发生的事（≤400 字）"}}
+  ],
+  "shots": [
+    {{
+      "idx": 1,
+      "scene_no": "{idx}-1",
+      "scene_desc": "画面描述（供出图，含角色动作与场景）",
+      "asset_ids": [1, 3],
+      "scene_asset_id": 2,
+      "emotion": "calm",
+      "camera_move": "push_in",
+      "duration_sec": 5,
+      "lines": [{{"speaker_asset_id": 1, "text": "台词", "emotion": "calm"}}]
+    }}
+  ],
+  "prev_summary": "本集结尾的前情摘要（供下一集用，≤500 字）"
 }}
 
-约束：角色至少 1 个、最多 8 个；场景至少 1 个、最多 8 个；locked_prompt 必须 30–80 字。
+约束：
+1. 镜数 = round({duration_sec} / {shot_seconds})，夹在 6 ~ {max_shots} 之间；
+2. emotion 只能是 {emotions}；camera_move 只能是 {camera_moves}；
+3. asset_ids / scene_asset_id / asset_refs / scenes[].characters 只能使用上面「可用资产」里的真实 id；
+   asset_ids 可含角色、场景、道具 id；scene_asset_id 只能是场景 id；
+4. 分场 scene_no 格式为「本集号-场序」（如 {idx}-1），本集内唯一且递增；
+5. shots[].scene_no 若非空，必须是本集 scenes 里已有的场号；
+6. 每个有台词的镜至少一条 lines；旁白 speaker_asset_id=0，角色台词必须用该角色真实 id；
+7. 道具不得越界使用，遵守其 usage_boundary；
+8. target_duration_sec 必须等于 {duration_sec}，idx 必须等于 {idx}。
 """

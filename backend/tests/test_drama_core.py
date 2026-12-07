@@ -14,7 +14,7 @@ from backend.app.db.models import (
 )
 from backend.app.services.drama import queue as drama_queue
 from backend.app.services.drama.compose import compute_cues, render_srt
-from backend.app.services.drama.script import ScriptResult, ShotSpec
+from backend.app.services.drama.schemas import ScriptResult, ShotSpec
 from backend.app.services.drama.usage import (
     DramaBudgetExceeded,
     check_budget,

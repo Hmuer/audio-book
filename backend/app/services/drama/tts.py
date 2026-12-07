@@ -31,6 +31,32 @@ async def _voice_map(drama_id: str, narrator_voice_id: str | None) -> dict[int, 
     return mapping
 
 
+async def _performance_map(drama_id: str) -> dict[int, str]:
+    """角色 id → 表演提示（§8.4）：语言风格 / 破绽 / 被逼急 / 称呼规则。"""
+    factory = get_session_factory()
+    async with factory() as s:
+        rows = (await s.execute(
+            select(DramaAsset).where(
+                DramaAsset.drama_id == drama_id, DramaAsset.kind == "character",
+            )
+        )).scalars().all()
+    out: dict[int, str] = {}
+    for a in rows:
+        profile = jload(a.profile_json, {})
+        bits = []
+        if profile.get("speech_style"):
+            bits.append(f"语言风格：{profile['speech_style']}")
+        if profile.get("speech_flaw"):
+            bits.append(f"说话破绽：{profile['speech_flaw']}")
+        if profile.get("under_pressure"):
+            bits.append(f"被逼急时：{profile['under_pressure']}")
+        if profile.get("addressing_rules"):
+            bits.append(f"称呼规则：{profile['addressing_rules']}")
+        if bits:
+            out[a.id] = "；".join(bits)
+    return out
+
+
 async def synthesize_shot(
     drama_id: str, owner_user_id: int | None, shot_id: int,
     narrator_voice_id: str | None,
@@ -40,6 +66,7 @@ async def synthesize_shot(
 
     tts = get_tts()
     factory = get_session_factory()
+    perf_map = await _performance_map(drama_id)
     async with factory() as s:
         shot = await s.get(DramaShot, shot_id)
         if shot is None:
@@ -59,9 +86,11 @@ async def synthesize_shot(
         if not voice_id:
             raise RuntimeError(f"台词无可用音色（speaker_asset_id={speaker}），请先在设定页绑定角色音色")
         emotion = line.get("emotion") or "calm"
+        # 表演提示只对角色台词下发（旁白 speaker=0 无角色设定）
+        instruction = perf_map.get(speaker) if speaker else None
         try:
             mp3, _dur = await tts.synthesize_to_bytes(
-                text, voice_id, emotion=emotion,
+                text, voice_id, emotion=emotion, instruction_text=instruction,
             )
         except Exception as e:  # noqa: BLE001
             await _mark_shot_audio_failed(shot_id, f"{type(e).__name__}: {e}")

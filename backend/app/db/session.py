@@ -1,3 +1,4 @@
+import json
 import logging
 
 from sqlalchemy import event, inspect, text
@@ -138,6 +139,23 @@ _DRAMA_PROJECT_NEW_COLUMNS = {
     "budget_cny": "REAL DEFAULT 8.0",
     "spent_cny": "REAL DEFAULT 0.0",
     "prompt_version": "VARCHAR(16)",
+    "outline_json": "TEXT",
+}
+
+# 五层剧本结构新增列（§6.2.1）——旧库启动自动 ALTER 补列
+_DRAMA_EPISODE_NEW_COLUMNS = {
+    "script_json": "TEXT",
+    "scenes_json": "TEXT",
+}
+_DRAMA_ASSET_NEW_COLUMNS = {
+    "role_type": "VARCHAR(32)",
+    "drama_function": "VARCHAR(256)",
+    "profile_json": "TEXT DEFAULT '{}'",
+    "first_episode": "INTEGER",
+    "key_episodes_json": "TEXT DEFAULT '[]'",
+}
+_DRAMA_SHOT_NEW_COLUMNS = {
+    "scene_no": "VARCHAR(16)",
 }
 
 # 需要在旧库上补建的索引（SQLAlchemy 的 create_all 只对「新建的表」建索引，
@@ -246,7 +264,78 @@ _NEW_INDEXES: tuple[tuple[str, str, str], ...] = (
         "drama_usage",
         "CREATE INDEX IF NOT EXISTS ix_drama_usage_episode ON drama_usage (episode_id)",
     ),
+    # 五层剧本：资产业务键唯一（id 稳定性依赖；补建前需先去重，§6.2.1）
+    (
+        "ux_drama_assets_drama_kind_name",
+        "drama_assets",
+        "CREATE UNIQUE INDEX IF NOT EXISTS ux_drama_assets_drama_kind_name "
+        "ON drama_assets (drama_id, kind, name)",
+    ),
 )
+
+
+def _dedupe_drama_assets_sync(conn, tables) -> None:
+    """补建 (drama_id, kind, name) 唯一索引前先合并存量重复资产。
+
+    旧逻辑每次整批替换资产，理论上不会残留重复；这里做防御性处理：保留 id
+    最小的一行，把分镜里对重复 id 的引用改指向保留行，再删除重复行。
+    任何一步失败只告警，不中断启动（索引建不上会在下次启动再试）。
+    """
+    if "drama_assets" not in tables:
+        return
+    try:
+        groups = conn.execute(text(
+            "SELECT drama_id, kind, name, MIN(id) AS keep_id FROM drama_assets "
+            "GROUP BY drama_id, kind, name HAVING COUNT(*) > 1"
+        )).fetchall()
+    except Exception as e:  # noqa: BLE001
+        logger.warning("[schema] 检查重复漫剧资产失败: %s", e)
+        return
+    if not groups:
+        return
+    merged = 0
+    for drama_id, kind, name, keep_id in groups:
+        try:
+            rows = conn.execute(text(
+                "SELECT id FROM drama_assets WHERE drama_id=:d AND kind=:k "
+                "AND name=:n AND id<>:keep"
+            ), {"d": drama_id, "k": kind, "n": name, "keep": int(keep_id)}).fetchall()
+        except Exception as e:  # noqa: BLE001
+            logger.warning("[schema] 查询重复漫剧资产失败: %s", e)
+            continue
+        dup_ids = [int(r[0]) for r in rows]
+        if not dup_ids:
+            continue
+        if "drama_shots" in tables:
+            try:
+                shots = conn.execute(text(
+                    "SELECT id, asset_ids_json, scene_asset_id FROM drama_shots "
+                    "WHERE drama_id=:d"
+                ), {"d": drama_id}).fetchall()
+            except Exception as e:  # noqa: BLE001
+                logger.warning("[schema] 读取分镜引用失败: %s", e)
+                shots = []
+            for shot_id, ids_json, scene_asset_id in shots:
+                try:
+                    ids = json.loads(ids_json or "[]")
+                    if not isinstance(ids, list):
+                        ids = []
+                except (TypeError, ValueError):
+                    ids = []
+                new_ids = [int(keep_id) if (isinstance(x, int) and x in dup_ids) else x
+                           for x in ids]
+                new_scene = int(keep_id) if scene_asset_id in dup_ids else scene_asset_id
+                if new_ids != ids or new_scene != scene_asset_id:
+                    conn.execute(text(
+                        "UPDATE drama_shots SET asset_ids_json=:j, scene_asset_id=:s "
+                        "WHERE id=:i"
+                    ), {"j": json.dumps(new_ids, ensure_ascii=False),
+                        "s": new_scene, "i": shot_id})
+        for dup in dup_ids:
+            conn.execute(text("DELETE FROM drama_assets WHERE id=:i"), {"i": dup})
+        merged += len(dup_ids)
+    if merged:
+        logger.warning("[schema] 合并重复漫剧资产 %d 行后补建唯一索引", merged)
 
 
 def _drop_stale_notnull_columns_sync(conn, insp, tables) -> tuple[list[str], list[str]]:
@@ -375,6 +464,20 @@ def _migrate_existing_sync(conn) -> None:
         for col, ddl in _DRAMA_PROJECT_NEW_COLUMNS.items():
             if col not in existing_cols:
                 conn.execute(text(f"ALTER TABLE drama_projects ADD COLUMN {col} {ddl}"))
+
+    for _table, _columns in (
+        ("drama_episodes", _DRAMA_EPISODE_NEW_COLUMNS),
+        ("drama_assets", _DRAMA_ASSET_NEW_COLUMNS),
+        ("drama_shots", _DRAMA_SHOT_NEW_COLUMNS),
+    ):
+        if _table in tables:
+            existing_cols = {c["name"] for c in insp.get_columns(_table)}
+            for col, ddl in _columns.items():
+                if col not in existing_cols:
+                    conn.execute(text(f"ALTER TABLE {_table} ADD COLUMN {col} {ddl}"))
+
+    # 五层剧本：唯一索引前先合并重复资产（否则 CREATE UNIQUE INDEX 失败）
+    _dedupe_drama_assets_sync(conn, tables)
 
     # F-2：补建缺失索引。CREATE INDEX IF NOT EXISTS 本身幂等，重复启动无副作用；
     # 仍先确认表存在，避免在极老/残缺库上报错中断整个迁移。
