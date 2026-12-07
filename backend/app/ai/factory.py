@@ -57,11 +57,17 @@ def register_video_provider(provider_name: str, factory_fn: Callable[[], BaseVid
 
 
 def _magpie_video_factory() -> BaseVideoProvider | None:
-    """magpie 视频通道：需 DRAMA_VIDEO_MODEL 非空 + magpie base_url/api_key 可解析。"""
+    """magpie 视频通道：需能解析出模型 + magpie base_url/api_key 可解析。
+
+    模型优先级（W54）：`ACTIVE_VIDEO_MODEL`（设置页「激活视频」，唯一用户入口）
+    优先；它为空时才回退 `DRAMA_VIDEO_MODEL`（AI漫剧组的脚本/高级覆盖值）；
+    两者都空 → None（video 阶段 409「未配置视频模型」）。
+    """
     from ..core.config import settings
     from .providers.magpie_video import MagpieVideoProvider, resolve_magpie_credentials
 
-    model = (settings.DRAMA_VIDEO_MODEL or "").strip()
+    model = (settings.ACTIVE_VIDEO_MODEL or "").strip() or \
+        (settings.DRAMA_VIDEO_MODEL or "").strip()
     if not model:
         return None
     creds = resolve_magpie_credentials()
@@ -76,8 +82,8 @@ def get_video() -> BaseVideoProvider | None:
     """返回激活视频厂商的 provider 实例；未激活 / 未配置模型 / 无 adapter 时返回 None。
 
     - 激活厂商 provider id 为 `magpie`/`opendesign`（或 base_url 含 magpie）→
-      MagpieVideoProvider；需 `DRAMA_VIDEO_MODEL` 非空（空 = 未配置）且能解析到
-      magpie base_url/api_key；
+      MagpieVideoProvider；模型取 `ACTIVE_VIDEO_MODEL`，为空再回退 `DRAMA_VIDEO_MODEL`
+      （两者都空 = 未配置），并需解析到 magpie base_url/api_key；
     - 其它厂商走 `_VIDEO_REGISTRY` 注册的工厂。
     """
     from ..core.config import get_active

@@ -436,6 +436,7 @@ CREATE INDEX ix_drama_usage_episode ON drama_usage(episode_id);
 - `config.get_active()` 扩展支持 `kind="video"`：优先读 `active.video`，回退扁平 `ACTIVE_VIDEO_*`（与 tts/llm 相同的 fallback 顺序）。
 - **即使用户没有任何视频厂商 key，配置项、卡片、激活指针也要就位并可保存**；未激活时 `get_active("video")` 返回 `(None, None, None)`，前端据此显示「待配置视频模型」。
 - 现有 `PUT /api/settings` 保存链路无需新接口；`ProviderModelsEditor` 增加「激活视频」区块（布局对齐「激活 LLM」）。
+- **模型优先级（W54）**：实际取模型 `ACTIVE_VIDEO_MODEL`（设置页「激活视频」）优先，为空才回退 `DRAMA_VIDEO_MODEL`（AI漫剧组，脚本/高级覆盖），两者都空 → video 阶段 409；`PUT /api/providers` 保存「激活视频」时同步写 `DRAMA_VIDEO_MODEL`，避免两处脱节。
 - **实现提醒**：`_parse_providers_config()` 的 active `setdefault` 目前只补 `image`，本次需 **4 处同步加 `"video": {}`**（空结构初始化、非 dict 解析失败回退结构、`setdefault` 默认 dict、active 默认模板）——漏任何一处都会在保存后重启时丢失 `active.video`。`get_active("video")` 的扁平 fallback 顺序照 tts/llm：`active.video` 优先 → `ACTIVE_VIDEO_PROVIDER / ACTIVE_VIDEO_MODEL` 回退。
 
 ---

@@ -2435,7 +2435,11 @@ _EDITABLE_SETTINGS = {
     "DRAMA_IMAGE_CONCURRENCY": ("int", "AI漫剧", "分镜图/资产图生成并发"),
     "DRAMA_IMAGE_TIMEOUT_SECONDS": ("int", "AI漫剧", "单图生成超时（秒）"),
     "DRAMA_VIDEO_TIMEOUT_SECONDS": ("int", "AI漫剧", "单镜视频轮询超时（秒，默认 2100=35 分钟）"),
-    "DRAMA_VIDEO_MODEL": ("str", "AI漫剧", "视频模型 id（经 magpie 通道，默认 Seedance 2.5 Flash；空=未配置）"),
+    "DRAMA_VIDEO_MODEL": (
+        "str", "AI漫剧",
+        "视频模型 id（高级覆盖）：默认跟随「模型配置」里激活的视频模型，"
+        "此处填写可单独覆盖（脚本用）；都为空=未配置",
+    ),
     "DRAMA_VIDEO_POLL_INTERVAL_SEC": ("int", "AI漫剧", "单镜视频首轮轮询间隔（秒，指数退避封顶 30 秒）"),
     "DRAMA_VIDEO_RESOLUTION": ("str", "AI漫剧", "视频输出分辨率（720p/1080p；模型不支持时回退该模型默认值）"),
     "DRAMA_VIDEO_CONCURRENCY": ("int", "AI漫剧", "单集视频并发镜数（1–5，越界自动夹取）"),
@@ -2636,6 +2640,10 @@ async def update_providers(
     settings.ACTIVE_LLM_MODEL = llm_a.get("model_id") or ""
     settings.ACTIVE_VIDEO_PROVIDER = video_a.get("provider_id") or ""
     settings.ACTIVE_VIDEO_MODEL = video_a.get("model_id") or ""
+    # W54：`active.video` 是唯一用户入口，保存时同步写入 DRAMA_VIDEO_MODEL，
+    # 避免「设置页显示 A、漫剧实际用 B」。DRAMA_VIDEO_MODEL 仅作脚本/高级覆盖，
+    # 通过设置页保存会被这里的激活值覆盖（两处保持一致）。
+    settings.DRAMA_VIDEO_MODEL = settings.ACTIVE_VIDEO_MODEL
     # 让新的激活 LLM 厂商/模型/思考开关即时生效（否则单例会缓存旧实例）
     try:
         from ..ai.factory import invalidate_llm_cache

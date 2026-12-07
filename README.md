@@ -802,6 +802,14 @@ NOVEL_TTS_HOME="${NOVEL_TTS_HOME:-$HOME/.novel-tts}" \
   轮询从 `DRAMA_VIDEO_POLL_INTERVAL_SEC`（默认 10s）指数退避、封顶 30 秒；单镜上限
   `DRAMA_VIDEO_TIMEOUT_SECONDS`（默认 2100s = 35 分钟），就绪后取回 MP4 落
   `drama/{id}/video/`（约 6MB/5 秒）。
+- **视频模型：以「激活视频」为唯一入口**：实际用的模型按
+  `ACTIVE_VIDEO_MODEL`（设置页「模型配置 → 激活视频」）→ 为空才回退 `DRAMA_VIDEO_MODEL`
+  （「AI漫剧」组，脚本/高级覆盖）→ 两者都空则 video 阶段 409「未配置视频模型」。
+  通过设置页保存「激活视频」时，后端会把 `DRAMA_VIDEO_MODEL` 同步成同一个 model_id，
+  保证两处不会脱节；因此**手工在「AI漫剧」组填的覆盖值，一旦有人在「模型配置」页保存，
+  就会被激活值覆盖**。图片侧没有这个问题：封面、漫剧分镜图/定妆图都只读
+  `active.image`（`get_image_provider()` 内部走 `get_active("image")`），不存在第二份配置。
+
 - **单价按模型区分**：`DRAMA_MODEL_PRICES` 保留全局单价，并新增
   `video_per_sec_by_model` / `image_per_call_by_model` 按 model id **精确匹配**覆盖，
   未命中才回退全局 `video_per_sec` / `image_per_call`。默认值为实测价：
