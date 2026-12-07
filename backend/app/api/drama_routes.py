@@ -127,6 +127,8 @@ def _shot_public(s: DramaShot) -> dict:
         "lines": jload(s.lines_json, []),
         "image_path": s.image_path, "image_status": s.image_status, "image_seed": s.image_seed,
         "audio_path": s.audio_path, "audio_status": s.audio_status,
+        "audio_warn": s.audio_warn,
+        "speaker_warnings": jload(s.speaker_warn_json, []),
         "video_path": s.video_path, "video_status": s.video_status, "video_task_id": s.video_task_id,
         "error": s.error,
     }

@@ -796,15 +796,25 @@ NOVEL_TTS_HOME="${NOVEL_TTS_HOME:-$HOME/.novel-tts}" \
   `pitch_ratio`、豆包 v3 `post_process.pitch`、MiniMax `voice_setting.pitch`。
   ⚠️ **局限**：豆包 2.0 官方音色库没有真正的老年男声，老年男性只能用「中年男声 + pitch 下调 2~3 半音 +
   语速 0.9」逼近，`pitch` 不是真老年音色；追求更强区分度需接入音色复刻/老年音色资源。
+- **配音质量校验（只标注、不阻断）**：`tts` 阶段合成后比对音频实际时长与 `shot.duration_sec`：
+  超过 90% → `drama_shots.audio_warn` 标「配音超长 X.Xs / 镜头 Ys」并 warning（**不静默截断**）；
+  低于 30% → 标「配音过短 X.Xs / 镜头 Ys，可能台词缺失」。`script` 落库时校验每句
+  `speaker_asset_id` 必须在本镜 `asset_ids` 或所属场景 `characters` 中（旁白 `0` 跳过），
+  缺席说话人写入 `drama_shots.speaker_warn_json` 并 warning，不阻塞生成。两处标注通过
+  `GET /api/drama/episodes/{id}` 的 `audio_warn` / `speaker_warnings` 字段返回。
 - **完整版成片（分镜视频 + 配音 + 字幕）**：`compose` 阶段按 `drama_episodes.video_status`
   选版本——`ready` 走 `compose_video_mp4`，否则仍走 `compose_storyboard_mp4`（图文版，行为不变）。
   完整版逐镜优先用 `drama_shots.video_path`；该镜无可用视频、或视频损坏/解码失败时回退该镜
   `image_path` 静帧并记 warning，**不整集失败**。统一规格：按项目 `aspect_ratio` 缩放补边、
   24fps、yuv420p；每段时长以 `shot.duration_sec` 为准——视频短则末帧冻结补齐、长则截断。
-  音轨由 `DRAMA_COMPOSE_AUDIO_MODE` 控制：`mix`（默认）= 视频环境声 0.2 + TTS 对白 1.0
-  `amix` 混合；`tts_only` = 丢弃视频音轨；`video_only` = 只留视频原音。该镜无 TTS 音频时
-  直接用视频原音轨（不静音）；TTS 短于段长补静音、长于段长截断并 warning 记 shot id。
-  拼接后总时长 = 各镜 `duration_sec` 之和（实测偏差 < 0.05s），产物仍为
+  音轨由 `DRAMA_COMPOSE_AUDIO_MODE` 控制：`mix`（默认）= 环境底基础 0.35，并以 TTS 为侧链经
+  `sidechaincompress` 做 **ducking**（对白出现时环境声自动下压），再与对白 `amix`；
+  `tts_only` = 丢弃视频音轨；`video_only` = 只留视频原音。该镜无 TTS 音频时直接用视频原音轨
+  （不静音）；TTS 短于段长补静音、长于段长截断并 warning 记 shot id。
+  拼接后统一过一遍终混 `loudnorm=I=-16:TP=-1:LRA=11`（视频流 `copy`、音频重编码），
+  输出约 **-16 LUFS**、true peak ≤ **-1 dBTP**；每集合成后记一条审计日志
+  （各镜音频时长 + 超长/过短标记 + 实测整体响度）。实测真实对白 2 镜：9.08s、-15.95 LUFS、
+  TP -3.64 dBTP。拼接后总时长 = 各镜 `duration_sec` 之和（实测偏差 < 0.2s），产物仍为
   `ep{episode_id[:8]}_full.mp4`，SRT/sidecar/归档照旧，字幕暂不烧录。
 - **无视频降级**：`get_video()` 为空时 `video` stage 409「未配置视频模型」，
   集 `video_status=pending_model`；`compose` 在 `voiced` 状态直接出图文版（静帧 + 音轨 + 字幕）。

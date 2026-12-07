@@ -157,6 +157,10 @@ def _finalize_compose(
 
 _COMPOSE_FPS = 24
 _AUDIO_MODES = ("mix", "tts_only", "video_only")
+# 终混目标：约 -16 LUFS，true peak ≤ -1 dBTP（行业交付标准）
+_LOUDNORM_FILTER = "loudnorm=I=-16:TP=-1:LRA=11"
+# mix 有对白时环境底的基础音量（再经 sidechaincompress 在对白出现时自动下压）
+_DUCK_ENV_VOLUME = 0.35
 
 
 def _compose_audio_mode() -> str:
@@ -185,6 +189,25 @@ def _ffprobe_media(path: Path) -> dict:
     return {"has_video": "video" in types, "has_audio": "audio" in types, "duration_s": dur}
 
 
+def _measure_loudness(path: Path) -> dict | None:
+    """读成片整体响度（loudnorm 分析模式，只解码不写文件）；失败返回 None。"""
+    try:
+        proc = subprocess.run(
+            ["ffmpeg", "-hide_banner", "-nostats", "-i", str(path),
+             "-af", f"{_LOUDNORM_FILTER}:print_format=json", "-f", "null", "-"],
+            capture_output=True, text=True,
+        )
+        if proc.returncode != 0:
+            return None
+        text = proc.stderr or ""
+        start, end = text.rfind("{"), text.rfind("}")
+        if start < 0 or end <= start:
+            return None
+        return json.loads(text[start:end + 1])
+    except Exception:  # noqa: BLE001
+        return None
+
+
 def _build_video_segment(
     seg: Path, media: Path, *, is_image: bool, dur: int, has_video_audio: bool,
     tts: Path | None, audio_mode: str, vf: str,
@@ -192,8 +215,11 @@ def _build_video_segment(
     """生成统一规格的完整版单镜片段（24fps / yuv420p / 时长=dur，音轨按模式）。"""
     use_tts = bool(tts is not None and audio_mode != "video_only")
     use_video_audio = bool(has_video_audio and audio_mode != "tts_only")
-    # mix 且有对白时视频环境声压到 0.2；无对白时保留原音轨音量（不静音）
-    video_vol = 0.2 if (audio_mode == "mix" and use_tts and has_video_audio) else 1.0
+    # mix 且有对白时环境底先压低，再经侧链压缩在对白出现时自动降低；无对白保留原音轨
+    video_vol = (
+        _DUCK_ENV_VOLUME
+        if (audio_mode == "mix" and use_tts and has_video_audio) else 1.0
+    )
 
     inputs: list[str] = (["-loop", "1", "-i", str(media)] if is_image else ["-i", str(media)])
     if use_tts:
@@ -219,7 +245,19 @@ def _build_video_segment(
             f"asetpts=N/SR/TB,volume=1.0[ta]"
         )
         labels.append("[ta]")
-    if len(labels) == 2:
+
+    # mix 且有对白：用 TTS 作为侧链对白触发环境底下压（ducking），再与对白混合
+    ducking = bool(audio_mode == "mix" and use_tts and use_video_audio)
+    if ducking:
+        chains.append("[ta]asplit=2[ta_side][ta_mix]")
+        chains.append(
+            "[va][ta_side]sidechaincompress=threshold=0.05:ratio=6:"
+            "attack=20:release=400[ducked]"
+        )
+        chains.append(
+            "[ducked][ta_mix]amix=inputs=2:duration=longest:dropout_transition=0[a]"
+        )
+    elif len(labels) == 2:
         chains.append("[va][ta]amix=inputs=2:duration=longest:dropout_transition=0[a]")
     elif labels:
         chains.append(f"{labels[0]}anull[a]")
@@ -243,6 +281,23 @@ def _build_video_segment(
     _run_ffmpeg(args, seg.parent)
 
 
+def _master_audio(out: Path) -> None:
+    """终混后处理：全片响度标准化到 -16 LUFS / TP -1 dBTP（视频流直接拷贝）。"""
+    tmp = out.with_name(out.stem + ".master.mp4")
+    _run_ffmpeg([
+        "-i", str(out),
+        "-map", "0:v:0", "-map", "0:a:0",
+        "-c:v", "copy",
+        "-af", _LOUDNORM_FILTER,
+        "-c:a", "aac", "-b:a", "192k", "-ar", "44100", "-ac", "2",
+        "-movflags", "+faststart",
+        str(tmp),
+    ], out.parent)
+    if not tmp.is_file():
+        raise RuntimeError("响度标准化产物未生成")
+    tmp.replace(out)
+
+
 async def compose_video_mp4(
     drama_id: str, episode_id: str, aspect_ratio: str, variant: str = "full",
 ) -> str:
@@ -262,11 +317,13 @@ async def compose_video_mp4(
     audio_mode = _compose_audio_mode()
 
     seg_files: list[str] = []
+    checks: list[dict] = []
     for i, shot in enumerate(shots):
         seg = seg_dir / f"seg_{i:03d}.mp4"
         dur = max(1, int(shot.duration_sec or 5))
         audio = Path(shot.audio_path) if shot.audio_path else None
         tts = audio if (audio is not None and audio.is_file()) else None
+        tts_ms = 0
         if tts is not None:
             try:
                 tts_ms = mp3_duration_ms(tts.read_bytes())
@@ -277,6 +334,13 @@ async def compose_video_mp4(
                     "[drama] TTS 长于段长，已截断：shot=%s tts_ms=%d dur=%ds",
                     shot.id, tts_ms, dur,
                 )
+        flags = []
+        if tts_ms > dur * 1000 * 0.9:
+            flags.append("overlong")
+        if tts_ms and tts_ms < dur * 1000 * 0.3:
+            flags.append("short")
+        checks.append({"idx": shot.idx, "tts_ms": tts_ms, "shot_ms": dur * 1000,
+                       "flags": flags})
 
         img = Path(shot.image_path) if shot.image_path else None
         video = Path(shot.video_path) if shot.video_path else None
@@ -327,5 +391,31 @@ async def compose_video_mp4(
     if not out.is_file():
         raise RuntimeError("合成产物未生成")
 
+    # 终混：全片响度标准化（-16 LUFS / TP -1 dBTP），再做交付
+    await asyncio.to_thread(_master_audio, out)
     _finalize_compose(out, drama_id, episode_id, variant, aspect_ratio, shots)
+
+    # 每集合成后一条审计日志：各镜音频时长/超长过短 + 终混整体响度
+    loud = await asyncio.to_thread(_measure_loudness, out)
+    try:
+        total_s = float(_ffprobe_media(out).get("duration_s") or 0.0)
+    except Exception:  # noqa: BLE001
+        total_s = 0.0
+    shot_desc = ",".join(
+        f"#{c['idx']}:{c['tts_ms'] / 1000:.1f}/{c['shot_ms'] / 1000:.1f}s"
+        + (f"({'+'.join(c['flags'])})" if c["flags"] else "")
+        for c in checks
+    )
+    if loud:
+        logger.info(
+            "[drama] 终混合成完成 ep=%s mode=%s segs=%d dur=%.2fs "
+            "loudness=%s LUFS tp=%s dBTP shots=[%s]",
+            episode_id[:8], audio_mode, len(seg_files), total_s,
+            loud.get("input_i"), loud.get("input_tp"), shot_desc,
+        )
+    else:
+        logger.info(
+            "[drama] 终混合成完成 ep=%s mode=%s segs=%d dur=%.2fs loudness=未知 shots=[%s]",
+            episode_id[:8], audio_mode, len(seg_files), total_s, shot_desc,
+        )
     return str(out)

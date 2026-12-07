@@ -212,6 +212,41 @@ async def generate_script(
     raise RuntimeError(f"剧本生成失败：{type(last).__name__}: {last}")
 
 
+def speaker_binding_warnings(
+    spec, scene_chars: dict[str, set[int]], scene_chars_by_asset: dict[int, set[int]],
+) -> list[dict]:
+    """说话人绑定校验：台词 speaker 必须在本镜 asset_ids 或所属场景 characters 中。
+
+    旁白（speaker_asset_id=0）跳过。只标注、不阻断生成。
+    """
+    allowed: set[int] = set()
+    for aid in (spec.asset_ids or []):
+        try:
+            allowed.add(int(aid))
+        except (TypeError, ValueError):
+            continue
+    if spec.scene_no:
+        allowed |= scene_chars.get(spec.scene_no, set())
+    if spec.scene_asset_id is not None:
+        allowed |= scene_chars_by_asset.get(int(spec.scene_asset_id), set())
+
+    out: list[dict] = []
+    for j, line in enumerate(spec.lines or []):
+        try:
+            spk = int(line.speaker_asset_id or 0)
+        except (TypeError, ValueError):
+            spk = 0
+        if not spk or spk in allowed:
+            continue
+        out.append({
+            "line_index": j,
+            "speaker_asset_id": spk,
+            "text": (line.text or "").strip()[:60],
+            "note": "说话人不在本镜出场角色/所属场景角色中",
+        })
+    return out
+
+
 async def persist_script(
     drama_id: str, owner_user_id: int | None, episode_id: str, result: ScriptResult,
 ) -> int:
@@ -256,7 +291,21 @@ async def persist_script(
         for shot in old:
             await s.delete(shot)
         await s.flush()
+        scene_chars: dict[str, set[int]] = {}
+        scene_chars_by_asset: dict[int, set[int]] = {}
+        for block in result.scenes:
+            chars = {int(x) for x in (block.characters or [])}
+            if block.scene_no:
+                scene_chars[block.scene_no] = chars
+            if block.scene_asset_id is not None:
+                scene_chars_by_asset[int(block.scene_asset_id)] = chars
         for i, spec in enumerate(result.shots, 1):
+            warns = speaker_binding_warnings(spec, scene_chars, scene_chars_by_asset)
+            if warns:
+                logger.warning(
+                    "[drama] 说话人绑定告警 episode=%s shot_idx=%d: %s",
+                    episode_id[:8], i, warns,
+                )
             s.add(DramaShot(
                 owner_user_id=owner_user_id,
                 drama_id=drama_id,
@@ -270,6 +319,7 @@ async def persist_script(
                 camera_move=spec.camera_move,
                 duration_sec=int(spec.duration_sec or 5),
                 lines_json=jdump([line.model_dump() for line in spec.lines]),
+                speaker_warn_json=jdump(warns),
                 image_status="pending",
                 audio_status="pending",
             ))

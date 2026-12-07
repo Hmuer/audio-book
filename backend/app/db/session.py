@@ -170,6 +170,8 @@ _DRAMA_SHOT_NEW_COLUMNS = {
     "image_key": "VARCHAR(512)",
     "audio_key": "VARCHAR(512)",
     "video_key": "VARCHAR(512)",
+    "audio_warn": "VARCHAR(256)",
+    "speaker_warn_json": "TEXT DEFAULT '[]'",
 }
 
 # 需要在旧库上补建的索引（SQLAlchemy 的 create_all 只对「新建的表」建索引，

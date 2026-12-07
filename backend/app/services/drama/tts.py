@@ -20,6 +20,19 @@ _SENTENCE_GAP_MS = 250
 _PARAGRAPH_GAP_MS = 1500
 
 
+def _audio_fit_note(duration_ms: int, shot_ms: int) -> str | None:
+    """对白容量校验：超长（>90% 镜长）/ 过短（<30% 镜长）返回人读标注。"""
+    if shot_ms <= 0 or duration_ms <= 0:
+        return None
+    if duration_ms > shot_ms * 0.9:
+        return f"配音超长 {duration_ms / 1000:.1f}s / 镜头 {shot_ms / 1000:.1f}s"
+    if duration_ms < shot_ms * 0.3:
+        return (
+            f"配音过短 {duration_ms / 1000:.1f}s / 镜头 {shot_ms / 1000:.1f}s，可能台词缺失"
+        )
+    return None
+
+
 async def _voice_settings_map(drama_id: str, narrator_voice_id: str | None) -> dict[int, dict]:
     """asset_id → {voice_id, speed, pitch}（0=旁白）。"""
     factory = get_session_factory()
@@ -128,6 +141,14 @@ async def synthesize_shot(
         shot.audio_path = str(path)
         shot.audio_status = "ready"
         shot.error = None
+        shot_ms = int(shot.duration_sec or 5) * 1000
+        note = _audio_fit_note(duration_ms, shot_ms)
+        shot.audio_warn = note
+        if note:
+            logger.warning(
+                "[drama] 配音容量告警 shot=%s dur_ms=%d shot_ms=%d：%s",
+                shot_id, duration_ms, shot_ms, note,
+            )
         cost = estimate_cost("tts", chars=total_chars, calls=len(lines))
         await record_usage(
             s, drama_id=drama_id, episode_id=shot.episode_id, stage="tts", model="tts",

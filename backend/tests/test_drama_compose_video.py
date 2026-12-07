@@ -98,13 +98,16 @@ async def test_storyboard_path_unchanged(_isolate_data_dir, db_session, tmp_path
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("mode,expect,absent", [
-    ("mix", ["volume=0.2", "amix=inputs=2"], ["[0:a]volume=1.0"]),
-    ("tts_only", ["[1:a]", "volume=1.0[ta]"], ["[0:a]", "amix"]),
-    ("video_only", ["[0:a]", "volume=1.0[va]"], ["[1:a]", "amix"]),
+@pytest.mark.parametrize("mode,seg_expect,seg_absent", [
+    ("mix", ["volume=0.35", "sidechaincompress", "amix=inputs=2"],
+     ["[0:a]volume=1.0"]),
+    ("tts_only", ["[1:a]", "volume=1.0[ta]"],
+     ["[0:a]", "amix", "sidechaincompress"]),
+    ("video_only", ["[0:a]", "volume=1.0[va]"],
+     ["[1:a]", "amix", "sidechaincompress"]),
 ])
 async def test_audio_mode_commands(_isolate_data_dir, db_session, tmp_path, monkeypatch,
-                                   mode, expect, absent):
+                                   mode, seg_expect, seg_absent):
     from backend.app.core.config import settings
 
     video = tmp_path / "v.mp4"
@@ -120,10 +123,14 @@ async def test_audio_mode_commands(_isolate_data_dir, db_session, tmp_path, monk
     await cm.compose_video_mp4("d1", "ep12345678", "9:16")
 
     seg = _joined(_seg_call(calls))
-    for token in expect:
+    all_cmd = " ".join(" ".join(a) for a, _c in calls)
+    for token in seg_expect:
         assert token in seg, f"{mode} 缺少 {token}: {seg}"
-    for token in absent:
+    for token in seg_absent:
         assert token not in seg, f"{mode} 不应出现 {token}: {seg}"
+    # 终混 master 必须含 loudnorm（三种模式都要）
+    assert "loudnorm=I=-16:TP=-1:LRA=11" in all_cmd
+    assert "-c:v copy" in all_cmd
 
 
 @pytest.mark.asyncio
@@ -139,9 +146,11 @@ async def test_video_without_tts_keeps_original_audio_in_mix(_isolate_data_dir, 
                          probe=lambda p: {"has_video": True, "has_audio": True, "duration_s": 4.0})
     await cm.compose_video_mp4("d1", "ep12345678", "9:16")
     seg = _joined(_seg_call(calls))
+    all_cmd = " ".join(" ".join(a) for a, _c in calls)
     assert "volume=1.0[va]" in seg
-    assert "volume=0.2" not in seg
-    assert "amix" not in seg
+    assert "volume=0.35" not in seg
+    assert "amix" not in seg and "sidechaincompress" not in seg
+    assert "loudnorm=I=-16:TP=-1:LRA=11" in all_cmd
 
 
 @pytest.mark.asyncio

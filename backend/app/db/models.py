@@ -1103,6 +1103,10 @@ class DramaShot(Base):
     audio_path: Mapped[str | None] = mapped_column(String(512), nullable=True)
     audio_key: Mapped[str | None] = mapped_column(String(512), nullable=True)
     audio_status: Mapped[str] = mapped_column(String(16), default="pending")
+    # 配音容量校验标注：超长/过短的人读说明（空 = 正常）
+    audio_warn: Mapped[str | None] = mapped_column(String(256), nullable=True)
+    # 说话人绑定告警（JSON 数组：line_index / speaker_asset_id / text / note）
+    speaker_warn_json: Mapped[str] = mapped_column(Text, default="[]")
     video_task_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
     video_path: Mapped[str | None] = mapped_column(String(512), nullable=True)
     video_key: Mapped[str | None] = mapped_column(String(512), nullable=True)
