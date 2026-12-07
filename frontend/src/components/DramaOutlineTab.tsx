@@ -181,8 +181,8 @@ function AssetProfileCard({ asset, fields, onSave }: {
                       title="已由你编辑，重新生成大纲时不会被覆盖">已锁定</span>
                   )}
                   {!editing && (
-                    <button type="button" className="text-[10px] underline underline-offset-2 ml-auto shrink-0"
-                      style={{ color: 'rgb(var(--ink-500))' }} onClick={() => startEdit(f)}>编辑</button>
+                    <button type="button" className="btn-ghost !py-1 !px-2 text-[11px] ml-auto shrink-0"
+                      onClick={() => startEdit(f)}>编辑</button>
                   )}
                 </div>
                 {editing ? (

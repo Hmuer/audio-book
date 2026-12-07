@@ -309,6 +309,47 @@ test('编辑锁定：_locked_by_user 命中的字段才是已锁定', () => {
   ok(!isFieldLocked(null, 'arc'));
 });
 
+// --- mirror: 阶段动作按钮文案 ---
+const STAGE_ACTION_LABEL = {
+  outline: '生成大纲', script: '生成剧本', assets: '生成设定', shots: '生成分镜图',
+  tts: '生成配音', video: '生成视频', compose: '合成',
+};
+function stageLabel(s) {
+  const m = { outline: '大纲设定', script: '剧本分镜', assets: '角色场景', shots: '分镜图',
+    tts: '配音', video: '视频', compose: '合成导出' };
+  return s ? (m[s] ?? s) : '—';
+}
+function stageActionLabel(stage) {
+  if (!stage) return '提交';
+  const hit = STAGE_ACTION_LABEL[stage];
+  if (hit) return hit;
+  return `提交${stageLabel(stage)}`;
+}
+
+// ============ 5.8 阶段动作按钮文案（缺陷修复回归） ============
+test('动作文案：7 个阶段全部正确', () => {
+  strictEqual(stageActionLabel('outline'), '生成大纲');
+  strictEqual(stageActionLabel('script'), '生成剧本');
+  strictEqual(stageActionLabel('assets'), '生成设定');
+  strictEqual(stageActionLabel('shots'), '生成分镜图');
+  strictEqual(stageActionLabel('tts'), '生成配音');
+  strictEqual(stageActionLabel('video'), '生成视频');
+  strictEqual(stageActionLabel('compose'), '合成');
+});
+
+test('动作文案：outline 绝不能落成「合成」（历史 bug 回归）', () => {
+  ok(stageActionLabel('outline') !== '合成');
+  ok(stageActionLabel('outline').startsWith('生成'));
+});
+
+test('动作文案：未知阶段兜底为明确文案，不误导成「合成」', () => {
+  const v = stageActionLabel('mystery_stage');
+  ok(v !== '合成');
+  strictEqual(v, '提交mystery_stage');
+  strictEqual(stageActionLabel(null), '提交');
+  strictEqual(stageActionLabel(''), '提交');
+});
+
 // ============ 6. 错误语义 ============
 test('dramaErrInfo：409 保留状态码与 detail', () => {
   const e = new Error('HTTP 409: 分镜表已被修改，请刷新后重试');

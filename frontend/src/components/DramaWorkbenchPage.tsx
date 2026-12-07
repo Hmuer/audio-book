@@ -14,7 +14,7 @@ import {
   STEPS, canRunStage, dramaErrInfo, episodeStatusMeta, explainConflict, fmtMoney,
   isBudgetExhausted, projectProgressPct, projectStatusMeta, shotStatusMeta,
   shotsReadyRatio, stageLabel, stageReachedIndex, taskStatusMeta, toneChipStyle, videoStatusMeta,
-  isProjectStage, assetKindLabel, roleTypeLabel, sourceLabel, isFieldLocked,
+  isProjectStage, assetKindLabel, roleTypeLabel, sourceLabel, isFieldLocked, stageActionLabel,
 } from '@/lib/drama';
 
 /* ============================================================
@@ -1267,12 +1267,8 @@ export default function DramaWorkbenchPage({ id }: { id: string }) {
             disabled={!stageEnabled(primaryStage).ok || !!busyStage}
             title={stageEnabled(primaryStage).why}
             onClick={() => submitStage(primaryStage)}>
-            {busyStage === primaryStage ? '提交中…'
-              : primaryStage === 'script' ? '生成剧本'
-                : primaryStage === 'assets' ? '生成设定'
-                  : primaryStage === 'shots' ? '生成分镜图'
-                    : primaryStage === 'tts' ? '生成配音'
-                      : primaryStage === 'video' ? '生成视频' : '合成'}
+            {/* 文案取自 lib/drama 的阶段动作映射：7 个阶段全覆盖，未知阶段兜底为「提交{阶段名}」 */}
+            {busyStage === primaryStage ? '提交中…' : stageActionLabel(primaryStage)}
           </button>
           {mobileActionOpen && (
             <div className="absolute right-4 bottom-[calc(100%+6px)] min-w-[160px] p-1.5 z-50 animate-scale-in"

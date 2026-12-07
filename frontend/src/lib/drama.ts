@@ -94,6 +94,29 @@ export function stageLabel(s?: string | null): string {
   return s ? (STAGE_LABEL[s] ?? s) : '—';
 }
 
+/**
+ * 阶段 → 「动作按钮」文案（动词开头，§3.2）。
+ * 必须覆盖全部 7 个阶段：缺项时兜底为「提交{阶段名}」，绝不能落到某个具体阶段的文案
+ * （历史上移动端吸底按钮用三元链，outline 落进 else 显示成「合成」，与实际行为不符）。
+ */
+export const STAGE_ACTION_LABEL: Record<DramaStage, string> = {
+  outline: '生成大纲',
+  script: '生成剧本',
+  assets: '生成设定',
+  shots: '生成分镜图',
+  tts: '生成配音',
+  video: '生成视频',
+  compose: '合成',
+};
+
+export function stageActionLabel(stage: DramaStage | string | null | undefined): string {
+  if (!stage) return '提交';
+  const hit = STAGE_ACTION_LABEL[stage as DramaStage];
+  if (hit) return hit;
+  // 未知阶段：给出明确文案而不是误导成「合成」
+  return `提交${stageLabel(stage)}`;
+}
+
 /** 项目级阶段（无 episode_id）：提交时不带集号 */
 export function isProjectStage(stage: DramaStage): boolean {
   return stage === 'outline';
