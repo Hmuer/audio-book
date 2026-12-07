@@ -12,11 +12,15 @@ def _creds():
 
 
 def _patch(monkeypatch, *, active: str, drama: str):
+    """active 表示 get_active("video") 解析出的激活模型（PROVIDERS_CONFIG 优先）。"""
     from backend.app.ai import factory as ai_factory
     from backend.app.ai.providers import magpie_video
     from backend.app.core import config as cfgmod
 
-    monkeypatch.setattr(cfgmod.settings, "ACTIVE_VIDEO_MODEL", active)
+    monkeypatch.setattr(cfgmod, "get_active", lambda kind: (
+        "magpie", active,
+        {"id": "magpie", "base_url": "https://magpie.test/v1", "api_key": "k"},
+    ))
     monkeypatch.setattr(cfgmod.settings, "DRAMA_VIDEO_MODEL", drama)
     monkeypatch.setattr(magpie_video, "resolve_magpie_credentials", _creds)
     return ai_factory
@@ -33,6 +37,23 @@ def test_falls_back_to_drama_model_when_active_empty(monkeypatch):
     ai_factory = _patch(monkeypatch, active="", drama="opendesign/magi-2")
     prov = ai_factory._magpie_video_factory()
     assert prov is not None and prov.model == "opendesign/magi-2"
+
+
+def test_active_from_providers_config_wins_even_if_flat_setting_empty(monkeypatch):
+    """重启后扁平 ACTIVE_VIDEO_MODEL 可能为空，但 PROVIDERS_CONFIG.active.video 有值。"""
+    from backend.app.core import config as cfgmod
+    from backend.app.ai.providers import magpie_video
+
+    monkeypatch.setattr(cfgmod.settings, "ACTIVE_VIDEO_MODEL", "")  # 扁平字段为空
+    monkeypatch.setattr(cfgmod.settings, "DRAMA_VIDEO_MODEL", "opendesign/magi-2")
+    monkeypatch.setattr(cfgmod, "get_active", lambda kind: (
+        "magpie", "opendesign/doubao-seedance-2-5-flash-261115",
+        {"id": "magpie", "base_url": "https://magpie.test/v1", "api_key": "k"},
+    ))
+    monkeypatch.setattr(magpie_video, "resolve_magpie_credentials", _creds)
+    from backend.app.ai import factory as ai_factory
+    prov = ai_factory._magpie_video_factory()
+    assert prov.model == "opendesign/doubao-seedance-2-5-flash-261115"
 
 
 def test_both_empty_returns_none(monkeypatch):

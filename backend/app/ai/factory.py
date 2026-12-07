@@ -63,10 +63,14 @@ def _magpie_video_factory() -> BaseVideoProvider | None:
     优先；它为空时才回退 `DRAMA_VIDEO_MODEL`（AI漫剧组的脚本/高级覆盖值）；
     两者都空 → None（video 阶段 409「未配置视频模型」）。
     """
-    from ..core.config import settings
+    from ..core.config import get_active, settings
     from .providers.magpie_video import MagpieVideoProvider, resolve_magpie_credentials
 
-    model = (settings.ACTIVE_VIDEO_MODEL or "").strip() or \
+    # 注意：必须经 get_active("video") 取激活模型，而不是只读扁平 settings.ACTIVE_VIDEO_MODEL。
+    # 后者只在 PUT /providers 时写内存、重启后不像 PROVIDERS_CONFIG.active.video 那样必然回填，
+    # 直接读它会出现「重启后视频模型丢失」。
+    _pid, active_model, _prov = get_active("video")
+    model = (active_model or "").strip() or \
         (settings.DRAMA_VIDEO_MODEL or "").strip()
     if not model:
         return None

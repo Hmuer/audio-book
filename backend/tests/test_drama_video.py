@@ -245,8 +245,9 @@ async def test_get_video_none_when_model_unset(_isolate_data_dir, monkeypatch):
     from backend.app.ai import factory as ai_factory
     from backend.app.core import config as cfgmod
 
+    # W54：模型优先取 get_active("video") 的激活模型；这里模拟「激活厂商在、但未选模型」
     monkeypatch.setattr(cfgmod.settings, "DRAMA_VIDEO_MODEL", "")
-    monkeypatch.setattr(cfgmod, "get_active", lambda kind: ("magpie", "m", {
+    monkeypatch.setattr(cfgmod, "get_active", lambda kind: ("magpie", "", {
         "id": "magpie", "base_url": "https://magpie.test/v1", "api_key": "k",
     }))
     assert ai_factory.get_video() is None
@@ -257,7 +258,7 @@ async def test_get_video_none_when_model_unset(_isolate_data_dir, monkeypatch):
     assert prov.model == "opendesign/magi-2" and prov.base_url == "https://magpie.test/v1"
 
     # 激活视频厂商 id 是 opendesign、base_url 指向 magpie 时同样走该通道
-    monkeypatch.setattr(cfgmod, "get_active", lambda kind: ("opendesign", "m", {
+    monkeypatch.setattr(cfgmod, "get_active", lambda kind: ("opendesign", "", {
         "id": "opendesign", "base_url": "https://magpie.test/v1", "api_key": "k",
     }))
     assert isinstance(ai_factory.get_video(), MagpieVideoProvider)

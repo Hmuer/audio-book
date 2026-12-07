@@ -2644,6 +2644,15 @@ async def update_providers(
     # 避免「设置页显示 A、漫剧实际用 B」。DRAMA_VIDEO_MODEL 仅作脚本/高级覆盖，
     # 通过设置页保存会被这里的激活值覆盖（两处保持一致）。
     settings.DRAMA_VIDEO_MODEL = settings.ACTIVE_VIDEO_MODEL
+    # 同步值要落盘：否则重启后 DRAMA_VIDEO_MODEL 会回退到 app_settings 里的旧值，
+    # 导致记账（video.py 读它取单价）与实际模型不符。
+    try:
+        from ..core.config import save_runtime_settings_async
+        await save_runtime_settings_async(
+            {"DRAMA_VIDEO_MODEL": settings.DRAMA_VIDEO_MODEL})
+    except Exception as e:  # noqa: BLE001  持久化失败不影响保存
+        logger.warning("[providers] 持久化 DRAMA_VIDEO_MODEL 失败: %s: %s",
+                       type(e).__name__, e)
     # 让新的激活 LLM 厂商/模型/思考开关即时生效（否则单例会缓存旧实例）
     try:
         from ..ai.factory import invalidate_llm_cache
