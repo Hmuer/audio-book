@@ -146,8 +146,10 @@ _DRAMA_PROJECT_NEW_COLUMNS = {
 _DRAMA_EPISODE_NEW_COLUMNS = {
     "script_json": "TEXT",
     "scenes_json": "TEXT",
+    "compose_key": "VARCHAR(512)",
 }
 _DRAMA_ASSET_NEW_COLUMNS = {
+    "image_key": "VARCHAR(512)",
     "role_type": "VARCHAR(32)",
     "drama_function": "VARCHAR(256)",
     "profile_json": "TEXT DEFAULT '{}'",
@@ -156,6 +158,9 @@ _DRAMA_ASSET_NEW_COLUMNS = {
 }
 _DRAMA_SHOT_NEW_COLUMNS = {
     "scene_no": "VARCHAR(16)",
+    "image_key": "VARCHAR(512)",
+    "audio_key": "VARCHAR(512)",
+    "video_key": "VARCHAR(512)",
 }
 
 # 需要在旧库上补建的索引（SQLAlchemy 的 create_all 只对「新建的表」建索引，

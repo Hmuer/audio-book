@@ -10,6 +10,7 @@ from sqlalchemy import select
 from ...core.config import settings
 from ...db.models import DramaAsset, DramaProject, DramaShot
 from ...db.session import get_session_factory
+from .archive import archive_in_background, set_shot_key
 from .prompts import CAMERA_MAP, EMOTION_MAP, STYLE_BASE
 from .usage import check_budget, estimate_cost, record_usage
 from .util import jload, stable_hash
@@ -162,6 +163,11 @@ async def generate_shot_image(
             kind="image", calls=1, chars=1, cost_cny=cost, owner_user_id=owner_user_id,
         )
         await s.commit()
+    # 后台归档，失败不影响出片（本地文件保留）
+    archive_in_background(
+        drama_id, "image", path, filename=path.name,
+        on_key=lambda k: set_shot_key(shot_id, "image_key", k),
+    )
 
 
 async def _mark_shot_image_failed(shot_id: int, error: str) -> None:

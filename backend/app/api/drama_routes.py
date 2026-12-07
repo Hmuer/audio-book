@@ -25,6 +25,7 @@ from ..db.models import (
 )
 from ..db.session import get_session_factory
 from ..services import drama as drama_service
+from ..services.drama import archive as drama_archive
 from ..services.drama import queue as drama_queue
 from ..services.drama.util import jdump, jload
 from ..services.ownership import is_admin_user
@@ -317,6 +318,11 @@ async def delete_project(drama_id: str, user: User = Depends(get_current_user)):
             shutil.rmtree(base)
     except OSError as e:  # noqa: BLE001
         logger.warning("[drama] 删除本地产物目录失败 path=%s: %s", base, e)
+    # 归档产物随之清理；对象存储失败不阻塞项目删除（本地已删，DB 已提交）
+    try:
+        await get_storage().delete_prefix(f"drama/{drama_id}/")
+    except Exception as e:  # noqa: BLE001
+        logger.warning("[drama] 清理对象存储产物失败 drama=%s: %s", drama_id[:8], e)
     logger.info("[drama] 已删除项目 drama=%s by user=%s", drama_id[:8], user.id)
     return {"ok": True, "drama_id": drama_id}
 
@@ -818,13 +824,73 @@ async def download_episode(ep_id: str, variant: str = Query(default="storyboard"
     if local.is_file():
         return FileResponse(str(local), media_type="video/mp4",
                             filename=f"ep{ep.idx}_{variant}.mp4")
-    # 对象存储：drama 专属 key + 302 签名直链
+    # 本地缺失 → 优先按 DB 归档 key 回源；再试按 variant 推导的规范 key（历史数据）
+    canonical = drama_archive.object_key(
+        project.id, "compose", f"ep{ep_id[:8]}_{variant}.mp4",
+    )
+    candidates = [ep.compose_key] if ep.compose_key and ep.compose_key == canonical else [canonical]
+    if ep.compose_key and ep.compose_key not in candidates:
+        candidates.append(ep.compose_key)
+    for key in [k for k in candidates if k]:
+        dest = await drama_archive.fetch_to_cache(key)
+        if dest is not None:
+            return FileResponse(str(dest), media_type="video/mp4",
+                                filename=f"ep{ep.idx}_{variant}.mp4")
+    # 兼容历史 media_key（含 S3_PREFIX）的签名直链
     storage = get_storage()
     key = media_key(f"drama/{project.id}", "compose", f"ep{ep_id[:8]}_{variant}.mp4")
     url = storage.url(key, filename=f"ep{ep.idx}_{variant}.mp4", disposition="attachment")
     if url:
         return RedirectResponse(url=url)
     raise HTTPException(404, "产物不存在，请先生成")
+
+
+@router.post("/projects/{drama_id}/cleanup-local")
+async def cleanup_local_artifacts(drama_id: str, user: User = Depends(get_current_user)):
+    """删除项目已归档产物的本地副本（COS 对象保留）。
+
+    只删 DB 已记录归档 key 的文件（未归档/归档失败的本地文件不动，避免数据丢失）；
+    项目有 queued/running 任务时拒绝（正在生成）。与 STORAGE_CLEANUP_LOCAL 无冲突：
+    该开关只控制有声书构建后的自动清理，漫剧本地清理始终由用户显式触发。
+    """
+    factory = get_session_factory()
+    async with factory() as s:
+        await _get_checked(s, drama_id, user)
+        running = (await s.execute(
+            select(func.count()).select_from(DramaGenerationTask).where(
+                DramaGenerationTask.drama_id == drama_id,
+                DramaGenerationTask.status.in_(("queued", "running")),
+            )
+        )).scalar_one()
+        if running:
+            raise HTTPException(409, "项目正在生成中，暂不能清理本地文件")
+    archived = await drama_archive.archived_local_paths(drama_id)
+
+    deleted = 0
+    freed = 0
+    for path in archived:
+        try:
+            if path.is_file():
+                size = path.stat().st_size
+                path.unlink()
+                deleted += 1
+                freed += size
+        except OSError as e:  # noqa: BLE001
+            logger.warning("[drama] 清理本地产物失败 path=%s: %s", path, e)
+
+    # 只删空目录（正在写入/播放的目录不会被误删）
+    base = Path(settings.DATA_DIR) / "drama" / drama_id
+    if base.is_dir():
+        for sub in sorted(base.rglob("*"), key=lambda x: len(str(x)), reverse=True):
+            if sub.is_dir():
+                try:
+                    sub.rmdir()
+                except OSError:
+                    pass
+    logger.info("[drama] 清理本地产物 drama=%s files=%d bytes=%d",
+                drama_id[:8], deleted, freed)
+    return {"ok": True, "deleted_files": deleted, "freed_bytes": freed,
+            "archived_files": len(archived), "kept_remote": True}
 
 
 @router.post("/assets/{asset_id}/regenerate-image", status_code=202)
@@ -866,42 +932,61 @@ def _safe_media_name(name: str, default: str) -> str:
     return base[:120].strip() or default
 
 
-def _media_response(value: str | None, *, download_name: str, not_found: str) -> Response:
+def _file_response(path: Path, download_name: str) -> FileResponse:
+    media_type = _MEDIA_TYPES.get(path.suffix.lower(), "application/octet-stream")
+    return FileResponse(
+        str(path),
+        media_type=media_type,
+        headers={
+            # inline 让 <img>/<audio>/<video> 可直接播放，同时保留可读文件名供另存
+            "Content-Disposition": (
+                "inline; filename*=UTF-8''" + urllib.parse.quote(download_name, safe="")
+            ),
+            "Cache-Control": "private, max-age=300",
+        },
+    )
+
+
+async def _media_response(
+    value: str | None, *, download_name: str, not_found: str,
+    storage_key: str | None = None,
+) -> Response:
     """统一媒体响应。
 
-    W24 的路径字段有两种存法：本地绝对路径，或对象存储 key / 视频厂商返回的 URL。
     - http(s) URL（视频厂商产物）→ 302 直链
-    - 本地存在的文件 → FileResponse（media_type 按后缀推断）
-    - 其余视为对象存储 key → storage.url() 签名直链 302
+    - 本地存在的文件 → FileResponse
+    - 本地缺失但 DB 有归档 key → 从对象存储回源到本地缓存（Path(DATA_DIR)/key）再返回
+      （选回源而不是 302 签名直链：每次请求仍走登录态与归属校验，签名 URL 一旦外泄
+      在有效期内可绕过鉴权；回源后还能用 FileResponse 支持 Range 播放）
+    - 其余把 value 当作对象存储 key → 302 签名直链（兼容历史数据）
     - 都没有 → 404
     """
-    if not value:
+    if not value and not storage_key:
         raise HTTPException(404, not_found)
-    if value.startswith(("http://", "https://")):
+    if value and value.startswith(("http://", "https://")):
         return RedirectResponse(value, status_code=302)
-    local = Path(value)
-    if local.is_file():
-        media_type = _MEDIA_TYPES.get(local.suffix.lower(), "application/octet-stream")
-        return FileResponse(
-            str(local),
-            media_type=media_type,
-            headers={
-                # inline 让 <img>/<audio>/<video> 可直接播放，同时保留可读文件名供另存
-                "Content-Disposition": (
-                    "inline; filename*=UTF-8''" + urllib.parse.quote(download_name, safe="")
-                ),
-                "Cache-Control": "private, max-age=300",
-            },
+
+    local = Path(value) if value else None
+    if local is not None and local.is_file():
+        return _file_response(local, download_name)
+
+    if storage_key:
+        dest = await drama_archive.fetch_to_cache(
+            storage_key, local if local is not None else None,
         )
-    try:
-        url = get_storage().url(
-            value.lstrip("/"), filename=download_name, disposition="inline",
-        )
-    except Exception as e:  # noqa: BLE001
-        logger.warning("[drama] 媒体签名链接生成失败 path=%s: %s", value, e)
-        url = None
-    if url:
-        return RedirectResponse(url, status_code=302)
+        if dest is not None:
+            return _file_response(dest, download_name)
+
+    if value and not value.startswith(("http://", "https://")):
+        try:
+            url = get_storage().url(
+                value.lstrip("/"), filename=download_name, disposition="inline",
+            )
+        except Exception as e:  # noqa: BLE001
+            logger.warning("[drama] 媒体签名链接生成失败 path=%s: %s", value, e)
+            url = None
+        if url:
+            return RedirectResponse(url, status_code=302)
     raise HTTPException(404, not_found)
 
 
@@ -942,7 +1027,10 @@ async def get_shot_image(shot_id: int, user: User = Depends(get_current_user)):
     async with factory() as s:
         shot, _project = await _shot_with_project(s, shot_id, user)
         name = _safe_media_name(f"分镜{shot.idx}.png", "分镜.png")
-        return _media_response(shot.image_path, download_name=name, not_found="分镜图尚未生成")
+        return await _media_response(
+            shot.image_path, download_name=name, not_found="分镜图尚未生成",
+            storage_key=shot.image_key,
+        )
 
 
 @router.get("/shots/{shot_id}/audio")
@@ -951,7 +1039,10 @@ async def get_shot_audio(shot_id: int, user: User = Depends(get_current_user)):
     async with factory() as s:
         shot, _project = await _shot_with_project(s, shot_id, user)
         name = _safe_media_name(f"分镜{shot.idx}.mp3", "分镜.mp3")
-        return _media_response(shot.audio_path, download_name=name, not_found="分镜配音尚未生成")
+        return await _media_response(
+            shot.audio_path, download_name=name, not_found="分镜配音尚未生成",
+            storage_key=shot.audio_key,
+        )
 
 
 @router.get("/shots/{shot_id}/video")
@@ -960,7 +1051,10 @@ async def get_shot_video(shot_id: int, user: User = Depends(get_current_user)):
     async with factory() as s:
         shot, project = await _shot_with_project(s, shot_id, user)
         name = _safe_media_name(f"{project.title}_第{shot.idx}镜.mp4", f"第{shot.idx}镜.mp4")
-        return _media_response(shot.video_path, download_name=name, not_found="分镜视频尚未生成")
+        return await _media_response(
+            shot.video_path, download_name=name, not_found="分镜视频尚未生成",
+            storage_key=shot.video_key,
+        )
 
 
 @router.get("/assets/{asset_id}/image")
@@ -969,4 +1063,7 @@ async def get_asset_image(asset_id: int, user: User = Depends(get_current_user))
     async with factory() as s:
         asset, project = await _asset_with_project(s, asset_id, user)
         name = _safe_media_name(f"{project.title}_{asset.name}.png", "定妆图.png")
-        return _media_response(asset.image_path, download_name=name, not_found="定妆图尚未生成")
+        return await _media_response(
+            asset.image_path, download_name=name, not_found="定妆图尚未生成",
+            storage_key=asset.image_key,
+        )

@@ -8,12 +8,14 @@
 from __future__ import annotations
 
 import logging
+from pathlib import Path
 
 from sqlalchemy import select
 
 from ...core.config import settings
 from ...db.models import DramaAsset, DramaEpisode, DramaProject
 from ...db.session import get_session_factory
+from .archive import archive_in_background, set_asset_key
 from .usage import check_budget, estimate_cost, record_usage
 from .util import jload, stable_hash
 
@@ -90,6 +92,10 @@ async def generate_asset_image(
             kind="image", calls=1, chars=1, cost_cny=cost, owner_user_id=owner_user_id,
         )
         await s.commit()
+    archive_in_background(
+        drama_id, "asset", path, filename=Path(path).name,
+        on_key=lambda k: set_asset_key(asset_id, k),
+    )
 
 
 async def generate_episode_assets(

@@ -13,6 +13,7 @@ from ...core.config import settings
 from ...db.models import DramaShot
 from ...db.session import get_session_factory
 from ...core.mp3_util import mp3_duration_ms
+from .archive import archive_in_background, set_episode_key
 from .util import jload
 
 logger = logging.getLogger(__name__)
@@ -135,4 +136,9 @@ async def compose_storyboard_mp4(
         "aspect_ratio": aspect_ratio, "shot_count": len(shots),
         "prompt_version": settings.DRAMA_PROMPT_VERSION,
     }, ensure_ascii=False, indent=2), encoding="utf-8")
+    # 成片后台归档；失败不影响合成结果（本地文件保留）
+    archive_in_background(
+        drama_id, "compose", out, filename=out.name,
+        on_key=lambda k: set_episode_key(episode_id, k),
+    )
     return str(out)

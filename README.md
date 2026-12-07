@@ -724,6 +724,15 @@ MiniMax TTS 的 Token Plan 额度按 **5 小时滚动窗口**重置。日报不�
   轮询从 `DRAMA_VIDEO_POLL_INTERVAL_SEC`（默认 10s）指数退避、封顶 30 秒；单镜上限
   `DRAMA_VIDEO_TIMEOUT_SECONDS`（默认 2100s = 35 分钟），就绪后取回 MP4 落
   `drama/{id}/video/`（约 6MB/5 秒）。畅用期成本按单价表记 0（`estimated`）。
+- **产物归档与回源**：分镜图 / 配音 / 视频 / 定妆图 / 成片落盘后在后台异步归档到对象存储，
+  key 规范 `drama/{drama_id}/{kind}/{filename}`（kind = image/audio/video/compose/asset），
+  成功后把 key 写入 `drama_shots.image_key|audio_key|video_key`、`drama_assets.image_key`、
+  `drama_episodes.compose_key`（`*_path` 仍表示本地路径）。归档失败只记 warning、不影响出片，
+  本地文件保留。读取接口在本地文件缺失且 DB 有 key 时自动从 COS 回源到本地缓存再返回
+  （仍走登录态与归属校验，不签发长期 URL）。清理入口
+  `POST /api/drama/projects/{id}/cleanup-local` 只删「已归档且 DB 有 key」的本地文件，
+  COS 对象保留；项目有 queued/running 任务时拒绝执行。它与有声书的
+  `STORAGE_CLEANUP_LOCAL` 开关互不影响：漫剧本地清理始终由用户显式触发。
 - **集内并发与断点续跑**：`DRAMA_VIDEO_CONCURRENCY`（默认 3，夹取 1–5）个镜同时
   提交与轮询，单镜失败不中断整批；任务进度按「每完成一镜」更新
   `{step:"video", done, total, ready, failed}`，前端不再长时间静止。服务重启/重跑时，

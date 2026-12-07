@@ -22,6 +22,7 @@ from sqlalchemy.exc import OperationalError
 from ...core.config import settings
 from ...db.models import DramaEpisode, DramaShot
 from ...db.session import get_session_factory
+from .archive import archive_in_background, set_shot_key
 from .usage import check_budget, estimate_cost, record_usage
 
 logger = logging.getLogger(__name__)
@@ -118,6 +119,11 @@ async def _generate_one_shot(
             await _set_video_status(
                 shot.id, "ready", url=local or result.get("url") or "", error=None,
             )
+            if local:
+                archive_in_background(
+                    drama_id, "video", local, filename=Path(local).name,
+                    on_key=lambda k: set_shot_key(shot.id, "video_key", k),
+                )
             return "ready"
         await _set_video_status(shot.id, "failed", error=result.get("error"))
         return "failed"

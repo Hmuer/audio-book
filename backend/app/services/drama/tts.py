@@ -10,6 +10,7 @@ from ...core.config import settings
 from ...core.mp3_util import concat_mp3_files, make_silent_mp3, mp3_duration_ms
 from ...db.models import DramaAsset, DramaEpisode, DramaShot
 from ...db.session import get_session_factory
+from .archive import archive_in_background, set_shot_key
 from .usage import check_budget, estimate_cost, record_usage
 from .util import jload
 
@@ -124,6 +125,10 @@ async def synthesize_shot(
             owner_user_id=owner_user_id,
         )
         await s.commit()
+    archive_in_background(
+        drama_id, "audio", path, filename=path.name,
+        on_key=lambda k: set_shot_key(shot_id, "audio_key", k),
+    )
     logger.info("[drama] 分镜配音完成 shot=%s dur_ms=%s", shot_id, duration_ms)
 
 

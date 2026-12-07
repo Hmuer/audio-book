@@ -1013,6 +1013,8 @@ class DramaEpisode(Base):
     script_json: Mapped[str | None] = mapped_column(Text, nullable=True)
     # ⑤ 分场正文数组 JSON（供人阅读校对）
     scenes_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # 合成成片在对象存储的 key（本地路径仍由派生规则/本地缓存表达）
+    compose_key: Mapped[str | None] = mapped_column(String(512), nullable=True)
     duration_actual_sec: Mapped[int | None] = mapped_column(Integer, nullable=True)
     status: Mapped[str] = mapped_column(String(24), default="draft")  # 9 值
     video_status: Mapped[str] = mapped_column(String(24), default="pending_model")
@@ -1051,6 +1053,7 @@ class DramaAsset(Base):
     desc_json: Mapped[str] = mapped_column(Text, default="{}")
     voice_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
     image_path: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    image_key: Mapped[str | None] = mapped_column(String(512), nullable=True)
     image_seed: Mapped[int | None] = mapped_column(Integer, nullable=True)
     first_episode: Mapped[int | None] = mapped_column(Integer, nullable=True)
     key_episodes_json: Mapped[str] = mapped_column(Text, default="[]")
@@ -1087,12 +1090,15 @@ class DramaShot(Base):
     lines_json: Mapped[str] = mapped_column(Text, default="[]")
     image_prompt: Mapped[str | None] = mapped_column(Text, nullable=True)
     image_path: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    image_key: Mapped[str | None] = mapped_column(String(512), nullable=True)
     image_seed: Mapped[int | None] = mapped_column(Integer, nullable=True)
     image_status: Mapped[str] = mapped_column(String(16), default="pending")
     audio_path: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    audio_key: Mapped[str | None] = mapped_column(String(512), nullable=True)
     audio_status: Mapped[str] = mapped_column(String(16), default="pending")
     video_task_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
     video_path: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    video_key: Mapped[str | None] = mapped_column(String(512), nullable=True)
     video_status: Mapped[str] = mapped_column(String(16), default="pending")
     video_prompt: Mapped[str | None] = mapped_column(Text, nullable=True)
     error: Mapped[str | None] = mapped_column(Text, nullable=True)
