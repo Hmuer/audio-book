@@ -142,10 +142,13 @@ async def test_timing_touch_never_overwrites_stage(_isolate_data_dir):
     """
     import uuid
     from sqlalchemy import select
-    from app.db.models import Project, User
-    from app.db.session import init_db, get_session_factory
-    from app.services.auth import seed_admin_user
-    from app.services.project import _read_write_progress_timing
+    # 与 conftest 的 _isolate_data_dir 保持同一模块身份（它 patch 的是
+    # backend.app.db.session / backend.app.core.config）；用 app.* 会拿到另一份
+    # 未被 patch 的 settings，DATABASE_URL 是相对路径 → 找不到库文件。
+    from backend.app.db.models import Project, User
+    from backend.app.db.session import init_db, get_session_factory
+    from backend.app.services.auth import seed_admin_user
+    from backend.app.services.project import _read_write_progress_timing
 
     await init_db()
     await seed_admin_user()
@@ -188,10 +191,13 @@ async def test_timing_touch_refreshes_server_now(_isolate_data_dir):
     import time as _time
     import uuid
     from sqlalchemy import select
-    from app.db.models import Project, User
-    from app.db.session import init_db, get_session_factory
-    from app.services.auth import seed_admin_user
-    from app.services.project import _read_write_progress_timing
+    # 与 conftest 的 _isolate_data_dir 保持同一模块身份（它 patch 的是
+    # backend.app.db.session / backend.app.core.config）；用 app.* 会拿到另一份
+    # 未被 patch 的 settings，DATABASE_URL 是相对路径 → 找不到库文件。
+    from backend.app.db.models import Project, User
+    from backend.app.db.session import init_db, get_session_factory
+    from backend.app.services.auth import seed_admin_user
+    from backend.app.services.project import _read_write_progress_timing
 
     await init_db()
     await seed_admin_user()

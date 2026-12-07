@@ -708,12 +708,14 @@ MiniMax TTS 的 Token Plan 额度按 **5 小时滚动窗口**重置。日报不�
   集 `video_status=pending_model`；`compose` 在 `voiced` 状态直接出图文版（静帧 + 音轨 + 字幕）。
 - **视频模型（magpie `/v1/videos` 通道）**：激活厂商为 `magpie`（或 base_url 含 magpie）时启用，
   走 `POST {base}/v1/videos` 异步任务制（`MagpieVideoProvider`）。实测参数格式：
-  - 文生视频：`{model, prompt, duration, ratio, resolution}`；
+  - 请求体只接受 `{model, prompt, duration, resolution, input_reference}`；
+    **不要传 `ratio`**（实测单独带也 400，网关会翻译成上游 `invalid_request`），
+    画幅由首帧图决定（竖屏首帧 → 720x1280 竖屏输出）；
   - 图生视频：`input_reference` **必须是对象** `{"image_url": "data:image/png;base64,..."}`，
     传字符串（data URL 或裸 base64）会被 400 拒绝；首帧图需真实尺寸，1x1 会提交成功但最终 failed；
   - `duration` 按模型能力夹取：Seedance 2.5/Flash 4–30 秒，MAGI-2 只能 4–5 秒；
   - `resolution`：Seedance Flash 720p/480p、MAGI-2 仅 1080p、Wan 2.7 720p/1080p，
-    配置了模型不支持的值时自动回退该模型默认分辨率；`ratio` 默认 9:16 竖屏；
+    配置了模型不支持的值时自动回退该模型默认分辨率；
   - 提交带 `Idempotency-Key`，网络/5xx 同 key 重试最多 3 次，4xx 不重试并透传网关报文。
 
   `DRAMA_VIDEO_MODEL` 默认 `opendesign/doubao-seedance-2-5-flash-261115`（实测可用、720p、最快），

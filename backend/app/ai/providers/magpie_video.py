@@ -7,7 +7,9 @@
 
 实测约束（2026-12-07，magpie 网关 / OpenDesign 视频通道）：
 - `prompt` 必填（空则 400 "say what to film in prompt"）；
-- 纯文生视频：`{model, prompt, duration, ratio, resolution}` → 200；
+- 请求体只接受 `{model, prompt, duration, resolution, input_reference}`；
+- **不要传 `ratio`**：实测 2026-12-07 带 `ratio`（单独带也 400）会被网关翻译成上游
+  `invalid_request`，整单被拒；画幅由首帧图决定（竖屏首帧 → 720x1280 竖屏输出）；
 - 图生视频：`input_reference` **必须是对象** `{"image_url": "data:image/png;base64,..."}`；
   传字符串（data URL 或裸 base64）会被 400 拒绝；
 - 首帧图必须是真实尺寸（如 720x1280）；1x1 图会提交成功但任务最终 failed；
@@ -194,7 +196,6 @@ class MagpieVideoProvider(BaseVideoProvider):
             "model": self.model,
             "prompt": prompt,
             "duration": clamp_duration(seconds, self.model),
-            "ratio": (settings.DRAMA_VIDEO_RATIO or "9:16").strip(),
             "resolution": resolve_resolution(
                 self.model, settings.DRAMA_VIDEO_RESOLUTION or "720p",
             ),

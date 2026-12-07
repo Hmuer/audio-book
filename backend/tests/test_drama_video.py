@@ -139,20 +139,20 @@ def test_clamp_duration_per_model(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_submit_includes_ratio_and_resolution(tmp_path, monkeypatch):
+async def test_submit_includes_resolution_but_never_ratio(tmp_path, monkeypatch):
     img = tmp_path / "shot.png"
     img.write_bytes(_png())
     transport = _Transport([httpx.Response(200, json={"id": "vid_r"})])
     monkeypatch.setattr(mv, "_new_client", _client(transport))
     from backend.app.core import config as cfgmod
 
-    monkeypatch.setattr(cfgmod.settings, "DRAMA_VIDEO_RATIO", "9:16")
     monkeypatch.setattr(cfgmod.settings, "DRAMA_VIDEO_RESOLUTION", "1080p")
     p = MagpieVideoProvider(model="opendesign/doubao-seedance-2-5-flash-261115",
                             api_key="k", base_url="https://magpie.test/v1")
     await p.submit("镜头", image_path=str(img), seconds=5)
     body = json.loads(transport.requests[0].content)
-    assert body["ratio"] == "9:16"
+    # 网关带 ratio 即 400（实测），请求体绝不能出现该字段
+    assert "ratio" not in body
     # Seedance 不支持 1080p → 回退 720p
     assert body["resolution"] == "720p"
     assert body["duration"] == 5
@@ -269,12 +269,12 @@ def test_settings_registered():
     assert _EDITABLE_SETTINGS["DRAMA_VIDEO_MODEL"][1] == "AI漫剧"
     assert _EDITABLE_SETTINGS["DRAMA_VIDEO_POLL_INTERVAL_SEC"][0] == "int"
     assert _EDITABLE_SETTINGS["DRAMA_VIDEO_RESOLUTION"][0] == "str"
-    assert _EDITABLE_SETTINGS["DRAMA_VIDEO_RATIO"][0] == "str"
+    assert "DRAMA_VIDEO_RATIO" not in _EDITABLE_SETTINGS
     # 默认用实测可用的 Seedance 2.5 Flash（720p、最快）
     assert settings.DRAMA_VIDEO_MODEL == "opendesign/doubao-seedance-2-5-flash-261115"
     assert settings.DRAMA_VIDEO_POLL_INTERVAL_SEC == 10
     assert settings.DRAMA_VIDEO_RESOLUTION == "720p"
-    assert settings.DRAMA_VIDEO_RATIO == "9:16"
+    assert not hasattr(settings, "DRAMA_VIDEO_RATIO")
     # 单镜超时上限 35 分钟
     assert settings.DRAMA_VIDEO_TIMEOUT_SECONDS == 2100
 
