@@ -771,12 +771,29 @@ NOVEL_TTS_HOME="${NOVEL_TTS_HOME:-$HOME/.novel-tts}" \
 
 大纲设定 → 剧本 → 定妆图 → 分镜图 → 配音 → 完整版 MP4（分镜视频 + 配音 + 字幕）的单集漫剧创作台；无视频模型时 compose 自动回退图文版。
 
-- **流程（7 步）**：`outline`（项目级四层：故事大纲/人物/场景/道具，一次 LLM）→
-  `script`（每集一次 LLM 产出分场正文 + 逐镜分镜）→ `assets`（只出定妆图，不再生成设定）
+- **流程（W66 起 9 步）**：`outline`（项目级四层：故事大纲/人物/场景/道具，一次 LLM）→
+  `volumes`（项目级：卷纲 + 卷索引）→ `episode_outline`（项目级：按卷批量生成逐集纲）→
+  `script`（每集一次 LLM 产出分场正文 + 逐镜分镜，读「上下文包」）→ `assets`（只出定妆图，不再生成设定）
   → `shots`（分镜图，一致性三锚定）→ `tts`（逐镜逐句配音）→ `video`（magpie 通道，未配置返回 409）
-  → `compose`（ffmpeg 图文版 MP4 + SRT 字幕）；依赖链校验，阶段通过
-  `POST /api/drama/projects/{id}/stage/{stage}` 入队（`outline` 为项目级任务、`episode_id` 可省），
-  独立车道 `drama_queue_items` 串行执行。
+  → `compose`（ffmpeg 完整版/图文版 MP4 + SRT 字幕）；依赖链校验，阶段通过
+  `POST /api/drama/projects/{id}/stage/{stage}` 入队（`outline/volumes/episode_outline`
+  为项目级任务、`episode_id` 可省），独立车道 `drama_queue_items` 串行执行。
+- **千集结构（W66）**：创建项目即按 `episodes_target` 一次性建满空集壳（`idx` 1..N，受
+  `DRAMA_MAX_EPISODES` 默认 1000 保护），按 `DRAMA_VOLUME_SIZE`（默认 20）自动分卷
+  （`drama_volumes`）；`POST /api/drama/projects/{id}/episodes` 在集壳不足时补齐到 target、
+  已满时追加一集（返回 `{created,total,items}`）。**三层大纲**：`volumes` 一次规划一卷卷纲
+  并给后续卷标题索引；`episode_outline` 一次生成一整卷逐集纲（存 `episodes.logline/outline_json`，
+  `text_status=outline_ready`），单集失败标 `degraded` 并用模板兜底、不阻塞整卷。滚动触发：
+  当前卷脚本完成率 ≥80% 或剩余 ≤5 集时自动预生成下一卷卷纲+集纲。剧本上下文包按序拼接
+  总纲硬约束 → 本卷卷纲 → 本集集纲 → 事实库（`drama_facts` 当前值，粗粒度 20–40 条/集）→
+  上一集 `continuity_state_json` → 最近 2 集摘要；生成后抽取事实写 `drama_fact_usage`、
+  更新事实当前值、写本集集末状态（抽取失败只 warning，不阻塞剧本）。
+- **分页 API（W66 契约冻结）**：`GET /api/drama/projects/{id}/volumes` 返回卷进度
+  `{items:[{seq,title,summary,status,episode_count,text_ready_count,media_ready_count}]}`；
+  `GET /api/drama/projects/{id}/episodes?volume_seq=&offset=&limit=` 返回
+  `{total,items:[{id,idx,title,status,text_status,media_status,logline,has_script}]}`；
+  `GET /api/drama/projects/{id}` 的 `episodes` 已瘦身为 id/idx/title/status/text_status/media_status
+  （完整字段走 `GET /api/drama/episodes/{ep_id}`）。
 - **五层剧本**：项目级 ①大纲/②人物/③场景/④道具落 `drama_projects.outline_json` +
   `drama_assets(kind=character|scene|prop)`；每集 ⑤落 `drama_episodes.script_json` /
   `scenes_json` + `drama_shots`（新增 `scene_no`）。资产按 `(drama_id, kind, name)` 业务键
@@ -873,7 +890,9 @@ NOVEL_TTS_HOME="${NOVEL_TTS_HOME:-$HOME/.novel-tts}" \
   若同阶段任务仍在 `queued/running` 则返回 409，不重复排队。服务启动时自动修复
   「task 为 queued/running 但没有 queued 队列项」的孤儿任务（补齐队列项并 warning），避免静默卡死。
 - **数据表**：`drama_projects` 扩展列 + `drama_episodes / drama_assets / drama_shots /
-  drama_generation_task / drama_queue_items / drama_usage`；旧库启动自动补列/补索引。
+  drama_generation_task / drama_queue_items / drama_usage`；W66 新增 `drama_volumes /
+  drama_facts / drama_fact_usage` 与 `drama_episodes` 的 `volume_id/logline/outline_json/
+  continuity_state_json/text_status`；旧库启动自动补列/补索引，并按卷容量回填旧集的卷归属。
 - **预算熔断**：每次模型调用写 `drama_usage` 明细并同事务累加 `spent_cny`；
   超 `budget_cny`（默认 8.0）任务置 `blocked`，`POST /api/drama/projects/{id}/unblock` 前需先调大预算。
 - **分镜 HITL**：`PATCH /api/drama/episodes/{ep_id}/shots` 乐观锁（`shots_version`），

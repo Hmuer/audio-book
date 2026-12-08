@@ -480,7 +480,8 @@ class Settings(BaseSettings):
     DRAMA_QUEUE_CONCURRENCY: int = 1  # 漫剧车道并发（同一项目内串行）
     DRAMA_SHOT_SECONDS: int = 5  # 默认单镜时长（秒），用于推导镜数
     DRAMA_MAX_SHOTS_PER_EPISODE: int = 24  # 单集镜数硬上限
-    DRAMA_MAX_EPISODES: int = 100  # 单项目集数上限
+    DRAMA_MAX_EPISODES: int = 1000  # 单项目集数上限（千集规模）
+    DRAMA_VOLUME_SIZE: int = 20  # 每卷集数（卷容量，生成/分页按此分卷）
     DRAMA_IMAGE_CONCURRENCY: int = 2  # 分镜图 / 资产图生成并发
     DRAMA_IMAGE_TIMEOUT_SECONDS: int = 240  # 单图生成超时（与封面一致）
     DRAMA_VIDEO_TIMEOUT_SECONDS: int = 2100  # 单镜视频轮询超时（35 分钟）

@@ -636,3 +636,106 @@ def validate_script_result(
 
 def script_max_shots() -> int:
     return max(1, int(settings.DRAMA_MAX_SHOTS_PER_EPISODE))
+
+
+# =====================================================================
+# 三层大纲 / 事实库（W66 阶段 1）
+# =====================================================================
+
+FACT_TYPES = ("character", "relation", "prop", "timeline", "foreshadow", "location")
+
+
+class VolumeIndexItem(BaseModel):
+    """卷索引条目（后续卷标题，可为空卷纲）。"""
+    seq: int = 1
+    title: str = ""
+
+    @field_validator("title")
+    @classmethod
+    def _v_title(cls, v: str) -> str:
+        return _text(v or "", "卷标题", max_len=60) if (v or "").strip() else ""
+
+
+class VolumePlanResult(BaseModel):
+    """单卷卷纲 + 后续卷索引（一次 LLM）。"""
+    seq: int = 1
+    title: str = ""
+    summary: str = ""
+    index: list[VolumeIndexItem] = Field(default_factory=list)
+
+    @field_validator("title")
+    @classmethod
+    def _v_title(cls, v: str) -> str:
+        return _text(v or "", "卷标题", max_len=60) if (v or "").strip() else ""
+
+    @field_validator("summary")
+    @classmethod
+    def _v_summary(cls, v: str) -> str:
+        return _text(v or "", "卷纲", max_len=1200) if (v or "").strip() else ""
+
+
+class EpisodeOutlineItem(BaseModel):
+    """单集集纲（结构化）。"""
+    idx: int = 1
+    logline: str = ""
+    conflict: str = ""
+    key_events: list[str] = Field(default_factory=list)
+    closing_hook: str = ""
+    characters: list[str] = Field(default_factory=list)
+
+    @field_validator("logline")
+    @classmethod
+    def _v_logline(cls, v: str) -> str:
+        return _text(v or "", "集纲 logline", max_len=200) if (v or "").strip() else ""
+
+    @field_validator("conflict")
+    @classmethod
+    def _v_conflict(cls, v: str) -> str:
+        return _text(v or "", "集纲 conflict", max_len=400) if (v or "").strip() else ""
+
+    @field_validator("key_events")
+    @classmethod
+    def _v_events(cls, v: list[str]) -> list[str]:
+        items = [_text(str(x), "关键事件") for x in (v or []) if str(x).strip()]
+        return items[:12]
+
+    @field_validator("closing_hook")
+    @classmethod
+    def _v_hook(cls, v: str) -> str:
+        return _text(v or "", "集纲结尾钩子", max_len=300) if (v or "").strip() else ""
+
+    @field_validator("characters")
+    @classmethod
+    def _v_chars(cls, v: list[str]) -> list[str]:
+        return [_text(str(x), "集纲角色") for x in (v or []) if str(x).strip()][:20]
+
+
+class EpisodeOutlineBatch(BaseModel):
+    volume_seq: int = 1
+    episodes: list[EpisodeOutlineItem] = Field(default_factory=list)
+
+
+class FactItem(BaseModel):
+    fact_key: str
+    fact_value: str = ""
+    fact_type: str = "timeline"
+
+    @field_validator("fact_key")
+    @classmethod
+    def _v_key(cls, v: str) -> str:
+        return _text(v or "", "fact_key", max_len=160)
+
+    @field_validator("fact_value")
+    @classmethod
+    def _v_value(cls, v: str) -> str:
+        return _text(v or "", "fact_value", max_len=800) if (v or "").strip() else ""
+
+    @field_validator("fact_type")
+    @classmethod
+    def _v_type(cls, v: str) -> str:
+        return _enum(v or "timeline", "fact_type", FACT_TYPES)
+
+
+class FactExtractionResult(BaseModel):
+    facts: list[FactItem] = Field(default_factory=list)
+    continuity_state: dict = Field(default_factory=dict)

@@ -154,6 +154,12 @@ _DRAMA_EPISODE_NEW_COLUMNS = {
     "script_json": "TEXT",
     "scenes_json": "TEXT",
     "compose_key": "VARCHAR(512)",
+    # 三层大纲 / 千集结构（W66 阶段 1）
+    "volume_id": "VARCHAR(64)",
+    "logline": "TEXT",
+    "outline_json": "TEXT",
+    "continuity_state_json": "TEXT",
+    "text_status": "VARCHAR(32) DEFAULT 'draft'",
 }
 _DRAMA_ASSET_NEW_COLUMNS = {
     "image_key": "VARCHAR(512)",
@@ -258,6 +264,31 @@ _NEW_INDEXES: tuple[tuple[str, str, str], ...] = (
         "drama_generation_task",
         "CREATE INDEX IF NOT EXISTS ix_drama_task_drama "
         "ON drama_generation_task (drama_id, created_at)",
+    ),
+    # 千集结构新表索引（新表由 create_all 建；这里幂等兜底）
+    (
+        "ux_drama_volumes_drama_seq",
+        "drama_volumes",
+        "CREATE UNIQUE INDEX IF NOT EXISTS ux_drama_volumes_drama_seq "
+        "ON drama_volumes (drama_id, seq)",
+    ),
+    (
+        "ux_drama_facts_drama_key",
+        "drama_facts",
+        "CREATE UNIQUE INDEX IF NOT EXISTS ux_drama_facts_drama_key "
+        "ON drama_facts (drama_id, fact_key)",
+    ),
+    (
+        "ix_drama_fact_usage_episode",
+        "drama_fact_usage",
+        "CREATE INDEX IF NOT EXISTS ix_drama_fact_usage_episode "
+        "ON drama_fact_usage (episode_id)",
+    ),
+    (
+        "ix_drama_fact_usage_key",
+        "drama_fact_usage",
+        "CREATE INDEX IF NOT EXISTS ix_drama_fact_usage_key "
+        "ON drama_fact_usage (fact_key)",
     ),
     (
         "ix_drama_task_status",
@@ -420,6 +451,66 @@ def schema_issues() -> list[str]:
     return list(_SCHEMA_ISSUES or [])
 
 
+def _backfill_drama_three_layer_sync(conn, tables) -> None:
+    """旧库回填：按 DRAMA_VOLUME_SIZE 给已有集分配卷、按 script_json 推断 text_status。
+
+    幂等：只处理 volume_id 为空的集；text_status 只把「已有 script_json 但仍是 draft」
+    的集升级为 scripted，不覆盖 outline_ready/confirmed/degraded 等业务状态。
+    """
+    if "drama_episodes" not in tables:
+        return
+    try:
+        conn.execute(text(
+            "UPDATE drama_episodes SET text_status='scripted' "
+            "WHERE script_json IS NOT NULL AND TRIM(script_json) != '' "
+            "AND (text_status IS NULL OR text_status = 'draft')"
+        ))
+    except Exception as e:  # noqa: BLE001
+        logger.warning("[migrate] W66 text_status 回填失败: %s: %s", type(e).__name__, e)
+
+    if "drama_volumes" not in tables:
+        return
+    try:
+        size = max(1, int(getattr(settings, "DRAMA_VOLUME_SIZE", 20) or 20))
+        dramas = [
+            r[0] for r in conn.execute(text(
+                "SELECT DISTINCT drama_id FROM drama_episodes WHERE volume_id IS NULL"
+            )).fetchall()
+        ]
+        if not dramas:
+            return
+        from datetime import datetime as _dt
+        import uuid as _uuid
+        now = _dt.utcnow()
+        for did in dramas:
+            vol_rows = conn.execute(
+                text("SELECT id, seq FROM drama_volumes WHERE drama_id = :d"), {"d": did},
+            ).fetchall()
+            by_seq = {int(r[1]): r[0] for r in vol_rows}
+            eps = conn.execute(text(
+                "SELECT id, idx FROM drama_episodes WHERE drama_id = :d AND volume_id IS NULL"
+            ), {"d": did}).fetchall()
+            for ep_id, idx in eps:
+                seq = (int(idx) + size - 1) // size
+                vid = by_seq.get(seq)
+                if not vid:
+                    vid = _uuid.uuid4().hex
+                    conn.execute(text(
+                        "INSERT INTO drama_volumes "
+                        "(id, drama_id, seq, title, summary, status, created_at, updated_at) "
+                        "VALUES (:id, :d, :s, :t, NULL, 'draft', :now, :now)"
+                    ), {"id": vid, "d": did, "s": seq, "t": f"第 {seq} 卷", "now": now})
+                    by_seq[seq] = vid
+                conn.execute(
+                    text("UPDATE drama_episodes SET volume_id = :v WHERE id = :e"),
+                    {"v": vid, "e": ep_id},
+                )
+        logger.info("[migrate] W66 已为 %d 个项目回填卷归属", len(dramas))
+    except Exception as e:  # noqa: BLE001
+        logger.warning("[migrate] W66 卷归属回填失败（读取侧会按 idx 推导）: %s: %s",
+                       type(e).__name__, e)
+
+
 def _migrate_existing_sync(conn) -> None:
     """检测旧 schema 的 jobs/projects/builds 表，自动 ALTER TABLE 补齐缺失字段。"""
     insp = inspect(conn)
@@ -506,6 +597,9 @@ def _migrate_existing_sync(conn) -> None:
     for _name, table, ddl in _NEW_INDEXES:
         if table in tables:
             conn.execute(text(ddl))
+
+    # W66：旧库回填卷归属 + text_status（幂等；新库无旧数据时是空操作）
+    _backfill_drama_three_layer_sync(conn, tables)
 
     # F-4：把老库的 Project.chapters_json 快照回填进 project_chapters（一行一章）。
     # 读取侧保留了 chapters_json 回落，所以这里失败只丢优化、不影响功能 —— 逐项目容错，

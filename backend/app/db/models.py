@@ -1023,6 +1023,13 @@ class DramaEpisode(Base):
     status: Mapped[str] = mapped_column(String(24), default="draft")  # 9 值
     video_status: Mapped[str] = mapped_column(String(24), default="pending_model")
     shots_version: Mapped[int] = mapped_column(Integer, default=0)
+    # ---- 三层大纲 / 千集结构（W66 阶段 1）----
+    volume_id: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
+    logline: Mapped[str | None] = mapped_column(Text, nullable=True)          # 集纲一句话主线
+    outline_json: Mapped[str | None] = mapped_column(Text, nullable=True)     # 集纲结构化
+    continuity_state_json: Mapped[str | None] = mapped_column(Text, nullable=True)  # 集末状态快照
+    # draft|queued|outline_ready|scripted|confirmed|degraded
+    text_status: Mapped[str] = mapped_column(String(32), default="draft")
     error: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow, onupdate=_utcnow)
@@ -1156,6 +1163,57 @@ class DramaQueueItem(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
     started_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     finished_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+
+class DramaVolume(Base):
+    """漫剧分卷（千集结构，W66）：一个卷 20 集左右，承载卷纲与卷级进度。"""
+    __tablename__ = "drama_volumes"
+    __table_args__ = (
+        Index("ux_drama_volumes_drama_seq", "drama_id", "seq", unique=True),
+    )
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    drama_id: Mapped[str] = mapped_column(String(64), index=True)
+    seq: Mapped[int] = mapped_column(Integer)  # 卷号 1..N
+    title: Mapped[str] = mapped_column(String(256), default="")
+    summary: Mapped[str | None] = mapped_column(Text, nullable=True)  # 卷纲
+    status: Mapped[str] = mapped_column(String(16), default="draft")  # draft|generating|ready|failed
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow, onupdate=_utcnow)
+
+
+class DramaFact(Base):
+    """事实库当前值（粗粒度）：每项目几十条，跨集追踪人物/关系/道具/时间线/伏笔/地点。"""
+    __tablename__ = "drama_facts"
+    __table_args__ = (
+        Index("ux_drama_facts_drama_key", "drama_id", "fact_key", unique=True),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    drama_id: Mapped[str] = mapped_column(String(64), index=True)
+    fact_key: Mapped[str] = mapped_column(String(160))
+    fact_value: Mapped[str] = mapped_column(Text, default="")
+    # character|relation|prop|timeline|foreshadow|location
+    fact_type: Mapped[str] = mapped_column(String(32), default="timeline")
+    first_episode_idx: Mapped[int] = mapped_column(Integer, default=1)
+    updated_episode_idx: Mapped[int] = mapped_column(Integer, default=1)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow, onupdate=_utcnow)
+
+
+class DramaFactUsage(Base):
+    """事实使用记录：哪一集用了哪条事实的哪个值（粗粒度，一集 20–40 条）。"""
+    __tablename__ = "drama_fact_usage"
+    __table_args__ = (
+        Index("ix_drama_fact_usage_episode", "episode_id"),
+        Index("ix_drama_fact_usage_key", "fact_key"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    episode_id: Mapped[str] = mapped_column(String(64))
+    fact_key: Mapped[str] = mapped_column(String(160))
+    fact_value_snapshot: Mapped[str] = mapped_column(Text, default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
 
 
 class DramaUsage(Base):

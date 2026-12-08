@@ -1,7 +1,8 @@
 """阶段状态机：stage 分派 → 业务模块执行 → 集/任务状态推进 + 预算熔断（§8.5/§14.1）。
 
-阶段顺序（7 步）：outline（项目级，episode_id 为空）→ script（每集）→ assets →
-shots → tts → video → compose。
+阶段顺序（W66 起）：outline（项目级）→ volumes（项目级，卷纲）→ episode_outline
+（项目级，按卷批量集纲）→ script（每集，读上下文包）→ assets → shots → tts →
+video → compose。
 """
 from __future__ import annotations
 
@@ -13,8 +14,10 @@ from ...db.models import DramaEpisode, DramaGenerationTask, DramaProject
 from ...db.session import get_session_factory
 from . import assets as assets_mod
 from . import compose as compose_mod
+from . import facts as facts_mod
 from . import outline as outline_mod
 from . import script as script_mod
+from . import volumes as volumes_mod
 from . import shots as shots_mod
 from . import tts as tts_mod
 from . import video as video_mod
@@ -22,7 +25,12 @@ from .usage import check_budget
 
 logger = logging.getLogger(__name__)
 
-STAGES = ("outline", "script", "assets", "shots", "tts", "video", "compose")
+STAGES = (
+    "outline", "volumes", "episode_outline", "script",
+    "assets", "shots", "tts", "video", "compose",
+)
+# 项目级阶段：不需要 episode_id
+PROJECT_STAGES = ("outline", "volumes", "episode_outline")
 
 
 async def _progress(task_id: str, stage: str, payload: dict) -> None:
@@ -49,7 +57,7 @@ async def run_stage(
         if project is None:
             raise RuntimeError("项目不存在")
         episode = await s.get(DramaEpisode, episode_id) if episode_id else None
-        if stage != "outline" and episode is None:
+        if stage not in PROJECT_STAGES and episode is None:
             raise RuntimeError("集不存在")
         await check_budget(s, drama_id)
         project_aspect = project.aspect_ratio or "9:16"
@@ -64,18 +72,39 @@ async def run_stage(
         )
         await _progress(task_id, stage, {"done": counts})
 
+    elif stage == "volumes":
+        await _progress(task_id, stage, {"step": "llm"})
+        res = await volumes_mod.run_volumes_stage(drama_id, owner_user_id)
+        await _progress(task_id, stage, res)
+
+    elif stage == "episode_outline":
+        await _progress(task_id, stage, {"step": "llm"})
+        res = await volumes_mod.run_episode_outline_stage(drama_id, owner_user_id)
+        await _progress(task_id, stage, res)
+
     elif stage == "script":
         await _progress(task_id, stage, {"step": "llm"})
         llm = get_llm()
         ctx = await script_mod.load_project_context(drama_id)
+        ep_ctx = await script_mod.load_episode_context(drama_id, episode_id)
         hook = await script_mod.previous_hook(drama_id, int(episode.idx))
         result = await script_mod.generate_script(
             llm, project, int(episode.idx), episode.prev_summary or "",
             outline=ctx["outline"], characters=ctx["characters"],
             scenes=ctx["scenes"], props=ctx["props"], prev_hook=hook,
+            context=ep_ctx,
         )
         await script_mod.persist_script(drama_id, owner_user_id, episode_id, result)
-        await _progress(task_id, stage, {"done": len(result.shots)})
+        # 事实抽取 / 集末状态 / 使用记录（失败只 warning，不影响剧本任务）
+        fact_res = await facts_mod.update_episode_facts(
+            llm, drama_id, episode_id, int(episode.idx), result,
+            owner_user_id=owner_user_id,
+        )
+        # 滚动触发：当前卷完成率 ≥80% 或剩余 ≤5 集 → 预生成下一卷
+        prefetch = await volumes_mod.maybe_prefetch_next_volume(drama_id, owner_user_id)
+        await _progress(task_id, stage, {
+            "done": len(result.shots), "facts": fact_res, "prefetch": prefetch,
+        })
 
     elif stage == "assets":
         await _progress(task_id, stage, {"step": "images"})

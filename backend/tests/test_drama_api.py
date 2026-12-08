@@ -15,6 +15,15 @@ def _now():
     return datetime.now(UTC).replace(tzinfo=None)
 
 
+def volts_fields(item: dict) -> bool:
+    return all(
+        k in item for k in (
+            "seq", "title", "summary", "status", "episode_count",
+            "text_ready_count", "media_ready_count",
+        )
+    )
+
+
 def _client(token):
     from httpx import ASGITransport, AsyncClient
     from backend.app.main import app
@@ -37,9 +46,15 @@ async def _create_project(c, title="测试漫剧", **kw) -> dict:
 
 
 async def _add_episode(c, drama_id: str) -> dict:
+    """取一个可用集：项目创建时已建满空集壳，取第一集；没有壳时追加一集。"""
+    r = await c.get(f"/api/drama/projects/{drama_id}/episodes?limit=1")
+    assert r.status_code == 200, r.text
+    items = r.json().get("items") or []
+    if items:
+        return items[0]
     r = await c.post(f"/api/drama/projects/{drama_id}/episodes")
     assert r.status_code == 200, r.text
-    return r.json()
+    return r.json()["items"][-1]
 
 
 @pytest.mark.asyncio
@@ -62,8 +77,32 @@ async def test_create_list_and_detail(_isolate_data_dir, admin_token):
         r = await c.get(f"/api/drama/projects/{proj['id']}")
         assert r.status_code == 200
         detail = r.json()
-        assert len(detail["episodes"]) == 1
+        # 一键建满：创建项目即为 episodes_target(10) 个空集壳
+        assert len(detail["episodes"]) == 10
         assert detail["episodes"][0]["id"] == ep["id"]
+        # 瘦身契约：不含 script_json / prev_summary
+        assert "script_json" not in detail["episodes"][0]
+        assert "prev_summary" not in detail["episodes"][0]
+
+        # 分页契约
+        r = await c.get(f"/api/drama/projects/{proj['id']}/episodes?volume_seq=1&offset=0&limit=3")
+        assert r.status_code == 200
+        page = r.json()
+        assert page["total"] == 10 and len(page["items"]) == 3
+        assert page["items"][0]["text_status"] == "draft"
+        assert page["items"][0]["media_status"] == "draft"
+        assert page["items"][0]["has_script"] is False
+        # 越界 offset → 空 items，total 不变
+        r = await c.get(f"/api/drama/projects/{proj['id']}/episodes?volume_seq=1&offset=999")
+        assert r.json()["items"] == [] and r.json()["total"] == 10
+
+        # 卷契约
+        r = await c.get(f"/api/drama/projects/{proj['id']}/volumes")
+        assert r.status_code == 200
+        vols = r.json()["items"]
+        assert len(vols) == 1 and vols[0]["seq"] == 1
+        assert vols[0]["episode_count"] == 10
+        assert volts_fields(vols[0])
 
         # 状态接口：无视频模型 → video_active False
         r = await c.get("/api/drama/status")
@@ -206,18 +245,22 @@ async def test_unblock_requires_bigger_budget(_isolate_data_dir, admin_token):
 
 
 @pytest.mark.asyncio
-async def test_patch_episodes_target_cannot_shrink_below_max(_isolate_data_dir, admin_token):
-
+async def test_patch_episodes_target_cannot_shrink_and_fills_new_shells(
+    _isolate_data_dir, admin_token,
+):
     async with _client(admin_token) as c:
-        proj = await _create_project(c)
-        await _add_episode(c, proj["id"])
-        await _add_episode(c, proj["id"])
-        # 有 2 集，缩到 1 → 422
+        proj = await _create_project(c)  # target=10 → 10 个空集壳
+        # 缩到 1（低于已有最大集号）→ 422
         r = await c.patch(f"/api/drama/projects/{proj['id']}", json={"episodes_target": 1})
         assert r.status_code == 422
-        # 调到 3 → 200
-        r = await c.patch(f"/api/drama/projects/{proj['id']}", json={"episodes_target": 3})
+        # 调到 12 → 200，并自动补齐到 12 个集壳
+        r = await c.patch(f"/api/drama/projects/{proj['id']}", json={"episodes_target": 12})
         assert r.status_code == 200
+        r = await c.get(f"/api/drama/projects/{proj['id']}/episodes?limit=50")
+        assert r.json()["total"] == 12
+        # 11、12 集自动落第 1 卷（默认 20 集/卷）
+        r = await c.get(f"/api/drama/projects/{proj['id']}/volumes")
+        assert r.json()["items"][0]["episode_count"] == 12
 
 
 @pytest.mark.asyncio

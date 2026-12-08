@@ -200,12 +200,12 @@ async def test_outline_legacy_project_returns_notice(_isolate_data_dir, admin_to
         r = await c.post("/api/drama/projects", json={"title": "旧结构项目"})
         pid = r.json()["id"]
         async with get_session_factory()() as s:
-            ep = DramaEpisode(
-                id="ep_legacy", owner_user_id=1, drama_id=pid, idx=1, title="第 1 集",
-                status="shots_ready", video_status="pending_model",
-                created_at=_now(), updated_at=_now(),
-            )
-            s.add(ep)
+            # 项目创建时已一键建满集壳，取第 1 集模拟「旧结构」：有分镜但无总纲
+            ep = (await s.execute(
+                select(DramaEpisode).where(DramaEpisode.drama_id == pid,
+                                           DramaEpisode.idx == 1)
+            )).scalars().one()
+            ep.status = "shots_ready"
             s.add(DramaShot(owner_user_id=1, drama_id=pid, episode_id=ep.id, idx=1,
                             scene_desc="旧镜", asset_ids_json="[]", lines_json="[]"))
             await s.commit()

@@ -16,17 +16,21 @@ from ..core.config import get_active, settings
 from ..db.models import (
     DramaAsset,
     DramaEpisode,
+    DramaFact,
+    DramaFactUsage,
     DramaGenerationTask,
     DramaProject,
     DramaQueueItem,
     DramaShot,
     DramaUsage,
+    DramaVolume,
     User,
 )
 from ..db.session import get_session_factory
 from ..services import drama as drama_service
 from ..services.drama import archive as drama_archive
 from ..services.drama import queue as drama_queue
+from ..services.drama import volumes as volumes_service
 from ..services.drama.util import jdump, jload
 from ..services.ownership import is_admin_user
 from ..services.storage import get_storage, media_key
@@ -116,6 +120,13 @@ def _episode_public(ep: DramaEpisode) -> dict:
         "synopsis": ep.synopsis, "prev_summary": ep.prev_summary,
         "script_json": _json_or_none(ep.script_json),
         "scenes_json": _json_or_none(ep.scenes_json),
+        # 三层大纲 / 千集结构（W66，附加字段）
+        "volume_id": getattr(ep, "volume_id", None),
+        "logline": getattr(ep, "logline", None),
+        "text_status": getattr(ep, "text_status", "draft") or "draft",
+        "media_status": drama_service.episode_media_status(ep),
+        "outline_json": _json_or_none(getattr(ep, "outline_json", None)),
+        "continuity_state_json": _json_or_none(getattr(ep, "continuity_state_json", None)),
     }
 
 
@@ -148,7 +159,7 @@ class CreateDramaReq(BaseModel):
     hook: str | None = Field(default=None, max_length=1024)
     protagonist_json: str = Field(default="{}", max_length=8000)
     style: str = Field(default="2D国漫厚涂", max_length=128)
-    episodes_target: int = Field(default=10, ge=1, le=100)
+    episodes_target: int = Field(default=10, ge=1, le=1000)
     duration_target_sec: int = Field(default=90, ge=30, le=600)
     aspect_ratio: str = Field(default="9:16", pattern="^(9:16|16:9)$")
     source_inspiration_id: int | None = Field(default=None)
@@ -227,7 +238,7 @@ class PatchDramaReq(BaseModel):
     theme: str | None = Field(default=None, max_length=8000)
     hook: str | None = Field(default=None, max_length=1024)
     style: str | None = Field(default=None, max_length=128)
-    episodes_target: int | None = Field(default=None, ge=1, le=100)
+    episodes_target: int | None = Field(default=None, ge=1, le=1000)
     duration_target_sec: int | None = Field(default=None, ge=30, le=600)
     aspect_ratio: str | None = Field(default=None, pattern="^(9:16|16:9)$")
     narrator_voice_id: str | None = Field(default=None, max_length=64)
@@ -253,32 +264,50 @@ async def patch_project(drama_id: str, req: PatchDramaReq, user: User = Depends(
             val = getattr(req, field)
             if val is not None:
                 setattr(project, field, val)
+        # 集数调大时同步补齐空集壳（一键建满）
+        if req.episodes_target is not None:
+            await drama_service.ensure_episode_shells(
+                s, project, owner_user_id=user.id, target=int(project.episodes_target or 1),
+            )
         await s.commit()
         return drama_service.drama_public(project)
 
 
 @router.post("/projects/{drama_id}/episodes")
 async def add_episode(drama_id: str, user: User = Depends(get_current_user)):
+    """一键建满集壳：不足 target 时补齐；已满 target 时追加一集（超过 target 的能力）。
+
+    返回 `{"created": n, "total": total, "items": [瘦身集视图...]}`（契约变更，前端同步）。
+    """
     factory = get_session_factory()
     async with factory() as s:
-        await _get_checked(s, drama_id, user)
+        project = await _get_checked(s, drama_id, user)
         max_idx = (await s.execute(
             select(func.max(DramaEpisode.idx)).where(DramaEpisode.drama_id == drama_id)
-        )).scalar_one()
-        nxt = (max_idx or 0) + 1
-        if nxt > int(settings.DRAMA_MAX_EPISODES):
-            raise HTTPException(422, f"单项目集数上限 {settings.DRAMA_MAX_EPISODES}")
-        import uuid
-
-        ep = DramaEpisode(
-            id=f"ep_{uuid.uuid4().hex[:16]}", owner_user_id=user.id, drama_id=drama_id,
-            idx=nxt, title=f"第 {nxt} 集", status="draft", video_status="pending_model",
-            created_at=_utcnow(), updated_at=_utcnow(),
-        )
-        s.add(ep)
+        )).scalar_one() or 0
+        created_ids: list[str] = []
+        if max_idx < int(project.episodes_target or 1):
+            res = await drama_service.ensure_episode_shells(
+                s, project, owner_user_id=user.id, target=int(project.episodes_target or 1),
+            )
+            created_ids = list(res.get("episode_ids") or [])
+        else:
+            ep = await drama_service.append_episode(s, project, owner_user_id=user.id)
+            if ep is None:
+                raise HTTPException(422, f"单项目集数上限 {settings.DRAMA_MAX_EPISODES}")
+            created_ids = [ep.id]
         await s.commit()
-        await s.refresh(ep)
-        return _episode_public(ep)
+        rows = list((await s.execute(
+            select(DramaEpisode).where(DramaEpisode.id.in_(created_ids)).order_by(DramaEpisode.idx)
+        )).scalars().all()) if created_ids else []
+        total = int((await s.execute(
+            select(func.count()).select_from(DramaEpisode).where(DramaEpisode.drama_id == drama_id)
+        )).scalar_one())
+    return {
+        "created": len(created_ids),
+        "total": total,
+        "items": [drama_service.episode_brief(e) for e in rows],
+    }
 
 
 @router.delete("/projects/{drama_id}")
@@ -306,9 +335,13 @@ async def delete_project(drama_id: str, user: User = Depends(get_current_user)):
             ).values(status="cancelled", finished_at=now, updated_at=now)
         )
         # 2) 显式级联删除（先子后父；shots 依赖 episodes，故在前）
+        # 事实使用记录只有 episode_id，先按本项目集清掉（W66）
+        ep_ids = select(DramaEpisode.id).where(DramaEpisode.drama_id == drama_id)
+        await s.execute(delete(DramaFactUsage).where(DramaFactUsage.episode_id.in_(ep_ids)))
         for model in (
             DramaShot, DramaAsset, DramaEpisode,
             DramaGenerationTask, DramaQueueItem, DramaUsage,
+            DramaVolume, DramaFact,
         ):
             await s.execute(delete(model).where(model.drama_id == drama_id))
         await s.delete(project)
@@ -358,7 +391,8 @@ async def get_project(drama_id: str, user: User = Depends(get_current_user)):
         )).scalars().all()
         pub = drama_service.drama_public(project)
         pub["outline_json"] = _json_or_none(project.outline_json)
-        pub["episodes"] = [_episode_public(e) for e in episodes]
+        # 项目详情瘦身（W66 契约）：只返回 id/idx/title/status/text_status/media_status
+        pub["episodes"] = [drama_service.episode_brief(e) for e in episodes]
         pub["assets"] = [_asset_public(a) for a in assets]
         pub["episodes_done"] = sum(1 for e in episodes if e.status in ("composed", "exported"))
         pub["queue"] = [
@@ -366,6 +400,56 @@ async def get_project(drama_id: str, user: User = Depends(get_current_user)):
             for t in running
         ]
         return pub
+
+
+@router.get("/projects/{drama_id}/volumes")
+async def list_volumes(drama_id: str, user: User = Depends(get_current_user)):
+    """分页/卷进度：{"items":[{seq,title,summary,status,episode_count,text_ready_count,media_ready_count}]}"""
+    factory = get_session_factory()
+    async with factory() as s:
+        await _get_checked(s, drama_id, user)
+    items = await volumes_service.volume_progress(drama_id)
+    return {"items": items}
+
+
+@router.get("/projects/{drama_id}/episodes")
+async def list_episodes(
+    drama_id: str,
+    volume_seq: int | None = Query(default=None, ge=1),
+    offset: int = Query(default=0, ge=0),
+    limit: int = Query(default=50, ge=1, le=200),
+    user: User = Depends(get_current_user),
+):
+    """集分页（契约冻结）：total/items；volume_seq 为空表示全项目。"""
+    factory = get_session_factory()
+    async with factory() as s:
+        await _get_checked(s, drama_id, user)
+        volume_id: str | None = None
+        if volume_seq is not None:
+            vol = (await s.execute(
+                select(DramaVolume).where(
+                    DramaVolume.drama_id == drama_id, DramaVolume.seq == volume_seq,
+                )
+            )).scalar_one_or_none()
+            if vol is None:
+                return {"total": 0, "items": []}
+            volume_id = vol.id
+        base = select(DramaEpisode).where(DramaEpisode.drama_id == drama_id)
+        if volume_id is not None:
+            base = base.where(DramaEpisode.volume_id == volume_id)
+        total = int((await s.execute(
+            select(func.count()).select_from(base.subquery())
+        )).scalar_one())
+        rows = (await s.execute(
+            base.order_by(DramaEpisode.idx).offset(offset).limit(limit)
+        )).scalars().all()
+    items = [
+        {**drama_service.episode_brief(e),
+         "logline": e.logline or "",
+         "has_script": bool((e.script_json or "").strip())}
+        for e in rows
+    ]
+    return {"total": total, "items": items}
 
 
 def _asset_public(a: DramaAsset) -> dict:
@@ -501,7 +585,9 @@ async def patch_asset(asset_id: int, req: PatchAssetReq, user: User = Depends(ge
 # 7.4 阶段执行
 # =====================================================================
 
-_STAGE_ORDER = ("outline", "script", "assets", "shots", "tts", "video", "compose")
+_STAGE_ORDER = ("outline", "volumes", "episode_outline", "script", "assets",
+                "shots", "tts", "video", "compose")
+_PROJECT_STAGES = ("outline", "volumes", "episode_outline")
 
 
 async def _check_stage_dep(session, project: DramaProject, ep: DramaEpisode, stage: str) -> None:
@@ -548,26 +634,31 @@ async def submit_stage(
     notice: str | None = None
     async with factory() as s:
         project = await _get_checked(s, drama_id, user)
-        if stage == "outline":
-            # 人工闸门：已有 outline 需显式 force
-            if project.outline_json and not force:
-                raise HTTPException(409, "项目设定已存在，如需重新生成请显式确认")
-            if not project.outline_json:
-                legacy = (await s.execute(
-                    select(DramaShot.id).where(DramaShot.drama_id == drama_id).limit(1)
-                )).first()
-                if legacy:
-                    notice = "该项目为旧结构：生成大纲后需重新生成本集剧本，旧分镜将被覆盖"
+        if stage in _PROJECT_STAGES:
+            episode_id = None
+            if stage == "outline":
+                # 人工闸门：已有 outline 需显式 force
+                if project.outline_json and not force:
+                    raise HTTPException(409, "项目设定已存在，如需重新生成请显式确认")
+                if not project.outline_json:
+                    legacy = (await s.execute(
+                        select(DramaShot.id).where(DramaShot.drama_id == drama_id).limit(1)
+                    )).first()
+                    if legacy:
+                        notice = "该项目为旧结构：生成大纲后需重新生成本集剧本，旧分镜将被覆盖"
+            elif stage in ("volumes", "episode_outline"):
+                if not (project.outline_json or "").strip():
+                    raise HTTPException(422, "请先生成大纲与设定")
             running = (await s.execute(
                 select(DramaGenerationTask.id).where(
                     DramaGenerationTask.drama_id == drama_id,
                     DramaGenerationTask.episode_id.is_(None),
-                    DramaGenerationTask.stage == "outline",
+                    DramaGenerationTask.stage == stage,
                     DramaGenerationTask.status.in_(("queued", "running")),
                 )
             )).first()
             if running:
-                raise HTTPException(409, "该项目大纲设定正在生成中")
+                raise HTTPException(409, "该阶段正在生成中")
         else:
             if not episode_id:
                 raise HTTPException(422, "episode_id 必填")

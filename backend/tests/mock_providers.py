@@ -457,6 +457,46 @@ class MockLLMProvider(BaseLLMProvider):
                 chapters_data.append({"chapter_idx": idx, "dialogues": attrs})
             return output_schema.model_validate({"data": chapters_data})
 
+        # W66 三层大纲：卷纲 / 逐集纲 / 事实抽取
+        if schema_name == "VolumePlanResult":
+            import re as _re
+            m = _re.search(r"卷号：第 (\d+) 卷", prompt)
+            seq = int(m.group(1)) if m else 1
+            return output_schema.model_validate({
+                "seq": seq, "title": f"第{seq}卷 风起",
+                "summary": f"第{seq}卷卷纲：核心矛盾升级，阶段目标达成，卷末留钩。",
+                "index": [{"seq": seq + 1, "title": "下一卷"}],
+            })
+
+        if schema_name == "EpisodeOutlineBatch":
+            import re as _re
+            m = _re.search(r"第 (\d+)[–-](\d+) 集", prompt)
+            first = int(m.group(1)) if m else 1
+            last = int(m.group(2)) if m else first
+            return output_schema.model_validate({
+                "volume_seq": 1,
+                "episodes": [
+                    {"idx": i, "logline": f"第{i}集主线", "conflict": "冲突升级",
+                     "key_events": ["事件"], "closing_hook": "钩子", "characters": ["林昭"]}
+                    for i in range(first, last + 1)
+                ],
+            })
+
+        if schema_name == "FactExtractionResult":
+            return output_schema.model_validate({
+                "facts": [
+                    {"fact_key": "character:林昭:状态", "fact_value": "受伤",
+                     "fact_type": "character"},
+                    {"fact_key": "location:当前", "fact_value": "老宅",
+                     "fact_type": "location"},
+                ],
+                "continuity_state": {
+                    "characters": [{"name": "林昭", "state": "受伤"}],
+                    "location": "老宅",
+                    "open_foreshadows": ["缺口铜钱"],
+                },
+            })
+
         if "Chapter" in schema_name:
             text = _extract_text_block(prompt, "---LONG TEXT START---", "---LONG TEXT END---")
             return output_schema.model_validate({"data": [

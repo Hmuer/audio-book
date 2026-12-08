@@ -8,13 +8,15 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 
 from sqlalchemy import select
 
 from ...core.config import settings
-from ...db.models import DramaAsset, DramaEpisode, DramaProject, DramaShot
+from ...db.models import DramaAsset, DramaEpisode, DramaProject, DramaShot, DramaVolume
 from ...db.session import get_session_factory
+from . import facts as facts_mod
 from .prompts import CAMERA_MAP, EMOTION_MAP, SCRIPT_PROMPT, SCRIPT_SYSTEM
 from .schemas import ScriptResult, script_max_shots, validate_script_result
 from .usage import check_budget, estimate_cost, record_usage
@@ -97,6 +99,78 @@ def _assets_block(
     return "\n".join(lines)
 
 
+def render_context_pack(context: dict | None) -> str:
+    """按用户指定顺序拼接上下文包：卷纲 → 集纲 → 事实库 → 上一集末状态 → 最近 2 集摘要。
+
+    总纲硬约束由 prompt 里的 `outline_block` 先行给出（顺序 1）；本函数负责 2–6。
+    """
+    if not context:
+        return "（无额外上下文：按总纲硬约束与本集要求写作）"
+    parts: list[str] = []
+    volume_summary = str(context.get("volume_summary") or "").strip()
+    if volume_summary:
+        parts.append(f"【2 本卷卷纲】\n{volume_summary[:2000]}")
+    ep_outline = str(context.get("episode_outline_json") or "").strip()
+    if ep_outline:
+        parts.append(f"【3 本集集纲】\n{ep_outline[:2000]}")
+    facts_block = str(context.get("facts_block") or "").strip()
+    if facts_block:
+        parts.append(f"【4 关键事实库（当前值，粗粒度）】\n{facts_block[:4000]}")
+    prev_state = str(context.get("prev_state_json") or "").strip()
+    if prev_state:
+        parts.append(f"【5 上一集末状态（必须承接）】\n{prev_state[:2000]}")
+    recent = str(context.get("recent_summaries") or "").strip()
+    if recent:
+        parts.append(f"【6 最近 2 集摘要】\n{recent[:3000]}")
+    return "\n\n".join(parts) or "（无额外上下文）"
+
+
+async def load_episode_context(drama_id: str, episode_id: str) -> dict:
+    """读取剧本上下文包所需数据（卷纲/集纲/事实库/上集状态/近两集摘要）。"""
+    factory = get_session_factory()
+    async with factory() as s:
+        ep = await s.get(DramaEpisode, episode_id)
+        if ep is None:
+            return {}
+        volume = await s.get(DramaVolume, ep.volume_id) if ep.volume_id else None
+        prev_ep = None
+        if int(ep.idx or 1) > 1:
+            prev_ep = (await s.execute(
+                select(DramaEpisode).where(
+                    DramaEpisode.drama_id == drama_id, DramaEpisode.idx == int(ep.idx) - 1,
+                )
+            )).scalars().first()
+        recent_rows = list((await s.execute(
+            select(DramaEpisode).where(
+                DramaEpisode.drama_id == drama_id,
+                DramaEpisode.idx.in_([int(ep.idx) - 2, int(ep.idx) - 1]),
+                DramaEpisode.prev_summary.is_not(None),
+            ).order_by(DramaEpisode.idx)
+        )).scalars().all())
+    dumped = jload(ep.outline_json, {}) if (ep.outline_json or "").strip() else {}
+    cp = await _continuity_payload(prev_ep)
+    recent = []
+    for r in recent_rows:
+        if (r.prev_summary or "").strip():
+            recent.append(f"第 {r.idx} 集摘要：{(r.prev_summary or '')[:500]}")
+    return {
+        "volume_summary": (volume.summary or "") if volume is not None else "",
+        "episode_outline_json": (
+            json.dumps(dumped, ensure_ascii=False) if dumped else ""
+        ),
+        "facts_block": facts_mod.format_facts_block(await facts_mod.load_facts(drama_id)),
+        "prev_state_json": cp,
+        "recent_summaries": "\n".join(recent),
+    }
+
+
+async def _continuity_payload(prev_ep) -> str:
+    if prev_ep is None:
+        return ""
+    raw = (getattr(prev_ep, "continuity_state_json", None) or "").strip()
+    return raw[:2000]
+
+
 def build_script_prompt(
     project: DramaProject, idx: int, prev_summary: str, *,
     outline: dict | None = None,
@@ -104,6 +178,7 @@ def build_script_prompt(
     scenes: list[DramaAsset] | None = None,
     props: list[DramaAsset] | None = None,
     prev_hook: str = "",
+    context: dict | None = None,
 ) -> str:
     shot_seconds = max(1, int(settings.DRAMA_SHOT_SECONDS))
     max_shots = max(6, int(settings.DRAMA_MAX_SHOTS_PER_EPISODE))
@@ -124,6 +199,7 @@ def build_script_prompt(
     return SCRIPT_PROMPT.format(
         idx=idx,
         outline_block=_outline_block(project, outline),
+        context_pack=render_context_pack(context),
         assets_block=_assets_block(characters, scenes, props, idx),
         duration_sec=duration_sec,
         shot_seconds=shot_seconds,
@@ -166,6 +242,7 @@ async def generate_script(
     scenes: list[DramaAsset] | None = None,
     props: list[DramaAsset] | None = None,
     prev_hook: str = "",
+    context: dict | None = None,
 ) -> ScriptResult:
     """LLM 生成 ⑤；结构 / 引用完整性校验失败自动重试 2 次（2s/8s）。"""
     characters = characters or []
@@ -174,6 +251,7 @@ async def generate_script(
     prompt = build_script_prompt(
         project, idx, prev_summary, outline=outline,
         characters=characters, scenes=scenes, props=props, prev_hook=prev_hook,
+        context=context,
     )
     max_shots = script_max_shots()
     char_ids, scene_ids, prop_ids = _id_sets(characters, scenes, props)
@@ -283,6 +361,7 @@ async def persist_script(
         })
         episode.scenes_json = jdump([x.model_dump() for x in result.scenes])
         episode.status = "scripted"
+        episode.text_status = "scripted"
         episode.error = None
         # 整批替换旧镜：先删后 flush，释放 (episode_id, idx) 唯一索引
         old = (await s.execute(
