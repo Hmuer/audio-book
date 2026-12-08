@@ -784,16 +784,20 @@ NOVEL_TTS_HOME="${NOVEL_TTS_HOME:-$HOME/.novel-tts}" \
   已满时追加一集（返回 `{created,total,items}`）。**三层大纲**：`volumes` 一次规划一卷卷纲
   并给后续卷标题索引；`episode_outline` 一次生成一整卷逐集纲（存 `episodes.logline/outline_json`，
   `text_status=outline_ready`），单集失败标 `degraded` 并用模板兜底、不阻塞整卷。滚动触发：
-  当前卷脚本完成率 ≥80% 或剩余 ≤5 集时自动预生成下一卷卷纲+集纲。剧本上下文包按序拼接
+  当前卷脚本完成率 ≥80% 或剩余 ≤5 集时预生成下一卷卷纲+集纲——但**自动预生成默认关闭**
+  （`DRAMA_AUTO_PREFETCH=false`，到阈值只记日志，避免建满 1000 集后越过「前 3 集试跑审核」
+  闸门自动烧 LLM）；手动提交 `volumes/episode_outline` 始终可用。剧本上下文包按序拼接
   总纲硬约束 → 本卷卷纲 → 本集集纲 → 事实库（`drama_facts` 当前值，粗粒度 20–40 条/集）→
   上一集 `continuity_state_json` → 最近 2 集摘要；生成后抽取事实写 `drama_fact_usage`、
   更新事实当前值、写本集集末状态（抽取失败只 warning，不阻塞剧本）。
 - **分页 API（W66 契约冻结）**：`GET /api/drama/projects/{id}/volumes` 返回卷进度
-  `{items:[{seq,title,summary,status,episode_count,text_ready_count,media_ready_count}]}`；
+  `{items:[{seq,title,summary,status,episode_count,text_ready_count,media_ready_count,media_progress_count}]}`
+  （`media_ready_count` 只算 `composed`；`media_progress_count` 含 `video_ready` 及以后）；
   `GET /api/drama/projects/{id}/episodes?volume_seq=&offset=&limit=` 返回
   `{total,items:[{id,idx,title,status,text_status,media_status,logline,has_script}]}`；
   `GET /api/drama/projects/{id}` 的 `episodes` 已瘦身为 id/idx/title/status/text_status/media_status
-  （完整字段走 `GET /api/drama/episodes/{ep_id}`）。
+  （完整字段走 `GET /api/drama/episodes/{ep_id}`；分镜 shot 额外透出
+  `image_prompt/video_prompt` 与三段占位 `prompt_json{style_lock,content_cn,negative}`）。
 - **五层剧本**：项目级 ①大纲/②人物/③场景/④道具落 `drama_projects.outline_json` +
   `drama_assets(kind=character|scene|prop)`；每集 ⑤落 `drama_episodes.script_json` /
   `scenes_json` + `drama_shots`（新增 `scene_no`）。资产按 `(drama_id, kind, name)` 业务键

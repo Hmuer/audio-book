@@ -410,17 +410,19 @@ async def volume_progress(drama_id: str) -> list[dict]:
         rows = by_vol.get(v.id) or []
         total = len(rows)
         text_ready = sum(1 for e in rows if (e.text_status or "draft") in ("scripted", "confirmed"))
-        media_ready = sum(
+        # media_ready_count：真正「能出片」只算 composed（收紧口径）
+        media_ready = sum(1 for e in rows if str(e.status or "") == "composed")
+        # media_progress_count：视频就绪及以后（含 composed/exported），供进度条展示
+        media_progress = sum(
             1 for e in rows
-            if str(e.status or "draft") in (
-                "assets_ready", "shots_ready", "voiced", "video_ready", "composed", "exported",
-            )
+            if str(e.status or "draft") in ("video_ready", "composed", "exported")
         )
         out.append({
             "seq": int(v.seq), "title": v.title or f"第 {v.seq} 卷",
             "summary": v.summary or "", "status": v.status,
             "episode_count": total, "text_ready_count": text_ready,
             "media_ready_count": media_ready,
+            "media_progress_count": media_progress,
         })
     return out
 
@@ -457,6 +459,17 @@ async def maybe_prefetch_next_volume(drama_id: str, owner_user_id: int | None) -
     remaining = total - ready
     if not (completion >= TRIGGER_READY_RATIO or remaining <= TRIGGER_REMAINING):
         return {"triggered": False, "completion": round(completion, 3), "remaining": remaining}
+    if not bool(getattr(settings, "DRAMA_AUTO_PREFETCH", False)):
+        # 安全闸门：自动预生成默认关闭，避免建满 1000 集后立刻烧 LLM 额度
+        logger.info(
+            "[drama] 达到预生成阈值，自动预生成已关闭"
+            "（DRAMA_AUTO_PREFETCH=false）卷=%s completion=%.2f remaining=%d",
+            current.seq, completion, remaining,
+        )
+        return {
+            "triggered": False, "reason": "auto_prefetch_disabled",
+            "completion": round(completion, 3), "remaining": remaining,
+        }
     nxt = next((v for v in ordered if int(v.seq) == int(current.seq) + 1), None)
     if nxt is None:
         return {"triggered": False, "reason": "no_next_volume"}

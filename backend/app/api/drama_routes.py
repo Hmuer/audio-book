@@ -137,6 +137,10 @@ def _shot_public(s: DramaShot) -> dict:
         "emotion": s.emotion, "camera_move": s.camera_move, "duration_sec": s.duration_sec,
         "lines": jload(s.lines_json, []),
         "image_path": s.image_path, "image_status": s.image_status, "image_seed": s.image_seed,
+        # 双语 prompt 三段容器（阶段 1 只透出，不改 prompt 生成逻辑）
+        "image_prompt": s.image_prompt,
+        "video_prompt": getattr(s, "video_prompt", None),
+        "prompt_json": {"style_lock": "", "content_cn": "", "negative": ""},
         "audio_path": s.audio_path, "audio_status": s.audio_status,
         "audio_warn": s.audio_warn,
         "speaker_warnings": jload(s.speaker_warn_json, []),
@@ -404,7 +408,8 @@ async def get_project(drama_id: str, user: User = Depends(get_current_user)):
 
 @router.get("/projects/{drama_id}/volumes")
 async def list_volumes(drama_id: str, user: User = Depends(get_current_user)):
-    """分页/卷进度：{"items":[{seq,title,summary,status,episode_count,text_ready_count,media_ready_count}]}"""
+    """卷进度：{items:[{seq,title,summary,status,episode_count,text_ready_count,
+    media_ready_count,media_progress_count}]}（ready 只算 composed；progress 含 video_ready+）"""
     factory = get_session_factory()
     async with factory() as s:
         await _get_checked(s, drama_id, user)

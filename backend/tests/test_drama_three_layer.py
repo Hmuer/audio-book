@@ -460,3 +460,134 @@ async def test_pipeline_volumes_outline_script_with_facts(_isolate_data_dir, db_
             select(DramaFactUsage).where(DramaFactUsage.episode_id == eps[0].id)
         )).scalars().all())
         assert facts and usages
+
+
+# ---------------------------------------------------------------------------
+# W69 收尾：自动预生成开关 / media 计数口径 / shot prompt 三段
+# ---------------------------------------------------------------------------
+
+async def _seed_prefetch(db_session, scripted=16, target=25, summary="第一卷卷纲"):
+    from backend.app.services import drama as drama_service
+
+    project, _ = await drama_service.create_drama_project(
+        db_session, owner_user_id=1, title="预生成剧", episodes_target=target,
+    )
+    await db_session.commit()
+    pid = project.id
+    vol1 = (await db_session.execute(
+        select(DramaVolume).where(DramaVolume.drama_id == pid, DramaVolume.seq == 1)
+    )).scalars().one()
+    vol1.summary = summary
+    eps = list((await db_session.execute(
+        select(DramaEpisode).where(DramaEpisode.drama_id == pid,
+                                   DramaEpisode.volume_id == vol1.id)
+        .order_by(DramaEpisode.idx)
+    )).scalars().all())
+    for e in eps[:scripted]:
+        e.text_status = "scripted"
+        e.status = "scripted"
+    await db_session.commit()
+    return pid
+
+
+@pytest.mark.asyncio
+async def test_auto_prefetch_disabled_by_default_and_can_enable(
+    _isolate_data_dir, db_session, monkeypatch, caplog,
+):
+    from backend.app.core.config import settings
+    from backend.app.services.drama import queue as drama_queue
+    from backend.app.services.drama import volumes as volumes_mod
+
+    pid = await _seed_prefetch(db_session)
+    submitted: list[str] = []
+
+    async def _fake_submit(drama_id, episode_id, stage, owner):
+        submitted.append(stage)
+        return {"task_id": "t", "status": "queued"}
+
+    monkeypatch.setattr(drama_queue, "submit", _fake_submit)
+
+    assert settings.DRAMA_AUTO_PREFETCH is False  # 默认关
+    with caplog.at_level("INFO", logger="backend.app.services.drama.volumes"):
+        res = await volumes_mod.maybe_prefetch_next_volume(pid, 1)
+    assert submitted == []
+    assert res["reason"] == "auto_prefetch_disabled"
+    assert any("自动预生成已关闭" in r.getMessage() for r in caplog.records)
+
+    monkeypatch.setattr(settings, "DRAMA_AUTO_PREFETCH", True)
+    res = await volumes_mod.maybe_prefetch_next_volume(pid, 1)
+    assert res["triggered"] is True
+    assert submitted == ["volumes"]  # 第 2 卷无卷纲 → 先提交 volumes
+
+
+@pytest.mark.asyncio
+async def test_manual_volume_stage_unaffected_by_switch(_isolate_data_dir, db_session, monkeypatch):
+    from backend.app.core.config import settings
+    from backend.app.services.drama import volumes as volumes_mod
+    from backend.app.services.drama.schemas import VolumePlanResult
+
+    pid = await _seed_prefetch(db_session, scripted=0, target=5, summary="")
+    monkeypatch.setattr(settings, "DRAMA_AUTO_PREFETCH", False)
+
+    async def _fake_plan(llm, project, seq, volumes):
+        return VolumePlanResult(seq=seq, title="手动卷", summary="手动生成的卷纲")
+
+    monkeypatch.setattr(volumes_mod, "generate_volume_plan", _fake_plan)
+    res = await volumes_mod.run_volumes_stage(pid, 1)
+    assert res["skipped"] is False
+    vol = (await db_session.execute(
+        select(DramaVolume).where(DramaVolume.drama_id == pid, DramaVolume.seq == 1)
+    )).scalars().one()
+    assert vol.summary == "手动生成的卷纲"
+
+
+@pytest.mark.asyncio
+async def test_volume_media_ready_vs_progress_counts(_isolate_data_dir, admin_token):
+    from backend.app.db.session import get_session_factory
+
+    async with _client(admin_token) as c:
+        proj = await _create(c, target=25)
+        async with get_session_factory()() as s:
+            rows = list((await s.execute(
+                select(DramaEpisode).where(DramaEpisode.drama_id == proj["id"])
+                .order_by(DramaEpisode.idx).limit(3)
+            )).scalars().all())
+            rows[0].status = "composed"
+            rows[1].status = "video_ready"
+            rows[2].status = "voiced"
+            await s.commit()
+        r = await c.get(f"/api/drama/projects/{proj['id']}/volumes")
+        v1 = r.json()["items"][0]
+        assert v1["media_ready_count"] == 1        # 只算 composed
+        assert v1["media_progress_count"] == 2     # video_ready 及以后（含 composed）
+
+
+@pytest.mark.asyncio
+async def test_shot_public_exposes_prompt_sections(_isolate_data_dir, admin_token):
+    from backend.app.db.models import DramaShot
+    from backend.app.db.session import get_session_factory
+
+    async with _client(admin_token) as c:
+        proj = await _create(c, target=1)
+        r = await c.get(f"/api/drama/projects/{proj['id']}/episodes?limit=1")
+        ep_id = r.json()["items"][0]["id"]
+        async with get_session_factory()() as s:
+            s.add(DramaShot(
+                drama_id=proj["id"], episode_id=ep_id, idx=1, scene_desc="镜",
+                lines_json="[]", image_prompt="IMG-PROMPT", video_prompt="VID-PROMPT",
+            ))
+            await s.commit()
+        r = await c.get(f"/api/drama/episodes/{ep_id}")
+        shot = r.json()["shots"][0]
+        assert shot["image_prompt"] == "IMG-PROMPT"
+        assert shot["video_prompt"] == "VID-PROMPT"
+        assert shot["prompt_json"] == {"style_lock": "", "content_cn": "", "negative": ""}
+
+
+def test_auto_prefetch_setting_is_editable_and_off():
+    from backend.app.api.routes import _EDITABLE_SETTINGS
+    from backend.app.core.config import settings
+
+    assert _EDITABLE_SETTINGS["DRAMA_AUTO_PREFETCH"][0] == "bool"
+    assert _EDITABLE_SETTINGS["DRAMA_AUTO_PREFETCH"][1] == "AI漫剧"
+    assert settings.DRAMA_AUTO_PREFETCH is False

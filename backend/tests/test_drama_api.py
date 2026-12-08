@@ -19,7 +19,7 @@ def volts_fields(item: dict) -> bool:
     return all(
         k in item for k in (
             "seq", "title", "summary", "status", "episode_count",
-            "text_ready_count", "media_ready_count",
+            "text_ready_count", "media_ready_count", "media_progress_count",
         )
     )
 

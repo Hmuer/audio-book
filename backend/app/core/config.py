@@ -482,6 +482,9 @@ class Settings(BaseSettings):
     DRAMA_MAX_SHOTS_PER_EPISODE: int = 24  # 单集镜数硬上限
     DRAMA_MAX_EPISODES: int = 1000  # 单项目集数上限（千集规模）
     DRAMA_VOLUME_SIZE: int = 20  # 每卷集数（卷容量，生成/分页按此分卷）
+    # 滚动预生成开关：默认关，避免越过「前 3 集试跑审核」闸门自动烧额度；
+    # 关闭时只记日志，手动提交 volumes/episode_outline 始终可用。
+    DRAMA_AUTO_PREFETCH: bool = False
     DRAMA_IMAGE_CONCURRENCY: int = 2  # 分镜图 / 资产图生成并发
     DRAMA_IMAGE_TIMEOUT_SECONDS: int = 240  # 单图生成超时（与封面一致）
     DRAMA_VIDEO_TIMEOUT_SECONDS: int = 2100  # 单镜视频轮询超时（35 分钟）
