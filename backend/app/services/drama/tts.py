@@ -95,7 +95,8 @@ async def synthesize_shot(
         lines = jload(shot.lines_json, []) or []
         await check_budget(s, drama_id)
 
-    parts: list[bytes] = []
+    chunks: list[bytes] = []
+    durs: list[int] = []
     total_chars = 0
     for i, line in enumerate(lines):
         text = (line.get("text") or "").strip()
@@ -110,7 +111,7 @@ async def synthesize_shot(
         # 表演提示只对角色台词下发（旁白 speaker=0 无角色设定）
         instruction = perf_map.get(speaker) if speaker else None
         try:
-            mp3, _dur = await tts.synthesize_to_bytes(
+            mp3, dur = await tts.synthesize_to_bytes(
                 text, voice_id, emotion=emotion,
                 speed=float(cfg.get("speed") or 1.0),
                 pitch=float(cfg.get("pitch") or 0.0),
@@ -119,15 +120,34 @@ async def synthesize_shot(
         except Exception as e:  # noqa: BLE001
             await _mark_shot_audio_failed(shot_id, f"{type(e).__name__}: {e}")
             return
-        parts.append(mp3)
+        chunks.append(mp3)
+        durs.append(int(dur or 0) or (mp3_duration_ms(mp3) or 0))
         total_chars += len(text)
-        if i < len(lines) - 1:
-            parts.append(make_silent_mp3(_SENTENCE_GAP_MS))
-    if not parts:
+    if not chunks:
         await _mark_shot_audio_failed(shot_id, "该镜无台词")
         return
 
+    # 语音时长铺满整镜：一场一镜 25 秒里只念 12 秒会让后半场变成静默死画面。
+    # 台词之间均摊剩余时长（上限 5 秒/处），单句则尾部留白补足。
+    speech_ms = sum(d for d in durs if d > 0)
+    shot_ms = max(1, int(shot.duration_sec or 5) * 1000)
+    gap_ms = _SENTENCE_GAP_MS
+    if speech_ms and len(chunks) > 1:
+        room = shot_ms - speech_ms - _SENTENCE_GAP_MS * (len(chunks) - 1)
+        if room > 0:
+            gap_ms = min(5000, _SENTENCE_GAP_MS + room // (len(chunks) - 1))
+    parts: list[bytes] = []
+    for i, mp3 in enumerate(chunks):
+        parts.append(mp3)
+        if i < len(chunks) - 1:
+            parts.append(make_silent_mp3(gap_ms))
     merged = concat_mp3_files(*parts)
+    if len(chunks) == 1 and speech_ms and shot_ms - speech_ms > 300:
+        merged = concat_mp3_files(merged, make_silent_mp3(min(shot_ms - speech_ms, 30000)))
+    # 容量标注看「纯语音时长」，不看补白后的成品：补白是为了音画同长，
+    # 但「台词太少撑不满镜头」仍是要给内容侧的 QC 信号。
+    speech_only_ms = speech_ms + _SENTENCE_GAP_MS * max(0, len(chunks) - 1)
+
     base = Path(settings.DATA_DIR) / "drama" / drama_id / "audio"
     base.mkdir(parents=True, exist_ok=True)
     path = base / f"shot_{shot_id}.mp3"
@@ -142,7 +162,7 @@ async def synthesize_shot(
         shot.audio_status = "ready"
         shot.error = None
         shot_ms = int(shot.duration_sec or 5) * 1000
-        note = _audio_fit_note(duration_ms, shot_ms)
+        note = _audio_fit_note(speech_only_ms or duration_ms, shot_ms)
         shot.audio_warn = note
         if note:
             logger.warning(

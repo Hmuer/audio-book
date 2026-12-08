@@ -479,6 +479,8 @@ class Settings(BaseSettings):
     DRAMA_ENABLED: bool = True  # 总开关（关闭后生成类接口 404、队列不启动）
     DRAMA_QUEUE_CONCURRENCY: int = 1  # 漫剧车道并发（同一项目内串行）
     DRAMA_SHOT_SECONDS: int = 5  # 默认单镜时长（秒），用于推导镜数
+    DRAMA_SHOT_MODE: str = "scene"  # 分镜粒度：scene=一场一镜（默认）/ shot=逐镜（旧行为）
+    DRAMA_SCENE_MAX_SECONDS: int = 30  # scene 模式单段视频时长上限（秒），超出按该上限均分
     DRAMA_MAX_SHOTS_PER_EPISODE: int = 24  # 单集镜数硬上限
     DRAMA_MAX_EPISODES: int = 1000  # 单项目集数上限（千集规模）
     DRAMA_VOLUME_SIZE: int = 20  # 每卷集数（卷容量，生成/分页按此分卷）

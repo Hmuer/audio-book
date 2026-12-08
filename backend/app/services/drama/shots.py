@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import subprocess
 from pathlib import Path
 
 from sqlalchemy import select
@@ -13,7 +14,7 @@ from ...db.session import get_session_factory
 from .archive import archive_in_background, set_shot_key
 from .prompts import CAMERA_MAP, EMOTION_MAP, STYLE_BASE
 from .usage import check_budget, estimate_cost, record_usage
-from .util import jload, stable_hash
+from .util import aspect_size, jload, sha256_short, stable_hash
 
 logger = logging.getLogger(__name__)
 
@@ -30,15 +31,19 @@ def _locked(asset: DramaAsset) -> str:
 
 def build_image_prompt(
     project: DramaProject, shot: DramaShot, assets: dict[int, DramaAsset],
+    *, scene_mode: bool | None = None,
 ) -> str:
-    """文字锚（§8.3）：风格基底 + 画面描述 + 场景约束 + 角色/道具锁定描述 + 情绪/运镜。
+    """文字锚（§8.3）：风格基底 + 本场核心瞬间 + 空间约束 + 角色/道具锁定 + 情绪/机位。
 
-    场景约束取主场景 `profile_json.action_constraints` / `reusable_positions`，按
-    `scene_type` 追加内景/外景光线提示；道具只拼 `locked_prompt`，不附参考图。
-    字段为空时跳过，兼容 outline 之前生成的旧资产。
+    scene 模式（一场一镜）下**不复述角色外观**：有参考图时冗长外观描述会与参考图抢
+    权重，反而让模型重设角色。此时角色只保留名字与「外观以参考图为准」。
     """
+    if scene_mode is None:
+        from .script import shot_mode  # 延迟导入：script 反向依赖本模块的常量
+
+        scene_mode = shot_mode() == "scene"
     parts = [STYLE_BASE.format(style=project.style or "2D国漫厚涂")]
-    parts.append("画面：" + (shot.scene_desc or ""))
+    parts.append("本场核心瞬间：" + (shot.scene_desc or ""))
 
     scene = assets.get(shot.scene_asset_id) if shot.scene_asset_id else None
     if scene is not None and scene.kind == "scene":
@@ -67,35 +72,112 @@ def build_image_prompt(
             continue
         seen.add(key)
         if asset.kind == "character":
-            parts.append(f"角色「{asset.name}」外观：{_locked(asset)}")
+            if scene_mode:
+                parts.append(f"角色「{asset.name}」：外观、服装以参考图为准，不得改换")
+            else:
+                parts.append(f"角色「{asset.name}」外观：{_locked(asset)}")
         elif asset.kind == "prop":
-            # 道具只拼文字锚，不附参考图
             parts.append(f"道具「{asset.name}」：{_locked(asset)}")
         elif asset.kind == "scene":
             parts.append(f"场景「{asset.name}」：{_locked(asset)}")
 
     parts.append("情绪：" + EMOTION_MAP.get(shot.emotion or "calm", "平静"))
     parts.append("镜头：" + CAMERA_MAP.get(shot.camera_move or "static", "固定机位"))
+    if scene_mode:
+        parts.append("构图：单人/多人同处同一空间，不拼接、不叠多视图、不加文字与标注")
     return "。".join(p for p in parts if p)
 
 
-def ref_images_for_shot(shot: DramaShot, assets: dict[int, DramaAsset]) -> list[bytes]:
-    """参考图锚：只取出场角色（character）的定妆图 bytes（场景/道具不作参考图）。"""
-    out: list[bytes] = []
+_MAX_REF_IMAGES = 4  # 参考图硬上限：多图会互相抢权重
+
+
+def _fit_ref_to_aspect(data: bytes, aspect: str) -> bytes:
+    """把参考图等比缩放+留白到目标画幅（不裁切，避免切掉头/脚）。失败返回原图。"""
+    w, h = aspect_size(aspect)
+    try:
+        proc = subprocess.run(
+            [
+                "ffmpeg", "-y", "-loglevel", "error", "-i", "pipe:0",
+                "-vf", (f"scale={w}:{h}:force_original_aspect_ratio=decrease,"
+                        f"pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:color=white"),
+                "-frames:v", "1", "-f", "image2pipe", "-vcodec", "png", "pipe:1",
+            ],
+            input=data, capture_output=True, timeout=30,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return data
+    return proc.stdout if proc.returncode == 0 and proc.stdout else data
+
+
+def _asset_ref(
+    drama_id: str, asset: DramaAsset, aspect: str, cache: dict[int, bytes],
+) -> bytes | None:
+    """读单个资产的参考图字节（按画幅拟合，落缓存文件避免反复 ffmpeg）。"""
+    if asset.id in cache:
+        return cache[asset.id]
+    path = (asset.image_path or "").strip()
+    if not path:
+        return None
+    src = Path(path)
+    if not src.is_file():
+        return None
+    status = str(getattr(asset, "status", "") or "")
+    if status and status != "ready":
+        return None
+    w, h = aspect_size(aspect)
+    out = Path(settings.DATA_DIR) / "drama" / drama_id / "ref_cache" / f"{asset.id}_{w}x{h}.png"
+    try:
+        if out.is_file() and out.stat().st_mtime >= src.stat().st_mtime:
+            data = out.read_bytes()
+        else:
+            data = _fit_ref_to_aspect(src.read_bytes(), aspect)
+            out.parent.mkdir(parents=True, exist_ok=True)
+            out.write_bytes(data)
+    except OSError:
+        return None
+    cache[asset.id] = data
+    return data
+
+
+def ref_images_for_shot(
+    shot: DramaShot, assets: dict[int, DramaAsset], *, drama_id: str = "",
+    aspect: str = "9:16", prev_shot: DramaShot | None = None,
+) -> list[bytes]:
+    """参考图锚：出场角色 + 主场景 + 道具，全纳；同场非首镜追加上一镜成图（链式继承）。
+
+    顺序即权重：角色 > 场景 > 上一镜 > 道具，硬上限 `_MAX_REF_IMAGES` 张。
+    """
+    order: list[DramaAsset] = []
+    scene = assets.get(shot.scene_asset_id) if shot.scene_asset_id else None
     for aid in jload(shot.asset_ids_json, []) or []:
         try:
             key = int(aid)
         except (TypeError, ValueError):
             continue
         asset = assets.get(key)
-        if asset is None or asset.kind != "character" or not asset.image_path:
-            continue
+        if asset is not None and asset.kind == "character":
+            order.append(asset)
+    if scene is not None and scene.kind == "scene":
+        order.append(scene)
+    if prev_shot is not None and (prev_shot.image_path or "").strip():
+        prev_path = Path(prev_shot.image_path)
+        if prev_path.is_file() and (prev_shot.image_status or "") == "ready":
+            order.append(DramaAsset(id=-1, image_path=str(prev_path), status="ready"))  # type: ignore[arg-type]
+    for aid in jload(shot.asset_ids_json, []) or []:
         try:
-            p = Path(asset.image_path)
-            if p.is_file():
-                out.append(p.read_bytes())
-        except OSError:
+            key = int(aid)
+        except (TypeError, ValueError):
             continue
+        asset = assets.get(key)
+        if asset is not None and asset.kind == "prop":
+            order.append(asset)
+
+    out: list[bytes] = []
+    cache: dict[int, bytes] = {}
+    for asset in order[:_MAX_REF_IMAGES]:
+        data = _asset_ref(drama_id or shot.drama_id, asset, aspect, cache)
+        if data:
+            out.append(data)
     return out
 
 
@@ -120,9 +202,22 @@ async def generate_shot_image(
         if shot is None:
             return
         assets = await _load_assets(drama_id)
+        prev = (await s.execute(
+            select(DramaShot).where(
+                DramaShot.episode_id == shot.episode_id, DramaShot.idx == shot.idx - 1,
+            )
+        )).scalar_one_or_none()
         await check_budget(s, drama_id)
         prompt = build_image_prompt(project, shot, assets)
-        seed = stable_hash(drama_id, shot.episode_id, shot.idx, seed_offset)
+        # seed 锚纳入「上一镜成图内容」：上游重出图后，本镜 seed 随之变化，避免沿用旧构图
+        prev_hash = ""
+        if prev is not None and (prev.image_path or "").strip():
+            try:
+                prev_bytes = Path(prev.image_path).read_bytes()
+                prev_hash = sha256_short(prev_bytes)
+            except OSError:
+                prev_hash = ""
+        seed = stable_hash(drama_id, shot.episode_id, shot.idx, prev_hash, seed_offset)
         shot.image_prompt = prompt
         shot.image_seed = seed
         shot.image_status = "pending"
@@ -131,13 +226,23 @@ async def generate_shot_image(
     if image_provider is None:
         await _mark_shot_image_failed(shot_id, "未配置图片模型")
         return
-    refs = []
+    refs: list[bytes] = []
     if image_provider.supports_ref_images():
         async with factory() as s:
             shot = await s.get(DramaShot, shot_id)
             if shot is not None:
                 assets = await _load_assets(drama_id)
-                refs = ref_images_for_shot(shot, assets)
+                prev = (await s.execute(
+                    select(DramaShot).where(
+                        DramaShot.episode_id == shot.episode_id, DramaShot.idx == shot.idx - 1,
+                    )
+                )).scalar_one_or_none()
+                refs = await asyncio.to_thread(
+                    ref_images_for_shot, shot, assets,
+                    drama_id=drama_id,
+                    aspect=project.aspect_ratio or "9:16",
+                    prev_shot=prev,
+                )
     try:
         data = await image_provider.generate(
             prompt, aspect_ratio=project.aspect_ratio or "9:16", ref_images=refs or None,

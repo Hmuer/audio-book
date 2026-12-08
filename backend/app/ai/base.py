@@ -203,3 +203,15 @@ class BaseImageProvider(ABC):
 
     def supports_ref_images(self) -> bool:
         return False
+
+    # ---- LibTV 参考图通道（预留，未接实现）--------------------------------
+    # 约定：返回 (endpoint, payload) 由子类自行实现真实调用；返回 None 表示不具备该通道。
+    # 目前 magpie 网关层没有参考图能力（/v1/images/edits 实测 404），所以默认不提供；
+    # 接入 LibTV 时只加 override，不改调用方。
+    def ref_image_channel(self) -> str | None:
+        """参考图通道标识：None=不可用；"inline"=随生成请求内联；"uploads"=先传后用 URL。"""
+        return None
+
+    def supports_libtv_refs(self) -> bool:
+        """是否已接入 LibTV 图生图（edits）参考图通道。"""
+        return self.ref_image_channel() is not None

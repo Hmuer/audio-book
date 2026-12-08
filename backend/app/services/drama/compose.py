@@ -57,10 +57,13 @@ def compute_cues(shots: list[DramaShot]) -> list[tuple[int, int, str]]:
                 pass
         speaking = [ln for ln in lines if (ln.get("text") or "").strip()]
         if speaking:
-            per = dur_ms / len(speaking)
-            for ln in speaking:
-                cues.append((cursor_ms, cursor_ms + int(per), str(ln.get("text") or "").strip()))
-                cursor_ms += int(per)
+            # 按台词字数比例分配镜内时间（等分会把短句拖长、长句挤短，和实际语速对不上）
+            weights = [max(1, len(str(ln.get("text") or "").strip())) for ln in speaking]
+            total_w = sum(weights)
+            for ln, w in zip(speaking, weights):
+                span = int(dur_ms * w / total_w)
+                cues.append((cursor_ms, cursor_ms + max(1, span), str(ln.get("text") or "").strip()))
+                cursor_ms += max(1, span)
         else:
             cursor_ms += dur_ms
     return cues
@@ -107,8 +110,10 @@ async def compose_storyboard_mp4(
         dur = max(1, int(shot.duration_sec or 5))
         args = ["-loop", "1", "-i", str(img)]
         if audio is not None and audio.is_file():
+            # 不用 -shortest：一场一镜 25 秒而配音可能只有 12 秒，-shortest 会把整段
+            # 剪到音频长度，整集时长随之塌陷。改为定长裁剪 + apad 补静音。
             args += ["-i", str(audio), "-t", str(dur), "-c:v", "libx264", "-tune", "stillimage",
-                     "-vf", vf, "-c:a", "aac", "-shortest", str(seg)]
+                     "-vf", vf, "-af", "apad", "-c:a", "aac", str(seg)]
         else:
             args += ["-t", str(dur), "-c:v", "libx264", "-tune", "stillimage", "-vf", vf, str(seg)]
         await asyncio.to_thread(_sync, args)

@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import subprocess
 import time
 from pathlib import Path
 from typing import Awaitable, Callable
@@ -24,6 +25,7 @@ from ...db.models import DramaEpisode, DramaShot
 from ...db.session import get_session_factory
 from .archive import archive_in_background, set_shot_key
 from .usage import check_budget, estimate_cost, record_usage
+from .util import jload, sha256_short
 
 logger = logging.getLogger(__name__)
 
@@ -55,15 +57,93 @@ def _video_concurrency() -> int:
     return max(1, min(_MAX_CONCURRENCY, n))
 
 
-def build_video_prompt(shot: DramaShot) -> str:
-    """图生视频提示词：首帧 + 画面描述 + 运镜 + 情绪（首帧图由 provider 以 data URL 传入）。"""
-    lines = [f"以给定首帧图为起点做图生视频。画面：{shot.scene_desc or ''}"]
+def _line_beats(shot: DramaShot, duration: int) -> list[tuple[int, str]]:
+    """把本镜台词均铺到时间轴上，得到 (秒, 台词) 节拍，供动作序列描述使用。"""
+    lines = []
+    for raw in jload(shot.lines_json, []) or []:
+        text = str((raw or {}).get("text") or "").strip()
+        if text:
+            lines.append(text)
+    if not lines:
+        return []
+    dur = max(1, int(duration))
+    step = dur / len(lines)
+    return [(max(1, min(dur, int(round(step * i + step / 2)))), t) for i, t in enumerate(lines)]
+
+
+def build_video_prompt(shot: DramaShot, *, scene_mode: bool | None = None) -> str:
+    """图生视频提示词：首帧 + 本场情节 + 完整动作序列 + 运镜 + 衔接约束。
+
+    scene 模式下是一镜到底的长镜：必须写清「谁在第几秒做什么」，否则模型只会做一个
+    缓慢推镜，把整场压成静态图。
+    """
+    if scene_mode is None:
+        from .script import shot_mode
+
+        scene_mode = shot_mode() == "scene"
+    dur = max(1, int(shot.duration_sec or 5))
+    beats = _line_beats(shot, dur)
+    parts: list[str] = []
+    if scene_mode:
+        parts.append("以给定首帧为起点做图生视频，一镜到底的连续画面，全场不切镜、不换机位、不重新构图")
+        if shot.scene_desc:
+            parts.append("本场情节：" + shot.scene_desc)
+        if beats:
+            seq = "；".join(f"第{t}秒「{x}」" for t, x in beats)
+            parts.append("动作与台词顺序：" + seq)
+            parts.append("每句台词对应一次明确的动作或表情变化，说完再做下一件事，不许一次性念完")
+        parts.append("景别在本场内缓慢推进（全景建立空间 → 中景交代动作 → 近景落到情绪），"
+                     "推进靠机位小幅移动实现，不许跳切")
+    else:
+        parts.append(f"以给定首帧图为起点做图生视频。画面：{shot.scene_desc or ''}")
+        if beats:
+            parts.append("动作节奏：" + "；".join(f"第{t}秒「{x}」" for t, x in beats))
     if shot.camera_move and shot.camera_move != "static":
-        lines.append(f"运镜：{shot.camera_move}")
+        parts.append(f"运镜：{shot.camera_move}")
     if shot.emotion:
-        lines.append(f"情绪基调：{shot.emotion}")
-    lines.append(f"时长 {int(shot.duration_sec or 5)} 秒，动作连贯、人物外观与首帧保持一致。")
-    return "。".join(x for x in lines if x.strip())
+        parts.append(f"情绪基调：{shot.emotion}")
+    parts.append(
+        f"时长 {dur} 秒；人物外观、服装、场景陈设、光线方向与首帧保持一致；"
+        "禁止换装、换景、镜面翻转、人物消失或新增人物"
+    )
+    return "。".join(x for x in parts if x.strip())
+
+
+def _extract_last_frame(video_path: str, out_path: Path) -> bool:
+    """用 ffmpeg 取视频尾帧存为 PNG；失败返回 False（调用方回退原首帧）。"""
+    try:
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        proc = subprocess.run(
+            ["ffmpeg", "-y", "-loglevel", "error", "-sseof", "-0.3", "-i", video_path,
+             "-frames:v", "1", "-update", "1", str(out_path)],
+            capture_output=True, timeout=60,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return proc.returncode == 0 and out_path.is_file() and out_path.stat().st_size > 0
+
+
+def _first_frame_path(shot, prev, video_dir: Path) -> str | None:
+    """本镜首帧：同场拆段的后段优先用上一段成片的尾帧（画面无缝续上）。
+
+    判据：同 episode 内 idx-1、同 scene_no、上一段视频已 ready 且有本地文件。
+    其余情况用本镜分镜图。
+    """
+    same_scene = (
+        prev is not None
+        and shot.scene_no
+        and shot.scene_no == prev.scene_no
+        and (prev.video_status or "") == "ready"
+        and (prev.video_path or "").strip()
+        and Path(prev.video_path).is_file()
+    )
+    if same_scene:
+        tail = video_dir / f"tail_shot_{prev.id}.png"
+        if tail.is_file() and tail.stat().st_mtime >= Path(prev.video_path).stat().st_mtime:
+            return str(tail)
+        if _extract_last_frame(prev.video_path, tail):
+            return str(tail)
+    return shot.image_path or None
 
 
 def _is_task_gone(exc: Exception) -> bool:
@@ -74,7 +154,7 @@ def _is_task_gone(exc: Exception) -> bool:
 
 async def _generate_one_shot(
     provider, shot, *, drama_id: str, episode_id: str, owner_user_id: int | None,
-    video_dir: Path, timeout: int,
+    video_dir: Path, timeout: int, prev_shot=None,
 ) -> str:
     """单镜出片（复用旧任务 → 提交 → 轮询 → 取回）；返回 ready / failed / skipped。
 
@@ -100,11 +180,14 @@ async def _generate_one_shot(
 
         if result is None:
             prompt = build_video_prompt(shot)
+            frame = _first_frame_path(shot, prev_shot, video_dir)
             await _set_video_status(shot.id, "pending", error=None)
             task_id = await provider.submit(
-                prompt, image_path=shot.image_path,
+                prompt, image_path=frame,
                 seconds=int(shot.duration_sec or 5),
-                idem_key=_shot_idempotency_key(drama_id, episode_id, shot),
+                idem_key=_shot_idempotency_key(
+                    drama_id, episode_id, shot, frame_path_override=frame,
+                ),
             )
             await _set_video_status(shot.id, "submitted", task_id=task_id, prompt=prompt)
             result = await _poll_until_done(provider, task_id, timeout)
@@ -214,12 +297,19 @@ async def generate_episode_video(
     await _notify()
     sem = asyncio.Semaphore(_video_concurrency())
 
+    by_idx = {sh.idx: sh for sh in shots}
+    # 同场拆段必须串行：后段首帧要取前段成片尾帧，并发会拿到不存在的尾帧
+    scene_locks: dict[str, asyncio.Lock] = {}
+
     async def _run(shot: DramaShot) -> str:
         async with sem:
-            outcome = await _generate_one_shot(
-                provider, shot, drama_id=drama_id, episode_id=episode_id,
-                owner_user_id=owner_user_id, video_dir=video_dir, timeout=timeout,
-            )
+            lock = scene_locks.setdefault(str(shot.scene_no or f"idx{shot.idx}"), asyncio.Lock())
+            async with lock:
+                outcome = await _generate_one_shot(
+                    provider, shot, drama_id=drama_id, episode_id=episode_id,
+                    owner_user_id=owner_user_id, video_dir=video_dir, timeout=timeout,
+                    prev_shot=by_idx.get(shot.idx - 1),
+                )
         counts["done"] += 1
         if outcome == "ready":
             counts["ready"] += 1
@@ -280,12 +370,23 @@ async def generate_shot_video(
     return {"shot": outcome, **summary}
 
 
-def _shot_idempotency_key(drama_id: str, episode_id: str, shot: DramaShot) -> str:
-    """同 (drama, episode, shot, 首帧路径, 时长) 的重试共用一个幂等键。"""
+def _shot_idempotency_key(
+    drama_id: str, episode_id: str, shot: DramaShot, *, frame_path_override: str | None = None,
+) -> str:
+    """同 (drama, episode, shot, 首帧内容, 时长) 的重试共用一个幂等键。"""
     from ...ai.providers.magpie_video import idempotency_key
 
-    return idempotency_key(drama_id, episode_id, shot.id, shot.image_path,
-                           int(shot.duration_sec or 5))
+    # 首帧内容 hash 进键：重出首帧（链式上游变化）后必须换键，否则网关直接返回旧任务，
+    # 链式改造会被静默吞掉。
+    frame = (frame_path_override if frame_path_override is not None else shot.image_path) or ""
+    frame_hash = ""
+    if frame.strip():
+        try:
+            frame_hash = sha256_short(Path(frame).read_bytes())
+        except OSError:
+            frame_hash = ""
+    return idempotency_key(drama_id, episode_id, shot.id, frame,
+                           int(shot.duration_sec or 5), frame_hash)
 
 
 async def _poll_until_done(provider, task_id: str, timeout: int) -> dict:

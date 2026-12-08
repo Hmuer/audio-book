@@ -10,6 +10,8 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
+from dataclasses import dataclass, field
 
 from sqlalchemy import select
 
@@ -31,6 +33,142 @@ _RETRY_DELAYS = (2.0, 8.0)
 
 def _shot_count(duration_sec: int, shot_seconds: int, max_shots: int) -> int:
     return max(6, min(max_shots, round(duration_sec / max(1, shot_seconds))))
+
+
+@dataclass
+class MergedShot:
+    """落库用的分镜行（scene 模式下一场一镜；shot 模式一对一映射 ShotSpec）。
+
+    不复用 ShotSpec：其 duration_sec 校验上限 15 秒，场景长镜需要到 30 秒。
+    """
+    scene_no: str | None = None
+    scene_desc: str = ""
+    asset_ids: list[int] = field(default_factory=list)
+    scene_asset_id: int | None = None
+    emotion: str = "calm"
+    camera_move: str = "static"
+    duration_sec: int = 5
+    lines: list = field(default_factory=list)
+
+
+def shot_mode() -> str:
+    """分镜粒度：scene（默认，一场一镜）/ shot（逐镜，回退旧行为）。"""
+    raw = str(getattr(settings, "DRAMA_SHOT_MODE", "scene") or "scene").strip().lower()
+    return "shot" if raw == "shot" else "scene"
+
+
+def scene_max_seconds() -> int:
+    """单段场景视频时长上限（秒）：夹取 5–60，默认 30。"""
+    raw = getattr(settings, "DRAMA_SCENE_MAX_SECONDS", 30)
+    try:
+        n = 30 if raw is None or raw == "" else int(raw)
+    except (TypeError, ValueError):
+        n = 30
+    return max(5, min(60, n))
+
+
+def split_duration(total: int, max_sec: int) -> list[int]:
+    """把总时长按上限均分：25→[25]，45→[23,22]，60→[30,30]。"""
+    total = max(1, int(total))
+    max_sec = max(1, int(max_sec))
+    if total <= max_sec:
+        return [total]
+    n = math.ceil(total / max_sec)
+    base, rem = divmod(total, n)
+    return [base + (1 if i < rem else 0) for i in range(n)]
+
+
+def split_lines_across(lines: list, parts: list[int]) -> list[list]:
+    """按台词字数比例把台词顺序切到各段，保持原始顺序与说话人。"""
+    buckets: list[list] = [[] for _ in parts]
+    if not lines:
+        return buckets
+    weights = [max(1, len(str(getattr(ln, "text", "") or "").strip())) for ln in lines]
+    total = sum(weights)
+    shares = [p / max(1, sum(parts)) for p in parts]
+    acc = 0.0
+    bi, edge = 0, shares[0]
+    for ln, w in zip(lines, weights):
+        buckets[bi].append(ln)
+        acc += w / total
+        while bi < len(parts) - 1 and acc >= edge - 1e-9:
+            bi += 1
+            edge += shares[bi]
+    return buckets
+
+
+def merge_shots_to_scenes(result) -> list[MergedShot]:
+    """scene 模式：同一场景内的逐镜合并成一个长镜，超出单段上限再均分。
+
+    - 时长 = 场内各镜之和；台词按字数比例分到各段；
+    - 场景正文（scenes_json.content）作为 scene_desc 主锚，缺失时退回拼接逐镜描述；
+    - 无 scene_no 的镜自成一镜，不会被错误合场。
+    """
+    contents = {b.scene_no: (b.content or "") for b in result.scenes if b.scene_no}
+    order: list[str] = []
+    groups: dict[str, list] = {}
+    for i, sp in enumerate(result.shots):
+        key = sp.scene_no or f"__solo_{i}"
+        if key not in groups:
+            order.append(key)
+            groups[key] = []
+        groups[key].append(sp)
+
+    max_sec = scene_max_seconds()
+    out: list[MergedShot] = []
+    for key in order:
+        members = groups[key]
+        total = sum(max(1, int(m.duration_sec or 5)) for m in members)
+        lines = [ln for m in members for ln in (m.lines or [])]
+        assets: list[int] = []
+        for m in members:
+            for aid in (m.asset_ids or []):
+                val = int(aid)
+                if val not in assets:
+                    assets.append(val)
+        scene_asset_id = next(
+            (m.scene_asset_id for m in members if m.scene_asset_id is not None), None,
+        )
+        desc = (contents.get(key) or "").strip()
+        if not desc:
+            desc = "；".join(x for x in (m.scene_desc or "" for m in members) if x)
+        emotions = [m.emotion for m in members if m.emotion]
+        emotion = max(set(emotions), key=emotions.count) if emotions else "calm"
+        camera = next((m.camera_move for m in members if m.camera_move and m.camera_move != "static"),
+                      "static")
+        parts = split_duration(total, max_sec)
+        buckets = split_lines_across(lines, parts)
+        for part_dur, part_lines in zip(parts, buckets):
+            out.append(MergedShot(
+                scene_no=members[0].scene_no,
+                scene_desc=(desc or "")[:1024],
+                asset_ids=list(assets),
+                scene_asset_id=scene_asset_id,
+                emotion=emotion,
+                camera_move=camera,
+                duration_sec=part_dur,
+                lines=part_lines,
+            ))
+    return out
+
+
+def shots_for_persist(result) -> list[MergedShot]:
+    """按 DRAMA_SHOT_MODE 产出落库行：scene=合场，shot=原样一对多。"""
+    if shot_mode() == "shot":
+        return [
+            MergedShot(
+                scene_no=sp.scene_no,
+                scene_desc=sp.scene_desc or "",
+                asset_ids=[int(x) for x in (sp.asset_ids or [])],
+                scene_asset_id=sp.scene_asset_id,
+                emotion=sp.emotion or "calm",
+                camera_move=sp.camera_move or "static",
+                duration_sec=int(sp.duration_sec or 5),
+                lines=list(sp.lines or []),
+            )
+            for sp in result.shots
+        ]
+    return merge_shots_to_scenes(result)
 
 
 def _outline_block(project: DramaProject, outline: dict | None) -> str:
@@ -378,7 +516,8 @@ async def persist_script(
                 scene_chars[block.scene_no] = chars
             if block.scene_asset_id is not None:
                 scene_chars_by_asset[int(block.scene_asset_id)] = chars
-        for i, spec in enumerate(result.shots, 1):
+        rows = shots_for_persist(result)
+        for i, spec in enumerate(rows, 1):
             warns = speaker_binding_warnings(spec, scene_chars, scene_chars_by_asset)
             if warns:
                 logger.warning(
@@ -411,7 +550,7 @@ async def persist_script(
             owner_user_id=owner_user_id,
         )
         await s.commit()
-    return len(result.shots)
+    return len(rows)
 
 
 async def previous_hook(drama_id: str, idx: int) -> str:

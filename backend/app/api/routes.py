@@ -2430,6 +2430,8 @@ _EDITABLE_SETTINGS = {
     "DRAMA_ENABLED": ("bool", "AI漫剧", "启用 AI 漫剧功能（关闭后生成类接口 404、队列不启动）"),
     "DRAMA_QUEUE_CONCURRENCY": ("int", "AI漫剧", "漫剧车道并发（同一项目内串行）"),
     "DRAMA_SHOT_SECONDS": ("int", "AI漫剧", "默认单镜时长（秒）"),
+    "DRAMA_SHOT_MODE": ("str", "AI漫剧", "分镜粒度：scene=一场一镜 / shot=逐镜（回退）"),
+    "DRAMA_SCENE_MAX_SECONDS": ("int", "AI漫剧", "场景长镜单段时长上限（秒），超出按上限均分"),
     "DRAMA_MAX_SHOTS_PER_EPISODE": ("int", "AI漫剧", "单集镜数硬上限"),
     "DRAMA_MAX_EPISODES": ("int", "AI漫剧", "单项目集数上限（千集规模，默认 1000）"),
     "DRAMA_VOLUME_SIZE": ("int", "AI漫剧", "每卷集数（默认 20，卷纲/集纲与分页按此分卷）"),
