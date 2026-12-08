@@ -10,7 +10,6 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import math
 from dataclasses import dataclass, field
 
 from sqlalchemy import select
@@ -67,15 +66,32 @@ def scene_max_seconds() -> int:
     return max(5, min(60, n))
 
 
+_MIN_SEGMENT_SECONDS = 5  # 拆段后的尾段低于该值时与上一段均分，避免出现 1 秒碎片
+
+
 def split_duration(total: int, max_sec: int) -> list[int]:
-    """把总时长按上限均分：25→[25]，45→[23,22]，60→[30,30]。"""
+    """按上限填满拆段：25→[25]，45→[30,15]，60→[30,30]，31→[15,16]。
+
+    先用满模型上限（第一段吃满能力），只有尾段短于 5 秒才回退成两段均分。
+    """
     total = max(1, int(total))
     max_sec = max(1, int(max_sec))
     if total <= max_sec:
         return [total]
-    n = math.ceil(total / max_sec)
-    base, rem = divmod(total, n)
-    return [base + (1 if i < rem else 0) for i in range(n)]
+    parts: list[int] = []
+    rem = total
+    while rem > max_sec:
+        parts.append(max_sec)
+        rem -= max_sec
+    if rem > 0:
+        if rem < _MIN_SEGMENT_SECONDS and parts:
+            prev = parts.pop()
+            merged = prev + rem
+            first = merged // 2
+            parts.extend([first, merged - first])
+        else:
+            parts.append(rem)
+    return parts
 
 
 def split_lines_across(lines: list, parts: list[int]) -> list[list]:

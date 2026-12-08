@@ -61,8 +61,8 @@ def test_shot_mode_rejects_unknown_value(monkeypatch):
 # ---------------------------------------------------------------- 拆段
 @pytest.mark.parametrize(
     ("total", "max_sec", "expected"),
-    [(25, 30, [25]), (30, 30, [30]), (45, 30, [23, 22]), (60, 30, [30, 30]),
-     (31, 30, [16, 15]), (1, 30, [1])],
+    [(25, 30, [25]), (30, 30, [30]), (45, 30, [30, 15]), (60, 30, [30, 30]),
+     (31, 30, [15, 16]), (75, 30, [30, 30, 15]), (1, 30, [1])],
 )
 def test_split_duration(total, max_sec, expected):
     assert script.split_duration(total, max_sec) == expected
