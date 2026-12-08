@@ -1,13 +1,18 @@
 """资产定妆图（§8.2）：本阶段不再调用 LLM，也不再增删 `drama_assets` 行。
 
-资产设定由 `outline` 阶段生成（§8.1.2–8.1.4）；这里只读取已有资产出定妆图：
-- 出图范围：`kind=character` 与 `kind=scene` 且 `image_path` 为空的资产；
-- `kind=prop` 不出图（`image_path` 恒为空，分镜图只用 locked_prompt 文字锚）；
-- 角色音色推荐：只对 `voice_id` 为空的角色执行，不覆盖用户已选音色。
+资产设定由 `outline` 阶段生成（§8.1.2–8.1.4）；这里只读取已有资产出定妆图。
+
+一场一镜（scene 模式）后参考图会成为首帧的主体，因此定妆图规范整体重做：
+- 出图范围：character / scene / prop 三类，`image_path` 为空的都出（道具不再跳过）；
+- 统一输出 832×1472 竖版（provider 尺寸不可控，落盘前用 ffmpeg 归一化）；
+- 图面**零文字**：模板本身不再出现「设定图」字样，且 `locked_prompt` 里的角色名、
+  身高体重、色板等标注会先清洗掉——图上有汉字会被视频模型当水印抄进正片；
+- 三类各用一套「英文风格锁 + 中文内容 + 中英负向词」模板（实测混合版最优）。
 """
 from __future__ import annotations
 
 import logging
+import re
 from pathlib import Path
 
 from sqlalchemy import select
@@ -17,12 +22,130 @@ from ...db.models import DramaAsset, DramaEpisode, DramaProject
 from ...db.session import get_session_factory
 from .archive import archive_in_background, set_asset_key
 from .usage import check_budget, estimate_cost, record_usage
-from .util import jload, stable_hash
+from .util import fit_image_to, jload, stable_hash
 from . import voice_casting
 
 logger = logging.getLogger(__name__)
 
-_IMAGE_KINDS = ("character", "scene")
+_IMAGE_KINDS = ("character", "scene", "prop")
+# 定妆图 / 参考图规范像素：竖屏短剧 832×1472（设计定稿），其余画幅按同一定义缩放
+_ASSET_IMAGE_SIZE = (832, 1472)
+_ASSET_IMAGE_SIZES = {
+    "9:16": (832, 1472),
+    "16:9": (1472, 832),
+    "1:1": (1024, 1024),
+}
+# 历史数据里被模型脑补出来的错名（非本资产名），出图前一并剔除，避免画到图上
+_STALE_NAME_TOKENS = ("林晓", "李昊")
+
+
+_STYLE_LOCK = {
+    "character": (
+        "2D Chinese animation still frame, cel-shaded anime style, clean sharp line art, "
+        "{frame_en} medium-full shot from knees up, single character standing at "
+        "15-degree 3/4 angle looking forward, cinematic soft key light, "
+        "dark neutral atmospheric bokeh background"
+    ),
+    "scene": (
+        "2D Chinese animation background art, cel-shaded environment, {frame_en} "
+        "wide-angle deep-perspective establishing shot, clear foreground-midground-background "
+        "layers, consistent directional lighting, empty scene without people"
+    ),
+    "prop": (
+        "2D Chinese animation prop close-up, cel-shaded object, {frame_en} frame, "
+        "single isolated object centered occupying 60% of frame, 45-degree angle, rim light, "
+        "dark neutral gradient background"
+    ),
+}
+
+_CONTENT_TMPL = {
+    "character": "单人{frame_zh}定妆剧照（膝上七分身，无其他人）：{body}。"
+                 "五官轮廓、发型层次与衣领袖口腰饰材质清晰，深暗纯净柔焦环境底。",
+    "scene": "竖屏纵深场景空镜（严禁出现人物）：{body}。"
+             "前中远景空间纵深与地面尺度明确，主光源方向统一，满足长镜头调度。",
+    "prop": "单件道具居中特写（无手部抓握）：{body}。结构比例与材质纹理清晰。",
+}
+
+_NEGATIVE_ZH = {
+    "character": "禁止任何文字、汉字、姓名签、身高标注、印章水印；禁止设定图排版、"
+                 "多视图、三视图、分屏网格、色板色卡、纯白背景、多人同框",
+    "scene": "禁止人物、人影、人群、文字招牌、边框、四宫格、分屏拼图",
+    "prop": "禁止人物、手部、尺寸标注文字、拆解线框、多角度同框、纯白底",
+}
+
+_NEGATIVE_EN = {
+    "character": "no text, no character sheet, no multiple views, no split screen, "
+                 "no color palette, no pure white background",
+    "scene": "no people, no characters, no text, no grid, no split panels",
+    "prop": "no text, no hands, no multiple angles, no diagram",
+}
+
+# 定妆图上不该出现的排版类标注（「设定图」「色板」「173cm」这类文字一旦渲染进图，
+# 视频模型会当水印抄进正片）
+_LAYOUT_NOISE_RE = re.compile(
+    r"(设定图|分镜图|角色卡|三视图|多视图|正面图|侧面图|背面图|色板|配色板|"
+    r"身高\s*\d+(\.\d+)?\s*(cm|CM|厘米)?|\d+(\.\d+)?\s*(cm|CM|厘米)|"
+    r"体重\s*\d+(\.\d+)?\s*(kg|KG|公斤)?|\d+\s*岁|[一二三四五六七八九十]{1,3}岁)"
+)
+
+
+def sanitize_locked_prompt(text: str, name: str = "") -> str:
+    """清洗参考图文字锚：去本资产名、历史错名、身高体重色板等排版标注。
+
+    幂等：对同一文本重复调用结果不变，不需要改库，出图时统一生效。
+    """
+    out = str(text or "")
+    for token in (name, *_STALE_NAME_TOKENS):
+        token = (token or "").strip()
+        if len(token) >= 2:
+            out = out.replace(token, "")
+    out = re.sub(r"(色板|配色板)\s*[：:][^，。；]*", "", out)
+    out = _LAYOUT_NOISE_RE.sub("", out)
+    out = re.sub(r"[，,；;。]\s*[：:]", "，", out)
+    out = re.sub(r"[，,；;。]{2,}", "，", out)
+    out = re.sub(r"\s{2,}", " ", out)
+    return out.strip(" ，,；;。\t\n")
+
+
+def asset_image_size(aspect_ratio: str | None) -> tuple[int, int]:
+    """定妆图规范像素：竖屏 832×1472，16:9 / 1:1 按同一定义换算。"""
+    return _ASSET_IMAGE_SIZES.get(str(aspect_ratio or "9:16"), _ASSET_IMAGE_SIZE)
+
+
+def _frame_word(aspect_ratio: str | None) -> tuple[str, str]:
+    aspect = str(aspect_ratio or "9:16")
+    if aspect == "16:9":
+        return "16:9 horizontal", "横版 16:9"
+    if aspect == "1:1":
+        return "1:1 square", "方形 1:1"
+    return "9:16 vertical", "竖版 9:16"
+
+
+def build_asset_prompt(
+    asset: DramaAsset, project: DramaProject, *, aspect_ratio: str | None = None,
+) -> tuple[str, str]:
+    """按资产类型拼「英文风格锁 + 中文内容 + 中英负向词」，返回 (正向, 负向)。
+
+    英文只做风格与技术控制，中文负责内容描述；两段都进 prompt，负向词同时以
+    `negative_prompt` 参数下发（Gemini 通道认该字段，OpenAI 兼容通道忽略，故也写进正向）。
+    """
+    kind = asset.kind if asset.kind in _STYLE_LOCK else "character"
+    locked = jload(asset.desc_json, {}).get("locked_prompt") or ""
+    body = sanitize_locked_prompt(locked, asset.name)
+    if not body:
+        body = sanitize_locked_prompt(asset.name, asset.name)
+    style_hint = str(project.style or "2D国漫厚涂").strip()
+    frame_en, frame_zh = _frame_word(aspect_ratio if aspect_ratio is not None
+                                    else getattr(project, "aspect_ratio", None))
+    prompt = (
+        f"{_STYLE_LOCK[kind].format(frame_en=frame_en)}. "
+        f"画风：{style_hint}，{frame_zh}。"
+        + _CONTENT_TMPL[kind].format(body=body, frame_zh=frame_zh)
+        + "。"
+        + _NEGATIVE_ZH[kind]
+    )
+    negative = f"{_NEGATIVE_ZH[kind]}。{_NEGATIVE_EN[kind]}"
+    return prompt, negative
 
 
 async def recommend_voice(gender: str, exclude: set[str]) -> str:
@@ -56,12 +179,10 @@ async def generate_asset_image(
         asset = await s.get(DramaAsset, asset_id)
         if asset is None:
             return
-        if asset.kind == "prop":
-            raise ValueError("道具不出定妆图")
         await check_budget(s, drama_id)
-        locked = jload(asset.desc_json, {}).get("locked_prompt") or asset.name
-        prompt = f"动漫风格：{project.style or '2D国漫厚涂'}。角色/场景设定图：{locked}。干净背景、细节完整。"
-        seed = stable_hash(drama_id, "asset", asset_id, seed_offset)
+        aspect = project.aspect_ratio or "9:16"
+        prompt, negative = build_asset_prompt(asset, project, aspect_ratio=aspect)
+        seed = stable_hash(drama_id, "asset", asset_id, prompt, seed_offset)
         await s.commit()
 
     image_provider = get_image_provider()
@@ -69,8 +190,9 @@ async def generate_asset_image(
         raise RuntimeError("请先激活图片模型")
     try:
         data = await image_provider.generate(
-            prompt, aspect_ratio=project.aspect_ratio or "9:16",
+            prompt, aspect_ratio=aspect, negative_prompt=negative,
         )
+        data = fit_image_to(data, *asset_image_size(aspect))
     except Exception as e:  # noqa: BLE001
         async with factory() as s:
             asset = await s.get(DramaAsset, asset_id)
@@ -103,7 +225,7 @@ async def generate_asset_image(
 async def generate_episode_assets(
     drama_id: str, owner_user_id: int | None, episode_id: str, project: DramaProject,
 ) -> dict:
-    """`assets` 阶段：为角色/场景出定妆图（跳过已有图与道具）+ 角色音色推荐。"""
+    """`assets` 阶段：为角色/场景/道具出定妆图（跳过已有图）+ 角色音色推荐。"""
     factory = get_session_factory()
     async with factory() as s:
         rows = (await s.execute(
@@ -112,11 +234,13 @@ async def generate_episode_assets(
         await check_budget(s, drama_id)
 
     todo = [a for a in rows if a.kind in _IMAGE_KINDS and not a.image_path]
-    imaged = failed = 0
+    imaged = failed = prop_imaged = 0
     for asset in todo:
         try:
             await generate_asset_image(drama_id, owner_user_id, asset.id, project)
             imaged += 1
+            if asset.kind == "prop":
+                prop_imaged += 1
         except Exception as e:  # noqa: BLE001
             failed += 1
             logger.warning("[drama] 资产定妆图失败 asset=%s kind=%s: %s: %s",
@@ -188,7 +312,7 @@ async def generate_episode_assets(
                 drama_id[:8], imaged, failed, voice_assigned)
     return {
         "imaged": imaged, "failed": failed,
-        "skipped_props": sum(1 for a in rows if a.kind == "prop"),
+        "imaged_props": prop_imaged,
         "voice_assigned": voice_assigned,
         "narrator_assigned": narrator_assigned,
     }

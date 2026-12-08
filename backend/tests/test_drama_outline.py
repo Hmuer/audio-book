@@ -328,8 +328,9 @@ async def test_assets_stage_only_generates_images(_isolate_data_dir, db_session,
     counts = await assets_mod.generate_episode_assets(
         project.id, 1, "ep_a", project,
     )
-    assert counts["imaged"] == 3  # 2 角色 + 1 场景；道具不出图
-    assert counts["skipped_props"] == 1
+    assert counts["imaged"] == 4  # 2 角色 + 1 场景 + 1 道具
+    # 道具自一场一镜改造起参与出图（参考图全纳需要道具图），不再是 draft 卡死
+    assert counts["imaged_props"] == 1  # 道具也出图（参考图全纳需要）
 
     after = await _assets_by_kind(project.id)
     for items in after.values():
@@ -338,10 +339,8 @@ async def test_assets_stage_only_generates_images(_isolate_data_dir, db_session,
             assert a.kind == kind
             assert a.profile_json == profile, "assets 阶段不得改写 profile_json"
             assert jload(a.desc_json, {}) == desc
-    for item in after["prop"]:
-        assert item.image_path is None
-    for item in after["character"] + after["scene"]:
-        assert item.image_path
+    for item in after["prop"] + after["character"] + after["scene"]:
+        assert item.image_path, f"{item.kind} 应有定妆图"
 
     async with get_session_factory()() as s:
         ep = await s.get(DramaEpisode, "ep_a")

@@ -1114,6 +1114,12 @@ class DramaShot(Base):
     audio_warn: Mapped[str | None] = mapped_column(String(256), nullable=True)
     # 说话人绑定告警（JSON 数组：line_index / speaker_asset_id / text / note）
     speaker_warn_json: Mapped[str] = mapped_column(Text, default="[]")
+    # 本次出图实际使用的参考图清单（L1 契约断言 / 复现依据）：
+    # [{"source":"character|scene|prop|prev_shot","asset_id":int|null,"shot_id":int|null,
+    #   "hash":str,"width":int,"height":int}]
+    ref_manifest_json: Mapped[str] = mapped_column(Text, default="[]")
+    # 链式续接来源：本镜首帧取自哪一镜成片尾帧（同场拆段 30+15 的第二段）
+    chain_from_shot_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
     video_task_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
     video_path: Mapped[str | None] = mapped_column(String(512), nullable=True)
     video_key: Mapped[str | None] = mapped_column(String(512), nullable=True)

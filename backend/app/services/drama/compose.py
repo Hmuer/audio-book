@@ -135,6 +135,39 @@ async def compose_storyboard_mp4(
     return str(out)
 
 
+def scene_map(shots) -> list[dict]:
+    """成片场映射：每场起止秒 + 拆段数 + 段间续接来源（供验收脚本精确定位场边界）。
+
+    时间轴按 drama_shots.duration_sec 规划值累计（与合成取整一致到 0.01 秒）；
+    同 scene_no 的连续镜视为同一场（一场一镜时 parts>1 表示 30+15 拆段）。
+    """
+    out: list[dict] = []
+    cursor = 0.0
+    for shot in shots:
+        dur = float(int(getattr(shot, "duration_sec", 0) or 5))
+        chain = getattr(shot, "chain_from_shot_id", None)
+        if out and shot.scene_no and out[-1]["scene_no"] == shot.scene_no:
+            item = out[-1]
+            item["end_s"] = round(cursor + dur, 2)
+            item["parts"] += 1
+            item["shot_ids"].append(int(getattr(shot, "id", 0) or 0))
+            if chain:
+                item["chain_from_shot_ids"].append(int(chain))
+        else:
+            out.append({
+                "scene_no": shot.scene_no,
+                "start_s": round(cursor, 2),
+                "end_s": round(cursor + dur, 2),
+                "parts": 1,
+                "shot_ids": [int(getattr(shot, "id", 0) or 0)],
+                "chain_from_shot_ids": [int(chain)] if chain else [],
+            })
+            cursor += dur
+            continue
+        cursor += dur
+    return out
+
+
 def _finalize_compose(
     out: Path, drama_id: str, episode_id: str, variant: str,
     aspect_ratio: str, shots: list[DramaShot],
@@ -147,6 +180,9 @@ def _finalize_compose(
     sidecar.write_text(json.dumps({
         "drama_id": drama_id, "episode_id": episode_id, "variant": variant,
         "aspect_ratio": aspect_ratio, "shot_count": len(shots),
+        "shot_mode": settings.DRAMA_SHOT_MODE,
+        "total_planned_s": round(sum(int(x.duration_sec or 5) for x in shots), 2),
+        "scenes": scene_map(shots),
         "prompt_version": settings.DRAMA_PROMPT_VERSION,
     }, ensure_ascii=False, indent=2), encoding="utf-8")
     # 成片后台归档；失败不影响合成结果（本地文件保留）

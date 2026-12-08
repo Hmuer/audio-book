@@ -310,3 +310,132 @@ def test_compute_cues_skips_blank_lines():
     cues = compose.compute_cues([shot])
     assert len(cues) == 1
     assert cues[0][2] == "真台词"
+
+# ---------------------------------------------------------------- 单焦点约束
+def test_image_prompt_has_single_focus_clause(monkeypatch):
+    monkeypatch.setattr(settings, "DRAMA_SHOT_MODE", "scene", raising=False)
+    asset = SimpleNamespace(id=10, kind="character", name="张羽", desc_json="{}",
+                            role_type="", profile_json="{}")
+    prompt = shots.build_image_prompt(
+        SimpleNamespace(style="2D国漫厚涂"), _shot(1, asset_ids_json="[10]"), {10: asset},
+    )
+    assert "单焦点" in prompt
+    assert "「张羽」" in prompt
+    assert "严禁同一人物复制出现" in prompt
+
+
+def test_video_prompt_has_single_focus_clause(monkeypatch):
+    monkeypatch.setattr(settings, "DRAMA_SHOT_MODE", "scene", raising=False)
+    asset = SimpleNamespace(id=10, kind="character", name="张羽")
+    shot = _prompt_shot(scene_desc="擂台", duration_sec=20)
+    shot.asset_ids_json = "[10]"
+    prompt = video.build_video_prompt(shot, assets={10: asset})
+    assert "单焦点" in prompt and "「张羽」" in prompt
+    assert "严禁出现两个及以上清晰人物" in prompt
+
+
+def test_single_focus_clause_without_character_is_generic():
+    assert "唯一主角" in shots.single_focus_clause("")
+
+
+# ---------------------------------------------------------------- 参考图清单
+def test_ref_manifest_records_sources_and_status(tmp_path):
+    files = {k: str(_png(tmp_path / f"{k}.png")) for k in ("c", "s", "p")}
+    assets = {
+        10: SimpleNamespace(id=10, kind="character", image_path=files["c"], status="imaged"),
+        100: SimpleNamespace(id=100, kind="scene", image_path=files["s"], status="ready"),
+        20: SimpleNamespace(id=20, kind="prop", image_path=files["p"], status="draft"),
+    }
+    shot = _shot(3, asset_ids_json="[10, 20]", scene_asset_id=100)
+    refs, manifest = shots.ref_images_and_manifest(
+        shot, assets, drama_id="d1", aspect="9:16",
+    )
+    assert len(refs) == len(manifest) == 2  # draft 道具被排除
+    assert [m["source"] for m in manifest] == ["character", "scene"]
+    assert all(m["hash"] for m in manifest)
+    assert "prop" not in [m["source"] for m in manifest]
+
+
+def test_ref_manifest_marks_prev_shot_chain(tmp_path):
+    prev_png = str(_png(tmp_path / "prev.png"))
+    char_png = str(_png(tmp_path / "c.png"))
+    assets = {10: SimpleNamespace(id=10, kind="character", image_path=char_png, status="imaged")}
+    prev = _shot(1, image_path=prev_png, image_status="ready")
+    refs, manifest = shots.ref_images_and_manifest(
+        _shot(2, asset_ids_json="[10]"), assets, drama_id="d1", aspect="9:16", prev_shot=prev,
+    )
+    assert [m["source"] for m in manifest] == ["character", "prev_shot"]
+    assert manifest[1]["shot_id"] == 1
+
+
+def test_imaged_status_is_acceptable_but_draft_is_not():
+    assert "imaged" in shots._REF_OK_STATUS
+    assert "ready" in shots._REF_OK_STATUS
+    assert "draft" not in shots._REF_OK_STATUS
+
+
+# ---------------------------------------------------------------- 资产定妆图
+def test_sanitize_locked_prompt_strips_name_metrics_and_palette():
+    from backend.app.services.drama import assets as drama_assets
+
+    out = drama_assets.sanitize_locked_prompt(
+        "张羽，十七岁，173cm，深色粗布衣，色板：深褐", "张羽",
+    )
+    assert out == "深色粗布衣"
+
+
+def test_sanitize_locked_prompt_drops_stale_names():
+    from backend.app.services.drama import assets as drama_assets
+
+    out = drama_assets.sanitize_locked_prompt("林晓，长发，蓝白校服", "沈砚")
+    assert "林晓" not in out and "长发" in out
+
+
+def test_asset_prompt_is_three_layer_and_zero_text():
+    from backend.app.services.drama import assets as drama_assets
+
+    asset = SimpleNamespace(
+        kind="character", name="张羽",
+        desc_json='{"locked_prompt": "张羽，深色粗布衣"}',
+    )
+    prompt, negative = drama_assets.build_asset_prompt(asset, SimpleNamespace(style="2D国漫厚涂"))
+    assert "2D Chinese animation still frame" in prompt  # 英文风格锁
+    assert "深色粗布衣" in prompt                       # 中文内容
+    assert "禁止任何文字" in prompt                      # 中文负向
+    assert "张羽" not in prompt                          # 图上不能出现名字
+    assert "no text" in negative
+
+
+def test_asset_prompt_scene_forbids_people():
+    from backend.app.services.drama import assets as drama_assets
+
+    asset = SimpleNamespace(kind="scene", name="擂台", desc_json='{"locked_prompt": "高台、石阶"}')
+    prompt, _ = drama_assets.build_asset_prompt(asset, SimpleNamespace(style="2D国漫"))
+    assert "空镜" in prompt and "禁止人物" in prompt
+
+
+def test_prop_is_now_part_of_image_kinds():
+    from backend.app.services.drama import assets as drama_assets
+
+    assert "prop" in drama_assets._IMAGE_KINDS
+    assert drama_assets._ASSET_IMAGE_SIZE == (832, 1472)
+
+
+# ---------------------------------------------------------------- 成片场映射
+def test_scene_map_marks_split_segment_and_chain():
+    shots_list = [
+        _shot(1, scene_no="1-1", duration_sec=25),
+        _shot(2, scene_no="1-2", duration_sec=30),
+        _shot(3, scene_no="1-2", duration_sec=15, chain_from_shot_id=2),
+        _shot(4, scene_no="1-3", duration_sec=20),
+    ]
+    for sh, sid in zip(shots_list, (1, 2, 3, 4)):
+        sh.id = sid
+    m = compose.scene_map(shots_list)
+    assert [x["scene_no"] for x in m] == ["1-1", "1-2", "1-3"]
+    assert m[0]["start_s"] == 0.0 and m[0]["end_s"] == 25.0
+    assert m[1]["start_s"] == 25.0 and m[1]["end_s"] == 70.0
+    assert m[1]["parts"] == 2
+    assert m[1]["shot_ids"] == [2, 3]
+    assert m[1]["chain_from_shot_ids"] == [2]
+    assert m[2]["end_s"] == 90.0

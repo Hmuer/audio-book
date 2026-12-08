@@ -71,7 +71,9 @@ def _line_beats(shot: DramaShot, duration: int) -> list[tuple[int, str]]:
     return [(max(1, min(dur, int(round(step * i + step / 2)))), t) for i, t in enumerate(lines)]
 
 
-def build_video_prompt(shot: DramaShot, *, scene_mode: bool | None = None) -> str:
+def build_video_prompt(
+    shot: DramaShot, *, scene_mode: bool | None = None, assets: dict | None = None,
+) -> str:
     """图生视频提示词：首帧 + 本场情节 + 完整动作序列 + 运镜 + 衔接约束。
 
     scene 模式下是一镜到底的长镜：必须写清「谁在第几秒做什么」，否则模型只会做一个
@@ -102,6 +104,11 @@ def build_video_prompt(shot: DramaShot, *, scene_mode: bool | None = None) -> st
         parts.append(f"运镜：{shot.camera_move}")
     if shot.emotion:
         parts.append(f"情绪基调：{shot.emotion}")
+    # 单焦点约束（实测：同框两个以上清晰角色，模型必然复制同一个人）
+    from .shots import focus_character_name, single_focus_clause
+
+    focus = focus_character_name(shot, assets) if assets is not None else ""
+    parts.append(single_focus_clause(focus))
     parts.append(
         f"时长 {dur} 秒；人物外观、服装、场景陈设、光线方向与首帧保持一致；"
         "禁止换装、换景、镜面翻转、人物消失或新增人物"
@@ -154,7 +161,7 @@ def _is_task_gone(exc: Exception) -> bool:
 
 async def _generate_one_shot(
     provider, shot, *, drama_id: str, episode_id: str, owner_user_id: int | None,
-    video_dir: Path, timeout: int, prev_shot=None,
+    video_dir: Path, timeout: int, prev_shot=None, assets: dict | None = None,
 ) -> str:
     """单镜出片（复用旧任务 → 提交 → 轮询 → 取回）；返回 ready / failed / skipped。
 
@@ -179,9 +186,16 @@ async def _generate_one_shot(
                 result = None
 
         if result is None:
-            prompt = build_video_prompt(shot)
+            prompt = build_video_prompt(shot, assets=assets)
             frame = _first_frame_path(shot, prev_shot, video_dir)
-            await _set_video_status(shot.id, "pending", error=None)
+            chain_from = (
+                prev_shot.id
+                if (frame and prev_shot is not None and frame != (shot.image_path or ""))
+                else None
+            )
+            await _set_video_status(
+                shot.id, "pending", error=None, chain_from_shot_id=chain_from,
+            )
             task_id = await provider.submit(
                 prompt, image_path=frame,
                 seconds=int(shot.duration_sec or 5),
@@ -298,6 +312,9 @@ async def generate_episode_video(
     sem = asyncio.Semaphore(_video_concurrency())
 
     by_idx = {sh.idx: sh for sh in shots}
+    from .shots import load_assets
+
+    asset_map = await load_assets(drama_id)
     # 同场拆段必须串行：后段首帧要取前段成片尾帧，并发会拿到不存在的尾帧
     scene_locks: dict[str, asyncio.Lock] = {}
 
@@ -308,7 +325,7 @@ async def generate_episode_video(
                 outcome = await _generate_one_shot(
                     provider, shot, drama_id=drama_id, episode_id=episode_id,
                     owner_user_id=owner_user_id, video_dir=video_dir, timeout=timeout,
-                    prev_shot=by_idx.get(shot.idx - 1),
+                    prev_shot=by_idx.get(shot.idx - 1), assets=asset_map,
                 )
         counts["done"] += 1
         if outcome == "ready":
@@ -354,13 +371,22 @@ async def generate_shot_video(
 
     video_dir = Path(settings.DATA_DIR) / "drama" / drama_id / "video"
     video_dir.mkdir(parents=True, exist_ok=True)
+    from .shots import load_assets
+
+    asset_map = await load_assets(drama_id)
+    async with factory() as s:
+        prev = (await s.execute(
+            select(DramaShot).where(
+                DramaShot.episode_id == episode_id, DramaShot.idx == shot.idx - 1,
+            )
+        )).scalar_one_or_none()
     try:
         async with factory() as s:
             await check_budget(s, drama_id)
         outcome = await _generate_one_shot(
             provider, shot, drama_id=drama_id, episode_id=episode_id,
             owner_user_id=owner_user_id, video_dir=video_dir,
-            timeout=_timeout_seconds(),
+            timeout=_timeout_seconds(), prev_shot=prev, assets=asset_map,
         )
     except Exception as e:  # noqa: BLE001  预算熔断等前置失败也要落到镜头状态
         logger.warning("[drama] 单镜补跑前置失败 shot=%s: %s: %s", shot_id, type(e).__name__, e)
@@ -455,7 +481,8 @@ def _is_db_locked(exc: OperationalError) -> bool:
 
 async def _set_video_status(shot_id: int, status: str, *, task_id: str | None = None,
                             url: str | None = None, prompt: str | None = None,
-                            error: str | None = None) -> None:
+                            error: str | None = None,
+                            chain_from_shot_id: int | None = None) -> None:
     """写镜头的视频状态；SQLite 并发写遇到 database is locked 时重试（最多 3 次，指数退避）。"""
     factory = get_session_factory()
     for attempt in range(_DB_RETRIES):
@@ -473,6 +500,8 @@ async def _set_video_status(shot_id: int, status: str, *, task_id: str | None = 
                     shot.video_prompt = prompt
                 if error is not None:
                     shot.error = error[:500] if error else None
+                if chain_from_shot_id is not None:
+                    shot.chain_from_shot_id = chain_from_shot_id
                 await s.commit()
             return
         except OperationalError as e:

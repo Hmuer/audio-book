@@ -14,7 +14,7 @@ from ...db.session import get_session_factory
 from .archive import archive_in_background, set_shot_key
 from .prompts import CAMERA_MAP, EMOTION_MAP, STYLE_BASE
 from .usage import check_budget, estimate_cost, record_usage
-from .util import aspect_size, jload, sha256_short, stable_hash
+from .util import aspect_size, fit_image_to, jdump, jload, sha256_short, stable_hash
 
 logger = logging.getLogger(__name__)
 
@@ -27,6 +27,33 @@ _SCENE_TYPE_HINT = {
 
 def _locked(asset: DramaAsset) -> str:
     return jload(asset.desc_json, {}).get("locked_prompt") or asset.name
+
+
+def focus_character_name(shot: DramaShot, assets: dict[int, DramaAsset] | None) -> str:
+    """本镜（本场）唯一清晰焦点人物：出场角色里的第一个。无角色时返回空串。"""
+    if not assets:
+        return ""
+    for aid in jload(shot.asset_ids_json, []) or []:
+        try:
+            asset = assets.get(int(aid))
+        except (TypeError, ValueError):
+            continue
+        if asset is not None and asset.kind == "character":
+            return asset.name
+    return ""
+
+
+def single_focus_clause(focus_name: str = "") -> str:
+    """单焦点约束（实测必需：同框两个以上清晰角色，模型必然复制同一个人）。
+
+    一场一镜的 25–30 秒长镜头里出现复制人物即判废，因此 image / video prompt 都要带。
+    """
+    who = f"「{focus_name}」" if focus_name else "唯一主角"
+    return (
+        f"单焦点：画面只允许 {who} 一人清晰完整，其他在场人物一律虚化、只留背影或剪影，"
+        "不得给面部细节；严禁出现两个及以上清晰人物，严禁同一人物复制出现"
+        "（同框重复、镜像复制、多胞胎式重复、画面里出现两个一模一样的角色）"
+    )
 
 
 def build_image_prompt(
@@ -84,29 +111,19 @@ def build_image_prompt(
     parts.append("情绪：" + EMOTION_MAP.get(shot.emotion or "calm", "平静"))
     parts.append("镜头：" + CAMERA_MAP.get(shot.camera_move or "static", "固定机位"))
     if scene_mode:
-        parts.append("构图：单人/多人同处同一空间，不拼接、不叠多视图、不加文字与标注")
+        parts.append("构图：同一空间内连续布景，不拼接、不叠多视图、不加文字与标注")
+    parts.append(single_focus_clause(focus_character_name(shot, assets)))
     return "。".join(p for p in parts if p)
 
 
 _MAX_REF_IMAGES = 4  # 参考图硬上限：多图会互相抢权重
+_REF_OK_STATUS = ("ready", "imaged")  # draft/failed/pending 一律不引用
 
 
 def _fit_ref_to_aspect(data: bytes, aspect: str) -> bytes:
     """把参考图等比缩放+留白到目标画幅（不裁切，避免切掉头/脚）。失败返回原图。"""
     w, h = aspect_size(aspect)
-    try:
-        proc = subprocess.run(
-            [
-                "ffmpeg", "-y", "-loglevel", "error", "-i", "pipe:0",
-                "-vf", (f"scale={w}:{h}:force_original_aspect_ratio=decrease,"
-                        f"pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:color=white"),
-                "-frames:v", "1", "-f", "image2pipe", "-vcodec", "png", "pipe:1",
-            ],
-            input=data, capture_output=True, timeout=30,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return data
-    return proc.stdout if proc.returncode == 0 and proc.stdout else data
+    return fit_image_to(data, w, h)
 
 
 def _asset_ref(
@@ -122,7 +139,7 @@ def _asset_ref(
     if not src.is_file():
         return None
     status = str(getattr(asset, "status", "") or "")
-    if status and status != "ready":
+    if status and status not in _REF_OK_STATUS:
         return None
     w, h = aspect_size(aspect)
     out = Path(settings.DATA_DIR) / "drama" / drama_id / "ref_cache" / f"{asset.id}_{w}x{h}.png"
@@ -139,15 +156,9 @@ def _asset_ref(
     return data
 
 
-def ref_images_for_shot(
-    shot: DramaShot, assets: dict[int, DramaAsset], *, drama_id: str = "",
-    aspect: str = "9:16", prev_shot: DramaShot | None = None,
-) -> list[bytes]:
-    """参考图锚：出场角色 + 主场景 + 道具，全纳；同场非首镜追加上一镜成图（链式继承）。
-
-    顺序即权重：角色 > 场景 > 上一镜 > 道具，硬上限 `_MAX_REF_IMAGES` 张。
-    """
-    order: list[DramaAsset] = []
+def _ref_order(shot: DramaShot, assets: dict[int, DramaAsset], prev_shot: DramaShot | None):
+    """参考图优先级：角色 > 场景 > 上一镜成图（链式） > 道具。"""
+    order: list[tuple[str, object]] = []
     scene = assets.get(shot.scene_asset_id) if shot.scene_asset_id else None
     for aid in jload(shot.asset_ids_json, []) or []:
         try:
@@ -156,13 +167,13 @@ def ref_images_for_shot(
             continue
         asset = assets.get(key)
         if asset is not None and asset.kind == "character":
-            order.append(asset)
+            order.append(("character", asset))
     if scene is not None and scene.kind == "scene":
-        order.append(scene)
+        order.append(("scene", scene))
     if prev_shot is not None and (prev_shot.image_path or "").strip():
         prev_path = Path(prev_shot.image_path)
-        if prev_path.is_file() and (prev_shot.image_status or "") == "ready":
-            order.append(DramaAsset(id=-1, image_path=str(prev_path), status="ready"))  # type: ignore[arg-type]
+        if prev_path.is_file() and (prev_shot.image_status or "") in _REF_OK_STATUS:
+            order.append(("prev_shot", prev_shot))
     for aid in jload(shot.asset_ids_json, []) or []:
         try:
             key = int(aid)
@@ -170,38 +181,92 @@ def ref_images_for_shot(
             continue
         asset = assets.get(key)
         if asset is not None and asset.kind == "prop":
-            order.append(asset)
+            order.append(("prop", asset))
+    return order
 
+
+def ref_images_and_manifest(
+    shot: DramaShot, assets: dict[int, DramaAsset], *, drama_id: str = "",
+    aspect: str = "9:16", prev_shot: DramaShot | None = None,
+) -> tuple[list[bytes], list[dict]]:
+    """参考图锚 + 清单：角色 + 主场景 + 道具全纳；同场非首镜追加上一镜成图。
+
+    返回 (参考图字节列表, 清单)。清单落 `drama_shots.ref_manifest_json`，
+    供 L1 契约断言「齐全 / status 合法 / 无 draft 混入」与复现排查。
+    """
     out: list[bytes] = []
+    manifest: list[dict] = []
     cache: dict[int, bytes] = {}
-    for asset in order[:_MAX_REF_IMAGES]:
-        data = _asset_ref(drama_id or shot.drama_id, asset, aspect, cache)
-        if data:
+    did = drama_id or shot.drama_id
+    for source, obj in _ref_order(shot, assets, prev_shot)[:_MAX_REF_IMAGES]:
+        if source == "prev_shot":
+            try:
+                data = Path(obj.image_path).read_bytes()
+            except OSError:
+                continue
+            if not data:
+                continue
+            data = _fit_ref_to_aspect(data, aspect)
             out.append(data)
-    return out
+            manifest.append({
+                "source": "prev_shot", "asset_id": None, "shot_id": int(obj.id),
+                "hash": sha256_short(data), "status": obj.image_status,
+            })
+            continue
+        asset = obj
+        data = _asset_ref(did, asset, aspect, cache)
+        if not data:
+            continue
+        out.append(data)
+        manifest.append({
+            "source": source, "asset_id": int(asset.id), "shot_id": None,
+            "hash": sha256_short(data), "status": getattr(asset, "status", ""),
+        })
+    return out, manifest
 
 
-async def _load_assets(drama_id: str) -> dict[int, DramaAsset]:
+def ref_images_for_shot(
+    shot: DramaShot, assets: dict[int, DramaAsset], *, drama_id: str = "",
+    aspect: str = "9:16", prev_shot: DramaShot | None = None,
+) -> list[bytes]:
+    """兼容入口：只取参考图字节，不返回清单。"""
+    return ref_images_and_manifest(
+        shot, assets, drama_id=drama_id, aspect=aspect, prev_shot=prev_shot,
+    )[0]
+
+
+async def load_assets(drama_id: str) -> dict[int, DramaAsset]:
     factory = get_session_factory()
     async with factory() as s:
         rows = (await s.execute(select(DramaAsset).where(DramaAsset.drama_id == drama_id))).scalars().all()
         return {a.id: a for a in rows}
 
 
+async def _load_assets(drama_id: str) -> dict[int, DramaAsset]:
+    """向后兼容别名。"""
+    return await load_assets(drama_id)
+
+
 async def generate_shot_image(
     drama_id: str, owner_user_id: int | None, shot_id: int, project: DramaProject,
     seed_offset: int = 0,
 ) -> None:
-    """生成单镜分镜图（stale/失败重试入口）。失败标 failed，不抛。"""
+    """生成单镜（一场一镜时为一场）分镜图。失败标 failed，不抛。
+
+    参考图清单与 seed 在本函数内**一次性**确定：
+    - seed 纳入全部参考图内容 hash → 上游重出图/换参考图后 seed 必变，不复用旧构图；
+    - 清单落 `ref_manifest_json`，L1 契约可断言齐全性与 status 合法性。
+    """
     from ...ai.factory import get_image_provider
 
     image_provider = get_image_provider()
     factory = get_session_factory()
+    aspect = project.aspect_ratio or "9:16"
     async with factory() as s:
         shot = await s.get(DramaShot, shot_id)
         if shot is None:
             return
-        assets = await _load_assets(drama_id)
+        assets = await load_assets(drama_id)
         prev = (await s.execute(
             select(DramaShot).where(
                 DramaShot.episode_id == shot.episode_id, DramaShot.idx == shot.idx - 1,
@@ -209,43 +274,27 @@ async def generate_shot_image(
         )).scalar_one_or_none()
         await check_budget(s, drama_id)
         prompt = build_image_prompt(project, shot, assets)
-        # seed 锚纳入「上一镜成图内容」：上游重出图后，本镜 seed 随之变化，避免沿用旧构图
-        prev_hash = ""
-        if prev is not None and (prev.image_path or "").strip():
-            try:
-                prev_bytes = Path(prev.image_path).read_bytes()
-                prev_hash = sha256_short(prev_bytes)
-            except OSError:
-                prev_hash = ""
-        seed = stable_hash(drama_id, shot.episode_id, shot.idx, prev_hash, seed_offset)
+        refs: list[bytes] = []
+        manifest: list[dict] = []
+        if image_provider is not None and image_provider.supports_ref_images():
+            refs, manifest = await asyncio.to_thread(
+                ref_images_and_manifest, shot, assets,
+                drama_id=drama_id, aspect=aspect, prev_shot=prev,
+            )
+        ref_digest = "|".join(str(m.get("hash") or "") for m in manifest)
+        seed = stable_hash(drama_id, shot.episode_id, shot.idx, ref_digest, seed_offset)
         shot.image_prompt = prompt
         shot.image_seed = seed
+        shot.ref_manifest_json = jdump(manifest)
         shot.image_status = "pending"
         await s.commit()
 
     if image_provider is None:
         await _mark_shot_image_failed(shot_id, "未配置图片模型")
         return
-    refs: list[bytes] = []
-    if image_provider.supports_ref_images():
-        async with factory() as s:
-            shot = await s.get(DramaShot, shot_id)
-            if shot is not None:
-                assets = await _load_assets(drama_id)
-                prev = (await s.execute(
-                    select(DramaShot).where(
-                        DramaShot.episode_id == shot.episode_id, DramaShot.idx == shot.idx - 1,
-                    )
-                )).scalar_one_or_none()
-                refs = await asyncio.to_thread(
-                    ref_images_for_shot, shot, assets,
-                    drama_id=drama_id,
-                    aspect=project.aspect_ratio or "9:16",
-                    prev_shot=prev,
-                )
     try:
         data = await image_provider.generate(
-            prompt, aspect_ratio=project.aspect_ratio or "9:16", ref_images=refs or None,
+            prompt, aspect_ratio=aspect, ref_images=refs or None,
         )
     except Exception as e:  # noqa: BLE001
         await _mark_shot_image_failed(shot_id, f"{type(e).__name__}: {e}")

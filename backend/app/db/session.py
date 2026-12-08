@@ -178,6 +178,9 @@ _DRAMA_SHOT_NEW_COLUMNS = {
     "video_key": "VARCHAR(512)",
     "audio_warn": "VARCHAR(256)",
     "speaker_warn_json": "TEXT DEFAULT '[]'",
+    # 一场一镜（scene 模式）：参考图清单 + 拆段尾帧续接来源（L1 契约 / 段间拼接检查用）
+    "ref_manifest_json": "TEXT DEFAULT '[]'",
+    "chain_from_shot_id": "INTEGER",
 }
 
 # 需要在旧库上补建的索引（SQLAlchemy 的 create_all 只对「新建的表」建索引，
