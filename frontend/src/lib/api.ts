@@ -886,6 +886,20 @@ export const api = {
   dramaPreviewUrl: (epId: string, variant: 'storyboard' | 'full') =>
     fetchMediaObjectUrl(`/api/drama/episodes/${encodeURIComponent(epId)}/download?variant=${variant}`),
 
+  // ---------- 千集导航（阶段 1 冻结契约） ----------
+  // 分卷进度：{items:[{seq,title,summary,status,episode_count,text_ready_count,media_ready_count}]}
+  dramaVolumes: (id: string) =>
+    _fetch<{ items: DramaVolume[] }>(`/api/drama/projects/${encodeURIComponent(id)}/volumes`),
+  // 集分页：volume_seq 为空表示全项目；返回 {total, items}
+  dramaEpisodes: (id: string, params: { volume_seq?: number; offset?: number; limit?: number } = {}) => {
+    const qs = new URLSearchParams();
+    if (params.volume_seq != null) qs.set('volume_seq', String(params.volume_seq));
+    qs.set('offset', String(params.offset ?? 0));
+    qs.set('limit', String(params.limit ?? 50));
+    return _fetch<{ total: number; items: DramaEpisodeBrief[] }>(
+      `/api/drama/projects/${encodeURIComponent(id)}/episodes?${qs.toString()}`);
+  },
+
   // 旁白音色列表（后端只读接口）。契约：[{id, name, gender, ...}]；
   // 兼容 {items:[...]} 包裹形态，返回统一为数组。接口不可用时由调用方降级为「使用默认音色」。
   dramaVoices: async (): Promise<DramaVoiceOption[]> => {
@@ -1728,6 +1742,33 @@ export interface DramaProject {
   episodes_done?: number;
 }
 
+/** 分卷进度（GET /api/drama/projects/{id}/volumes） */
+export interface DramaVolume {
+  seq: number;
+  title: string;
+  summary: string;
+  status: string;
+  episode_count: number;
+  text_ready_count: number;
+  media_ready_count: number;
+}
+
+/**
+ * 瘦身集视图（项目详情 episodes 与分页列表共用）。
+ * 【破坏性变更】不再带 script_json / scenes_json / prev_summary，
+ * 需要这些字段时必须按需调用 GET /api/drama/episodes/{ep_id}。
+ */
+export interface DramaEpisodeBrief {
+  id: string;
+  idx: number;
+  title: string;
+  status: string;
+  text_status?: string;
+  media_status?: string;
+  logline?: string | null;
+  has_script?: boolean;
+}
+
 export interface DramaEpisode {
   id: string;
   idx: number;
@@ -1766,6 +1807,22 @@ export interface DramaShot {
   idx: number;
   /** 所属分场场号（如 1-1），可空 */
   scene_no?: string | null;
+  /**
+   * prompt 三段（阶段 1 后端可能尚未提供，全部可空）：
+   * 优先 `prompt.{style_lock,content,content_en,negative}`，其次顶层同名字段。
+   */
+  prompt?: {
+    style_lock?: string | null;
+    content?: string | null;
+    content_en?: string | null;
+    negative?: string | null;
+  } | null;
+  style_lock?: string | null;
+  content?: string | null;
+  content_en?: string | null;
+  negative?: string | null;
+  /** 现有出图 prompt（DB 已有字段；当前接口未返回时为 undefined） */
+  image_prompt?: string | null;
   scene_desc: string;
   asset_ids: number[];
   scene_asset_id: number | null;
@@ -1838,7 +1895,8 @@ export interface DramaQueueEntry {
 export interface DramaProjectDetail extends DramaProject {
   /** ① 故事大纲（含 `_sources`）；null = 尚未生成 outline */
   outline_json?: Record<string, any> | null;
-  episodes: DramaEpisode[];
+  /** 瘦身集列表：只含 id/idx/title/status/text_status/media_status */
+  episodes: DramaEpisodeBrief[];
   assets: DramaAsset[];
   episodes_done: number;
   queue: DramaQueueEntry[];

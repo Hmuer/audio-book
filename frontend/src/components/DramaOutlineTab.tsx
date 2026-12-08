@@ -221,7 +221,7 @@ function AssetProfileCard({ asset, fields, onSave }: {
 }
 
 /** 大纲设定主面板 */
-export default function OutlineTab({ outline, assets, running, enabled, busy, onGenerate, onSaveAsset }: {
+export default function OutlineTab({ outline, assets, running, enabled, busy, onGenerate, onSaveAsset, view = 'all' }: {
   outline: Record<string, any> | null;
   assets: DramaAsset[];
   running: boolean;
@@ -230,7 +230,11 @@ export default function OutlineTab({ outline, assets, running, enabled, busy, on
   /** force=false 首次生成；true 重新生成（由父级弹确认框） */
   onGenerate: (force: boolean) => void;
   onSaveAsset: (assetId: number, patch: Record<string, unknown>) => Promise<boolean>;
+  /** 渲染范围：all=全部；outline=仅①故事大纲；assets=仅②③④设定（总纲/设定两个 Tab 拆分用） */
+  view?: 'all' | 'outline' | 'assets';
 }) {
+  const showOutline = view === 'all' || view === 'outline';
+  const showAssets = view === 'all' || view === 'assets';
   const has = !!outline && Object.keys(outline).length > 0;
   const sources: Record<string, string> = ((outline?._sources as Record<string, string>) || {});
   const characters = assets.filter(a => a.kind === 'character');
@@ -238,6 +242,14 @@ export default function OutlineTab({ outline, assets, running, enabled, busy, on
   const props = assets.filter(a => a.kind === 'prop');
 
   /* ---- 未生成：说明 + 主按钮 / 生成中进度 ---- */
+  if (!has && !showOutline) {
+    return (
+      <div className="glass-panel py-12 text-center">
+        <div className="text-[13px] text-ink-500">还没有设定</div>
+        <div className="text-[11.5px] text-ink-500 mt-1">请先到「总纲」生成大纲与设定</div>
+      </div>
+    );
+  }
   if (!has) {
     return (
       <div className="glass-panel p-4 sm:p-5 space-y-3">
@@ -280,14 +292,17 @@ export default function OutlineTab({ outline, assets, running, enabled, busy, on
               {' · '}被你编辑过的字段已锁定，重新生成不覆盖
             </div>
           </div>
-          <button className="btn-ghost shrink-0" disabled={!enabled.ok || busy || running} title={enabled.why}
-            onClick={() => onGenerate(true)}>
-            {busy ? '提交中…' : running ? '生成中…' : '重新生成'}
-          </button>
+          {showOutline && (
+            <button className="btn-ghost shrink-0" disabled={!enabled.ok || busy || running} title={enabled.why}
+              onClick={() => onGenerate(true)}>
+              {busy ? '提交中…' : running ? '生成中…' : '重新生成'}
+            </button>
+          )}
         </div>
       </div>
 
       {/* ① 故事大纲 */}
+      {showOutline && (
       <div className="glass-panel p-4 sm:p-5">
         <div className="text-[12.5px] font-semibold text-white mb-2">① 故事大纲</div>
         <div className="space-y-2">
@@ -306,8 +321,10 @@ export default function OutlineTab({ outline, assets, running, enabled, busy, on
           })}
         </div>
       </div>
+      )}
 
       {/* ② 人物小传 */}
+      {showAssets && (<>
       <div className="glass-panel p-4 sm:p-5 space-y-2.5">
         <div className="flex items-center gap-2">
           <div className="text-[12.5px] font-semibold text-white">② 人物小传</div>
@@ -358,6 +375,7 @@ export default function OutlineTab({ outline, assets, running, enabled, busy, on
           </div>
         )}
       </div>
+      </>)}
     </div>
   );
 }

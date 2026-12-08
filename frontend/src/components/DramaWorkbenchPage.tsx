@@ -3,6 +3,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import OutlineTab, { AssetGroup } from '@/components/DramaOutlineTab';
+import EpisodeDrawer from '@/components/DramaEpisodeDrawer';
+import DramaVolumesPanel from '@/components/DramaVolumesPanel';
+import DramaPromptPanel, { PromptSummary } from '@/components/DramaPromptPanel';
 import {
   api, errToLog, getToken,
   type DramaAsset, type DramaEpisode, type DramaScene, type DramaVoiceOption, type DramaEpisodeDetail, type DramaProjectDetail,
@@ -15,6 +18,8 @@ import {
   isBudgetExhausted, projectProgressPct, projectStatusMeta, shotStatusMeta,
   shotsReadyRatio, stageLabel, stageReachedIndex, taskStatusMeta, toneChipStyle, videoStatusMeta,
   isProjectStage, assetKindLabel, roleTypeLabel, sourceLabel, isFieldLocked, stageActionLabel,
+  GLOBAL_TABS, EPISODE_TABS, WORKSPACES, buildWorkbenchHash, resolvePromptView,
+  type GlobalTabKey, type EpisodeTabKey, type WorkspaceKey,
 } from '@/lib/drama';
 
 /* ============================================================
@@ -350,7 +355,11 @@ function StepBar({ episode, videoActive, hasOutline }: {
 type TabKey = DramaStage;
 const TABS: { key: TabKey; label: string }[] = STEPS.map(s => ({ key: s.stage, label: s.tab }));
 
-export default function DramaWorkbenchPage({ id }: { id: string }) {
+export default function DramaWorkbenchPage({ id, vol, ep, stage, globalTab }: {
+  id: string;
+  /** URL 回位：卷号 / 集号 / 集内阶段 / 全局 Tab */
+  vol?: number; ep?: number; stage?: string; globalTab?: string;
+}) {
   const { push, view } = useToasts();
   const [project, setProject] = useState<DramaProjectDetail | null>(null);
   const [epDetail, setEpDetail] = useState<DramaEpisodeDetail | null>(null);
@@ -368,10 +377,17 @@ export default function DramaWorkbenchPage({ id }: { id: string }) {
   const [epId, setEpId] = useState<string>('');
   // 默认停在第一阶段（大纲设定）：未生成大纲时后续阶段都不可执行
   const [tab, setTab] = useState<TabKey>(STEPS[0].stage);
+  // 双工作区：全局（项目级）与单集制作；URL 带 globalTab 时落在全局工作区
+  const [workspace, setWorkspace] = useState<WorkspaceKey>(globalTab ? 'global' : 'episode');
+  const [gtab, setGtab] = useState<GlobalTabKey>(
+    (GLOBAL_TABS.find(t => t.key === globalTab)?.key as GlobalTabKey) || 'outline');
+  // 当前卷号（URL 回位；未指定时按集号由后端卷信息推算，这里先存 URL 值）
+  const [volSeq, setVolSeq] = useState<number | undefined>(vol);
   const [busyStage, setBusyStage] = useState<DramaStage | null>(null);
   const [confirm, setConfirm] = useState<null | { title: string; desc?: string; danger?: boolean; confirmText: string; onConfirm: () => void }>(null);
   const [mobileActionOpen, setMobileActionOpen] = useState(false);
   const [lightboxShot, setLightboxShot] = useState<DramaShot | null>(null);
+  const [promptOpenId, setPromptOpenId] = useState<number | null>(null);
 
   // ---- 分镜 HITL 编辑态 ----
   const [draftShots, setDraftShots] = useState<DramaShotInput[]>([]);
@@ -430,8 +446,20 @@ export default function DramaWorkbenchPage({ id }: { id: string }) {
       const [d, st] = await Promise.all([loadProject(), api.dramaStatus().catch(() => null)]);
       if (st) setStatus(st);
       const eps = d.episodes || [];
-      // 默认选中：有首集选首集，否则为空（提示创建第 1 集）
-      const wanted = epId && eps.some(e => e.id === epId) ? epId : (eps[0]?.id || '');
+      // URL 回位优先：#/drama/:id/vol/:vol/ep/:idx → 按集号定位；
+      // 瘦身后的项目详情只给 id/idx/title/status，足够定位到具体集
+      let wanted = '';
+      if (ep != null) {
+        wanted = eps.find(e => e.idx === ep)?.id || '';
+        if (!wanted) {
+          // 集不在（分页未加载 / 已删）：按卷分页再找一次
+          try {
+            const page = await api.dramaEpisodes(id, { volume_seq: vol, offset: 0, limit: 200 });
+            wanted = (page.items || []).find(e => e.idx === ep)?.id || '';
+          } catch { /* 定位失败则回落首集 */ }
+        }
+      }
+      if (!wanted) wanted = epId && eps.some(e => e.id === epId) ? epId : (eps[0]?.id || '');
       setEpId(wanted);
       await loadEpisode(wanted);
       loadSide();
@@ -439,6 +467,12 @@ export default function DramaWorkbenchPage({ id }: { id: string }) {
       setError(errMsg(e));
     } finally { setLoading(false); }
   }, [loadProject, loadEpisode, loadSide, epId]);
+
+  // URL 的 stage → 集内阶段 Tab（仅接受已知阶段，非法值忽略）
+  useEffect(() => {
+    if (!stage) return;
+    if (EPISODE_TABS.some(t => t.key === stage)) setTab(stage as TabKey);
+  }, [stage]);
 
   useEffect(() => { setLoading(true); loadAll(); /* eslint-disable-next-line react-hooks/exhaustive-deps */ }, [id]);
 
@@ -460,6 +494,15 @@ export default function DramaWorkbenchPage({ id }: { id: string }) {
     }, 4000);
     return () => clearInterval(t);
   }, [anyRunning, loadProject, loadEpisode, epId]);
+
+  /** 写回地址栏（不触发路由重挂载）：刷新可回位 */
+  const syncHash = useCallback((next: { vol?: number; ep?: number; stage?: string; globalTab?: string }) => {
+    if (typeof window === 'undefined') return;
+    const h = buildWorkbenchHash(id, next);
+    if (window.location.hash !== h) {
+      window.history.replaceState(null, '', h);
+    }
+  }, [id]);
 
   const switchEpisode = async (nextId: string) => {
     if (shotsDirty && !window.confirm('分镜表有未保存的修改，切换集会丢弃这些修改。继续？')) return;
@@ -620,6 +663,8 @@ export default function DramaWorkbenchPage({ id }: { id: string }) {
   }
 
   const episodes = project.episodes || [];
+  // 项目详情已瘦身：currentEp 只有 id/idx/title/status/text_status/media_status，
+  // synopsis / prev_summary / error / duration / video_status 一律读 epDetail（单集详情接口）
   const currentEp = episodes.find(e => e.id === epId) || null;
   const shots = epDetail?.shots || [];
   const epScenes: DramaScene[] = (epDetail?.scenes_json || []) as DramaScene[];
@@ -673,8 +718,10 @@ export default function DramaWorkbenchPage({ id }: { id: string }) {
 
   /* ---------------- 各 Tab 内容 ---------------- */
   // 大纲设定（项目级）：① 故事大纲 ② 人物小传 ③ 场景设计 ④ 道具设计
+  // 全局工作区 · 总纲：仅①故事大纲 + 生成入口
   const tabOutline = (
     <OutlineTab
+      view="outline"
       outline={outline}
       assets={project.assets || []}
       running={outlineRunning}
@@ -706,6 +753,30 @@ export default function DramaWorkbenchPage({ id }: { id: string }) {
     />
   );
 
+  // 全局工作区 · 设定：②人物小传 ③场景设计 ④道具设计（文字设定，可编辑与锁定）
+  const tabSettings = (
+    <OutlineTab
+      view="assets"
+      outline={outline}
+      assets={project.assets || []}
+      running={outlineRunning}
+      enabled={stageEnabled('outline')}
+      busy={busyStage === 'outline'}
+      onGenerate={force => submitStage('outline', { force })}
+      onSaveAsset={async (assetId, patch) => {
+        try {
+          await api.dramaPatchAsset(assetId, patch);
+          push('success', '设定已保存', '被编辑的字段会锁定，重新生成时不覆盖');
+          await loadProject();
+          return true;
+        } catch (e) {
+          push('error', '保存失败', errMsg(e));
+          return false;
+        }
+      }}
+    />
+  );
+
   const tabScript = (
     <div className="space-y-4">
       <div className="glass-panel p-4 sm:p-5 space-y-3">
@@ -714,7 +785,7 @@ export default function DramaWorkbenchPage({ id }: { id: string }) {
             <div className="text-[12.5px] font-semibold text-white">本集剧本（⑤ 分集）</div>
             <div className="text-[11px] text-ink-500 mt-0.5">
               {currentEp ? `第 ${currentEp.idx} 集` : '尚未创建集'}
-              {currentEp?.duration_actual_sec ? ` · 实际时长 ${currentEp.duration_actual_sec}s` : ''}
+              {epDetail?.duration_actual_sec ? ` · 实际时长 ${epDetail.duration_actual_sec}s` : ''}
               {' · '}分场 {epScenes.length} · 镜数 {shots.length}
             </div>
           </div>
@@ -727,8 +798,8 @@ export default function DramaWorkbenchPage({ id }: { id: string }) {
             <button className="btn-ghost !py-1 !px-2.5 text-[11px] shrink-0" onClick={() => setTab('outline')}>去生成大纲</button>
           </div>
         )}
-        {currentEp?.title && <div className="text-[13.5px] text-white">{currentEp.title}</div>}
-        {currentEp?.synopsis && <div className="text-[12.5px] text-ink-600 leading-6 whitespace-pre-wrap">{currentEp.synopsis}</div>}
+        {(epDetail?.title || currentEp?.title) && <div className="text-[13.5px] text-white">{epDetail?.title || currentEp?.title}</div>}
+        {epDetail?.synopsis && <div className="text-[12.5px] text-ink-600 leading-6 whitespace-pre-wrap">{epDetail.synopsis}</div>}
         {scriptMeta && (
           <div className="rounded-lg px-3 py-2.5 space-y-1.5"
             style={{ background: 'rgb(var(--ink-50))', border: '1px solid rgb(var(--ink-300))', borderRadius: 'var(--radius-sm)' }}>
@@ -749,12 +820,12 @@ export default function DramaWorkbenchPage({ id }: { id: string }) {
             )}
           </div>
         )}
-        {currentEp?.prev_summary && (
+        {epDetail?.prev_summary && (
           <div className="text-[11.5px] text-ink-500 leading-6">
-            <span className="text-ink-600">前情摘要：</span>{currentEp.prev_summary}
+            <span className="text-ink-600">前情摘要：</span>{epDetail.prev_summary}
           </div>
         )}
-        {currentEp?.error && <ErrorLine text={currentEp.error} />}
+        {epDetail?.error && <ErrorLine text={epDetail.error} />}
         {epScenes.length === 0 && shots.length === 0 && (
           <div className="py-8 text-center text-[12.5px] text-ink-500">还没有分场与分镜，点击右上「生成本集剧本」</div>
         )}
@@ -945,7 +1016,7 @@ export default function DramaWorkbenchPage({ id }: { id: string }) {
 
       {shots.length > 0 && (
         <>
-          {/* 画廊 */}
+          {/* 画廊：卡面只露 2 行中文描述，展开看双语 prompt 三段 */}
           <div className="glass-panel p-3.5">
             <div className="text-[12px] font-semibold text-white mb-2.5">画廊</div>
             <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 gap-2.5">
@@ -956,11 +1027,30 @@ export default function DramaWorkbenchPage({ id }: { id: string }) {
                     <span className="text-[10.5px] text-ink-500 tabular-nums">#{s.idx}</span>
                     <Chip {...shotStatusMeta(s.image_status)} />
                   </div>
-                  <button type="button" className="btn-ghost w-full !py-0.5 !px-1.5 text-[10.5px]"
-                    onClick={() => regen('image', s)}>重生成此镜</button>
+                  {/* 卡面摘要：最多 2 行，不平铺全文 */}
+                  <PromptSummary text={resolvePromptView(s).sections.find(x => x.key === 'content')?.text ?? null} />
+                  <div className="flex items-center gap-1">
+                    <button type="button" className="btn-ghost flex-1 !py-0.5 !px-1.5 text-[10.5px]"
+                      onClick={() => regen('image', s)}>重生成此镜</button>
+                    <button type="button" className="btn-ghost !py-0.5 !px-1.5 text-[10.5px]"
+                      aria-expanded={promptOpenId === s.id}
+                      onClick={() => setPromptOpenId(prev => prev === s.id ? null : s.id)}>
+                      {promptOpenId === s.id ? '收起' : 'Prompt'}
+                    </button>
+                  </div>
                 </div>
               ))}
             </div>
+            {/* 展开的 prompt 面板脱离网格，避免挤在窄列里 */}
+            {promptOpenId != null && (() => {
+              const s = shots.find(x => x.id === promptOpenId);
+              return s ? (
+                <div className="mt-3 pt-3" style={{ borderTop: '1px solid rgb(var(--ink-300))' }}>
+                  <div className="text-[11.5px] font-medium text-white mb-2">第 {s.idx} 镜 · 双语 prompt</div>
+                  <DramaPromptPanel shot={s} />
+                </div>
+              ) : null;
+            })()}
           </div>
 
           {/* HITL 分镜表 */}
@@ -1005,7 +1095,7 @@ export default function DramaWorkbenchPage({ id }: { id: string }) {
             <div className="text-[12.5px] font-semibold text-white">配音</div>
             <div className="text-[11px] text-ink-500 mt-0.5">
               已配音 {shots.filter(s => s.audio_status === 'ready' || s.audio_status === 'stale').length} / {shots.length} 镜
-              {currentEp?.duration_actual_sec ? ` · 集时长 ${currentEp.duration_actual_sec}s` : ''}
+              {epDetail?.duration_actual_sec ? ` · 集时长 ${epDetail.duration_actual_sec}s` : ''}
             </div>
           </div>
           <StageButton stage="tts" label={shots.some(s => s.audio_status === 'ready') ? '重新生成本集配音' : '生成本集配音'} />
@@ -1113,13 +1203,13 @@ export default function DramaWorkbenchPage({ id }: { id: string }) {
           <span>集状态</span>
           <Chip {...episodeStatusMeta(epStatus)} />
           <span>视频</span>
-          <Chip {...videoStatusMeta(currentEp?.video_status)} />
+          <Chip {...videoStatusMeta(epDetail?.video_status)} />
         </div>
       </div>
 
       {/* 产物预览与下载 */}
       <ComposeOutputs
-        ep={currentEp}
+        ep={epDetail}
         videoActive={videoActive}
         canFull={canComposeFull}
         push={push}
@@ -1237,44 +1327,59 @@ export default function DramaWorkbenchPage({ id }: { id: string }) {
         </div>
       )}
 
-      {/* 步骤条 + 集选择器 */}
+      {/* 顶层工作区切换 + 步骤条 + 集数触发器（原横向胶囊条已废弃） */}
       <div className="glass-panel p-4 sm:p-5 space-y-4">
-        <StepBar episode={currentEp} videoActive={videoActive} hasOutline={hasOutline} />
-        <div className="flex items-center gap-2 flex-wrap">
-          <span className="text-[11px] text-ink-500 shrink-0">集</span>
-          {episodes.length === 0 ? (
-            <button className="btn-ghost !py-1 !px-2.5 text-[11.5px]" onClick={addEpisode}>＋ 创建第 1 集</button>
-          ) : (
-            episodes.map(e => {
-              const active = e.id === epId;
-              const m = episodeStatusMeta(e.status);
-              return (
-                <button key={e.id} type="button" onClick={() => switchEpisode(e.id)}
-                  className={`relative px-2.5 py-1 text-[12px] transition-all ${active ? 'text-white' : 'text-ink-600 hover:text-ink-900'}`}
-                  style={{
-                    borderRadius: 'var(--radius-sm)',
-                    background: active ? 'rgb(var(--brand-600))' : 'rgb(var(--ink-200))',
-                    border: `1px solid ${active ? 'rgba(var(--brand-400),0.7)' : 'rgb(var(--ink-300))'}`,
-                  }}
-                  title={`第 ${e.idx} 集 · ${m.label}`}>
-                  {e.idx}
-                  {e.status === 'failed' && <span className="absolute -top-0.5 -right-0.5 w-1.5 h-1.5 rounded-full" style={{ background: 'rgb(var(--status-error-dot))' }} />}
-                </button>
-              );
-            })
-          )}
-          {episodes.length > 0 && episodes.length < (project.episodes_target || 0) && (
-            <button className="btn-ghost !py-1 !px-2.5 text-[11.5px]" onClick={addEpisode}>＋ 加一集</button>
-          )}
-          {currentEp && (
-            <span className="ml-auto text-[11px] text-ink-500">
-              第 {currentEp.idx} 集 · <Chip {...episodeStatusMeta(epStatus)} />
-              {currentEp.status !== 'draft' && currentEp.video_status === 'pending_model' && (
-                <span className="ml-1.5"><Chip {...videoStatusMeta('pending_model')} /></span>
-              )}
-            </span>
+        <div className="flex items-center gap-1.5 flex-wrap">
+          {WORKSPACES.map(w => (
+            <button key={w.key} type="button" onClick={() => {
+              setWorkspace(w.key);
+              syncHash(w.key === 'global' ? { globalTab: gtab } : { vol: volSeq, ep: currentEp?.idx, stage: tab });
+            }}
+              className={`px-3 py-1.5 text-[12.5px] font-medium transition-all ${
+                workspace === w.key ? 'text-white' : 'text-ink-500 hover:text-ink-800'}`}
+              style={{
+                borderRadius: 'var(--radius-sm)',
+                background: workspace === w.key ? 'rgb(var(--brand-600))' : 'rgb(var(--ink-200))',
+                border: `1px solid ${workspace === w.key ? 'rgba(var(--brand-400),0.7)' : 'rgb(var(--ink-300))'}`,
+              }}>{w.label}</button>
+          ))}
+          <span className="flex-1" />
+          {workspace === 'episode' && (
+            <EpisodeDrawer
+              dramaId={id}
+              currentVol={volSeq}
+              currentEp={currentEp?.idx}
+              onSelect={async ({ vol: v, ep: eIdx, epId }) => {
+                setVolSeq(v);
+                await switchEpisode(epId);
+                syncHash({ vol: v, ep: eIdx, stage: tab });
+              }}
+            />
           )}
         </div>
+
+        {workspace === 'episode' && (
+          <>
+            <StepBar episode={epDetail} videoActive={videoActive} hasOutline={hasOutline} />
+            <div className="flex items-center gap-2 flex-wrap">
+              {currentEp ? (
+                <span className="text-[11px] text-ink-500">
+                  第 {currentEp.idx} 集 · <Chip {...episodeStatusMeta(epStatus)} />
+                  {epDetail && epDetail.status !== 'draft' && epDetail.video_status === 'pending_model' && (
+                    <span className="ml-1.5"><Chip {...videoStatusMeta('pending_model')} /></span>
+                  )}
+                </span>
+              ) : (
+                <span className="text-[11px] text-ink-500">尚未选择集</span>
+              )}
+              {episodes.length === 0 ? (
+                <button className="btn-ghost !py-1 !px-2.5 text-[11.5px]" onClick={addEpisode}>＋ 创建第 1 集</button>
+              ) : episodes.length < (project.episodes_target || 0) ? (
+                <button className="btn-ghost !py-1 !px-2.5 text-[11.5px]" onClick={addEpisode}>＋ 加一集</button>
+              ) : null}
+            </div>
+          </>
+        )}
       </div>
 
       {/* 阶段 Tab + 内容（桌面左 2/3）+ 右栏 */}
@@ -1282,19 +1387,30 @@ export default function DramaWorkbenchPage({ id }: { id: string }) {
         <div className="lg:col-span-2 space-y-4 min-w-0">
           <div className="glass-panel !p-1.5 overflow-x-auto">
             <div className="flex items-center gap-1 py-0.5">
-              {TABS.map(t => (
-                <button key={t.key} onClick={() => setTab(t.key)}
-                  className={`tab-indicator ${tab === t.key ? 'text-white' : 'text-ink-500 hover:text-ink-800'}`}
-                  style={tab === t.key ? { background: 'rgb(var(--brand-600))' } : undefined}>
-                  {t.label}
-                  {t.key === 'video' && !videoActive && (
-                    <span className="ml-1.5 text-[9.5px]" style={{ color: tab === t.key ? 'inherit' : 'rgb(var(--status-muted-fg))' }}>·待配置</span>
-                  )}
-                </button>
-              ))}
+              {workspace === 'global'
+                ? GLOBAL_TABS.map(t => (
+                    <button key={t.key} onClick={() => { setGtab(t.key); syncHash({ globalTab: t.key }); }}
+                      className={`tab-indicator ${gtab === t.key ? 'text-white' : 'text-ink-500 hover:text-ink-800'}`}
+                      style={gtab === t.key ? { background: 'rgb(var(--brand-600))' } : undefined}>{t.label}</button>
+                  ))
+                : EPISODE_TABS.map(t => (
+                    <button key={t.key} onClick={() => { setTab(t.key as TabKey); syncHash({ vol: volSeq, ep: currentEp?.idx, stage: t.key }); }}
+                      className={`tab-indicator ${tab === t.key ? 'text-white' : 'text-ink-500 hover:text-ink-800'}`}
+                      style={tab === t.key ? { background: 'rgb(var(--brand-600))' } : undefined}>
+                      {t.label}
+                      {t.key === 'video' && !videoActive && (
+                        <span className="ml-1.5 text-[9.5px]" style={{ color: tab === t.key ? 'inherit' : 'rgb(var(--status-muted-fg))' }}>·待配置</span>
+                      )}
+                    </button>
+                  ))}
             </div>
           </div>
-          {epLoading && !epDetail ? (
+          {workspace === 'global' ? (
+            gtab === 'outline' ? tabOutline
+              : gtab === 'volumes' ? <DramaVolumesPanel dramaId={id} />
+                : gtab === 'settings' ? tabSettings
+                  : tabAssets
+          ) : epLoading && !epDetail ? (
             <div className="glass-panel p-5 space-y-3">{[1, 2, 3].map(i => <div key={i} className="skeleton h-8 w-full" />)}</div>
           ) : (
             tabBody[tab]

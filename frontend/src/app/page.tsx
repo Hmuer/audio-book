@@ -33,7 +33,7 @@ type Route =
   | { name: 'inspiration-list' }         // #/inspiration        灵感库（三 Tab）
   | { name: 'inspiration-detail'; id: string } // #/inspiration/:id 灵感详情
   | { name: 'drama-list' }              // #/drama              AI 漫剧作品库
-  | { name: 'drama-workbench'; id: string } // #/drama/:id       漫剧工作台
+  | { name: 'drama-workbench'; id: string; vol?: number; ep?: number; stage?: string; globalTab?: string } // #/drama/:id[/vol/:vol/ep/:idx[/:stage]] 或 /global/:tab
   | { name: 'unknown' };                 // fallback
 
 // 旧路由 → 新路由重定向表
@@ -350,7 +350,9 @@ export default function HomePage() {
           {R.name === 'inspiration-list' && <InspirationPage />}
           {R.name === 'inspiration-detail' && <InspirationDetailPage id={R.id} />}
           {R.name === 'drama-list' && <DramaPage />}
-          {R.name === 'drama-workbench' && <DramaWorkbenchPage id={R.id} />}
+          {R.name === 'drama-workbench' && (
+            <DramaWorkbenchPage id={R.id} vol={R.vol} ep={R.ep} stage={R.stage} globalTab={R.globalTab} />
+          )}
           {R.name === 'unknown' && (
             <PlaceholderPage title="页面不存在" desc="该路由暂未实现" iconName="unknown" actionHref="#/audiobooks" actionLabel="返回有声书列表" />
           )}

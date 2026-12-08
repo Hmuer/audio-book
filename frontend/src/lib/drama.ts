@@ -278,13 +278,207 @@ export function explainConflict(detail: string): string {
 /**
  * 解析漫剧相关 hash 路由（page.tsx parseHash 的 drama 分支，抽出便于单测）。
  * 返回 null 表示不是漫剧路由。
+ *
+ * 支持的形态（阶段 1）：
+ *   #/drama
+ *   #/drama/:id
+ *   #/drama/:id/vol/:vol/ep/:idx            定位到某卷某集（刷新可回位）
+ *   #/drama/:id/vol/:vol/ep/:idx/:stage     再定位到集内阶段 Tab
+ *   #/drama/:id/global/:tab                 全局工作区某个 Tab
  */
-export function parseDramaRoute(
-  hash: string
-): { name: 'drama-list' } | { name: 'drama-workbench'; id: string } | null {
-  const h = hash.replace(/^#/, '');
-  if (h === '/drama' || h === '/drama/') return { name: 'drama-list' };
-  const m = h.match(/^\/drama\/([^/]+)$/);
-  if (m) return { name: 'drama-workbench', id: decodeURIComponent(m[1]) };
+export type DramaRoute =
+  | { name: 'drama-list' }
+  | {
+      name: 'drama-workbench';
+      id: string;
+      vol?: number;
+      ep?: number;
+      stage?: string;
+      globalTab?: string;
+    };
+
+export function parseDramaRoute(hash: string): DramaRoute | null {
+  const h = hash.replace(/^#/, '').replace(/\/+$/, '');
+  if (h === '/drama' || h === '') return { name: 'drama-list' };
+
+  const mBase = h.match(/^\/drama\/([^/]+)$/);
+  if (mBase) return { name: 'drama-workbench', id: decodeURIComponent(mBase[1]) };
+
+  const mGlobal = h.match(/^\/drama\/([^/]+)\/global\/([^/]+)$/);
+  if (mGlobal) {
+    return { name: 'drama-workbench', id: decodeURIComponent(mGlobal[1]), globalTab: decodeURIComponent(mGlobal[2]) };
+  }
+
+  const mEp = h.match(/^\/drama\/([^/]+)\/vol\/(\d+)\/ep\/(\d+)(?:\/([^/]+))?$/);
+  if (mEp) {
+    const vol = Number(mEp[2]);
+    const ep = Number(mEp[3]);
+    if (!Number.isFinite(vol) || vol < 1 || !Number.isFinite(ep) || ep < 1) return null;
+    return {
+      name: 'drama-workbench',
+      id: decodeURIComponent(mEp[1]),
+      vol,
+      ep,
+      ...(mEp[4] ? { stage: decodeURIComponent(mEp[4]) } : {}),
+    };
+  }
   return null;
+}
+
+/** 拼工作台 hash（切卷/集/阶段时写回地址栏，刷新可回位） */
+export function buildWorkbenchHash(
+  id: string,
+  pos?: { vol?: number; ep?: number; stage?: string; globalTab?: string },
+): string {
+  const base = `#/drama/${encodeURIComponent(id)}`;
+  if (!pos) return base;
+  if (pos.globalTab) return `${base}/global/${encodeURIComponent(pos.globalTab)}`;
+  if (pos.vol && pos.ep) {
+    return `${base}/vol/${pos.vol}/ep/${pos.ep}${pos.stage ? `/${encodeURIComponent(pos.stage)}` : ''}`;
+  }
+  return base;
+}
+
+/* ============================ 双工作区（阶段 1） ============================ */
+
+/** 顶层工作区：全局（项目级）与单集制作 */
+export const WORKSPACES = [
+  { key: 'global', label: '全局工作区' },
+  { key: 'episode', label: '单集制作' },
+] as const;
+export type WorkspaceKey = typeof WORKSPACES[number]['key'];
+
+/** 全局工作区 Tab（项目级） */
+export const GLOBAL_TABS = [
+  { key: 'outline', label: '总纲' },
+  { key: 'volumes', label: '分卷大纲' },
+  { key: 'settings', label: '设定' },
+  { key: 'assets', label: '资产' },
+] as const;
+export type GlobalTabKey = typeof GLOBAL_TABS[number]['key'];
+
+/** 单集制作阶段 Tab（集内） */
+export const EPISODE_TABS = [
+  { key: 'script', label: '剧本' },
+  { key: 'shots', label: '分镜' },
+  { key: 'tts', label: '配音' },
+  { key: 'video', label: '视频' },
+  { key: 'compose', label: '成片' },
+] as const;
+export type EpisodeTabKey = typeof EPISODE_TABS[number]['key'];
+
+/** 文本已就绪的 text_status（与后端 TEXT_READY 对齐） */
+export const TEXT_READY = ['scripted', 'confirmed'];
+/** 媒体已推进的 status（与后端 MEDIA_READY 对齐） */
+export const MEDIA_READY = ['assets_ready', 'shots_ready', 'voiced', 'video_ready', 'composed', 'exported'];
+
+/** 集列表状态过滤（抽屉用）：待出本 / 已出本 / 已成片 */
+export const EPISODE_FILTERS = [
+  { key: 'all', label: '全部' },
+  { key: 'no_text', label: '待出本' },
+  { key: 'text_only', label: '已出本' },
+  { key: 'filmed', label: '已成片' },
+] as const;
+export type EpisodeFilterKey = typeof EPISODE_FILTERS[number]['key'];
+
+export interface EpisodeBriefLike {
+  status?: string | null;
+  text_status?: string | null;
+  media_status?: string | null;
+}
+
+/** 集是否已出本（文本就绪） */
+export function isTextReady(ep: EpisodeBriefLike | null | undefined): boolean {
+  return TEXT_READY.includes(String(ep?.text_status || ''));
+}
+
+/** 集是否已成片（媒体推进到配音及以后；图文版/完整版都算） */
+export function isFilmed(ep: EpisodeBriefLike | null | undefined): boolean {
+  const m = String(ep?.media_status || '');
+  if (m) return ['voiced', 'video_ready', 'composed', 'exported'].includes(m);
+  // 兼容只有 status 的旧数据
+  return ['voiced', 'video_ready', 'composed', 'exported'].includes(String(ep?.status || ''));
+}
+
+export function matchEpisodeFilter(ep: EpisodeBriefLike | null | undefined, filter: EpisodeFilterKey): boolean {
+  if (filter === 'all') return true;
+  const text = isTextReady(ep);
+  const filmed = isFilmed(ep);
+  if (filter === 'no_text') return !text;
+  if (filter === 'text_only') return text && !filmed;
+  return filmed; // filmed
+}
+
+/** 集列表项的进度语义（抽屉行右侧的小标签） */
+export function episodeProgressMeta(ep: EpisodeBriefLike | null | undefined): { label: string; tone: Tone } {
+  if (isFilmed(ep)) return { label: '已成片', tone: 'ok' };
+  if (isTextReady(ep)) return { label: '已出本', tone: 'cold' };
+  return { label: '待出本', tone: 'muted' };
+}
+
+/* ============================ 双语 prompt 三段（阶段 1 骨架） ============================ */
+
+export interface PromptSection {
+  key: 'style_lock' | 'content' | 'negative';
+  label: string;
+  /** 文本内容；后端未提供时为 null，UI 显示「未提供」占位 */
+  text: string | null;
+  /** 字符数（按 text 实际长度；null 时为 0） */
+  chars: number;
+  /** 该段语言：英文段标注「由中文生成」 */
+  lang: 'en' | 'zh';
+}
+
+export interface PromptView {
+  sections: PromptSection[];
+  /** 实际发送的拼接顺序（只读预览用） */
+  order: string[];
+  /** 是否至少有一段有内容 */
+  hasAny: boolean;
+  /** 英文段是否由中文生成（后端标注；未标注时按「有英文段即视为由中文生成」提示） */
+  enGeneratedFromZh: boolean;
+}
+
+function pickText(v: unknown): string | null {
+  if (typeof v === 'string' && v.trim()) return v;
+  return null;
+}
+
+/**
+ * 从分镜对象解析 prompt 三段。
+ *
+ * 阶段 1 后端可能尚未提供三段字段，因此全部按可空处理，**不编造字段**：
+ *   1. 优先读 `shot.prompt.{style_lock, content, content_en, negative}`（后端三段结构）；
+ *   2. 其次读顶层同名字段（后端可能平铺返回）；
+ *   3. `content` 回退到现有字段 `image_prompt`（DB 已有、当前接口未返回，为空即显示未提供）。
+ * 英文段（style_lock / content_en / negative）缺失时保持 null，不做任何推断或补写。
+ */
+export function resolvePromptView(shot: Record<string, any> | null | undefined): PromptView {
+  const s = shot || {};
+  const p = (s.prompt && typeof s.prompt === 'object') ? s.prompt : {};
+
+  const styleLock = pickText(p.style_lock) ?? pickText(s.style_lock);
+  const contentZh = pickText(p.content) ?? pickText(s.content) ?? pickText(s.image_prompt);
+  const contentEn = pickText(p.content_en) ?? pickText(s.content_en);
+  const negative = pickText(p.negative) ?? pickText(s.negative);
+
+  const sections: PromptSection[] = [
+    { key: 'style_lock', label: '英文风格锁', text: styleLock, chars: styleLock?.length ?? 0, lang: 'en' },
+    { key: 'content', label: '中文内容', text: contentZh, chars: contentZh?.length ?? 0, lang: 'zh' },
+    { key: 'negative', label: '负向词', text: negative, chars: negative?.length ?? 0, lang: 'en' },
+  ];
+
+  return {
+    sections,
+    order: ['style_lock', 'content', 'negative'],
+    hasAny: sections.some(x => x.text),
+    enGeneratedFromZh: !!(styleLock || contentEn || negative),
+  };
+}
+
+/** 英文对照参考（content 段的英译），没有就是 null */
+export function resolveContentEn(shot: Record<string, any> | null | undefined): string | null {
+  const s = shot || {};
+  const p = (s.prompt && typeof s.prompt === 'object') ? s.prompt : {};
+  return pickText(p.content_en) ?? pickText(s.content_en);
 }

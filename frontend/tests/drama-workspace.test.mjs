@@ -1,0 +1,242 @@
+/**
+ * 漫剧工作台重构（阶段 1）纯逻辑回归：卷集路由、双工作区常量、集状态过滤、prompt 三段解析。
+ * 纯 node：`node --test tests/drama-workspace.test.mjs`
+ *
+ * 逻辑与 frontend/src/lib/drama.ts 同源（plain node 不能 import TS，内联镜像，
+ * 与 tests/drama-status.test.mjs 同一做法）。
+ */
+import { deepStrictEqual, ok, strictEqual } from 'node:assert';
+import { test } from 'node:test';
+
+// --- mirror: parseDramaRoute（阶段 1 扩展） ---
+function parseDramaRoute(hash) {
+  const h = hash.replace(/^#/, '').replace(/\/+$/, '');
+  if (h === '/drama' || h === '') return { name: 'drama-list' };
+  const mBase = h.match(/^\/drama\/([^/]+)$/);
+  if (mBase) return { name: 'drama-workbench', id: decodeURIComponent(mBase[1]) };
+  const mGlobal = h.match(/^\/drama\/([^/]+)\/global\/([^/]+)$/);
+  if (mGlobal) return { name: 'drama-workbench', id: decodeURIComponent(mGlobal[1]), globalTab: decodeURIComponent(mGlobal[2]) };
+  const mEp = h.match(/^\/drama\/([^/]+)\/vol\/(\d+)\/ep\/(\d+)(?:\/([^/]+))?$/);
+  if (mEp) {
+    const vol = Number(mEp[2]);
+    const ep = Number(mEp[3]);
+    if (!Number.isFinite(vol) || vol < 1 || !Number.isFinite(ep) || ep < 1) return null;
+    return {
+      name: 'drama-workbench',
+      id: decodeURIComponent(mEp[1]),
+      vol, ep,
+      ...(mEp[4] ? { stage: decodeURIComponent(mEp[4]) } : {}),
+    };
+  }
+  return null;
+}
+
+function buildWorkbenchHash(id, pos) {
+  const base = `#/drama/${encodeURIComponent(id)}`;
+  if (!pos) return base;
+  if (pos.globalTab) return `${base}/global/${encodeURIComponent(pos.globalTab)}`;
+  if (pos.vol && pos.ep) {
+    return `${base}/vol/${pos.vol}/ep/${pos.ep}${pos.stage ? `/${encodeURIComponent(pos.stage)}` : ''}`;
+  }
+  return base;
+}
+
+// --- mirror: 集状态过滤 ---
+const TEXT_READY = ['scripted', 'confirmed'];
+function isTextReady(ep) { return TEXT_READY.includes(String(ep?.text_status || '')); }
+function isFilmed(ep) {
+  const m = String(ep?.media_status || '');
+  if (m) return ['voiced', 'video_ready', 'composed', 'exported'].includes(m);
+  return ['voiced', 'video_ready', 'composed', 'exported'].includes(String(ep?.status || ''));
+}
+function matchEpisodeFilter(ep, filter) {
+  if (filter === 'all') return true;
+  const text = isTextReady(ep);
+  const filmed = isFilmed(ep);
+  if (filter === 'no_text') return !text;
+  if (filter === 'text_only') return text && !filmed;
+  return filmed;
+}
+function episodeProgressMeta(ep) {
+  if (isFilmed(ep)) return { label: '已成片', tone: 'ok' };
+  if (isTextReady(ep)) return { label: '已出本', tone: 'cold' };
+  return { label: '待出本', tone: 'muted' };
+}
+
+// --- mirror: prompt 三段解析 ---
+function pickText(v) { return (typeof v === 'string' && v.trim()) ? v : null; }
+function resolvePromptView(shot) {
+  const s = shot || {};
+  const p = (s.prompt && typeof s.prompt === 'object') ? s.prompt : {};
+  const styleLock = pickText(p.style_lock) ?? pickText(s.style_lock);
+  const contentZh = pickText(p.content) ?? pickText(s.content) ?? pickText(s.image_prompt);
+  const contentEn = pickText(p.content_en) ?? pickText(s.content_en);
+  const negative = pickText(p.negative) ?? pickText(s.negative);
+  const sections = [
+    { key: 'style_lock', label: '英文风格锁', text: styleLock, chars: styleLock?.length ?? 0, lang: 'en' },
+    { key: 'content', label: '中文内容', text: contentZh, chars: contentZh?.length ?? 0, lang: 'zh' },
+    { key: 'negative', label: '负向词', text: negative, chars: negative?.length ?? 0, lang: 'en' },
+  ];
+  return {
+    sections, order: ['style_lock', 'content', 'negative'],
+    hasAny: sections.some(x => x.text),
+    enGeneratedFromZh: !!(styleLock || contentEn || negative),
+  };
+}
+function resolveContentEn(shot) {
+  const s = shot || {};
+  const p = (s.prompt && typeof s.prompt === 'object') ? s.prompt : {};
+  return pickText(p.content_en) ?? pickText(s.content_en);
+}
+
+// ============ 1. 卷集路由 ============
+test('路由：#/drama/:id/vol/3/ep/120/shots 解析出卷、集、阶段', () => {
+  deepStrictEqual(parseDramaRoute('#/drama/dp1/vol/3/ep/120/shots'), {
+    name: 'drama-workbench', id: 'dp1', vol: 3, ep: 120, stage: 'shots',
+  });
+});
+
+test('路由：卷集不带阶段', () => {
+  deepStrictEqual(parseDramaRoute('#/drama/dp1/vol/1/ep/1'), {
+    name: 'drama-workbench', id: 'dp1', vol: 1, ep: 1,
+  });
+});
+
+test('路由：全局工作区 Tab', () => {
+  deepStrictEqual(parseDramaRoute('#/drama/dp1/global/volumes'), {
+    name: 'drama-workbench', id: 'dp1', globalTab: 'volumes',
+  });
+});
+
+test('路由：向后兼容 #/drama/:id 与 #/drama', () => {
+  deepStrictEqual(parseDramaRoute('#/drama/dp1'), { name: 'drama-workbench', id: 'dp1' });
+  deepStrictEqual(parseDramaRoute('#/drama'), { name: 'drama-list' });
+});
+
+test('路由：卷号/集号为 0 或非法 → 不匹配（避免误定位）', () => {
+  strictEqual(parseDramaRoute('#/drama/dp1/vol/0/ep/1'), null);
+  strictEqual(parseDramaRoute('#/drama/dp1/vol/1/ep/0'), null);
+  strictEqual(parseDramaRoute('#/drama/dp1/vol/abc/ep/1'), null);
+});
+
+test('路由：非漫剧 hash 不匹配', () => {
+  strictEqual(parseDramaRoute('#/inspiration/1'), null);
+  strictEqual(parseDramaRoute('#/novel/job_1'), null);
+});
+
+test('buildWorkbenchHash：卷集 / 阶段 / 全局 Tab / 兜底', () => {
+  strictEqual(buildWorkbenchHash('dp1', { vol: 3, ep: 120, stage: 'shots' }), '#/drama/dp1/vol/3/ep/120/shots');
+  strictEqual(buildWorkbenchHash('dp1', { vol: 2, ep: 5 }), '#/drama/dp1/vol/2/ep/5');
+  strictEqual(buildWorkbenchHash('dp1', { globalTab: 'outline' }), '#/drama/dp1/global/outline');
+  strictEqual(buildWorkbenchHash('dp1'), '#/drama/dp1');
+  // 缺卷或缺集时不生成半截地址
+  strictEqual(buildWorkbenchHash('dp1', { vol: 2 }), '#/drama/dp1');
+});
+
+test('路由往返：build → parse 一致', () => {
+  const h = buildWorkbenchHash('dp x', { vol: 7, ep: 140, stage: 'tts' });
+  const r = parseDramaRoute(h);
+  deepStrictEqual(r, { name: 'drama-workbench', id: 'dp x', vol: 7, ep: 140, stage: 'tts' });
+});
+
+// ============ 2. 集状态过滤 ============
+test('过滤：待出本 / 已出本 / 已成片 互斥且并集为全部', () => {
+  const eps = [
+    { idx: 1, text_status: 'draft', media_status: 'draft' },
+    { idx: 2, text_status: 'scripted', media_status: 'draft' },
+    { idx: 3, text_status: 'confirmed', media_status: 'shots_ready' },
+    { idx: 4, text_status: 'scripted', media_status: 'voiced' },
+    { idx: 5, text_status: 'confirmed', media_status: 'exported' },
+  ];
+  const buckets = eps.map(e => ({
+    idx: e.idx,
+    no_text: matchEpisodeFilter(e, 'no_text'),
+    text_only: matchEpisodeFilter(e, 'text_only'),
+    filmed: matchEpisodeFilter(e, 'filmed'),
+  }));
+  deepStrictEqual(buckets.map(b => b.no_text), [true, false, false, false, false]);
+  deepStrictEqual(buckets.map(b => b.text_only), [false, true, true, false, false]);
+  deepStrictEqual(buckets.map(b => b.filmed), [false, false, false, true, true]);
+  for (const b of buckets) {
+    strictEqual([b.no_text, b.text_only, b.filmed].filter(Boolean).length, 1, '每集恰属一类');
+  }
+  ok(eps.every(e => matchEpisodeFilter(e, 'all')));
+});
+
+test('过滤：兼容只有 status 的旧数据', () => {
+  ok(matchEpisodeFilter({ status: 'composed' }, 'filmed'));
+  ok(!matchEpisodeFilter({ status: 'scripted' }, 'filmed'));
+  // 无 text_status 时不能判为「已出本」：保守归入待出本，避免误导
+  ok(!matchEpisodeFilter({ status: 'scripted' }, 'text_only'));
+  ok(matchEpisodeFilter({ status: 'scripted' }, 'no_text'));
+});
+
+test('进度标签：待出本 / 已出本 / 已成片', () => {
+  strictEqual(episodeProgressMeta({ text_status: 'draft', media_status: 'draft' }).label, '待出本');
+  strictEqual(episodeProgressMeta({ text_status: 'scripted', media_status: 'draft' }).label, '已出本');
+  strictEqual(episodeProgressMeta({ text_status: 'scripted', media_status: 'voiced' }).label, '已成片');
+});
+
+// ============ 3. prompt 三段（可空容器） ============
+test('prompt：后端未提供三段时全部为 null，不编造内容', () => {
+  const v = resolvePromptView({ id: 1, scene_desc: '暴雨，少年跪在青石板上' });
+  strictEqual(v.sections.length, 3);
+  deepStrictEqual(v.sections.map(s => s.text), [null, null, null]);
+  deepStrictEqual(v.sections.map(s => s.chars), [0, 0, 0]);
+  strictEqual(v.hasAny, false);
+  strictEqual(v.enGeneratedFromZh, false);
+  deepStrictEqual(v.order, ['style_lock', 'content', 'negative']);
+});
+
+test('prompt：读 prompt.{style_lock,content,negative} 三段并统计字数', () => {
+  const v = resolvePromptView({
+    prompt: {
+      style_lock: 'cinematic lighting, 2D chinese animation',
+      content: '暴雨中少年跪在青石板上',
+      negative: 'blurry, deformed hands',
+    },
+  });
+  deepStrictEqual(v.sections.map(s => s.key), ['style_lock', 'content', 'negative']);
+  strictEqual(v.sections[0].text, 'cinematic lighting, 2D chinese animation');
+  strictEqual(v.sections[0].chars, 'cinematic lighting, 2D chinese animation'.length);
+  strictEqual(v.sections[1].text, '暴雨中少年跪在青石板上');
+  strictEqual(v.sections[2].text, 'blurry, deformed hands');
+  strictEqual(v.sections[1].chars, '暴雨中少年跪在青石板上'.length);
+  strictEqual(v.sections[2].label, '负向词');
+  strictEqual(v.hasAny, true);
+  strictEqual(v.enGeneratedFromZh, true);
+});
+
+test('prompt：content 回退到现有 image_prompt 字段', () => {
+  const v = resolvePromptView({ image_prompt: '现有出图 prompt 全文' });
+  strictEqual(v.sections[1].text, '现有出图 prompt 全文');
+  strictEqual(v.sections[0].text, null);
+  strictEqual(v.sections[2].text, null);
+});
+
+test('prompt：顶层平铺字段也能读到（兼容两种返回形态）', () => {
+  const v = resolvePromptView({ style_lock: 'flat style', negative: 'flat neg' });
+  strictEqual(v.sections[0].text, 'flat style');
+  strictEqual(v.sections[2].text, 'flat neg');
+});
+
+test('prompt：空串与纯空白视为未提供', () => {
+  const v = resolvePromptView({ prompt: { style_lock: '', content: '   ', negative: null } });
+  deepStrictEqual(v.sections.map(s => s.text), [null, null, null]);
+  strictEqual(v.hasAny, false);
+});
+
+test('prompt：中英对照参考独立解析，缺失为 null', () => {
+  strictEqual(resolveContentEn({ prompt: { content_en: 'rain, boy kneeling' } }), 'rain, boy kneeling');
+  strictEqual(resolveContentEn({ content_en: 'flat en' }), 'flat en');
+  strictEqual(resolveContentEn({ prompt: { content: '只有中文' } }), null);
+  strictEqual(resolveContentEn(null), null);
+});
+
+test('prompt：优先 prompt 对象，其次顶层同名（不串味）', () => {
+  const v = resolvePromptView({
+    prompt: { content: '对象里的中文' },
+    content: '顶层的旧值',
+  });
+  strictEqual(v.sections[1].text, '对象里的中文');
+});
