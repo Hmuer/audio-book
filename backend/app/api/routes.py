@@ -2463,6 +2463,7 @@ _EDITABLE_SETTINGS = {
     "LIBTV_VIDEO_RESOLUTION": ("str", "AI漫剧", "LibTV 视频分辨率（默认 480P，开发期最低画质）"),
     "LIBTV_IMAGE_TIMEOUT_SECONDS": ("int", "AI漫剧", "LibTV 单图生成超时（秒，默认 300）"),
     "LIBTV_VIDEO_TIMEOUT_SECONDS": ("int", "AI漫剧", "LibTV 单视频生成超时（秒，默认 4200）"),
+    "LIBTV_TTS_TIMEOUT_SECONDS": ("int", "AI漫剧", "LibTV Seed Audio 单句配音超时（秒，默认 600）"),
     "DRAMA_COMPOSE_AUDIO_MODE": (
         "str", "AI漫剧",
         "完整版音轨模式：mix=视频环境声0.2+TTS对白 / tts_only=仅配音 / video_only=仅视频原音",

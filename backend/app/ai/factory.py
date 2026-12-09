@@ -171,10 +171,17 @@ def _factory_minimax() -> BaseTTSProvider:
     return MiniMaxTTSProvider()
 
 
+def _factory_libtv() -> BaseTTSProvider:
+    from .providers.libtv_tts import LibTVTTSProvider
+    return LibTVTTSProvider()
+
+
 # 前缀命名空间 -> (provider 标识, 工厂函数)
 TTSRegistry: dict[str, tuple[str, Callable[[], BaseTTSProvider]]] = {
     "doubao": ("doubao", _factory_doubao),
     "minimax": ("minimax", _factory_minimax),
+    # LibTV Seed Audio：无配置表条目，靠 settings.TTS_PROVIDER=libtv 显式启用
+    "libtv": ("libtv", _factory_libtv),
 }
 
 
@@ -186,7 +193,12 @@ def _resolve_provider_name(provider: Optional[str]) -> str:
         return provider.lower()
     from ..core.config import settings
     from ..core.config import get_active
-    return (get_active("tts")[0] or settings.TTS_PROVIDER or "doubao").lower()
+    # LibTV 是 CLI 通道，不进 PROVIDERS_CONFIG 激活表；显式 TTS_PROVIDER=libtv 时
+    # 必须优先于激活表里的旧厂商（否则永远路由到 doubao/minimax）。
+    env = (settings.TTS_PROVIDER or "").strip().lower()
+    if env == "libtv":
+        return "libtv"
+    return (get_active("tts")[0] or env or "doubao").lower()
 
 
 def _tts_config_fingerprint() -> str:
@@ -207,6 +219,7 @@ def _tts_config_fingerprint() -> str:
             name.startswith("DOUBAO_")
             or name.startswith("TTS_")
             or name.startswith("ACTIVE_TTS_")
+            or name.startswith("LIBTV_")
         ):
             continue
         try:

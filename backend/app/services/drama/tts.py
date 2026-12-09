@@ -83,6 +83,7 @@ async def synthesize_shot(
 ) -> None:
     """合成单镜音频：逐句 TTS + 句间静音 + 拼接。失败标 failed，不抛。"""
     from ...ai.factory import get_tts
+    from ...ai.image_context import media_gen_context
 
     tts = get_tts()
     factory = get_session_factory()
@@ -111,12 +112,14 @@ async def synthesize_shot(
         # 表演提示只对角色台词下发（旁白 speaker=0 无角色设定）
         instruction = perf_map.get(speaker) if speaker else None
         try:
-            mp3, dur = await tts.synthesize_to_bytes(
-                text, voice_id, emotion=emotion,
-                speed=float(cfg.get("speed") or 1.0),
-                pitch=float(cfg.get("pitch") or 0.0),
-                instruction_text=instruction,
-            )
+            # LibTV CLI 需要 drama 上下文来定位画布（对其它 provider 无副作用）
+            with media_gen_context(drama_id=drama_id, request_key=f"tts_{shot_id}", kind="tts"):
+                mp3, dur = await tts.synthesize_to_bytes(
+                    text, voice_id, emotion=emotion,
+                    speed=float(cfg.get("speed") or 1.0),
+                    pitch=float(cfg.get("pitch") or 0.0),
+                    instruction_text=instruction,
+                )
         except Exception as e:  # noqa: BLE001
             await _mark_shot_audio_failed(shot_id, f"{type(e).__name__}: {e}")
             return

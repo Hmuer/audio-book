@@ -507,6 +507,7 @@ class Settings(BaseSettings):
     LIBTV_VIDEO_RESOLUTION: str = "480P"   # 开发调试期最低分辨率（省钱）
     LIBTV_IMAGE_TIMEOUT_SECONDS: int = 300
     LIBTV_VIDEO_TIMEOUT_SECONDS: int = 4200  # 单个视频 70 分钟上限
+    LIBTV_TTS_TIMEOUT_SECONDS: int = 600    # 单句 Seed Audio 合成超时（秒）
     # 画幅不单独配置：网关不接受 ratio（带即 400），由首帧图比例决定
     DRAMA_BUDGET_CNY_PER_PROJECT: float = 8.0  # 单项目成本熔断阈值（元）
     # 单价表（元 / 千token、元 / 张、元 / 千字、元 / 秒）
