@@ -141,6 +141,13 @@ def _shot_public(s: DramaShot) -> dict:
         "image_prompt": s.image_prompt,
         "video_prompt": getattr(s, "video_prompt", None),
         "prompt_json": {"style_lock": "", "content_cn": "", "negative": ""},
+        # W86 镜头语言
+        "shot_size": getattr(s, "shot_size", ""),
+        "character_action": getattr(s, "character_action", ""),
+        "scene_tags": jload(getattr(s, "scene_tags", "[]"), []),
+        "lighting_and_atmosphere": getattr(s, "lighting_and_atmosphere", ""),
+        "audio_effects": getattr(s, "audio_effects", ""),
+        "shot_language_json": jload(getattr(s, "shot_language_json", "{}"), {}),
         "audio_path": s.audio_path, "audio_status": s.audio_status,
         "audio_warn": s.audio_warn,
         "speaker_warnings": jload(s.speaker_warn_json, []),
@@ -703,6 +710,13 @@ class ShotPatch(BaseModel):
     duration_sec: int = 5
     asset_ids: list = Field(default_factory=list)
     scene_asset_id: int | None = None
+    # W86 镜头语言（None/空 = 沿用旧值，避免旧前端提交把新字段清空）
+    shot_size: str | None = None
+    character_action: str | None = None
+    scene_tags: list | None = None
+    lighting_and_atmosphere: str | None = None
+    audio_effects: str | None = None
+    shot_language_json: dict | None = None
 
 
 class ShotsPatchReq(BaseModel):
@@ -737,6 +751,21 @@ async def patch_shots(ep_id: str, req: ShotsPatchReq, user: User = Depends(get_c
                 camera_move=spec.camera_move,
                 duration_sec=int(spec.duration_sec or 5),
                 lines_json=jdump(spec.lines or []),
+                shot_size=(spec.shot_size if spec.shot_size is not None
+                           else getattr(old, "shot_size", ""))[:16] if old is not None
+                else (spec.shot_size or "")[:16],
+                character_action=(spec.character_action if spec.character_action is not None
+                                  else getattr(old, "character_action", "")),
+                scene_tags=jdump(spec.scene_tags if spec.scene_tags is not None
+                                 else jload(getattr(old, "scene_tags", "[]"), [])),
+                lighting_and_atmosphere=(spec.lighting_and_atmosphere
+                                         if spec.lighting_and_atmosphere is not None
+                                         else getattr(old, "lighting_and_atmosphere", "")),
+                audio_effects=(spec.audio_effects if spec.audio_effects is not None
+                               else getattr(old, "audio_effects", "")),
+                shot_language_json=jdump(spec.shot_language_json
+                                         if spec.shot_language_json is not None
+                                         else jload(getattr(old, "shot_language_json", "{}"), {})),
             )
             # 继承旧产物；改动过的镜图/音置 stale（产物保留，黄点提示重新生成）
             if old is not None:
@@ -746,26 +775,49 @@ async def patch_shots(ep_id: str, req: ShotsPatchReq, user: User = Depends(get_c
                 shot.video_path = old.video_path
                 shot.video_task_id = old.video_task_id
                 shot.video_status = old.video_status
-                if _shot_changed(old, spec):
-                    shot.image_status = "stale"
-                    shot.audio_status = "stale"
-                else:
-                    shot.image_status = old.image_status
-                    shot.audio_status = old.audio_status
+                audio_changed = _audio_changed(old, spec)
+                visual_changed = _visual_changed(old, spec)
+                shot.image_status = "stale" if visual_changed else old.image_status
+                shot.audio_status = "stale" if audio_changed else old.audio_status
+                if visual_changed:
+                    # 画面/表演变了，已生成视频必须重做；音频不受影响
+                    shot.video_status = "stale"
             s.add(shot)
         ep.shots_version = int(ep.shots_version or 0) + 1
         await s.commit()
         return {"shots_version": ep.shots_version}
 
 
-def _shot_changed(old: DramaShot, spec: ShotPatch) -> bool:
+def _audio_changed(old: DramaShot, spec: ShotPatch) -> bool:
+    """只有台词变化才让音频 stale（镜头语言/表演变化不影响 TTS 输入）。"""
+    return (old.lines_json or "[]") != jdump(spec.lines or [])
+
+
+def _visual_changed(old: DramaShot, spec: ShotPatch) -> bool:
+    """画面/表演/镜头语言变化 → 图与视频 stale。"""
     return (
         (old.scene_desc or "") != (spec.scene_desc or "")
-        or (old.lines_json or "[]") != jdump(spec.lines or [])
         or (old.emotion or "") != (spec.emotion or "")
         or (old.camera_move or "") != (spec.camera_move or "")
         or int(old.duration_sec or 5) != int(spec.duration_sec or 5)
         or jload(old.asset_ids_json, []) != list(spec.asset_ids or [])
+        or (getattr(old, "shot_size", "") or "") != (
+            spec.shot_size if spec.shot_size is not None else (getattr(old, "shot_size", "") or ""))
+        or (getattr(old, "character_action", "") or "") != (
+            spec.character_action if spec.character_action is not None
+            else (getattr(old, "character_action", "") or ""))
+        or jload(getattr(old, "scene_tags", "[]"), []) != (
+            list(spec.scene_tags) if spec.scene_tags is not None
+            else jload(getattr(old, "scene_tags", "[]"), []))
+        or (getattr(old, "lighting_and_atmosphere", "") or "") != (
+            spec.lighting_and_atmosphere if spec.lighting_and_atmosphere is not None
+            else (getattr(old, "lighting_and_atmosphere", "") or ""))
+        or (getattr(old, "audio_effects", "") or "") != (
+            spec.audio_effects if spec.audio_effects is not None
+            else (getattr(old, "audio_effects", "") or ""))
+        or jload(getattr(old, "shot_language_json", "{}"), {}) != (
+            spec.shot_language_json if spec.shot_language_json is not None
+            else jload(getattr(old, "shot_language_json", "{}"), {}))
     )
 
 

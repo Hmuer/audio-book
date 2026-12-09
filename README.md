@@ -905,6 +905,16 @@ NOVEL_TTS_HOME="${NOVEL_TTS_HOME:-$HOME/.novel-tts}" \
   `GET /api/drama/assets/{id}/image`；owner/admin 校验（shot→episode→project→owner），
   本地文件 `FileResponse`，对象存储 key 或视频厂商 URL 走 302 直链，未生成/不存在 404，
   `Content-Disposition` 带可读中文名（如「分镜2.png」「剧名_第2镜.mp4」）。
+- **镜头语言（W86）**：`DRAMA_SHOT_MODE=scene` 下一场一镜到底。剧本阶段主 LLM 产出短镜
+  `shotSize/characterAction/sceneTags/lightingAndAtmosphere/audioEffects` 作导演素材；默认整集
+  调一次 LibTV `GVLM 3.1`（`node create -t script --run`）做导演增强，畸形时最多一次
+  `CVLM 5.5` 修复。`services/drama/shot_language.py` 用确定性规则把短镜压成「一条景别路线 +
+  至多 2–3 个动作节拍 + 唯一主运镜 + 一个光线基调 + 稀疏音效 cue」：固定表演场（如皇帝端坐）
+  保持固定中景/static，需要建立空间的场才允许连续推近，禁止机械「全景→中景→近景」和跳切/反打。
+  编译结果落 `drama_shots.shotSize/characterAction/sceneTags/lightingAndAtmosphere/audioEffects/
+  shot_language_json`（含原始 rows、normalized、source、requestHash），`video.py`/`shots.py`
+  只消费编译结果；旧数据无字段时走 `build_legacy_language()` 回退句。GVLM 超时/畸形/未配置
+  一律降级主剧本，不阻断整集；同一 requestHash 重试优先复用已存结果。
 - **LibTV CLI 通道（参考图一致性，W71）**：`DRAMA_IMAGE_PROVIDER=libtv` 时漫剧分镜图/定妆图
   改走本地 `libtv` CLI 画布（`LIBTV_CLI_PATH`，默认 `/root/.libtv/libtv`）：
   `upload` 参考图 → `node create -t image --left ... --run`（同步到终态）→ `download` 取回；

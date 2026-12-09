@@ -8,10 +8,10 @@ from __future__ import annotations
 
 import re
 
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, field_validator, model_validator
 
 from ...core.config import settings
-from .prompts import CAMERA_MAP, EMOTION_MAP
+from .prompts import CAMERA_MAP, EMOTION_MAP, SHOT_SIZES
 
 EMOTIONS = tuple(EMOTION_MAP.keys())
 CAMERA_MOVES = tuple(CAMERA_MAP.keys())
@@ -407,6 +407,10 @@ class ShotLine(BaseModel):
 
 
 class ShotSpec(BaseModel):
+    """短镜（导演构思）。镜头语言字段用 LibTV scriptText 的 camelCase 别名。"""
+
+    model_config = ConfigDict(populate_by_name=True)
+
     idx: int = 1
     scene_no: str | None = None
     scene_desc: str = ""
@@ -416,6 +420,11 @@ class ShotSpec(BaseModel):
     camera_move: str = "static"
     duration_sec: int = 5
     lines: list[ShotLine] = Field(default_factory=list)
+    shot_size: str = Field(default="", alias="shotSize")
+    character_action: str = Field(default="", alias="characterAction")
+    scene_tags: list[str] = Field(default_factory=list, alias="sceneTags")
+    lighting_and_atmosphere: str = Field(default="", alias="lightingAndAtmosphere")
+    audio_effects: str = Field(default="", alias="audioEffects")
 
     @field_validator("scene_desc")
     @classmethod
@@ -447,6 +456,37 @@ class ShotSpec(BaseModel):
     def _v_camera_move(cls, v: str) -> str:
         return _enum(v or "static", "camera_move", CAMERA_MOVES)
 
+    @field_validator("shot_size")
+    @classmethod
+    def _v_shot_size(cls, v: str) -> str:
+        value = (v or "").strip()
+        if value and value not in SHOT_SIZES:
+            raise ValueError(f"shotSize 非法：{value}，只能是 {'/'.join(SHOT_SIZES)}")
+        return value
+
+    @field_validator("character_action")
+    @classmethod
+    def _v_character_action(cls, v: str) -> str:
+        return _text(v or "", "characterAction", required=False, max_len=400)
+
+    @field_validator("scene_tags")
+    @classmethod
+    def _v_scene_tags(cls, v: list[str]) -> list[str]:
+        items = [_text(str(x), "sceneTags 单项", max_len=20) for x in (v or []) if str(x).strip()]
+        if len(items) > 5:
+            raise ValueError(f"sceneTags 最多 5 项（当前 {len(items)} 项）")
+        return items
+
+    @field_validator("lighting_and_atmosphere")
+    @classmethod
+    def _v_lighting(cls, v: str) -> str:
+        return _text(v or "", "lightingAndAtmosphere", required=False, max_len=200)
+
+    @field_validator("audio_effects")
+    @classmethod
+    def _v_audio_effects(cls, v: str) -> str:
+        return _text(v or "", "audioEffects", required=False, max_len=200)
+
     @field_validator("duration_sec")
     @classmethod
     def _v_duration(cls, v: int) -> int:
@@ -458,6 +498,9 @@ class ShotSpec(BaseModel):
 
 class ScriptResult(BaseModel):
     """⑤ 分集剧本：一次 LLM 调用同时产出本集元信息 + 分场正文 + 逐镜分镜。"""
+    # 导演增强结果（GVLM/CVLM 归一化后的场级镜头语言）；不进 LLM schema、不落剧本 JSON
+    _director: dict = PrivateAttr(default_factory=dict)
+
     idx: int = 1
     title: str = ""
     target_duration_sec: int = 0

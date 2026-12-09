@@ -487,6 +487,11 @@ class Settings(BaseSettings):
     # 滚动预生成开关：默认关，避免越过「前 3 集试跑审核」闸门自动烧额度；
     # 关闭时只记日志，手动提交 volumes/episode_outline 始终可用。
     DRAMA_AUTO_PREFETCH: bool = False
+    # 镜头语言（W86）：整集一次 LibTV scriptText 导演增强，失败自动降级
+    DRAMA_SHOT_LANGUAGE_ENABLED: bool = True
+    DRAMA_SHOT_LANGUAGE_MODEL: str = "GVLM 3.1"
+    DRAMA_SHOT_LANGUAGE_REPAIR_MODEL: str = "CVLM 5.5"
+    DRAMA_SHOT_LANGUAGE_TIMEOUT_SECONDS: int = 180
     DRAMA_IMAGE_CONCURRENCY: int = 2  # 分镜图 / 资产图生成并发
     DRAMA_IMAGE_TIMEOUT_SECONDS: int = 240  # 单图生成超时（与封面一致）
     DRAMA_VIDEO_TIMEOUT_SECONDS: int = 4500  # 单镜视频轮询超时（75 分钟，覆盖 LibTV 长任务）

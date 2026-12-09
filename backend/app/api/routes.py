@@ -2435,6 +2435,16 @@ _EDITABLE_SETTINGS = {
     "DRAMA_MAX_SHOTS_PER_EPISODE": ("int", "AI漫剧", "单集镜数硬上限"),
     "DRAMA_MAX_EPISODES": ("int", "AI漫剧", "单项目集数上限（千集规模，默认 1000）"),
     "DRAMA_VOLUME_SIZE": ("int", "AI漫剧", "每卷集数（默认 20，卷纲/集纲与分页按此分卷）"),
+    "DRAMA_SHOT_LANGUAGE_ENABLED": (
+        "bool", "AI漫剧", "镜头语言：整集一次 LibTV GVLM 导演增强（失败自动降级）",
+    ),
+    "DRAMA_SHOT_LANGUAGE_MODEL": ("str", "AI漫剧", "镜头语言模型显示名（默认 GVLM 3.1）"),
+    "DRAMA_SHOT_LANGUAGE_REPAIR_MODEL": (
+        "str", "AI漫剧", "畸形时修复模型显示名（默认 CVLM 5.5，每集最多一次）",
+    ),
+    "DRAMA_SHOT_LANGUAGE_TIMEOUT_SECONDS": (
+        "int", "AI漫剧", "镜头语言单次调用超时（秒，默认 180）",
+    ),
     "DRAMA_AUTO_PREFETCH": (
         "bool", "AI漫剧",
         "滚动预生成下一卷（默认关；关闭时仅记日志，手动生成入口不受影响）",

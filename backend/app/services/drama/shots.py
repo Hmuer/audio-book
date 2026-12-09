@@ -82,6 +82,21 @@ def build_image_prompt(
         scene_mode = shot_mode() == "scene"
     parts = [STYLE_BASE.format(style=project.style or "2D国漫厚涂")]
     parts.append("本场核心瞬间：" + (shot.scene_desc or ""))
+    # W86：首帧景别 + 全场唯一光线基调（不写后续动作/路线）
+    try:
+        language = jload(getattr(shot, "shot_language_json", "{}") or "{}", {})
+    except Exception:  # noqa: BLE001
+        language = {}
+    normalized = language.get("normalized") if isinstance(language, dict) else {}
+    size = str(getattr(shot, "shot_size", "") or "").strip()
+    if not size and isinstance(normalized, dict):
+        route = normalized.get("shotSizeRoute") or []
+        size = str(route[0].get("shotSize") or "") if route else ""
+    if not size:
+        from .shot_language import size_from_text
+        size = size_from_text(shot.scene_desc) or ""
+    if size:
+        parts.append(f"景别：{size}")
 
     scene = assets.get(shot.scene_asset_id) if shot.scene_asset_id else None
     if scene is not None and scene.kind == "scene":
@@ -122,6 +137,11 @@ def build_image_prompt(
         elif asset.kind == "scene":
             parts.append(f"场景「{asset.name}」{clause}：{body}")
 
+    lighting = str(getattr(shot, "lighting_and_atmosphere", "") or "").strip()
+    if not lighting and isinstance(normalized, dict):
+        lighting = str((normalized.get("lightingAndAtmosphere") or {}).get("base") or "")
+    if lighting:
+        parts.append("光线氛围：" + lighting)
     parts.append("情绪：" + EMOTION_MAP.get(shot.emotion or "calm", "平静"))
     parts.append("镜头：" + CAMERA_MAP.get(shot.camera_move or "static", "固定机位"))
     if scene_mode:

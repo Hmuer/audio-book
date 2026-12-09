@@ -182,6 +182,13 @@ _DRAMA_SHOT_NEW_COLUMNS = {
     # 一场一镜（scene 模式）：参考图清单 + 拆段尾帧续接来源（L1 契约 / 段间拼接检查用）
     "ref_manifest_json": "TEXT DEFAULT '[]'",
     "preflight_warn_json": "TEXT DEFAULT '[]'",
+    # W86 镜头语言（LibTV 物理列名）
+    "shotSize": "VARCHAR(16) NOT NULL DEFAULT ''",
+    "characterAction": "TEXT NOT NULL DEFAULT ''",
+    "sceneTags": "TEXT NOT NULL DEFAULT '[]'",
+    "lightingAndAtmosphere": "TEXT NOT NULL DEFAULT ''",
+    "audioEffects": "TEXT NOT NULL DEFAULT ''",
+    "shot_language_json": "TEXT NOT NULL DEFAULT '{}'",
     "chain_from_shot_id": "INTEGER",
     # W78 资产状态版本：本镜锁定的 {asset_id: drama_asset_states.id}（空 = 回退 default）
     "asset_state_map_json": "TEXT DEFAULT '{}'",

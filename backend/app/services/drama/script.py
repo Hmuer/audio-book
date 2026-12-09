@@ -19,7 +19,8 @@ from ...db.models import DramaAsset, DramaEpisode, DramaProject, DramaShot, Dram
 from ...db.session import get_session_factory
 from . import facts as facts_mod
 from . import precheck
-from .prompts import CAMERA_MAP, EMOTION_MAP, SCRIPT_PROMPT, SCRIPT_SYSTEM
+from . import shot_language as lang_mod
+from .prompts import CAMERA_MAP, EMOTION_MAP, SHOT_SIZES, SCRIPT_PROMPT, SCRIPT_SYSTEM
 from .schemas import ScriptResult, script_max_shots, validate_script_result
 from .usage import check_budget, estimate_cost, record_usage
 from .util import jdump, jload
@@ -49,6 +50,13 @@ class MergedShot:
     camera_move: str = "static"
     duration_sec: int = 5
     lines: list = field(default_factory=list)
+    # W86 镜头语言（LibTV 对齐字段）
+    shot_size: str = ""
+    character_action: str = ""
+    scene_tags: list[str] = field(default_factory=list)
+    lighting_and_atmosphere: str = ""
+    audio_effects: str = ""
+    shot_language: dict = field(default_factory=dict)
 
 
 def shot_mode() -> str:
@@ -155,18 +163,98 @@ def merge_shots_to_scenes(result) -> list[MergedShot]:
                       "static")
         parts = split_duration(total, max_sec)
         buckets = split_lines_across(lines, parts)
+        entry = (getattr(result, "_director", {}) or {}).get(key) or {}
         for part_dur, part_lines in zip(parts, buckets):
+            normalized = _language_for(
+                entry, members, part_dur, part_lines, camera, desc,
+            )
             out.append(MergedShot(
                 scene_no=members[0].scene_no,
                 scene_desc=(desc or "")[:1024],
                 asset_ids=list(assets),
                 scene_asset_id=scene_asset_id,
                 emotion=emotion,
-                camera_move=camera,
+                camera_move=str((normalized.get("cameraPlan") or {}).get("cameraMove") or "static"),
                 duration_sec=part_dur,
                 lines=part_lines,
+                **_language_columns(normalized, entry),
             ))
     return out
+
+
+def _language_for(entry: dict, members: list, duration: int, lines: list,
+                  camera: str, desc: str) -> dict:
+    rows = entry.get("rows") or []
+    cached = entry.get("normalized")
+    if rows:
+        return lang_mod.compile_scene_language(
+            scene_no=str(getattr(members[0], "scene_no", "") or ""),
+            rows=rows, db_lines=lines, duration_sec=max(1, int(duration)),
+            camera_hint=camera, scene_desc=desc,
+        )
+    if isinstance(cached, dict) and cached.get("shotSizeRoute"):
+        return _clamp_normalized(cached, max(1, int(duration)))
+    return lang_mod.build_legacy_language({
+        "scene_desc": desc,
+        "camera_move": camera,
+        "duration_sec": duration,
+        "lines": lines,
+    })
+
+
+def _clamp_normalized(normalized: dict, duration: int) -> dict:
+    """缓存复用（无原始 rows）时把时间轴裁到当前段时长。"""
+    out = dict(normalized)
+    route = [dict(x) for x in normalized.get("shotSizeRoute") or []]
+    route = [x for x in route if int(x.get("startSec") or 0) < duration]
+    if route:
+        route[-1]["endSec"] = duration
+        for i in range(1, len(route)):
+            if route[i]["startSec"] < route[i - 1]["startSec"]:
+                route[i]["startSec"] = route[i - 1]["startSec"]
+        out["shotSizeRoute"] = route
+    for key in ("characterAction", "audioEffects"):
+        items = []
+        for raw in normalized.get(key) or []:
+            item = dict(raw)
+            if int(item.get("startSec") or 0) >= duration:
+                continue
+            item["endSec"] = min(duration, int(item.get("endSec") or duration))
+            items.append(item)
+        out[key] = items
+    return out
+
+
+def _language_columns(normalized: dict, entry: dict) -> dict:
+    """NormalizedSceneLanguage → 落库列 + 可复核 JSON。"""
+    route = normalized.get("shotSizeRoute") or []
+    actions = "；".join(
+        f"{b['startSec']}–{b['endSec']}秒：{b['text']}"
+        for b in normalized.get("characterAction") or []
+    )
+    audio = "；".join(
+        f"{c['startSec']}–{c['endSec']}秒：{c['text']}"
+        for c in normalized.get("audioEffects") or []
+    )
+    source = entry.get("source") or {"provider": "libtv", "status": "legacy",
+                                    "fallbackReason": "无导演增强"}
+    payload = {
+        "schemaVersion": lang_mod.SCHEMA_VERSION,
+        "requestHash": entry.get("requestHash") or "",
+        "source": source,
+        "raw": {"rows": entry.get("raw") or []},
+        "normalized": normalized,
+        "warnings": list(normalized.get("warnings") or []) + list(entry.get("warnings") or []),
+    }
+    return {
+        "shot_size": str(route[0].get("shotSize") or "") if route else "",
+        "character_action": actions,
+        "scene_tags": list(normalized.get("sceneTags") or []),
+        "lighting_and_atmosphere": str(
+            (normalized.get("lightingAndAtmosphere") or {}).get("base") or ""),
+        "audio_effects": audio,
+        "shot_language": payload,
+    }
 
 
 def shots_for_persist(result) -> list[MergedShot]:
@@ -182,6 +270,18 @@ def shots_for_persist(result) -> list[MergedShot]:
                 camera_move=sp.camera_move or "static",
                 duration_sec=int(sp.duration_sec or 5),
                 lines=list(sp.lines or []),
+                shot_size=str(sp.shot_size or ""),
+                character_action=str(sp.character_action or ""),
+                scene_tags=list(sp.scene_tags or []),
+                lighting_and_atmosphere=str(sp.lighting_and_atmosphere or ""),
+                audio_effects=str(sp.audio_effects or ""),
+                shot_language={
+                    "schemaVersion": lang_mod.SCHEMA_VERSION,
+                    "source": {"provider": "script", "status": "legacy"},
+                    "raw": {"rows": []},
+                    "normalized": lang_mod.build_legacy_language(sp),
+                    "warnings": [],
+                },
             )
             for sp in result.shots
         ]
@@ -365,6 +465,7 @@ def build_script_prompt(
         source_block=source_block,
         emotions="、".join(EMOTIONS),
         camera_moves="、".join(CAMERA_MOVES),
+        shot_sizes="、".join(SHOT_SIZES),
     )
 
 
@@ -398,6 +499,7 @@ async def generate_script(
     props: list[DramaAsset] | None = None,
     prev_hook: str = "",
     context: dict | None = None,
+    episode_id: str | None = None,
 ) -> ScriptResult:
     """LLM 生成 ⑤；结构 / 引用完整性校验失败自动重试 2 次（2s/8s）。"""
     characters = characters or []
@@ -441,6 +543,30 @@ async def generate_script(
                 ),
                 header=f"第{idx}集剧本自检未通过",
             )
+            # 整集一次导演增强（GVLM）；失败自动降级，绝不阻断剧本。
+            # 仅在 LibTV 通道启用（或有项目画布）且确实有集 id 时触发：
+            # 避免单测/无 LibTV 环境意外发起付费调用。
+            libtv_ready = bool(getattr(project, "libtv_project_uuid", None)) or (
+                str(getattr(settings, "DRAMA_IMAGE_PROVIDER", "magpie")).lower() == "libtv"
+                or str(getattr(settings, "DRAMA_VIDEO_PROVIDER", "magpie")).lower() == "libtv"
+            )
+            if (episode_id and libtv_ready
+                    and bool(getattr(settings, "DRAMA_SHOT_LANGUAGE_ENABLED", True))):
+                try:
+                    from ...ai.image_context import media_gen_context
+
+                    with media_gen_context(
+                        drama_id=project.id,
+                        request_key=f"shotlang_{int(result.idx or idx)}",
+                        kind="shot_language",
+                    ):
+                        result._director = await lang_mod.enhance_episode(
+                            project, episode_id, int(result.idx or idx),
+                            result.title or "", result.scenes, result.shots,
+                        )
+                except Exception as e:  # noqa: BLE001
+                    logger.warning("[drama] 导演增强异常，降级: %s: %s",
+                                   type(e).__name__, e)
             return result
         except Exception as e:  # noqa: BLE001
             last = e
@@ -572,6 +698,12 @@ async def persist_script(
                 lines_json=jdump([line.model_dump() for line in spec.lines]),
                 speaker_warn_json=jdump(warns),
                 preflight_warn_json=jdump(shot_preflight),
+                shot_size=(spec.shot_size or "")[:16],
+                character_action=spec.character_action or "",
+                scene_tags=jdump(spec.scene_tags or []),
+                lighting_and_atmosphere=spec.lighting_and_atmosphere or "",
+                audio_effects=spec.audio_effects or "",
+                shot_language_json=jdump(spec.shot_language or {}),
                 image_status="pending",
                 audio_status="pending",
             ))

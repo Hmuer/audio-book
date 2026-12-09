@@ -20,6 +20,9 @@ EMOTION_MAP = {
     "tense": "紧张、凝重的氛围与暗部",
 }
 
+# 景别枚举（对齐 LibTV scriptText shotSize；顺序=由近到远）
+SHOT_SIZES = ("特写", "近景", "中景", "全景", "远景")
+
 # 运镜 → 出图画面描述片段
 CAMERA_MAP = {
     "static": "固定机位",
@@ -203,6 +206,11 @@ SCRIPT_PROMPT = """你是资深漫剧编剧与分镜导演。请为第 {idx} 集
       "scene_asset_id": 2,
       "emotion": "calm",
       "camera_move": "push_in",
+      "shotSize": "全景",
+      "characterAction": "本短镜一个主动作，可含一个微表情",
+      "sceneTags": ["金銮殿", "日", "内景"],
+      "lightingAndAtmosphere": "同场统一的主光方向、色温与氛围",
+      "audioEffects": "至多一个必要音效",
       "duration_sec": 5,
       "lines": [{{"speaker_asset_id": 1, "text": "台词", "emotion": "calm"}}]
     }}
@@ -219,7 +227,14 @@ SCRIPT_PROMPT = """你是资深漫剧编剧与分镜导演。请为第 {idx} 集
 5. shots[].scene_no 若非空，必须是本集 scenes 里已有的场号；
 6. 每个有台词的镜至少一条 lines；旁白 speaker_asset_id=0，角色台词必须用该角色真实 id；
 7. 道具不得越界使用，遵守其 usage_boundary；
-8. target_duration_sec 必须等于 {duration_sec}，idx 必须等于 {idx}。
+8. target_duration_sec 必须等于 {duration_sec}，idx 必须等于 {idx}；
+9. shotSize 只能是 {shot_sizes}；同场应有一条景别路线，允许全程固定中景/近景，
+   禁止机械套用「全景→中景→近景」；
+10. 场级最终画面是一镜到底：短镜只是导演构思，不得写跳切、反打、换机位；
+    单角色以台词/微表情为主的场用 static，不要为了「结束有情绪」强行推镜；
+11. characterAction 每短镜只写一个主动作（可含一个微表情），同场可合并成 2–3 个节拍，
+    不堆无意义动作；lightingAndAtmosphere 同场保持同一光向/色温，不逐镜换光；
+12. lines 仍是唯一的台词来源，不得在别的字段另写一套台词。
 """
 
 

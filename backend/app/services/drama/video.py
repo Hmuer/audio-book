@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import subprocess
 import time
@@ -75,13 +76,21 @@ def _line_beats(shot: DramaShot, duration: int) -> list[tuple[int, str]]:
     return [(max(1, min(dur, int(round(step * i + step / 2)))), t) for i, t in enumerate(lines)]
 
 
+def _shot_language(shot) -> dict:
+    try:
+        data = json.loads(getattr(shot, "shot_language_json", "{}") or "{}")
+    except (ValueError, TypeError):
+        return {}
+    return data.get("normalized") if isinstance(data, dict) else {}
+
+
 def build_video_prompt(
     shot: DramaShot, *, scene_mode: bool | None = None, assets: dict | None = None,
 ) -> str:
-    """图生视频提示词：首帧 + 本场情节 + 完整动作序列 + 运镜 + 衔接约束。
+    """图生视频提示词：首帧 + 场级景别路线 + 唯一主运镜 + 动作/台词时间轴。
 
-    scene 模式下是一镜到底的长镜：必须写清「谁在第几秒做什么」，否则模型只会做一个
-    缓慢推镜，把整场压成静态图。
+    场级一镜到底：景别路线来自 shot_language（GVLM 编译或旧字段降级），
+    不再无条件追加「全景→中景→近景」。
     """
     if scene_mode is None:
         from .script import shot_mode
@@ -90,18 +99,51 @@ def build_video_prompt(
     dur = max(1, int(shot.duration_sec or 5))
     beats = _line_beats(shot, dur)
     parts: list[str] = []
+    normalized = _shot_language(shot)
     if scene_mode:
         parts.append("以给定首帧为起点做图生视频，一镜到底的连续画面，全场不切镜、不换机位、不重新构图")
         if shot.scene_desc:
             parts.append("本场情节：" + shot.scene_desc)
-        if beats:
-            seq = "；".join(f"第{t}秒「{x}」" for t, x in beats)
-            parts.append("动作与台词顺序：" + seq)
-            parts.append("每句台词对应一次明确的动作或表情变化，说完再做下一件事，不许一次性念完")
-        parts.append("景别在本场内缓慢推进（全景建立空间 → 中景交代动作 → 近景落到情绪），"
-                     "推进靠机位小幅移动实现，不许跳切")
+        if normalized:
+            from .shot_language import render_video_parts
+
+            lines = []
+            try:
+                lines = json.loads(shot.lines_json or "[]")
+            except (ValueError, TypeError):
+                lines = []
+            rendered = render_video_parts(normalized, lines, dur)
+            if rendered.get("shot_size_route"):
+                parts.append("景别路线：" + rendered["shot_size_route"])
+            if rendered.get("camera_phrases"):
+                parts.append("运镜：" + rendered["camera_phrases"])
+            if rendered.get("character_action"):
+                parts.append("动作节拍：" + rendered["character_action"])
+            if rendered.get("dialogue_timeline"):
+                parts.append("台词时间轴（以给定台词为准）：" + rendered["dialogue_timeline"])
+            if rendered.get("lighting"):
+                parts.append("光线氛围：" + rendered["lighting"])
+        else:
+            # 旧数据（无 W86 字段）：保留通用回退句，绝不输出空 prompt
+            size = str(getattr(shot, "shot_size", "") or "").strip()
+            if size:
+                parts.append(f"景别：{size}（机位固定，不做全景到特写的强制推进）")
+            else:
+                parts.append(
+                    "景别在本场内缓慢推进（全景建立空间 → 中景交代动作 → 近景落到情绪），"
+                    "推进靠机位小幅移动实现，不许跳切"
+                )
+            if beats:
+                seq = "；".join(f"第{t}秒「{x}」" for t, x in beats)
+                parts.append("动作与台词顺序：" + seq)
+            parts.append(
+                "每句台词对应一次明确的动作或表情变化，说完再做下一件事，不许一次性念完"
+            )
     else:
         parts.append(f"以给定首帧图为起点做图生视频。画面：{shot.scene_desc or ''}")
+        size = str(getattr(shot, "shot_size", "") or "").strip()
+        if size:
+            parts.append(f"景别：{size}")
         if beats:
             parts.append("动作节奏：" + "；".join(f"第{t}秒「{x}」" for t, x in beats))
     if shot.camera_move and shot.camera_move != "static":
@@ -115,10 +157,9 @@ def build_video_prompt(
     parts.append(single_focus_clause(focus))
     parts.append(
         f"时长 {dur} 秒；人物外观、服装、场景陈设、光线方向与首帧保持一致；"
-        "禁止换装、换景、镜面翻转、人物消失或新增人物"
+        "禁止换装、换景、镜面翻转、人物消失或新增人物；禁止跳切、反打、新机位"
     )
     return "。".join(x for x in parts if x.strip())
-
 
 def _extract_last_frame(video_path: str, out_path: Path) -> bool:
     """用 ffmpeg 取视频尾帧存为 PNG；失败返回 False（调用方回退原首帧）。"""

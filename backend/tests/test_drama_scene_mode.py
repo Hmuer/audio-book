@@ -105,7 +105,8 @@ def test_merge_one_scene_into_single_shot(monkeypatch):
     assert [ln.text for ln in row.lines] == ["甲", "乙", "丙"]
     assert row.asset_ids == [10, 11, 12]
     assert row.scene_asset_id == 100
-    assert row.camera_move == "pan"
+    # W86：旧数据/无 GVLM 时只允许 static / push_in / pull_out，pan 降级为 static
+    assert row.camera_move == "static"
     # 场景正文优先作为 scene_desc 主锚，而不是拼逐镜描述
     assert row.scene_desc.startswith("擂台上")
     assert row.scene_desc != "镜1；镜2；镜3"
