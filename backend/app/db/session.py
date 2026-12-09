@@ -147,6 +147,7 @@ _DRAMA_PROJECT_NEW_COLUMNS = {
     "spent_cny": "REAL DEFAULT 0.0",
     "prompt_version": "VARCHAR(16)",
     "outline_json": "TEXT",
+    "libtv_project_uuid": "VARCHAR(64)",
 }
 
 # 五层剧本结构新增列（§6.2.1）——旧库启动自动 ALTER 补列

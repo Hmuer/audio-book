@@ -173,6 +173,7 @@ async def generate_asset_image(
 ) -> None:
     """生成单条资产定妆图（seed 固定；重生成增 seed_offset）。道具不出图。"""
     from ...ai.factory import get_image_provider
+    from ...ai.image_context import media_gen_context
 
     factory = get_session_factory()
     async with factory() as s:
@@ -185,13 +186,15 @@ async def generate_asset_image(
         seed = stable_hash(drama_id, "asset", asset_id, prompt, seed_offset)
         await s.commit()
 
-    image_provider = get_image_provider()
+    with media_gen_context(drama_id=drama_id, request_key=f"asset_{asset_id}", kind="asset"):
+        image_provider = get_image_provider()
     if image_provider is None:
         raise RuntimeError("请先激活图片模型")
     try:
-        data = await image_provider.generate(
-            prompt, aspect_ratio=aspect, negative_prompt=negative,
-        )
+        with media_gen_context(drama_id=drama_id, request_key=f"asset_{asset_id}", kind="asset"):
+            data = await image_provider.generate(
+                prompt, aspect_ratio=aspect, negative_prompt=negative,
+            )
         data = fit_image_to(data, *asset_image_size(aspect))
     except Exception as e:  # noqa: BLE001
         async with factory() as s:

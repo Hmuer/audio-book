@@ -2441,7 +2441,7 @@ _EDITABLE_SETTINGS = {
     ),
     "DRAMA_IMAGE_CONCURRENCY": ("int", "AI漫剧", "分镜图/资产图生成并发"),
     "DRAMA_IMAGE_TIMEOUT_SECONDS": ("int", "AI漫剧", "单图生成超时（秒）"),
-    "DRAMA_VIDEO_TIMEOUT_SECONDS": ("int", "AI漫剧", "单镜视频轮询超时（秒，默认 2100=35 分钟）"),
+    "DRAMA_VIDEO_TIMEOUT_SECONDS": ("int", "AI漫剧", "单镜视频轮询超时（秒，默认 4500=75 分钟，覆盖 LibTV 长任务）"),
     "DRAMA_VIDEO_MODEL": (
         "str", "AI漫剧",
         "视频模型 id（高级覆盖）：默认跟随「模型配置」里激活的视频模型，"
@@ -2450,6 +2450,17 @@ _EDITABLE_SETTINGS = {
     "DRAMA_VIDEO_POLL_INTERVAL_SEC": ("int", "AI漫剧", "单镜视频首轮轮询间隔（秒，指数退避封顶 30 秒）"),
     "DRAMA_VIDEO_RESOLUTION": ("str", "AI漫剧", "视频输出分辨率（720p/1080p；模型不支持时回退该模型默认值）"),
     "DRAMA_VIDEO_CONCURRENCY": ("int", "AI漫剧", "单集视频并发镜数（1–5，越界自动夹取）"),
+    "DRAMA_IMAGE_PROVIDER": (
+        "str", "AI漫剧", "漫剧图片通道：magpie（默认 HTTP）/ libtv（本地 CLI 画布，支持参考图）",
+    ),
+    "DRAMA_VIDEO_PROVIDER": (
+        "str", "AI漫剧", "漫剧视频通道：magpie（默认 HTTP）/ libtv（本地 CLI 画布）",
+    ),
+    "LIBTV_CLI_PATH": ("str", "AI漫剧", "libtv CLI 绝对路径（默认 /root/.libtv/libtv）"),
+    "LIBTV_IMAGE_MODEL": ("str", "AI漫剧", "LibTV 图片模型显示名（libtv model search --type image）"),
+    "LIBTV_VIDEO_MODEL": ("str", "AI漫剧", "LibTV 视频模型显示名（如 HappyWan）"),
+    "LIBTV_IMAGE_TIMEOUT_SECONDS": ("int", "AI漫剧", "LibTV 单图生成超时（秒，默认 300）"),
+    "LIBTV_VIDEO_TIMEOUT_SECONDS": ("int", "AI漫剧", "LibTV 单视频生成超时（秒，默认 4200）"),
     "DRAMA_COMPOSE_AUDIO_MODE": (
         "str", "AI漫剧",
         "完整版音轨模式：mix=视频环境声0.2+TTS对白 / tts_only=仅配音 / video_only=仅视频原音",

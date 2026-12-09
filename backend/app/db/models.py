@@ -991,6 +991,8 @@ class DramaProject(Base):
     prompt_version: Mapped[str | None] = mapped_column(String(16), nullable=True)
     # ① 故事大纲（JSON，含 _sources；§8.1.1）；NULL = 尚未生成 outline
     outline_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # LibTV 画布 UUID（参考图/视频通道；首次需要时创建并回写，幂等）
+    libtv_project_uuid: Mapped[str | None] = mapped_column(String(64), nullable=True)
 
 
 # =====================================================================

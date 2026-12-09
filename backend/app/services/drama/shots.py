@@ -258,8 +258,10 @@ async def generate_shot_image(
     - 清单落 `ref_manifest_json`，L1 契约可断言齐全性与 status 合法性。
     """
     from ...ai.factory import get_image_provider
+    from ...ai.image_context import media_gen_context
 
-    image_provider = get_image_provider()
+    with media_gen_context(drama_id=drama_id, request_key=f"shot_{shot_id}", kind="shot"):
+        image_provider = get_image_provider()
     factory = get_session_factory()
     aspect = project.aspect_ratio or "9:16"
     async with factory() as s:
@@ -293,9 +295,10 @@ async def generate_shot_image(
         await _mark_shot_image_failed(shot_id, "未配置图片模型")
         return
     try:
-        data = await image_provider.generate(
-            prompt, aspect_ratio=aspect, ref_images=refs or None,
-        )
+        with media_gen_context(drama_id=drama_id, request_key=f"shot_{shot_id}", kind="shot"):
+            data = await image_provider.generate(
+                prompt, aspect_ratio=aspect, ref_images=refs or None,
+            )
     except Exception as e:  # noqa: BLE001
         await _mark_shot_image_failed(shot_id, f"{type(e).__name__}: {e}")
         return
@@ -312,7 +315,11 @@ async def generate_shot_image(
         shot.image_status = "ready"
         shot.error = None
         image_model = getattr(image_provider, "model", "") or "image"
-        cost = estimate_cost("image", chars=0, calls=1, model=image_model)
+        if getattr(image_provider, "provider", "") == "libtv":
+            image_model = f"libtv:{image_model}"
+            cost = 0.0  # LibTV 消耗站内积分而非人民币，不按 CNY 单价估算
+        else:
+            cost = estimate_cost("image", chars=0, calls=1, model=image_model)
         await record_usage(
             s, drama_id=drama_id, episode_id=shot.episode_id, stage="shots", model=image_model,
             kind="image", calls=1, chars=1, cost_cny=cost, owner_user_id=owner_user_id,

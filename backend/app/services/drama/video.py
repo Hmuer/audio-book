@@ -5,7 +5,7 @@
 - 断点续跑复用：镜已有 `video_task_id` 且 `video_status=submitted` 时先 poll 旧任务，
   ready 直接下载、failed/失效才重新提交，避免网关侧重复渲染与扣费；
 - 轮询从 `DRAMA_VIDEO_POLL_INTERVAL_SEC`（默认 10s）起指数退避、封顶 30 秒；
-- 单镜上限 `DRAMA_VIDEO_TIMEOUT_SECONDS`（默认 35 分钟）；提交失败用同一个
+- 单镜上限 `DRAMA_VIDEO_TIMEOUT_SECONDS`（默认 75 分钟，覆盖 LibTV 长任务）；提交失败用同一个
   Idempotency-Key 重试，不会重复建任务。产物取回后落 drama 产物目录。
 """
 from __future__ import annotations
@@ -30,7 +30,7 @@ from .util import jload, sha256_short
 logger = logging.getLogger(__name__)
 
 _POLL_MAX_SECONDS = 30.0  # 实测 Seedance 40–60s 出片，30 秒封顶足够
-_DEFAULT_TIMEOUT_SECONDS = 35 * 60
+_DEFAULT_TIMEOUT_SECONDS = 75 * 60
 _DEFAULT_CONCURRENCY = 3
 _MAX_CONCURRENCY = 5
 _DB_RETRIES = 3
@@ -268,8 +268,10 @@ async def generate_episode_video(
     由 pipeline 写入任务进度（前端按 step 展示）。
     """
     from ...ai.factory import get_video
+    from ...ai.image_context import media_gen_context
 
-    provider = get_video()
+    with media_gen_context(drama_id=drama_id, request_key=f"episode_{episode_id[:8]}", kind="video"):
+        provider = get_video()
     if provider is None:
         # 未配置视频模型不是失败：video_status 保持 pending_model
         async with get_session_factory()() as s:
@@ -357,8 +359,10 @@ async def generate_shot_video(
     内部复用 `_generate_one_shot`，因此同样具备「旧任务续跑复用」行为。
     """
     from ...ai.factory import get_video
+    from ...ai.image_context import media_gen_context
 
-    provider = get_video()
+    with media_gen_context(drama_id=drama_id, request_key=f"shot_{shot_id}", kind="video"):
+        provider = get_video()
     factory = get_session_factory()
     async with factory() as s:
         shot = await s.get(DramaShot, shot_id)
@@ -457,7 +461,11 @@ async def _record_video_cost(drama_id: str, episode_id: str, owner_user_id: int 
     video_per_sec（estimated）。MAGI-2 畅用期单价 0，Seedance 按实测 1.3 元/秒。"""
     seconds = int(shot.duration_sec or 5)
     model = settings.DRAMA_VIDEO_MODEL or "video"
-    cost = estimate_cost("video", chars=seconds, calls=1, model=model)
+    if str(getattr(settings, "DRAMA_VIDEO_PROVIDER", "magpie") or "magpie").lower() == "libtv":
+        model = f"libtv:{getattr(settings, 'LIBTV_VIDEO_MODEL', 'video')}"
+        cost = 0.0  # LibTV 消耗站内积分而非人民币
+    else:
+        cost = estimate_cost("video", chars=seconds, calls=1, model=model)
     for attempt in range(_DB_RETRIES):
         try:
             async with get_session_factory()() as s:

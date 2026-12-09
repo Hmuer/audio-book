@@ -1,11 +1,13 @@
 import asyncio
 import hashlib
+import logging
 import time as _time
 from typing import Callable, Optional
 
 from .base import BaseLLMProvider, BaseTTSProvider, BaseVideoProvider, BaseImageProvider
 from .providers.minimax.llm import MiniMaxLLMProvider
 
+logger = logging.getLogger(__name__)
 
 _llm_instance: BaseLLMProvider | None = None
 # C-3：provider 名 → (配置指纹, 实例)。缓存键带上配置指纹，运行中改端点/模型/
@@ -85,12 +87,22 @@ def _magpie_video_factory() -> BaseVideoProvider | None:
 def get_video() -> BaseVideoProvider | None:
     """返回激活视频厂商的 provider 实例；未激活 / 未配置模型 / 无 adapter 时返回 None。
 
-    - 激活厂商 provider id 为 `magpie`/`opendesign`（或 base_url 含 magpie）→
+    - `DRAMA_VIDEO_PROVIDER=libtv`：走 LibTV CLI 画布通道（不依赖 magpie 激活状态）；
+    - 否则激活厂商 provider id 为 `magpie`/`opendesign`（或 base_url 含 magpie）→
       MagpieVideoProvider；模型取 `ACTIVE_VIDEO_MODEL`，为空再回退 `DRAMA_VIDEO_MODEL`
       （两者都空 = 未配置），并需解析到 magpie base_url/api_key；
     - 其它厂商走 `_VIDEO_REGISTRY` 注册的工厂。
     """
     from ..core.config import get_active
+    from ..core.config import settings as _settings
+
+    if str(getattr(_settings, "DRAMA_VIDEO_PROVIDER", "magpie") or "magpie").lower() == "libtv":
+        from .image_context import current_drama_id
+        from .providers.libtv_video import LibTVVideoProvider
+        return LibTVVideoProvider(
+            str(_settings.LIBTV_VIDEO_MODEL or "HappyWan"),
+            drama_id=current_drama_id(),
+        )
 
     pid, _mid, prov = get_active("video")
     if not pid or prov is None:
@@ -109,8 +121,24 @@ def get_video() -> BaseVideoProvider | None:
 # 图片模型（封面 / 漫剧分镜图共用）
 # =====================================================================
 def get_image_provider() -> BaseImageProvider | None:
-    """返回激活图片厂商的 provider 实例；未激活 / 缺 key 返回 None。"""
+    """返回激活图片厂商的 provider 实例；未激活 / 缺 key 返回 None。
+
+    `DRAMA_IMAGE_PROVIDER=libtv` 且有 drama 上下文时走 LibTV CLI 画布通道
+    （参考图一致性）；封面等无 drama 上下文的调用回退到激活的 HTTP 图片厂商。
+    """
     from ..core.config import get_active
+    from ..core.config import settings as _settings
+    from .image_context import current_drama_id, current_request_key
+
+    if str(getattr(_settings, "DRAMA_IMAGE_PROVIDER", "magpie") or "magpie").lower() == "libtv":
+        drama_id = current_drama_id()
+        if drama_id:
+            from .providers.libtv_image import LibTVImageProvider
+            return LibTVImageProvider(
+                str(_settings.LIBTV_IMAGE_MODEL or "General Image 3"),
+                drama_id=drama_id, request_key=current_request_key(),
+            )
+        logger.warning("[image] DRAMA_IMAGE_PROVIDER=libtv 但无 drama 上下文，回退激活图片厂商")
 
     pid, mid, prov = get_active("image")
     if not pid or not mid or prov is None or not prov.get("enabled"):

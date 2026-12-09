@@ -489,7 +489,7 @@ class Settings(BaseSettings):
     DRAMA_AUTO_PREFETCH: bool = False
     DRAMA_IMAGE_CONCURRENCY: int = 2  # 分镜图 / 资产图生成并发
     DRAMA_IMAGE_TIMEOUT_SECONDS: int = 240  # 单图生成超时（与封面一致）
-    DRAMA_VIDEO_TIMEOUT_SECONDS: int = 2100  # 单镜视频轮询超时（35 分钟）
+    DRAMA_VIDEO_TIMEOUT_SECONDS: int = 4500  # 单镜视频轮询超时（75 分钟，覆盖 LibTV 长任务）
     # 视频模型 id（经 magpie /v1/videos 通道）；空 = 未配置，video 阶段返回 409
     DRAMA_VIDEO_MODEL: str = "opendesign/doubao-seedance-2-5-flash-261115"
     DRAMA_VIDEO_POLL_INTERVAL_SEC: int = 10  # 首轮轮询间隔（指数退避，封顶 30 秒）
@@ -497,6 +497,14 @@ class Settings(BaseSettings):
     DRAMA_VIDEO_CONCURRENCY: int = 3  # 单集视频并发镜数（1–5，越界夹取）
     # 完整版成片音轨策略：mix=视频环境声0.2+TTS对白1.0；tts_only=丢弃视频音轨；video_only=仅视频原音
     DRAMA_COMPOSE_AUDIO_MODE: str = "mix"
+    # 漫剧图片/视频走哪个 provider：magpie（HTTP，默认）或 libtv（本地 CLI 画布，支持参考图）
+    DRAMA_IMAGE_PROVIDER: str = "magpie"
+    DRAMA_VIDEO_PROVIDER: str = "magpie"
+    LIBTV_CLI_PATH: str = "/root/.libtv/libtv"
+    LIBTV_IMAGE_MODEL: str = "General Image 3"   # 必须是 CLI 的 modelName 显示名
+    LIBTV_VIDEO_MODEL: str = "HappyWan"
+    LIBTV_IMAGE_TIMEOUT_SECONDS: int = 300
+    LIBTV_VIDEO_TIMEOUT_SECONDS: int = 4200  # 单个视频 70 分钟上限
     # 画幅不单独配置：网关不接受 ratio（带即 400），由首帧图比例决定
     DRAMA_BUDGET_CNY_PER_PROJECT: float = 8.0  # 单项目成本熔断阈值（元）
     # 单价表（元 / 千token、元 / 张、元 / 千字、元 / 秒）

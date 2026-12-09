@@ -49,7 +49,7 @@ def fit_image_to(data: bytes, width: int, height: int) -> bytes:
             [
                 "ffmpeg", "-y", "-loglevel", "error", "-i", "pipe:0",
                 "-vf", (f"scale={width}:{height}:force_original_aspect_ratio=decrease,"
-                        f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:color=0x1b1b1b"),
+                        f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:color=0x141619"),
                 "-frames:v", "1", "-f", "image2pipe", "-vcodec", "png", "pipe:1",
             ],
             input=data, capture_output=True, timeout=30,

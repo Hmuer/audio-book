@@ -905,7 +905,18 @@ NOVEL_TTS_HOME="${NOVEL_TTS_HOME:-$HOME/.novel-tts}" \
   `GET /api/drama/assets/{id}/image`；owner/admin 校验（shot→episode→project→owner），
   本地文件 `FileResponse`，对象存储 key 或视频厂商 URL 走 302 直链，未生成/不存在 404，
   `Content-Disposition` 带可读中文名（如「分镜2.png」「剧名_第2镜.mp4」）。
-- **设置**：「AI漫剧」分组 `DRAMA_*`；「模型配置」分组 `ACTIVE_VIDEO_PROVIDER/MODEL`。
+- **LibTV CLI 通道（参考图一致性，W71）**：`DRAMA_IMAGE_PROVIDER=libtv` 时漫剧分镜图/定妆图
+  改走本地 `libtv` CLI 画布（`LIBTV_CLI_PATH`，默认 `/root/.libtv/libtv`）：
+  `upload` 参考图 → `node create -t image --left ... --run`（同步到终态）→ `download` 取回；
+  `supports_ref_images()=True` / `ref_image_channel()="libtv"`，参考图按目标画幅等比缩放+深色留白
+  `#141619` 后上传。每个 drama 项目首次使用时自动 `project create` 画布并把 UUID 回写
+  `drama_projects.libtv_project_uuid`（并发加锁 + 只填空字段，幂等）。CLI 参数全部用参数列表
+  （不拼 shell），单图 300s、单视频 4200s 超时并 kill 进程组；`download` 按会员态断言
+  `--watermark`；LibTV 消耗站内积分，成本账记 `libtv:<模型名>` 且 CNY 记 0。
+  视频：`DRAMA_VIDEO_PROVIDER=libtv` 时 `submit` 后台跑 CLI（不阻塞事件循环），
+  `poll` 读内存状态、`download` 拷贝产物；服务重启导致任务丢失会返回 gone，由原有重试逻辑重新提交。
+  封面无 drama 上下文，仍走激活的 HTTP 图片厂商。
+- **设置**：「AI漫剧」分组 `DRAMA_*` 与 `LIBTV_*`；「模型配置」分组 `ACTIVE_VIDEO_PROVIDER/MODEL`。
 
 ## 灵感（每日选题情报）
 

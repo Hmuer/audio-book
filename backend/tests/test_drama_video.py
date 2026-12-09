@@ -280,8 +280,8 @@ def test_settings_registered():
     assert settings.DRAMA_VIDEO_POLL_INTERVAL_SEC == 10
     assert settings.DRAMA_VIDEO_RESOLUTION == "720p"
     assert not hasattr(settings, "DRAMA_VIDEO_RATIO")
-    # 单镜超时上限 35 分钟
-    assert settings.DRAMA_VIDEO_TIMEOUT_SECONDS == 2100
+    # 单镜超时上限 75 分钟（覆盖 LibTV 长任务 30–70min）
+    assert settings.DRAMA_VIDEO_TIMEOUT_SECONDS == 4500
 
 
 # ---------------------------------------------------------------------------
