@@ -92,7 +92,7 @@ async def run_stage(
             llm, project, int(episode.idx), episode.prev_summary or "",
             outline=ctx["outline"], characters=ctx["characters"],
             scenes=ctx["scenes"], props=ctx["props"], prev_hook=hook,
-            context=ep_ctx, episode_id=episode_id,
+            context=ep_ctx, episode_id=episode_id, owner_user_id=owner_user_id,
         )
         await script_mod.persist_script(drama_id, owner_user_id, episode_id, result)
         # 事实抽取 / 集末状态 / 使用记录（失败只 warning，不影响剧本任务）

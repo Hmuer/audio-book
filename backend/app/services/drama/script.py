@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 from dataclasses import dataclass, field
 
 from sqlalchemy import select
@@ -30,6 +31,9 @@ logger = logging.getLogger(__name__)
 EMOTIONS = tuple(EMOTION_MAP.keys())
 CAMERA_MOVES = tuple(CAMERA_MAP.keys())
 _RETRY_DELAYS = (2.0, 8.0)
+_PRECHECK_RETRY_LIMIT = 2
+#: 最终时长不足时允许落库并按实际回写的最大偏差（仅 10%–15% 灰色区间）
+_DURATION_FALLBACK_TOLERANCE = 0.15
 
 
 def _shot_count(duration_sec: int, shot_seconds: int, max_shots: int) -> int:
@@ -500,6 +504,7 @@ async def generate_script(
     prev_hook: str = "",
     context: dict | None = None,
     episode_id: str | None = None,
+    owner_user_id: int | None = None,
 ) -> ScriptResult:
     """LLM 生成 ⑤；结构 / 引用完整性校验失败自动重试 2 次（2s/8s）。"""
     characters = characters or []
@@ -512,11 +517,16 @@ async def generate_script(
     )
     max_shots = script_max_shots()
     char_ids, scene_ids, prop_ids = _id_sets(characters, scenes, props)
+    target_sec = int(project.duration_target_sec or 90)
+    shot_seconds = max(1, int(settings.DRAMA_SHOT_SECONDS))
     last: Exception | None = None
+    correction = ""
+    precheck_retries = 0
     for attempt in range(len(_RETRY_DELAYS) + 1):
+        prompt_now = prompt + correction
         try:
             result = await llm.chat_structured(
-                prompt,
+                prompt_now,
                 ScriptResult,
                 system_prompt=SCRIPT_SYSTEM,
                 temperature=0.7,
@@ -529,20 +539,27 @@ async def generate_script(
                 validate_script_result(
                     result,
                     idx=idx,
-                    duration_target_sec=int(project.duration_target_sec or 90),
+                    duration_target_sec=target_sec,
                     max_shots=max_shots,
                     character_ids=char_ids,
                     scene_ids=scene_ids,
                     prop_ids=prop_ids,
                 )
-            # G0 生成前自检：L0 抛错（同一重试逻辑），L1 留到 persist_script 落库
-            precheck.raise_for_l0(
-                precheck.check_after_llm(
-                    result, idx=idx,
-                    target_duration_sec=int(project.duration_target_sec or 90),
-                ),
-                header=f"第{idx}集剧本自检未通过",
-            )
+            # G0 生成前自检：L0 抛 PrecheckBlocked（可由本函数带纠正提示重试），
+            # L1 留到 persist_script 落库
+            actual_total = sum(int(s.duration_sec or 0) for s in result.shots)
+            try:
+                precheck.raise_for_l0(
+                    precheck.check_after_llm(
+                        result, idx=idx, target_duration_sec=target_sec,
+                    ),
+                    header=f"第{idx}集剧本自检未通过",
+                    where_idx=idx, actual_seconds=actual_total,
+                    target_seconds=target_sec,
+                )
+            except precheck.PrecheckBlocked as blocked:
+                blocked.result = result
+                raise
             # 整集一次导演增强（GVLM）；失败自动降级，绝不阻断剧本。
             # 仅在 LibTV 通道启用（或有项目画布）且确实有集 id 时触发：
             # 避免单测/无 LibTV 环境意外发起付费调用。
@@ -568,15 +585,97 @@ async def generate_script(
                     logger.warning("[drama] 导演增强异常，降级: %s: %s",
                                    type(e).__name__, e)
             return result
+        except precheck.PrecheckBlocked as e:
+            last = e
+            if precheck_retries >= _PRECHECK_RETRY_LIMIT:
+                # 重试耗尽：仅在「时长不足 10%–15%」灰色区间允许落库，
+                # 由 persist_script 按实际时长回写并留 warning
+                if e.allows_duration_fallback(_DURATION_FALLBACK_TOLERANCE) and e.result:
+                    logger.warning(
+                        "[drama] 剧本时长偏差在容忍区间，按实际落库 episode=%s：%s",
+                        (episode_id or "")[:8], e,
+                    )
+                    return e.result  # 最终成功/落库那次由 persist_script 记用量
+                await _record_script_retry_usage(
+                    project.id, episode_id, owner_user_id,
+                    chars=len(prompt_now) + 2000, reason="precheck_l0_final",
+                )
+                break
+            precheck_retries += 1
+            await _record_script_retry_usage(
+                project.id, episode_id, owner_user_id,
+                chars=len(prompt_now) + 2000, reason="precheck_l0",
+            )
+            correction = _precheck_correction(
+                e, shot_seconds=shot_seconds, target_sec=target_sec,
+                max_shots=max_shots, idx=idx,
+            )
+            logger.warning(
+                "[drama] 剧本自检未通过（第 %d/%d 次纠正重试）: %s",
+                precheck_retries, _PRECHECK_RETRY_LIMIT, e,
+            )
+            await asyncio.sleep(_RETRY_DELAYS[precheck_retries - 1])
         except Exception as e:  # noqa: BLE001
             last = e
             if attempt >= len(_RETRY_DELAYS):
+                await _record_script_retry_usage(
+                    project.id, episode_id, owner_user_id,
+                    chars=len(prompt_now) + 2000, reason=type(e).__name__ + "_final",
+                )
                 break
+            await _record_script_retry_usage(
+                project.id, episode_id, owner_user_id,
+                chars=len(prompt_now) + 2000, reason=type(e).__name__,
+            )
             logger.warning("[drama] 剧本校验失败（第 %d 次重试）: %s", attempt + 1,
                            type(e).__name__)
             await asyncio.sleep(_RETRY_DELAYS[attempt])
     assert last is not None
-    raise RuntimeError(f"剧本生成失败：{type(last).__name__}: {last}")
+    raise RuntimeError(f"剧本生成失败：{type(last).__name__}: {last}") from last
+
+
+def _precheck_correction(
+    blocked: precheck.PrecheckBlocked, *, shot_seconds: int, target_sec: int,
+    max_shots: int, idx: int,
+) -> str:
+    """把上次失败的具体数量塞回 prompt，避免原样重发。"""
+    needed = min(max_shots, max(6, int(math.ceil(target_sec / max(1, shot_seconds)))))
+    actual = int(blocked.actual_seconds or 0)
+    units = max(1, int(round(actual / max(1, shot_seconds)))) if actual else 0
+    low = int(target_sec * 0.9)
+    high = int(target_sec * 1.1)
+    return (
+        "\n\n【上次输出未通过校验，必须修正后重发】\n"
+        f"上次仅生成约 {units} 场/镜，合计 {actual} 秒；本集目标 {target_sec} 秒，"
+        f"至少需要 {needed} 场/镜（按每 {shot_seconds} 秒一个计），"
+        f"总时长要落在 {low}–{high} 秒之间。\n"
+        f"请务必补满到 {needed} 场/镜，不得少于 {needed} 个；不足时长会再次被拒绝。\n"
+        f"具体原因：{blocked}\n"
+    )
+
+
+async def _record_script_retry_usage(
+    drama_id: str, episode_id: str | None, owner_user_id: int | None,
+    *, chars: int, reason: str,
+) -> None:
+    """把失败/重试的 LLM 调用计入用量（最终成功那次仍由 persist_script 记）。"""
+    if not episode_id:
+        return
+    try:
+        async with get_session_factory()() as s:
+            project = await s.get(DramaProject, drama_id)
+            if project is None:
+                return
+            cost = estimate_cost("llm", chars=max(1, int(chars)))
+            await record_usage(
+                s, drama_id=drama_id, episode_id=episode_id, stage="script",
+                model="llm", kind="llm", calls=1, chars=max(1, int(chars)),
+                cost_cny=cost, owner_user_id=owner_user_id,
+            )
+            await s.commit()
+        logger.info("[drama] 重试用量已记账 reason=%s chars=%d", reason, chars)
+    except Exception as e:  # noqa: BLE001  记账失败不影响剧本
+        logger.warning("[drama] 重试用量记账失败: %s: %s", type(e).__name__, e)
 
 
 def speaker_binding_warnings(
@@ -619,6 +718,24 @@ async def persist_script(
 ) -> int:
     """整批落库：episode 元信息 + script_json / scenes_json + 整批替换分镜 + LLM 记账。"""
     factory = get_session_factory()
+    # 兜底：最终时长不足时，只有落在 10%–15% 灰色区间才按实际回写本集 script 目标；
+    # 不改项目 duration_target_sec，也不静默吞掉超过 15% 的缺口（之前 G0 已拦截）。
+    target_sec = int(result.target_duration_sec or 0)
+    actual_total = sum(int(sh.duration_sec or 0) for sh in (result.shots or []))
+    duration_adjusted = None
+    if target_sec > 0 and 0 < actual_total < target_sec:
+        deviation = (target_sec - actual_total) / float(target_sec)
+        if 0.10 < deviation <= _DURATION_FALLBACK_TOLERANCE:
+            duration_adjusted = {
+                "from": target_sec, "to": actual_total,
+                "deviation": round(deviation, 4),
+            }
+            result.target_duration_sec = actual_total
+            logger.warning(
+                "[drama] 剧本实际时长 %d 秒 < 目标 %d 秒（偏差 %.1f%%），"
+                "按实际回写本集目标并留痕 episode=%s",
+                actual_total, target_sec, deviation * 100, episode_id[:8],
+            )
     async with factory() as s:
         episode = await s.get(DramaEpisode, episode_id)
         if episode is None:
@@ -636,6 +753,7 @@ async def persist_script(
             "hook": result.hook,
             "asset_refs": result.asset_refs.model_dump(),
             "target_duration_sec": int(result.target_duration_sec),
+            **({"_duration_adjusted": duration_adjusted} if duration_adjusted else {}),
             "_sources": {
                 "idx": "user",
                 "target_duration_sec": "user",

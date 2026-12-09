@@ -1,6 +1,7 @@
 """W76 生成前自检：每条规则正例 + 反例。"""
 from __future__ import annotations
 
+import asyncio
 import base64
 import json
 from types import SimpleNamespace
@@ -344,3 +345,131 @@ async def test_persist_script_writes_g0_warnings(_isolate_data_dir, db_session, 
     by_idx = {r.idx: json.loads(r.preflight_warn_json or "[]") for r in rows}
     assert any(x["rule"] == "g0_missing_lines" for x in by_idx[1])
     assert any(x["rule"] == "g0_speech_rate" for x in by_idx[2])
+
+
+# ---------------------------------------------------------------------------
+# W88：precheck L0 → 带纠正提示重试 / 时长容忍兜底
+# ---------------------------------------------------------------------------
+
+def _script_result(total_sec: int):
+    from backend.app.services.drama.schemas import (
+        SceneBlock, ScriptResult, ShotLine, ShotSpec,
+    )
+
+    n_scenes = max(1, (int(total_sec) + 29) // 30)
+    shots_total = n_scenes * 2
+    base = int(total_sec) // shots_total
+    remainder = int(total_sec) - base * shots_total
+    shots = []
+    scenes = []
+    k = 0
+    for i in range(1, n_scenes + 1):
+        scenes.append(SceneBlock(scene_no=f"1-{i}", characters=[1], time="日",
+                                 content=f"第{i}场"))
+        for _ in range(2):
+            dur = base + (1 if k < remainder else 0)
+            k += 1
+            shots.append(ShotSpec(idx=k, scene_no=f"1-{i}", duration_sec=dur,
+                                  scene_desc=f"镜{k}", lines=[ShotLine(text="台词")]))
+    return ScriptResult(
+        idx=1, title="第1集", target_duration_sec=180,
+        beats=["起", "承", "转"], scenes=scenes, shots=shots,
+    )
+
+
+class _SeqLLM:
+    def __init__(self, results):
+        self.results = results
+        self.prompts: list[str] = []
+
+    async def chat_structured(self, prompt, schema, **kwargs):
+        self.prompts.append(prompt)
+        idx = min(len(self.prompts) - 1, len(self.results) - 1)
+        return self.results[idx]
+
+
+def _project():
+    return SimpleNamespace(
+        id="d_retry", title="重试测试", logline="", audience="male",
+        genre_major="玄幻", genre_minor="", theme="主题", style="2D国漫厚涂",
+        duration_target_sec=180, script_source_text="", libtv_project_uuid=None,
+    )
+
+
+@pytest.mark.asyncio
+async def test_precheck_l0_retries_with_correction_prompt(_isolate_data_dir, monkeypatch):
+    from backend.app.services.drama import script as script_mod
+
+    monkeypatch.setattr(script_mod, "_RETRY_DELAYS", (0.0, 0.0))
+    monkeypatch.setattr(script_mod.settings, "DRAMA_SHOT_SECONDS", 30)
+    recorded: list[tuple] = []
+
+    async def _fake_record(drama_id, episode_id, owner, **kw):
+        recorded.append((drama_id, episode_id, kw.get("reason")))
+
+    monkeypatch.setattr(script_mod, "_record_script_retry_usage", _fake_record)
+    llm = _SeqLLM([_script_result(120), _script_result(120), _script_result(180)])
+    result = await script_mod.generate_script(
+        llm, _project(), 1, "", episode_id="ep_retry",
+    )
+    assert sum(s.duration_sec for s in result.shots) == 180
+    assert len(llm.prompts) == 3
+    assert "上次仅生成约 4 场/镜" in llm.prompts[1]
+    assert "至少需要 6 场/镜" in llm.prompts[1]
+    assert "上次仅生成约 4 场/镜" in llm.prompts[2]
+    # 两次失败调用都记了用量
+    assert [r[2] for r in recorded] == ["precheck_l0", "precheck_l0"]
+
+
+@pytest.mark.asyncio
+async def test_precheck_l0_fails_after_two_corrections(_isolate_data_dir, monkeypatch):
+    from backend.app.services.drama import script as script_mod
+
+    monkeypatch.setattr(script_mod, "_RETRY_DELAYS", (0.0, 0.0))
+    monkeypatch.setattr(script_mod.settings, "DRAMA_SHOT_SECONDS", 30)
+    monkeypatch.setattr(script_mod, "_record_script_retry_usage",
+                        lambda *a, **k: asyncio.sleep(0))
+    llm = _SeqLLM([_script_result(120)])
+    with pytest.raises(RuntimeError) as ei:
+        await script_mod.generate_script(llm, _project(), 1, "", episode_id="ep_retry")
+    assert len(llm.prompts) == 3
+    assert "120 秒" in str(ei.value) and "剧本生成失败" in str(ei.value)
+
+
+@pytest.mark.asyncio
+async def test_duration_shortfall_within_tolerance_does_not_fail_and_adjusts(
+    _isolate_data_dir, db_session, monkeypatch,
+):
+    from sqlalchemy import select
+
+    from backend.app.db.models import DramaEpisode, DramaProject
+    from backend.app.services.drama import script as script_mod
+
+    monkeypatch.setattr(script_mod, "_RETRY_DELAYS", (0.0, 0.0))
+    monkeypatch.setattr(script_mod.settings, "DRAMA_SHOT_SECONDS", 30)
+    monkeypatch.setattr(script_mod, "_record_script_retry_usage",
+                        lambda *a, **k: asyncio.sleep(0))
+    project = _project()
+    pid = project.id
+    ep_id = "ep_short"
+    db_session.add(DramaProject(id=pid, title=project.title,
+                                duration_target_sec=180))
+    db_session.add(DramaEpisode(id=ep_id, owner_user_id=1, drama_id=pid, idx=1,
+                                title="第1集", status="draft"))
+    await db_session.commit()
+
+    short = _script_result(160)  # 16 个镜 × 10 秒 ≈ 11.1% 缺口
+    llm = _SeqLLM([short])
+    result = await script_mod.generate_script(
+        llm, project, 1, "", episode_id=ep_id, owner_user_id=1,
+    )
+    assert result is not None
+    assert len(llm.prompts) == 3  # 2 次纠正后进入容忍兜底
+
+    await script_mod.persist_script(pid, 1, ep_id, result)
+    db_session.expire_all()
+    ep = await db_session.get(DramaEpisode, ep_id)
+    payload = json.loads(ep.script_json or "{}")
+    assert payload["target_duration_sec"] == 160
+    assert payload["_duration_adjusted"]["from"] == 180
+    assert payload["_duration_adjusted"]["to"] == 160

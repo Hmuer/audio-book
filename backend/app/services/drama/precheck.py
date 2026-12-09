@@ -55,13 +55,47 @@ def first_frame_state(path: str | None) -> str:
     return "ok" if image_bytes_ok(data) else "not_image"
 
 
-def raise_for_l0(issues: list[dict], *, header: str = "生成前自检未通过") -> None:
-    """把所有 L0 合并成一条可定位的 ValueError；无 L0 时不动。"""
+class PrecheckBlocked(ValueError):
+    """G0 自检 L0 拦截（可被 script 阶段识别并带纠正提示重试）。
+
+    与普通 ValueError 区分：调用方可以拿到 issues / 实际时长，生成具体纠正提示。
+    """
+
+    def __init__(self, message: str, *, issues: list[dict], where_idx: int = 0,
+                 actual_seconds: int | None = None,
+                 target_seconds: int | None = None) -> None:
+        super().__init__(message)
+        self.issues = list(issues or [])
+        self.where_idx = int(where_idx or 0)
+        self.actual_seconds = actual_seconds
+        self.target_seconds = target_seconds
+        self.result = None  # script 阶段挂上本次 LLM 结果，供容忍兜底复用
+
+    def allows_duration_fallback(self, tolerance: float = 0.15) -> bool:
+        """仅「时长合计不足」单条 L0，且在 tolerance 内，允许落库并按实际回写。"""
+        rules = {str(i.get("rule")) for i in self.issues}
+        if rules != {"g0_duration_sum"}:
+            return False
+        actual = self.actual_seconds
+        target = self.target_seconds
+        if not actual or not target or actual >= target:
+            return False
+        return (target - actual) / float(target) <= float(tolerance)
+
+
+def raise_for_l0(
+    issues: list[dict], *, header: str = "生成前自检未通过", where_idx: int = 0,
+    actual_seconds: int | None = None, target_seconds: int | None = None,
+) -> None:
+    """把所有 L0 合并成一条可定位的 PrecheckBlocked（ValueError 子类）；无 L0 不动。"""
     blocked = [i for i in issues if i.get("kind") == "L0"]
     if not blocked:
         return
     detail = "；".join(f"{i['where']}：{i['msg']}" for i in blocked)
-    raise ValueError(f"{header}：{detail}")
+    raise PrecheckBlocked(
+        f"{header}：{detail}", issues=blocked, where_idx=where_idx,
+        actual_seconds=actual_seconds, target_seconds=target_seconds,
+    )
 
 
 def warnings_of(issues: list[dict]) -> list[dict]:
