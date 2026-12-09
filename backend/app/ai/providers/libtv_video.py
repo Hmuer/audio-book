@@ -119,7 +119,9 @@ class LibTVVideoProvider(BaseVideoProvider):
                 "--prompt", prompt,
             ]
             if ref_name:
-                args += ["--left", ref_name]
+                # 带首帧入边必须切「首帧生视频」模式；happywan 实测该模式名为 frames2video，
+                # 不指定时节点默认按文生视频建，--left 入边会校验失败
+                args += ["-s", "modeType=frames2video", "--left", ref_name]
             args += ["--run"]
             timeout = float(getattr(settings, "LIBTV_VIDEO_TIMEOUT_SECONDS", 4200) or 4200)
             await run_libtv(args, timeout=timeout)

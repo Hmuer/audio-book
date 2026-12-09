@@ -94,6 +94,10 @@ class LibTVImageProvider(BaseImageProvider):
                 "-s", "quality=2K",
                 "--prompt", full_prompt,
             ]
+            if ref_names:
+                # CLI 新建图片节点默认 text2image；带参考图入边时必须显式切图生图模式，
+                # 否则 CLI 校验报「图片生成节点须为图生图模式（params.modeType=image2image）」
+                args += ["-s", "modeType=image2image"]
             for name in ref_names:
                 args += ["--left", name]
             args += ["--run"]
