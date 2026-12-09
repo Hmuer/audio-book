@@ -77,6 +77,23 @@ async def _performance_map(drama_id: str) -> dict[int, str]:
     return out
 
 
+def _trim_chunks_to_shot(
+    chunks: list[bytes], durs: list[int], shot_ms: int, gap_ms: int,
+) -> tuple[list[bytes], list[int], int]:
+    """按整句边界裁到镜长：保留能完整放下的前 N 句，返回 (chunks,durs,丢弃句数)。"""
+    kept_chunks: list[bytes] = []
+    kept_durs: list[int] = []
+    used = 0
+    for chunk, dur in zip(chunks, durs):
+        extra = max(0, int(dur)) + (gap_ms if kept_chunks else 0)
+        if used + extra > shot_ms:
+            break
+        kept_chunks.append(chunk)
+        kept_durs.append(max(0, int(dur)))
+        used += extra
+    return kept_chunks, kept_durs, max(0, len(chunks) - len(kept_chunks))
+
+
 async def synthesize_shot(
     drama_id: str, owner_user_id: int | None, shot_id: int,
     narrator_voice_id: str | None,
@@ -130,10 +147,36 @@ async def synthesize_shot(
         await _mark_shot_audio_failed(shot_id, "该镜无台词")
         return
 
-    # 语音时长铺满整镜：一场一镜 25 秒里只念 12 秒会让后半场变成静默死画面。
-    # 台词之间均摊剩余时长（上限 5 秒/处），单句则尾部留白补足。
     speech_ms = sum(d for d in durs if d > 0)
     shot_ms = max(1, int(shot.duration_sec or 5) * 1000)
+    # 超长防护：台词本身超过镜长 110% 时不能静默 ready（合成会 atrim 砍台词）。
+    # 优先按整句边界裁掉尾部句子；第一句都放不下则明确 failed，不落 ready。
+    overlong_unfixable = False
+    trim_note = ""
+    if speech_ms > shot_ms * 1.1:
+        kept_chunks, kept_durs, dropped_n = _trim_chunks_to_shot(
+            chunks, durs, shot_ms, _SENTENCE_GAP_MS,
+        )
+        if kept_chunks:
+            chunks, durs = kept_chunks, kept_durs
+            speech_ms = sum(durs)
+            trim_note = (
+                f"配音超长 {sum(durs) / 1000:.1f}s / 镜头 {shot_ms / 1000:.1f}s，"
+                f"已按句边界裁掉后 {dropped_n} 句"
+            )
+            logger.warning(
+                "[drama] 配音超长，按句边界裁到镜长 shot=%s 原 %dms → %dms，丢弃 %d 句",
+                shot_id, int(shot_ms * 1.1), speech_ms, dropped_n,
+            )
+        else:
+            overlong_unfixable = True
+            trim_note = (
+                f"配音超长 {speech_ms / 1000:.1f}s / 镜头 {shot_ms / 1000:.1f}s，"
+                "单句已超过镜长，无法按句裁切；请缩短台词或加长镜头"
+            )
+
+    # 语音时长铺满整镜：一场一镜 25 秒里只念 12 秒会让后半场变成静默死画面。
+    # 台词之间均摊剩余时长（上限 5 秒/处），单句则尾部留白补足。
     gap_ms = _SENTENCE_GAP_MS
     if speech_ms and len(chunks) > 1:
         room = shot_ms - speech_ms - _SENTENCE_GAP_MS * (len(chunks) - 1)
@@ -162,11 +205,25 @@ async def synthesize_shot(
         if shot is None:
             return
         shot.audio_path = str(path)
+        if overlong_unfixable:
+            # 保留成品文件供人工试听，但不标 ready，避免合成静默截断台词
+            shot.audio_status = "failed"
+            shot.audio_warn = trim_note
+            shot.error = trim_note
+            await s.commit()
+            logger.warning("[drama] 配音超长不可裁，已标 failed shot=%s: %s",
+                           shot_id, trim_note)
+            return
         shot.audio_status = "ready"
         shot.error = None
+        if trim_note:
+            shot.audio_warn = trim_note
         shot_ms = int(shot.duration_sec or 5) * 1000
         note = _audio_fit_note(speech_only_ms or duration_ms, shot_ms)
-        shot.audio_warn = note
+        if trim_note:
+            shot.audio_warn = trim_note
+        else:
+            shot.audio_warn = note
         if note:
             logger.warning(
                 "[drama] 配音容量告警 shot=%s dur_ms=%d shot_ms=%d：%s",

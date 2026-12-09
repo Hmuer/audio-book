@@ -168,10 +168,18 @@ def merge_shots_to_scenes(result) -> list[MergedShot]:
         parts = split_duration(total, max_sec)
         buckets = split_lines_across(lines, parts)
         entry = (getattr(result, "_director", {}) or {}).get(key) or {}
+        # 先按整场编译一次，再按拆段窗口切片：避免每段复制整场动作/整场时间锚点
+        base = _scene_language_base(entry, members, total, lines, camera, desc)
+        offset = 0
+        line_offset = 0
         for part_dur, part_lines in zip(parts, buckets):
-            normalized = _language_for(
-                entry, members, part_dur, part_lines, camera, desc,
+            normalized = lang_mod.slice_language(
+                base, offset, offset + part_dur,
+                line_offset=line_offset, part_line_count=len(part_lines),
+                is_first_part=(offset == 0),
             )
+            offset += part_dur
+            line_offset += len(part_lines)
             out.append(MergedShot(
                 scene_no=members[0].scene_no,
                 scene_desc=(desc or "")[:1024],
@@ -186,8 +194,8 @@ def merge_shots_to_scenes(result) -> list[MergedShot]:
     return out
 
 
-def _language_for(entry: dict, members: list, duration: int, lines: list,
-                  camera: str, desc: str) -> dict:
+def _scene_language_base(entry: dict, members: list, duration: int, lines: list,
+                         camera: str, desc: str) -> dict:
     rows = entry.get("rows") or []
     cached = entry.get("normalized")
     if rows:
@@ -713,6 +721,85 @@ def speaker_binding_warnings(
     return out
 
 
+#: 明显动作/舞台提示的引导词（中文剧本里角色名后常直接跟这些）
+_ACTION_LEADS = (
+    "把", "将", "被", "从", "向", "朝", "往", "在", "用", "伸手", "抬起", "低头",
+    "转身", "回头", "站", "坐", "跪", "起", "收", "皱", "笑", "叹", "望", "迈",
+    "拿", "放", "按", "写", "画", "盯", "扫", "俯", "侧", "冲", "扑", "抓", "甩",
+    "摇", "踏", "退", "进", "扶", "推", "拉", "踢", "挡", "劈", "斩", "挥",
+    "递", "接", "落", "沉", "凝", "顿", "停", "猛", "缓", "轻", "默", "冷",
+    "翻", "合", "睁", "闭", "咬", "抿", "握", "松", "拍", "敲", "指", "点",
+    "开", "关", "掏", "取", "挂", "摘", "揣", "端", "倒", "喝", "吃", "擦",
+    "拂", "拱", "拜", "上前", "退下", "摇头", "点头", "皱眉", "冷笑", "沉默",
+    "继续", "随即", "忽然", "立刻", "压低", "沉声", "厉声", "缓步", "快步",
+)
+_QUOTE_MARKS = ("「", "」", "“", "”", "『", "』", "\"")
+#: 无角色名开头的场景/时间交代，保留为旁白（不能一刀切删）
+_EXPOSITION_PREFIXES = (
+    "万年", "千年", "百年", "多年前", "三日后", "次日", "翌日", "与此同时",
+    "此刻", "此时", "夜深", "深夜", "清晨", "黎明", "黄昏", "夜色", "殿外",
+    "殿内", "山巅", "远处", "云海", "镜头", "画面", "天空", "山门", "广场",
+)
+
+
+def _is_dialogue_shape(text: str) -> bool:
+    if any(q in text for q in _QUOTE_MARKS):
+        return True
+    # 「角色：台词」形式；动作描述一般没有冒号
+    head = text[:20]
+    return "：" in head or ":" in head
+
+
+def _looks_like_action(suffix: str) -> bool:
+    body = suffix.lstrip(" ，,、；;")
+    return any(body.startswith(lead) for lead in _ACTION_LEADS)
+
+
+def filter_action_lines(
+    lines: list, character_names: list[str],
+) -> tuple[list, list[dict]]:
+    """保守过滤混进 lines 的动作描述，返回 (保留行, 被删行说明)。
+
+    - 有引号/冒号 → 一律当台词保留；
+    - 场景/时间交代（无角色名开头）→ 保留为旁白；
+    - 角色名（允许前面带身份修饰，如「守门弟子沈砺」）+ 动作引导词 → 判为动作删除；
+    - 其余拿不准的一律保留并留给调用方记 warning。
+    """
+    kept: list = []
+    dropped: list[dict] = []
+    names = sorted({str(n).strip() for n in character_names if str(n).strip()},
+                   key=len, reverse=True)
+    for i, line in enumerate(lines or []):
+        if isinstance(line, dict):
+            text = str(line.get("text") or "").strip()
+            speaker = int(line.get("speaker_asset_id") or 0)
+        else:
+            text = str(getattr(line, "text", "") or "").strip()
+            speaker = int(getattr(line, "speaker_asset_id", 0) or 0)
+        if not text:
+            continue
+        if _is_dialogue_shape(text):
+            kept.append(line)
+            continue
+        if text.startswith(_EXPOSITION_PREFIXES):
+            kept.append(line)
+            continue
+        action_name = ""
+        for name in names:
+            pos = text.find(name)
+            if 0 <= pos <= 8 and _looks_like_action(text[pos + len(name):]):
+                action_name = name
+                break
+        if action_name:
+            dropped.append({
+                "line_index": i, "speaker_asset_id": speaker,
+                "text": text[:160], "matched_character": action_name,
+            })
+            continue
+        kept.append(line)
+    return kept, dropped
+
+
 async def persist_script(
     drama_id: str, owner_user_id: int | None, episode_id: str, result: ScriptResult,
 ) -> int:
@@ -785,17 +872,37 @@ async def persist_script(
                 scene_chars[block.scene_no] = chars
             if block.scene_asset_id is not None:
                 scene_chars_by_asset[int(block.scene_asset_id)] = chars
+        char_names = [
+            a.name for a in (await s.execute(
+                select(DramaAsset).where(
+                    DramaAsset.drama_id == drama_id, DramaAsset.kind == "character",
+                )
+            )).scalars().all()
+        ]
         rows = shots_for_persist(result)
         g0_issues = precheck.check_after_llm(
             result, idx=int(result.idx or 0),
             target_duration_sec=int(result.target_duration_sec or 0),
         )
         for i, spec in enumerate(rows, 1):
+            kept, dropped = filter_action_lines(spec.lines, char_names)
+            spec.lines = kept
             warns = speaker_binding_warnings(spec, scene_chars, scene_chars_by_asset)
             shot_preflight = [
                 x for x in precheck.warnings_of(g0_issues)
                 if x.get("where", "").endswith(f"镜{i}")
             ]
+            if dropped:
+                logger.warning(
+                    "[drama] 台词混入动作描述，已过滤 episode=%s shot_idx=%d: %s",
+                    episode_id[:8], i, dropped,
+                )
+                shot_preflight.append({
+                    "where": f"第{int(result.idx or 0)}集·镜{i}",
+                    "rule": "script_action_in_lines", "kind": "L1",
+                    "msg": f"已从台词删除 {len(dropped)} 条动作描述："
+                           + "；".join(x["text"][:40] for x in dropped[:3]),
+                })
             if warns:
                 logger.warning(
                     "[drama] 说话人绑定告警 episode=%s shot_idx=%d: %s",

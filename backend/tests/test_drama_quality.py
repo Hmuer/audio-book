@@ -65,16 +65,18 @@ async def test_tts_overlong_and_short_are_annotated(_isolate_data_dir, db_sessio
     async with get_session_factory()() as s:
         a = await s.get(DramaShot, long_id)
         b = await s.get(DramaShot, short_id)
-        assert a.audio_status == "ready" and b.audio_status == "ready"
+        # W89：一句都放不下时不再 ready（否则合成会静默 atrim 砍台词）
+        assert a.audio_status == "failed"
         assert "配音超长" in (a.audio_warn or "")
-        assert "镜头 1.0s" in (a.audio_warn or "")
+        assert "无法按句裁切" in (a.audio_warn or "")
+        assert b.audio_status == "ready"
         assert "配音过短" in (b.audio_warn or "")
         assert "可能台词缺失" in (b.audio_warn or "")
-        # 不静默截断：音频文件仍是完整合成结果（超长也保留原时长）
+        # 文件仍保留完整合成结果供人工试听，只是不标 ready
         from backend.app.core.mp3_util import mp3_duration_ms
         from pathlib import Path
         dur = mp3_duration_ms(Path(a.audio_path).read_bytes())
-        assert dur > 1000  # 超过镜长，未被截断
+        assert dur > 1000
     assert any("配音容量告警" in r.getMessage() for r in caplog.records)
 
 
@@ -132,3 +134,40 @@ def test_speaker_binding_allows_scene_characters():
         spec, {"1-1": {2}}, {},
     )
     assert warns == []
+
+
+def test_trim_chunks_keeps_whole_sentences_only():
+    chunks = [b"a", b"b", b"c"]
+    durs = [2000, 2000, 2000]
+    kept, kept_durs, dropped = tts_mod._trim_chunks_to_shot(
+        chunks, durs, shot_ms=5500, gap_ms=400,
+    )
+    assert kept == [b"a", b"b"] and kept_durs == [2000, 2000] and dropped == 1
+    # 第一句就放不下 → 一句都不保留
+    kept2, _, dropped2 = tts_mod._trim_chunks_to_shot(
+        [b"x"], [6000], shot_ms=5500, gap_ms=400,
+    )
+    assert kept2 == [] and dropped2 == 1
+
+
+@pytest.mark.asyncio
+async def test_tts_overlong_trims_at_sentence_boundary(_isolate_data_dir, db_session):
+    from backend.app.db.models import DramaShot
+    from backend.app.db.session import get_session_factory
+
+    char_id = await _seed_tts(db_session)
+    # 5 秒镜，4 句 ×8 字 ≈ 6.4s：按句边界裁到 2 句后应 ready
+    shot = DramaShot(drama_id="dq1", episode_id="dq1e1", idx=3, scene_desc="x",
+                     duration_sec=5, audio_status="pending",
+                     lines_json=json.dumps([
+                         {"speaker_asset_id": char_id, "text": "一二三四五六七八",
+                          "emotion": "calm"} for _ in range(4)
+                     ], ensure_ascii=False))
+    db_session.add(shot)
+    await db_session.commit()
+    sid = shot.id
+    await tts_mod.synthesize_shot("dq1", None, sid, None)
+    async with get_session_factory()() as s:
+        row = await s.get(DramaShot, sid)
+        assert row.audio_status == "ready"
+        assert "已按句边界裁掉后 2 句" in (row.audio_warn or "")

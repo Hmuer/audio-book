@@ -761,3 +761,100 @@ async def enhance_episode(
         logger.warning("[drama] 镜头语言失败，降级使用主剧本: %s: %s",
                        type(e).__name__, e)
         return {}
+
+# ---------------------------------------------------------------------------
+# 拆段切片：同场 35s→30s+5s 时，每段只保留自己时间窗口内的动作/锚点
+# ---------------------------------------------------------------------------
+
+def _overlap(item: dict, start: int, end: int) -> tuple[int, int] | None:
+    a = max(int(item.get("startSec") or 0), start)
+    b = min(int(item.get("endSec") or 0), end)
+    if b <= a:
+        return None
+    return a - start, b - start
+
+
+def slice_language(
+    normalized: dict, start: int, end: int, *,
+    line_offset: int = 0, part_line_count: int | None = None,
+    is_first_part: bool = True,
+) -> dict:
+    """把整场编译结果裁到 [start,end) 窗口，时间锚点重基到段内。
+
+    拆段后每段只保留窗口内的景别/动作/音效；窗口内没有动作时，非首段写
+    「延续前段动作」，避免把整场动作复制到 5 秒段里。
+    """
+    start = max(0, int(start))
+    end = max(start + 1, int(end))
+    duration = end - start
+    out = {k: v for k, v in normalized.items() if k not in (
+        "shotSizeRoute", "characterAction", "audioEffects",
+        "lightingAndAtmosphere", "dialogueDelivery",
+    )}
+
+    route: list[dict] = []
+    for seg in normalized.get("shotSizeRoute") or []:
+        win = _overlap(seg, start, end)
+        if win is None:
+            continue
+        route.append({
+            "startSec": win[0], "endSec": win[1],
+            "shotSize": seg.get("shotSize") or "中景",
+            "purpose": seg.get("purpose") or "",
+        })
+    if not route:
+        # 窗口落在原路线之外：取离窗口最近的景别，固定成本段
+        segs = normalized.get("shotSizeRoute") or []
+        nearest = segs[-1] if segs else {}
+        route = [{"startSec": 0, "endSec": duration,
+                  "shotSize": nearest.get("shotSize") or "中景",
+                  "purpose": "延续前段景别"}]
+    if route[0]["startSec"] > 0:
+        route[0]["startSec"] = 0
+    route[-1]["endSec"] = duration
+    out["shotSizeRoute"] = route
+
+    actions: list[dict] = []
+    for beat in normalized.get("characterAction") or []:
+        win = _overlap(beat, start, end)
+        if win is None:
+            continue
+        actions.append({"startSec": win[0], "endSec": win[1],
+                        "text": str(beat.get("text") or "")})
+    if not actions and not is_first_part:
+        actions = [{"startSec": 0, "endSec": duration, "text": "延续前段动作"}]
+    out["characterAction"] = actions
+
+    audio: list[dict] = []
+    for cue in normalized.get("audioEffects") or []:
+        win = _overlap(cue, start, end)
+        if win is None:
+            continue
+        audio.append({"startSec": win[0], "endSec": win[1],
+                      "text": str(cue.get("text") or "")})
+    out["audioEffects"] = audio
+
+    light = dict(normalized.get("lightingAndAtmosphere") or {"base": "", "events": []})
+    events: list[dict] = []
+    for ev in light.get("events") or []:
+        win = _overlap(ev, start, end)
+        if win is None:
+            continue
+        events.append({"startSec": win[0], "endSec": win[1],
+                       "text": str(ev.get("text") or "")})
+    light["events"] = events
+    out["lightingAndAtmosphere"] = light
+
+    delivery: list[dict] = []
+    limit = (line_offset + (part_line_count or 0)) if part_line_count is not None else None
+    for item in normalized.get("dialogueDelivery") or []:
+        idx = int(item.get("lineIndex") or 0)
+        if idx < line_offset or (limit is not None and idx >= limit):
+            continue
+        delivery.append({"lineIndex": idx - line_offset,
+                         "note": str(item.get("note") or "")})
+    out["dialogueDelivery"] = delivery
+    out["warnings"] = list(normalized.get("warnings") or []) + (
+        ["sliced"] if start > 0 else []
+    )
+    return out

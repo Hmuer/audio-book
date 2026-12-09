@@ -225,7 +225,10 @@ SCRIPT_PROMPT = """你是资深漫剧编剧与分镜导演。请为第 {idx} 集
    asset_ids 可含角色、场景、道具 id；scene_asset_id 只能是场景 id；
 4. 分场 scene_no 格式为「本集号-场序」（如 {idx}-1），本集内唯一且递增；
 5. shots[].scene_no 若非空，必须是本集 scenes 里已有的场号；
-6. 每个有台词的镜至少一条 lines；旁白 speaker_asset_id=0，角色台词必须用该角色真实 id；
+6. lines 只写角色实际说出的台词（或场景/时间交代的旁白）：**动作、表情、走位、
+   敲桌、翻名册、压低声音等一律写进 scene_desc / characterAction，不要写进 lines**；
+   旁白 speaker_asset_id=0 只用于「万年前…」这类场景交代，不写角色动作；
+   角色台词必须用该角色真实 id；
 7. 道具不得越界使用，遵守其 usage_boundary；
 8. target_duration_sec 必须等于 {duration_sec}，idx 必须等于 {idx}；
 9. shotSize 只能是 {shot_sizes}；同场应有一条景别路线，允许全程固定中景/近景，
