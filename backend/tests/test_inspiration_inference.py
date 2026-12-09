@@ -23,6 +23,7 @@ from backend.app.services.inspiration.distill import (
 )
 from backend.app.services.inspiration.types import (
     DistilledInspiration,
+    InspirationError,
     Signal,
     TopicCluster,
 )
@@ -143,6 +144,20 @@ def test_prompt_states_inference_dimensions_and_notes_requirement():
     assert "inference_notes" in text
     # notes 必须覆盖四项
     assert "episodes_target、duration_target_sec、style、aspect_ratio" in text
+
+
+def test_prompt_distinguishes_public_theme_from_novel_theme():
+    """W84：两个 theme 同名是歧义根源，prompt 必须显式区分「一句话」与「主题正文」。"""
+    text = prompts.render_distill_prompt(
+        [{"id": "s0_a1b2c3d4"}], genre_map=prompts.render_genre_map(), genre_pref="",
+    )
+    assert "顶层 theme 与 novel_payload.theme 是两个不同字段" in text
+    assert "≤40 字" in text, "公共 theme 要写明一句话长度上限"
+    assert "300–800 字" in text, "novel_payload.theme 要写明是 300–800 字正文"
+    assert "绝不允许写成一句话" in text
+    # 两处占位符必须能区分开（不同字符串）
+    assert '"theme": "<300-800 字小说主题正文，不是一句话>"' in text
+    assert "一句话核心情绪价值" in text
 
 
 # ---------------------------------------------------------------------------
@@ -313,6 +328,78 @@ def test_normalize_inference_never_leaves_garbage():
     assert not any("占位" in r for r in reasons), "规范化后不应再判占位符照抄"
     assert any("缺少必需字段" in r for r in reasons), "缺字段要如实报「缺失」而不是「照抄」"
     assert {"episodes_target", "style"} <= set(fields)
+
+
+# ---------------------------------------------------------------------------
+# 3b. W84：novel_payload.theme 写成一句话 → 硬校验失败且信息可诊断
+# ---------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_one_line_novel_theme_rejected_with_diagnostic():
+    """真实 LLM 曾把 novel_payload.theme 写成 43/51 字，报错必须点明是「主题正文」。"""
+    llm = _FixedLLM(_base_output(novel_payload={
+        "audience": "male", "genre": "玄幻", "subgenre": "东方玄幻",
+        "theme": "被逐出家门的少年靠着半本族谱一步步翻案。",  # 一句话，远小于 200 字
+        "notes": "", "target_chapters": 80, "words_per_chapter": 2800,
+    }))
+    with pytest.raises(InspirationError) as ei:
+        await distill_mod.distill(_cluster("玄幻题材信号"), llm)
+    message = str(ei.value)
+    assert "小说主题正文" in message and "不是顶层一句话" in message
+    assert llm.calls == DISTILL_RETRIES + 1, "硬校验失败应重试满次数后报错"
+
+
+# ---------------------------------------------------------------------------
+# 3c. 真实 LLM 实测快照（W84，magpie/group/book）：防回归
+# ---------------------------------------------------------------------------
+
+#: 三组信号在生产模型上的实测输出（集数/时长/风格/画幅/章数/单章字数/主题正文字数）
+REAL_SNAPSHOT = {
+    "A 古装权谋长线": {
+        "episodes": 80, "duration": 240, "chapters": 260, "words": 3000, "theme_len": 343,
+        "style": "写实电影质感，偏冷调，强调朝堂空间的纵深与服化道的历史厚重感",
+        "aspect": "16:9",
+    },
+    "B 都市快节奏复仇": {
+        "episodes": 45, "duration": 110, "chapters": 90, "words": 2200, "theme_len": 431,
+        "style": "写实生活质感，冷灰主调、局部暖光打脸时刻提亮", "aspect": "9:16",
+    },
+    "C 悬疑单点奇观": {
+        "episodes": 16, "duration": 75, "chapters": 48, "words": 2200, "theme_len": 505,
+        "style": "冷调写实", "aspect": "9:16",
+    },
+}
+
+
+def test_real_llm_snapshot_still_passes_checks():
+    for name, s in REAL_SNAPSHOT.items():
+        base = _base_output()
+        d = DistilledInspiration.model_validate(_base_output(
+            drama_payload={"style": s["style"], "episodes_target": s["episodes"],
+                           "duration_target_sec": s["duration"],
+                           "aspect_ratio": s["aspect"], "visual_refs": ""},
+            novel_payload={**base["novel_payload"],
+                           "theme": "长" * s["theme_len"],
+                           "target_chapters": s["chapters"],
+                           "words_per_chapter": s["words"]},
+        ))
+        reasons, fields = check_inference(d)
+        assert reasons == [], f"{name} 的真实输出不应被自检判不合格：{reasons} {fields}"
+
+    episodes = {s["episodes"] for s in REAL_SNAPSHOT.values()}
+    durations = {s["duration"] for s in REAL_SNAPSHOT.values()}
+    styles = {s["style"] for s in REAL_SNAPSHOT.values()}
+    chapters = {s["chapters"] for s in REAL_SNAPSHOT.values()}
+    assert len(episodes) == len(durations) == len(styles) == len(chapters) == 3, (
+        "三组真实输出的集数/时长/风格/章数必须互不相同"
+    )
+    assert not any(
+        (s["episodes"], s["duration"], s["style"]) == LEGACY_TRIPLE
+        for s in REAL_SNAPSHOT.values()
+    )
+    assert all(s["theme_len"] >= 200 for s in REAL_SNAPSHOT.values()), (
+        "novel_payload.theme 是主题正文，实测都在 200 字以上"
+    )
 
 
 # ---------------------------------------------------------------------------

@@ -48,7 +48,11 @@ DISTILL_PROMPT = """你是资深网文/漫剧主编。请根据下面一组「�
 5. genre_major 必须从以下题材库选择；genre_minor 必须严格是该一级题材对应的细分之一，
    不得自造措辞（例如「年代种田」的细分只能是「年代文、种田文、六零七零、知青、乡村生活」）：
 {genre_map}
-6. novel_payload.theme 写 200–4000 字、可直接作为小说主题正文；novel_payload.target_chapters 与 words_per_chapter **必须按题材篇幅与叙事密度推断**（长线权谋/成长/种田 100–400 章，快节奏爽文/都市 40–120 章，短篇脑洞 12–40 章；单章 1800–4000 字，节奏越快偏短），禁止沿用任何"常见默认值"；novel_payload.genre/subgenre 与题材一致、audience 与公共字段一致；
+6. **顶层 theme 与 novel_payload.theme 是两个不同字段，含义与长度都不同，不要混**：
+   - 顶层 theme = **核心情绪价值**，一句话、**≤40 字**（如「至亲背叛后的隐忍反杀」）；
+   - novel_payload.theme = **小说主题正文**，必须 **300–800 字**、可直接当小说正文开头的完整段落
+     （人物处境 + 核心冲突 + 走向），**绝不允许写成一句话或一个短语**；
+   - novel_payload.target_chapters 与 words_per_chapter **必须按题材篇幅与叙事密度推断**（长线权谋/成长/种田 100–400 章，快节奏爽文/都市 40–120 章，短篇脑洞 12–40 章；单章 1800–4000 字，节奏越快偏短），禁止沿用任何"常见默认值"；novel_payload.genre/subgenre 与题材一致、audience 与公共字段一致；
 7. drama_payload 必须**依据本次信号推断**，禁止挑"最稳妥的常见值"：
    - episodes_target（5–200 的整数）：按题材叙事容量与爽点密度推——快节奏复仇/打脸体 20–60 集；长线权谋/成长/种田 60–120 集；单点奇观/设定流/悬疑单元 10–20 集；
    - duration_target_sec（30–600 的整数）：按投放平台与受众推——竖屏通勤短剧 60–120 秒；下沉爽剧 90–180 秒；横屏/剧场向 180–300 秒；
@@ -76,14 +80,14 @@ JSON 结构：
   "audience_detail": "18-30 岁男性，通勤/睡前刷竖屏短剧",
   "genre_major": "玄幻",
   "genre_minor": "东方玄幻",
-  "theme": "核心情绪价值（一句话）",
+  "theme": "至亲背叛后的隐忍反杀（一句话核心情绪价值，≤40 字）",
   "hook": "前 3 秒/前三章钩子",
   "protagonist_json": {{"identity": "", "desire": "", "obstacle": "", "golden_finger": ""}},
   "rhythm": "爽点/反转密度",
   "platform_advice": "平台建议",
   "monetization_advice": "变现建议",
   "scale_json": {{"episodes": "<按叙事容量推断>", "duration_sec": "<按平台受众推断>"}},
-  "novel_payload": {{"audience": "male", "genre": "玄幻", "subgenre": "东方玄幻", "theme": "（200-4000 字主题正文）", "notes": "", "target_chapters": "<按题材篇幅推断>", "words_per_chapter": "<按叙事密度推断>"}},
+  "novel_payload": {{"audience": "male", "genre": "玄幻", "subgenre": "东方玄幻", "theme": "<300-800 字小说主题正文，不是一句话>", "notes": "", "target_chapters": "<按题材篇幅推断>", "words_per_chapter": "<按叙事密度推断>"}},
   "drama_payload": {{"style": "<按题材受众推断：写实电影质感/水墨/2D国漫厚涂/赛璐璐/写实生活/冷调写实>", "episodes_target": "<按叙事容量推断>", "duration_target_sec": "<按平台受众推断>", "aspect_ratio": "<按投放形态推断：9:16 或 16:9 或 1:1>", "visual_refs": ""}},
   "inference_notes": "episodes_target：…；duration_target_sec：…；style：…；aspect_ratio：…（逐项引用信号线索）",
   "scores": {{"heat": 88, "competition": 62, "gap": 79, "feasibility": 90, "total": 76}},

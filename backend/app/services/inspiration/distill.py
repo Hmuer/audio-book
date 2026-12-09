@@ -75,10 +75,14 @@ def validate_distilled(d: DistilledInspiration, cluster: TopicCluster) -> None:
     d.source_ids = cited
 
     # novel_payload.theme 必须 200–4000 字
+    # 注意：novel_payload.theme 是「小说主题正文」（完整段落），
+    # 不是顶层那个一句话的 theme —— 两者同名，失败信息必须点明，便于诊断
     np_theme = (d.novel_payload or {}).get("theme") or ""
-    if len(np_theme.strip()) < 200 or len(np_theme.strip()) > 4000:
+    np_len = len(np_theme.strip())
+    if np_len < 200 or np_len > 4000:
         raise InspirationError(
-            f"novel_payload.theme 需 200–4000 字（当前 {len(np_theme.strip())} 字）"
+            f"novel_payload.theme 是「小说主题正文」（300–800 字完整段落），"
+            f"不是顶层一句话的 theme；当前 {np_len} 字，需 200–4000 字"
         )
 
 

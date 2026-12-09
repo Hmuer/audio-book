@@ -1013,6 +1013,12 @@ NOVEL_TTS_HOME="${NOVEL_TTS_HOME:-$HOME/.novel-tts}" \
   （`inference_notes` / `inference_missing` / `inference_missing_fields`），创建侧只读
   固定键，既有字段与接口不变。
 
+**两个 `theme` 不是一回事**（W84）：顶层 `theme` 是「核心情绪价值」，一句话、≤40 字；
+`novel_payload.theme` 是「小说主题正文」，300–800 字完整段落（人物处境 + 核心冲突 +
+走向）。prompt 里显式分列两者并用不同占位符（`"<300-800 字小说主题正文，不是一句话>"`），
+校验失败信息也点明「是主题正文，不是顶层一句话」——此前仅写 43/51 字导致的失败即源于
+这个同名歧义。
+
 ### 接口（`/api/inspirations/*`、`/api/drama/*`）
 
 | 接口 | 说明 |
