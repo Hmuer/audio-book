@@ -2459,6 +2459,8 @@ _EDITABLE_SETTINGS = {
     "LIBTV_CLI_PATH": ("str", "AI漫剧", "libtv CLI 绝对路径（默认 /root/.libtv/libtv）"),
     "LIBTV_IMAGE_MODEL": ("str", "AI漫剧", "LibTV 图片模型显示名（libtv model search --type image）"),
     "LIBTV_VIDEO_MODEL": ("str", "AI漫剧", "LibTV 视频模型显示名（如 HappyWan）"),
+    "LIBTV_IMAGE_QUALITY": ("str", "AI漫剧", "LibTV 图片画质（默认 1K，开发期最低画质）"),
+    "LIBTV_VIDEO_RESOLUTION": ("str", "AI漫剧", "LibTV 视频分辨率（默认 480P，开发期最低画质）"),
     "LIBTV_IMAGE_TIMEOUT_SECONDS": ("int", "AI漫剧", "LibTV 单图生成超时（秒，默认 300）"),
     "LIBTV_VIDEO_TIMEOUT_SECONDS": ("int", "AI漫剧", "LibTV 单视频生成超时（秒，默认 4200）"),
     "DRAMA_COMPOSE_AUDIO_MODE": (

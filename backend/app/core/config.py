@@ -503,6 +503,8 @@ class Settings(BaseSettings):
     LIBTV_CLI_PATH: str = "/root/.libtv/libtv"
     LIBTV_IMAGE_MODEL: str = "General Image 3"   # 必须是 CLI 的 modelName 显示名
     LIBTV_VIDEO_MODEL: str = "HappyWan"
+    LIBTV_IMAGE_QUALITY: str = "1K"        # 开发调试期最低画质（省钱）
+    LIBTV_VIDEO_RESOLUTION: str = "480P"   # 开发调试期最低分辨率（省钱）
     LIBTV_IMAGE_TIMEOUT_SECONDS: int = 300
     LIBTV_VIDEO_TIMEOUT_SECONDS: int = 4200  # 单个视频 70 分钟上限
     # 画幅不单独配置：网关不接受 ratio（带即 400），由首帧图比例决定

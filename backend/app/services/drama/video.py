@@ -230,6 +230,15 @@ async def _generate_one_shot(
         return "failed"
 
 
+async def _probe_libtv_login_if_needed() -> None:
+    """LibTV 视频阶段启动前先探登录态，避免跑几十分钟后才发现 401。"""
+    if str(getattr(settings, "DRAMA_VIDEO_PROVIDER", "magpie") or "magpie").lower() != "libtv":
+        return
+    from ...ai.providers.libtv_cli import probe_login
+
+    await probe_login()
+
+
 async def _reconcile_episode_video(episode_id: str) -> dict:
     """按本集所有镜头状态收敛 episode.video_status / status。"""
     factory = get_session_factory()
@@ -270,6 +279,7 @@ async def generate_episode_video(
     from ...ai.factory import get_video
     from ...ai.image_context import media_gen_context
 
+    await _probe_libtv_login_if_needed()
     with media_gen_context(drama_id=drama_id, request_key=f"episode_{episode_id[:8]}", kind="video"):
         provider = get_video()
     if provider is None:
@@ -361,6 +371,7 @@ async def generate_shot_video(
     from ...ai.factory import get_video
     from ...ai.image_context import media_gen_context
 
+    await _probe_libtv_login_if_needed()
     with media_gen_context(drama_id=drama_id, request_key=f"shot_{shot_id}", kind="video"):
         provider = get_video()
     factory = get_session_factory()

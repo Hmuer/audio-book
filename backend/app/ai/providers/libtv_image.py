@@ -91,12 +91,17 @@ class LibTVImageProvider(BaseImageProvider):
                 "-p", self.project_uuid,
                 "-s", f"model={self.model}",
                 "-s", f"ratio={aspect_ratio}",
-                "-s", "quality=2K",
+                # General Image 3 的 schema 字段是 resolution（1K/2K/4K/8K），不是 quality；
+                # 传 quality 会留在顶层未知参数里，settings.resolution 仍用默认 2K。
+                "-s", f"resolution={settings.LIBTV_IMAGE_QUALITY or '1K'}",
                 "--prompt", full_prompt,
             ]
             if ref_names:
                 # CLI 新建图片节点默认 text2image；带参考图入边时必须显式切图生图模式，
                 # 否则 CLI 校验报「图片生成节点须为图生图模式（params.modeType=image2image）」
+                args += ["-s", "modeType=image2image"]
+            if ref_names:
+                # CLI 新建图片节点默认 text2image；带参考图入边时必须显式切图生图模式
                 args += ["-s", "modeType=image2image"]
             for name in ref_names:
                 args += ["--left", name]

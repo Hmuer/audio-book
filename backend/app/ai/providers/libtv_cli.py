@@ -230,6 +230,33 @@ async def ensure_project_uuid(drama_id: str | None) -> str:
         return await _store_project_uuid(drama_id, created)
 
 
+async def probe_login() -> None:
+    """视频阶段启动前的联网登录探针（`account info`，约 0.8s）。
+
+    `libtv status` 只读本地 credentials.json，token 失效仍显示 loggedIn=true；
+    `account info` 会真正请求服务端，401 时非 0 退出/空输出，能提前止损。
+    """
+    try:
+        out = await run_libtv(["account", "info"], timeout=20)
+    except LibTVCliError as e:
+        raise LibTVCliError(
+            f"LibTV 登录态探针失败（请先在服务器执行 `libtv login` 重新登录）：{e}"
+        ) from e
+    text = (out or "").strip()
+    if not text:
+        raise LibTVCliError(
+            "LibTV 登录态探针失败：`account info` 无输出（token 可能已失效，请重新登录）"
+        )
+    try:
+        data = json.loads(text)
+    except (ValueError, TypeError) as e:
+        raise LibTVCliError(f"LibTV 登录态探针返回非 JSON：{text[:200]}") from e
+    if not isinstance(data, dict) or not data.get("user") or not data.get("activeAccount"):
+        raise LibTVCliError(
+            "LibTV 登录态异常：`account info` 未返回用户/账户信息，请重新登录后再跑视频"
+        )
+
+
 async def watermark_flag() -> str:
     """下载必须显式断言水印：会员 false、非会员 true。解析失败时保守用 true。"""
     global _WATERMARK

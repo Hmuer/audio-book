@@ -913,8 +913,15 @@ NOVEL_TTS_HOME="${NOVEL_TTS_HOME:-$HOME/.novel-tts}" \
   `drama_projects.libtv_project_uuid`（并发加锁 + 只填空字段，幂等）。CLI 参数全部用参数列表
   （不拼 shell），单图 300s、单视频 4200s 超时并 kill 进程组；`download` 按会员态断言
   `--watermark`；LibTV 消耗站内积分，成本账记 `libtv:<模型名>` 且 CNY 记 0。
-  视频：`DRAMA_VIDEO_PROVIDER=libtv` 时 `submit` 后台跑 CLI（不阻塞事件循环），
-  `poll` 读内存状态、`download` 拷贝产物；服务重启导致任务丢失会返回 gone，由原有重试逻辑重新提交。
+  视频（W72 重构）：`DRAMA_VIDEO_PROVIDER=libtv` 时 `submit` **只建节点不 run**（不产生费用），
+  把画布 UUID + 节点名 + 创建时间持久化到 `drama_shots.video_task_id`；随后后台对已建节点执行
+  `node <名> --run`（CLI 自身阻塞轮询，提交后立刻把 taskInfo status=1 写回画布）。`poll` 只查
+  `libtv node <名>` 读 `taskInfo.status`（0/1 渲染、2 成功、3/4 失败/超时），不读进程内存；
+  **服务重启后从画布恢复，只有节点真不存在才 gone**；触发前先查 taskInfo，已触发绝不重复 run，
+  避免同一段视频付两次钱。`download` 走 `libtv download -n <名>`。
+  视频阶段启动前会先跑一次 `libtv account info` 登录探针（`status` 只读本地凭据，假阳性），
+  token 失效时快速失败，不白烧额度。开发调试期默认最低画质：图片 `quality=1K`、
+  视频 `resolution=480P`（`LIBTV_IMAGE_QUALITY` / `LIBTV_VIDEO_RESOLUTION`，可随时调高）。
   封面无 drama 上下文，仍走激活的 HTTP 图片厂商。
 - **设置**：「AI漫剧」分组 `DRAMA_*` 与 `LIBTV_*`；「模型配置」分组 `ACTIVE_VIDEO_PROVIDER/MODEL`。
 
