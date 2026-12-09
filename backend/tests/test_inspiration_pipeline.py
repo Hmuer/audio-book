@@ -115,7 +115,11 @@ async def test_run_pipeline_end_to_end(_isolate_data_dir, db_session, monkeypatc
         assert item.recommended_type == "drama"
         # 综合分 = 0.35*80 + 0.30*70 + 0.20*(100-50) + 0.15*80 = 71
         assert item.score_total == 71
-        assert json.loads(item.novel_payload_json)["target_chapters"] == 20
+        novel_payload = json.loads(item.novel_payload_json)
+        # W79：章数/单章字数由模型按内容推断，不再固定 20 / 2500
+        assert novel_payload["target_chapters"] != 20
+        assert 12 <= novel_payload["target_chapters"] <= 400
+        assert 1500 <= novel_payload["words_per_chapter"] <= 4000
         assert len(json.loads(item.novel_payload_json)["theme"]) >= 200
 
         rows = (await s.execute(select(InspirationItemSource).where(

@@ -82,6 +82,254 @@ def validate_distilled(d: DistilledInspiration, cluster: TopicCluster) -> None:
         )
 
 
+# ---------------------------------------------------------------------------
+# W79：尺度必须按内容推断（防 LLM 照抄 prompt 示例里的「推荐值」）
+# ---------------------------------------------------------------------------
+
+#: 必须推断的四项尺度（缺失/占位 = 未按内容生成）
+INFERENCE_FIELDS = ("episodes_target", "duration_target_sec", "style", "aspect_ratio")
+#: 旧版 prompt 示例里写死的默认值：四项中多项同时命中 ≈ 整组照抄示例
+LEGACY_DEFAULTS: dict[str, object] = {
+    "episodes_target": 10,
+    "duration_target_sec": 90,
+    "style": "2D国漫厚涂",
+    "aspect_ratio": "9:16",
+}
+#: 命中几项旧默认才算「整组照抄」（单项 9:16 是合法取值，不单独判罚）
+LEGACY_GROUP_THRESHOLD = 3
+#: 新 prompt 示例里的占位符特征（出现即视为照抄格式）
+PLACEHOLDER_HINTS = (
+    "<", ">", "按内容推断", "按题材推断", "按叙事", "按平台", "按投放形态",
+    "占位", "示例", "TODO",
+)
+EPISODES_RANGE = (5, 200)
+DURATION_RANGE = (30, 600)
+VALID_ASPECTS = ("9:16", "16:9", "1:1", "4:3", "3:4")
+CHAPTERS_RANGE = (12, 400)
+WORDS_RANGE = (1500, 4000)
+LEGACY_CHAPTERS = 20
+LEGACY_WORDS = 2500
+NOTES_MIN_LEN = 20
+NOTES_MIN_COVERAGE = 3  # inference_notes 至少要提到 3 项（四项齐全更佳）
+
+
+def _as_int(value) -> int | None:
+    """宽松取整：bool/None/非数字字符串一律 None。"""
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        return int(value) if float(value).is_integer() else None
+    text = str(value).strip()
+    return int(text) if text.lstrip("-").isdigit() else None
+
+
+def _as_text(value) -> str:
+    return str(value).strip() if value is not None else ""
+
+
+def _is_placeholder(value) -> bool:
+    """占位符/空值：说明模型把示例原样抄回来了（或压根没填）。"""
+    text = _as_text(value)
+    if not text:
+        return True
+    return any(hint in text for hint in PLACEHOLDER_HINTS)
+
+
+def _legacy_hit(field: str, value) -> bool:
+    expected = LEGACY_DEFAULTS.get(field)
+    if isinstance(expected, int):
+        return _as_int(value) == expected
+    return _as_text(value) == _as_text(expected)
+
+
+def check_inference(d: DistilledInspiration) -> tuple[list[str], list[str]]:
+    """自检「尺度是否按内容推断」。返回 (问题说明列表, 相关字段列表)，空 = 通过。
+
+    判罚口径（有意收窄，避免误伤合法取值）：
+    - 任一项是占位符/空 → 判照抄格式；
+    - 四项中 ≥3 项等于旧版写死默认（10 / 90 / 2D国漫厚涂 / 9:16）→ 判整组照抄；
+      （单项 9:16 是竖屏短剧的合法结论，不单独判罚）
+    - 数值越界、画幅不在白名单、inference_notes 缺失/未覆盖 → 同样判未推断。
+    """
+    reasons: list[str] = []
+    fields: list[str] = []
+    payload = d.drama_payload if isinstance(d.drama_payload, dict) else {}
+
+    missing = [
+        f for f in INFERENCE_FIELDS
+        if f not in payload or payload.get(f) is None or _as_text(payload.get(f)) == ""
+    ]
+    if missing:
+        reasons.append("缺少必需字段：" + "、".join(missing))
+        fields.extend(missing)
+    copied = [
+        f for f in INFERENCE_FIELDS
+        if f not in missing and _is_placeholder(payload.get(f))
+    ]
+    if copied:
+        reasons.append("疑似照抄示例占位：" + "、".join(copied))
+        fields.extend(copied)
+    for field in ("episodes_target", "duration_target_sec"):
+        if (field in payload and field not in missing and field not in copied
+                and _as_int(payload.get(field)) is None):
+            reasons.append(f"{field} 不是整数：{payload.get(field)!r}")
+            fields.append(field)
+
+    legacy = [
+        f for f in INFERENCE_FIELDS
+        if not _is_placeholder(payload.get(f)) and _legacy_hit(f, payload.get(f))
+    ]
+    if len(legacy) >= LEGACY_GROUP_THRESHOLD:
+        reasons.append(
+            f"四项中 {len(legacy)} 项等于旧版写死默认（10/90/2D国漫厚涂/9:16）："
+            + "、".join(legacy)
+        )
+        fields.extend(legacy)
+
+    episodes = _as_int(payload.get("episodes_target"))
+    if episodes is not None and not EPISODES_RANGE[0] <= episodes <= EPISODES_RANGE[1]:
+        reasons.append(f"episodes_target={episodes} 超出 {EPISODES_RANGE[0]}–{EPISODES_RANGE[1]}")
+        fields.append("episodes_target")
+    duration = _as_int(payload.get("duration_target_sec"))
+    if duration is not None and not DURATION_RANGE[0] <= duration <= DURATION_RANGE[1]:
+        reasons.append(
+            f"duration_target_sec={duration} 超出 {DURATION_RANGE[0]}–{DURATION_RANGE[1]} 秒"
+        )
+        fields.append("duration_target_sec")
+    aspect = _as_text(payload.get("aspect_ratio"))
+    if aspect and aspect not in VALID_ASPECTS and not _is_placeholder(aspect):
+        reasons.append(f"aspect_ratio={aspect} 不在 {list(VALID_ASPECTS)}")
+        fields.append("aspect_ratio")
+
+    novel = d.novel_payload if isinstance(d.novel_payload, dict) else {}
+    chapters = _as_int(novel.get("target_chapters"))
+    words = _as_int(novel.get("words_per_chapter"))
+    if chapters == LEGACY_CHAPTERS and words == LEGACY_WORDS:
+        reasons.append("novel_payload 仍是旧版写死默认（20 章 / 2500 字）")
+        fields.extend(["target_chapters", "words_per_chapter"])
+    if chapters is not None and not CHAPTERS_RANGE[0] <= chapters <= CHAPTERS_RANGE[1]:
+        reasons.append(f"target_chapters={chapters} 超出 {CHAPTERS_RANGE[0]}–{CHAPTERS_RANGE[1]}")
+        fields.append("target_chapters")
+    if words is not None and not WORDS_RANGE[0] <= words <= WORDS_RANGE[1]:
+        reasons.append(f"words_per_chapter={words} 超出 {WORDS_RANGE[0]}–{WORDS_RANGE[1]}")
+        fields.append("words_per_chapter")
+    novel_used = {"target_chapters", "words_per_chapter"}
+    novel_missing = [
+        k for k in novel_used
+        if k not in novel or novel.get(k) is None or _as_text(novel.get(k)) == ""
+    ]
+    if novel_missing:
+        reasons.append("novel_payload 缺少：" + "、".join(sorted(novel_missing)))
+        fields.extend(sorted(novel_missing))
+    novel_copied = [
+        k for k in novel_used
+        if k not in novel_missing and _is_placeholder(novel.get(k))
+    ]
+    if novel_copied:
+        reasons.append("novel_payload 章数/单章字数仍是占位符：" + "、".join(sorted(novel_copied)))
+        fields.extend(sorted(novel_copied))
+
+    notes = _as_text(d.inference_notes)
+    if len(notes) < NOTES_MIN_LEN:
+        reasons.append("inference_notes 缺失或过于简略")
+        fields.append("inference_notes")
+    else:
+        covered = [f for f in INFERENCE_FIELDS if f in notes]
+        if len(covered) < NOTES_MIN_COVERAGE:
+            reasons.append("inference_notes 未覆盖尺度项（至少 3 项）")
+            fields.append("inference_notes")
+
+    return reasons, sorted(set(fields))
+
+
+def normalize_inference(d: DistilledInspiration) -> list[str]:
+    """把占位/越界值清掉或夹到合理区，并同步 scale_json。返回被改动的字段名。
+
+    目的：即使模型到最后仍没推断出来，也不能把「<按内容推断>」这类字符串落库——
+    下游「一键创建漫剧」会 `int(payload["episodes_target"])`，字符串直接 500。
+    清掉字段后由创建侧自己的兜底值接手，卡片上另有 inference_missing 标记。
+    """
+    changed: list[str] = []
+    payload = d.drama_payload if isinstance(d.drama_payload, dict) else {}
+    if not isinstance(d.drama_payload, dict):
+        d.drama_payload = payload = {}
+
+    for field, low, high in (
+        ("episodes_target", *EPISODES_RANGE),
+        ("duration_target_sec", *DURATION_RANGE),
+    ):
+        if field not in payload:
+            continue
+        value = _as_int(payload.get(field))
+        if value is None:
+            payload.pop(field)
+            changed.append(field)
+            continue
+        clamped = max(low, min(high, value))
+        if payload.get(field) != clamped:
+            payload[field] = clamped
+            changed.append(field)
+
+    if "style" in payload and _is_placeholder(payload.get("style")):
+        payload.pop("style")
+        changed.append("style")
+
+    if "aspect_ratio" in payload:
+        aspect = _as_text(payload.get("aspect_ratio"))
+        if aspect not in VALID_ASPECTS:
+            payload.pop("aspect_ratio")
+            changed.append("aspect_ratio")
+
+    novel = d.novel_payload if isinstance(d.novel_payload, dict) else {}
+    if not isinstance(d.novel_payload, dict):
+        d.novel_payload = novel = {}
+    for field, low, high in (
+        ("target_chapters", *CHAPTERS_RANGE),
+        ("words_per_chapter", *WORDS_RANGE),
+    ):
+        if field not in novel:
+            continue
+        value = _as_int(novel.get(field))
+        if value is None:
+            novel.pop(field)
+            changed.append(field)
+            continue
+        clamped = max(low, min(high, value))
+        if novel.get(field) != clamped:
+            novel[field] = clamped
+            changed.append(field)
+
+    scale = d.scale_json if isinstance(d.scale_json, dict) else {}
+    episodes = _as_int(payload.get("episodes_target"))
+    duration = _as_int(payload.get("duration_target_sec"))
+    if episodes is not None:
+        scale["episodes"] = episodes
+    else:
+        scale.pop("episodes", None)
+    if duration is not None:
+        scale["duration_sec"] = duration
+    else:
+        scale.pop("duration_sec", None)
+    d.scale_json = scale
+    return sorted(set(changed))
+
+
+def _apply_inference_flags(
+    d: DistilledInspiration, reasons: list[str], fields: list[str],
+) -> None:
+    """标记「尺度未按内容推断」：代码层可见的 inference_missing + 字段清单。"""
+    d.inference_missing = True
+    d.inference_missing_fields = sorted(set(fields))
+    if not _as_text(d.inference_notes):
+        d.inference_notes = "（模型未给出推断依据，已标记 inference_missing）"
+    logger.warning(
+        "[inspiration] 提炼结果未按内容推断：%s（字段：%s）",
+        "；".join(reasons) or "-", ",".join(d.inference_missing_fields) or "-",
+    )
+
+
 async def distill(
     cluster: TopicCluster,
     llm: BaseLLMProvider,
@@ -89,7 +337,12 @@ async def distill(
     model: str | None = None,
     genre_pref: str = "",
 ) -> DistilledInspiration:
-    """LLM 提炼（校验失败重试 2 次，指数退避 2s/8s）。"""
+    """LLM 提炼（硬校验失败重试 2 次，指数退避 2s/8s）。
+
+    W79 追加一道「尺度是否按内容推断」的自检：命中占位符/整组旧默认/越界/缺少
+    inference_notes 时，**前几次**照常重试；最后一次仍不合格就放行但标记
+    `inference_missing`（不把占位符落库，也不因一个数字废掉整次付费运行）。
+    """
     prompt = render_distill_prompt(
         [_signal_public(s) for s in cluster.signals],
         genre_map=render_genre_map(),
@@ -108,6 +361,12 @@ async def distill(
                 **extra,
             )
             validate_distilled(parsed, cluster)
+            reasons, fields = check_inference(parsed)
+            if reasons and attempt < DISTILL_RETRIES:
+                raise InspirationError("尺度未按内容推断：" + "；".join(reasons))
+            changed = normalize_inference(parsed)
+            if reasons:
+                _apply_inference_flags(parsed, reasons, fields + changed)
             return parsed
         except Exception as e:  # noqa: BLE001
             last = e
@@ -115,8 +374,8 @@ async def distill(
                 break
             delay = DISTILL_BACKOFF[attempt] if attempt < len(DISTILL_BACKOFF) else DISTILL_BACKOFF[-1]
             logger.warning(
-                "[inspiration] 提炼校验失败（第 %d 次重试）: %s",
-                attempt + 1, type(e).__name__,
+                "[inspiration] 提炼校验失败（第 %d 次重试）: %s: %s",
+                attempt + 1, type(e).__name__, e,
             )
             await asyncio.sleep(delay)
     assert last is not None

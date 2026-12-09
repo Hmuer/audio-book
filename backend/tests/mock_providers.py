@@ -78,6 +78,40 @@ class MockLLMProvider(BaseLLMProvider):
                      "feasibility": 80, "reason": "多源共振，题材上升期"}
                     for sid in sids
                 ]})
+            # W79：尺度/风格必须随信号内容变化——同一份 mock 不能永远返回
+            # 旧示例里那组「推荐值」（10/90/2D国漫厚涂/9:16），否则会把
+            # 「按内容推断」这条契约测不出来。
+            # 只在「信号列表」之后找关键词：前面正文含全部题材库，会让匹配恒真
+            signals_text = prompt.rsplit("信号列表：", 1)[-1]
+
+            def _has(*words: str) -> bool:
+                return any(w in signals_text for w in words)
+
+            if _has("权谋", "朝堂", "宫廷", "夺嫡"):
+                drama, chapters, words_per_chapter = {
+                    "style": "写实电影质感", "episodes_target": 72,
+                    "duration_target_sec": 180, "aspect_ratio": "16:9",
+                    "visual_refs": "金线蟒袍、丹墀、烛火侧逆光",
+                }, 180, 3200
+            elif _has("复仇", "打脸", "都市", "职场"):
+                drama, chapters, words_per_chapter = {
+                    "style": "写实生活", "episodes_target": 36,
+                    "duration_target_sec": 100, "aspect_ratio": "9:16",
+                    "visual_refs": "写字楼玻璃反光、雨夜霓虹、白衬衫",
+                }, 60, 2400
+            elif _has("悬疑", "凶案", "推理", "诡"):
+                drama, chapters, words_per_chapter = {
+                    "style": "冷调写实", "episodes_target": 12,
+                    "duration_target_sec": 60, "aspect_ratio": "1:1",
+                    "visual_refs": "冷蓝走廊、法证台灯、雨夜窗格",
+                }, 24, 2000
+            else:
+                drama, chapters, words_per_chapter = {
+                    "style": "2D赛璐璐动画", "episodes_target": 48,
+                    "duration_target_sec": 110, "aspect_ratio": "16:9",
+                    "visual_refs": "金色宗门、青色灵光、粗粝麻衣",
+                }, 80, 2800
+
             return output_schema.model_validate({
                 "title": "被宗门除名后我靠养猪成圣",
                 "logline": "被逐出宗门的杂役弟子，靠一头会说话的猪逆袭成圣。",
@@ -95,18 +129,21 @@ class MockLLMProvider(BaseLLMProvider):
                 "rhythm": "每 30 秒一个小反转，每集结尾一个打脸钩子",
                 "platform_advice": "抖音/快手竖屏；番茄漫剧频道",
                 "monetization_advice": "平台分账 + 付费解锁",
-                "scale_json": {"episodes": 10, "duration_sec": 90},
+                "scale_json": {"episodes": drama["episodes_target"],
+                               "duration_sec": drama["duration_target_sec"]},
                 "novel_payload": {
                     "audience": "male", "genre": "玄幻", "subgenre": "东方玄幻",
                     "theme": "杂役弟子被逐出宗门后，靠一头会说话的猪踏上修仙路。" * 12,
                     "notes": "节奏快、打脸密、避免苦大仇深",
-                    "target_chapters": 20, "words_per_chapter": 2500,
+                    "target_chapters": chapters, "words_per_chapter": words_per_chapter,
                 },
-                "drama_payload": {
-                    "style": "2D国漫厚涂", "episodes_target": 10,
-                    "duration_target_sec": 90, "aspect_ratio": "9:16",
-                    "visual_refs": "金色宗门、青色灵光、粗粝麻衣",
-                },
+                "drama_payload": drama,
+                "inference_notes": (
+                    f"episodes_target：{drama['episodes_target']} 集，按题材叙事容量与爽点密度推；"
+                    f"duration_target_sec：{drama['duration_target_sec']} 秒，按投放平台与受众推；"
+                    f"style：{drama['style']}，按题材与受众推；"
+                    f"aspect_ratio：{drama['aspect_ratio']}，按投放形态推"
+                ),
                 "scores": {"heat": 80, "competition": 50, "gap": 70, "feasibility": 80, "total": 75},
                 "source_ids": sids[:3] if len(sids) >= 3 else sids,
             })

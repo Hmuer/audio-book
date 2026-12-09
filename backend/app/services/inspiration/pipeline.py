@@ -613,6 +613,24 @@ async def run_pipeline(
     return item_id
 
 
+def _drama_payload_json(distilled: Any) -> dict:
+    """漫剧 payload + W79 推断审计（附加键，创建侧只读固定键，不受影响）。
+
+    正常条目只多 `inference_notes`（详情页能看到「为什么是这个集数/风格」）；
+    尺度未推断时再多 `inference_missing` / `inference_missing_fields` 供前端提示。
+    """
+    payload = dict(getattr(distilled, "drama_payload", None) or {})
+    notes = str(getattr(distilled, "inference_notes", "") or "").strip()
+    if notes:
+        payload["inference_notes"] = notes
+    if getattr(distilled, "inference_missing", False):
+        payload["inference_missing"] = True
+        payload["inference_missing_fields"] = list(
+            getattr(distilled, "inference_missing_fields", None) or []
+        )
+    return payload
+
+
 async def _persist(
     run_id: str,
     owner_user_id: int | None,
@@ -662,7 +680,7 @@ async def _persist(
         monetization_advice=(distilled.monetization_advice or "")[:512] or None,
         scale_json=json.dumps(distilled.scale_json or {}, ensure_ascii=False),
         novel_payload_json=json.dumps(distilled.novel_payload or {}, ensure_ascii=False),
-        drama_payload_json=json.dumps(distilled.drama_payload or {}, ensure_ascii=False),
+        drama_payload_json=json.dumps(_drama_payload_json(distilled), ensure_ascii=False),
         payload_version=1,
         score_heat=heat,
         score_competition=competition,

@@ -5,6 +5,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 
 from pydantic import BaseModel, Field
+from pydantic.json_schema import SkipJsonSchema
 
 
 class InspirationError(RuntimeError):
@@ -100,6 +101,11 @@ class DistilledInspiration(BaseModel):
     scale_json: dict = Field(default_factory=dict)
     novel_payload: dict = Field(default_factory=dict)
     drama_payload: dict = Field(default_factory=dict)
+    # W79：各项尺度（集数/时长/风格/画幅/章数字数）的推断依据，必填（由 LLM 写）
+    inference_notes: str = ""
+    # 以下两个由代码置位（SkipJsonSchema：不进 JSON Schema，免得反过来教模型抄格式）
+    inference_missing: SkipJsonSchema[bool] = False
+    inference_missing_fields: SkipJsonSchema[list] = Field(default_factory=list)
     scores: dict = Field(default_factory=dict)
     source_ids: list = Field(default_factory=list)
 
