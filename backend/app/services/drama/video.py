@@ -35,6 +35,9 @@ _DEFAULT_CONCURRENCY = 3
 _MAX_CONCURRENCY = 5
 _DB_RETRIES = 3
 _DB_LOCK_MARKERS = ("database is locked", "database table is locked")
+#: 下载重试次数与退避基数（实测 CLI download 偶发失败，重下即可）
+_FETCH_ATTEMPTS = 3
+_FETCH_RETRY_DELAY_SECONDS = 5.0
 
 ProgressCb = Callable[[dict], Awaitable[None]]
 
@@ -212,9 +215,18 @@ async def _generate_one_shot(
         if result.get("status") == "ready":
             # 优先取回 MP4 落本地；取回失败则保留网关返回的远端 URL
             local = await _fetch_video(provider, task_id, video_dir, shot)
+            remote = result.get("url") or ""
             await _record_video_cost(drama_id, episode_id, owner_user_id, shot)
+            if not local and not remote:
+                # 既没落地、也没有可用远端地址：绝不能标 ready，
+                # 否则合成阶段读到 video_path 为空会静默丢镜（实测场5 就是这样消失的）。
+                await _set_video_status(
+                    shot.id, "failed",
+                    error="产物取回失败且无远端地址（任务报成功但资源不可下载）",
+                )
+                return "failed"
             await _set_video_status(
-                shot.id, "ready", url=local or result.get("url") or "", error=None,
+                shot.id, "ready", url=local or remote, error=None,
             )
             if local:
                 archive_in_background(
@@ -456,13 +468,24 @@ async def _poll_until_done(provider, task_id: str, timeout: int) -> dict:
 
 
 async def _fetch_video(provider, task_id: str, video_dir: Path, shot: DramaShot) -> str:
-    """取回 MP4 落本地；provider 不支持 download 或取回失败时返回空串（调用方回退远端 URL）。"""
+    """取回 MP4 落本地；provider 不支持 download 或取回失败时返回空串（调用方回退远端 URL）。
+
+    实测 CLI download 会偶发失败（同一画布节点过一会儿重下即可成功），因此重试几次再放弃。
+    """
     downloader = getattr(provider, "download", None)
-    if callable(downloader):
+    if not callable(downloader):
+        return ""
+    last_error = ""
+    for attempt in range(_FETCH_ATTEMPTS):
         try:
             return await downloader(task_id, str(video_dir), filename=f"shot_{shot.id}.mp4")
         except Exception as e:  # noqa: BLE001
-            logger.warning("[drama] 视频取回失败，保留远端链接 shot=%s: %s", shot.id, e)
+            last_error = f"{type(e).__name__}: {e}"
+            logger.warning("[drama] 视频取回失败（第 %s/%s 次）shot=%s: %s",
+                           attempt + 1, _FETCH_ATTEMPTS, shot.id, last_error)
+            if attempt < _FETCH_ATTEMPTS - 1:
+                await asyncio.sleep(_FETCH_RETRY_DELAY_SECONDS * (attempt + 1))
+    logger.warning("[drama] 视频取回最终失败，保留远端链接 shot=%s: %s", shot.id, last_error)
     return ""
 
 

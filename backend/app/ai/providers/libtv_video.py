@@ -38,6 +38,10 @@ logger = logging.getLogger(__name__)
 _VIDEO_SUFFIXES = (".mp4", ".mov")
 #: 触发后到 taskInfo 可见之间的宽限（秒）：期间只等待，不重复 --run
 _TRIGGER_GRACE_SECONDS = 180
+#: status=2 但产物 URL 为空时，先等这么久再判失败（避免「ready 却无文件」静默丢镜）
+_EMPTY_READY_GRACE_SECONDS = 150
+#: node 名 → 首次看到「任务成功但产物为空」的时间戳
+_EMPTY_READY: dict[str, float] = {}
 #: node 名 → 正在跑的触发任务（进程内去重；跨重启由画布 taskInfo 兜底）
 _TRIGGERS: dict[str, asyncio.Task] = {}
 _LAST_TRIGGER: dict[str, float] = {}
@@ -250,7 +254,18 @@ class LibTVVideoProvider(BaseVideoProvider):
         if status in (0, 1):
             return {"status": "rendering", "progress": percent}
         if status == 2:
-            return {"status": "ready", "url": _node_url(data)}
+            url = _node_url(data)
+            if url:
+                _EMPTY_READY.pop(node_name, None)
+                return {"status": "ready", "url": url}
+            # 上游把任务标成成功（status=2、progress=100）却没有产物（url=[]）。
+            # 实测出现过：直接返回 ready 会让 video_status=ready 而本地无文件，后续合成静默丢镜。
+            # 先给一段宽限等产物落盘，仍为空则明确判失败，让重跑逻辑接管。
+            first = _EMPTY_READY.setdefault(node_name, time.time())
+            if time.time() - first < _EMPTY_READY_GRACE_SECONDS:
+                return {"status": "rendering", "progress": 99}
+            return {"status": "failed",
+                    "error": "LibTV 报任务成功但产物为空（节点无可下载资源），需重跑"}
         reason = str(task_info.get("failedReason") or "").strip()
         if status == 4:
             reason = reason or "生成超时"
