@@ -132,7 +132,9 @@ def test_object_key_and_local_path():
 @pytest.mark.asyncio
 async def test_generate_archives_and_records_key(_isolate_data_dir, db_session, monkeypatch):
     from backend.app.ai import factory as ai_factory
+    from backend.app.core.config import settings
 
+    monkeypatch.setattr(settings, "DRAMA_SHOT_MODE", "shot")
     project, shot_id, _ep = await _seed()
     fake = _FakeStorage()
     monkeypatch.setattr(archive_mod, "get_storage", lambda: fake)
@@ -154,7 +156,9 @@ async def test_generate_archives_and_records_key(_isolate_data_dir, db_session, 
 @pytest.mark.asyncio
 async def test_archive_failure_does_not_block(_isolate_data_dir, db_session, monkeypatch):
     from backend.app.ai import factory as ai_factory
+    from backend.app.core.config import settings
 
+    monkeypatch.setattr(settings, "DRAMA_SHOT_MODE", "shot")
     project, shot_id, _ep = await _seed("d_arch_fail")
     fake = _FakeStorage(fail_archive=True)
     monkeypatch.setattr(archive_mod, "get_storage", lambda: fake)
@@ -174,7 +178,9 @@ async def test_archive_failure_does_not_block(_isolate_data_dir, db_session, mon
 async def test_local_storage_backend_skips_archive(_isolate_data_dir, db_session,
                                                    monkeypatch):
     from backend.app.ai import factory as ai_factory
+    from backend.app.core.config import settings
 
+    monkeypatch.setattr(settings, "DRAMA_SHOT_MODE", "shot")
     project, shot_id, _ep = await _seed("d_arch_local")
 
     class _Local:

@@ -21,10 +21,11 @@ from sqlalchemy import select
 from sqlalchemy.exc import OperationalError
 
 from ...core.config import settings
-from ...db.models import DramaEpisode, DramaShot
+from ...db.models import DramaEpisode, DramaProject, DramaShot
 from ...db.session import get_session_factory
 from .archive import archive_in_background, set_shot_key
 from .usage import check_budget, estimate_cost, record_usage
+from . import precheck
 from .util import jload, sha256_short
 
 logger = logging.getLogger(__name__)
@@ -162,9 +163,38 @@ def _is_task_gone(exc: Exception) -> bool:
     return "HTTP 4" in text or "not found" in text.lower()
 
 
+def _video_model_caps(provider) -> tuple[str, int]:
+    """(模型显示名, duration_max)。LibTV HappyWan 的 schema 上限 45 秒。"""
+    model = str(getattr(provider, "model", "") or settings.DRAMA_VIDEO_MODEL or "video")
+    if getattr(provider, "provider", "") == "libtv":
+        return model, 45
+    try:
+        from ...ai.providers.magpie_video import model_caps
+        return model, int(model_caps(model).get("duration_max") or 0)
+    except Exception:  # noqa: BLE001  未知 provider 不误拦
+        return model, 0
+
+
+async def _merge_preflight(episode_id: str, issues: list[dict]) -> None:
+    """把整集级 L1 告警并入该集每个镜头的 preflight_warn_json（幂等去重）。"""
+    if not precheck.warnings_of(issues):
+        return
+    factory = get_session_factory()
+    async with factory() as s:
+        rows = (await s.execute(
+            select(DramaShot).where(DramaShot.episode_id == episode_id)
+        )).scalars().all()
+        for row in rows:
+            row.preflight_warn_json = precheck.merge_warnings(
+                row.preflight_warn_json, issues,
+            )
+        await s.commit()
+
+
 async def _generate_one_shot(
     provider, shot, *, drama_id: str, episode_id: str, owner_user_id: int | None,
     video_dir: Path, timeout: int, prev_shot=None, assets: dict | None = None,
+    episode_idx: int = 0, episode_shot_ids: set[int] | None = None,
 ) -> str:
     """单镜出片（复用旧任务 → 提交 → 轮询 → 取回）；返回 ready / failed / skipped。
 
@@ -195,6 +225,21 @@ async def _generate_one_shot(
                 prev_shot.id
                 if (frame and prev_shot is not None and frame != (shot.image_path or ""))
                 else None
+            )
+            # G2 视频前自检（最贵）：时长超模型上限必须拦，绝不能交给上游静默 clamp
+            model_name, duration_max = _video_model_caps(provider)
+            episode_ids = episode_shot_ids or {
+                int(prev_shot.id) for _ in (0,) if prev_shot is not None
+            }
+            precheck.raise_for_l0(
+                precheck.check_before_video(
+                    model=model_name, duration_max=duration_max,
+                    duration_sec=int(shot.duration_sec or 5),
+                    first_frame_path=frame, video_prompt=prompt,
+                    chain_from_shot_id=chain_from, episode_shot_ids=episode_ids,
+                    shot_idx=int(shot.idx or 0), episode_idx=int(episode_idx or 0),
+                ),
+                header=f"第{episode_idx}集·镜{shot.idx}视频自检未通过",
             )
             await _set_video_status(
                 shot.id, "pending", error=None, chain_from_shot_id=chain_from,
@@ -309,6 +354,10 @@ async def generate_episode_video(
         shots = (await s.execute(
             select(DramaShot).where(DramaShot.episode_id == episode_id).order_by(DramaShot.idx)
         )).scalars().all()
+        episode_row = await s.get(DramaEpisode, episode_id)
+        project_row = await s.get(DramaProject, drama_id)
+        episode_idx = int(getattr(episode_row, "idx", 0) or 0)
+        target_duration = int(getattr(project_row, "duration_target_sec", 0) or 0)
 
     timeout = _timeout_seconds()
     video_dir = Path(settings.DATA_DIR) / "drama" / drama_id / "video"
@@ -350,6 +399,8 @@ async def generate_episode_video(
                     provider, shot, drama_id=drama_id, episode_id=episode_id,
                     owner_user_id=owner_user_id, video_dir=video_dir, timeout=timeout,
                     prev_shot=by_idx.get(shot.idx - 1), assets=asset_map,
+                    episode_idx=episode_idx,
+                    episode_shot_ids={sh.id for sh in shots},
                 )
         counts["done"] += 1
         if outcome == "ready":
@@ -360,6 +411,23 @@ async def generate_episode_video(
             counts["skipped"] += 1
         await _notify()
         return outcome
+
+    # G3 整集批前自检（只告警）：时长合计 / 多焦点 / 场号 / 链路成环
+    from .shots import focus_character_name
+    batch_issues = precheck.check_before_batch(
+        shots=[
+            {"id": sh.id, "idx": sh.idx, "scene_no": sh.scene_no,
+             "duration_sec": int(sh.duration_sec or 0),
+             "chain_from_shot_id": sh.chain_from_shot_id}
+            for sh in shots
+        ],
+        target_duration_sec=target_duration,
+        focus_names=[focus_character_name(sh, asset_map) for sh in shots],
+    )
+    for item in precheck.warnings_of(batch_issues):
+        logger.warning("[drama] 整集视频告警 episode=%s %s: %s",
+                       episode_id[:8], item["rule"], item["msg"])
+    await _merge_preflight(episode_id, batch_issues)
 
     results = await asyncio.gather(*[_run(s) for s in pending], return_exceptions=True)
     for item in results:
@@ -392,6 +460,13 @@ async def generate_shot_video(
         if shot is None:
             return {"status": "missing"}
         episode_id = shot.episode_id
+        episode_row = await s.get(DramaEpisode, episode_id)
+        episode_idx = int(getattr(episode_row, "idx", 0) or 0)
+        episode_shot_ids = {
+            int(x) for x in (await s.execute(
+                select(DramaShot.id).where(DramaShot.episode_id == episode_id)
+            )).scalars().all()
+        }
     if provider is None:
         await _set_video_status(shot_id, "pending_model")
         return {"status": "pending_model"}
@@ -414,6 +489,7 @@ async def generate_shot_video(
             provider, shot, drama_id=drama_id, episode_id=episode_id,
             owner_user_id=owner_user_id, video_dir=video_dir,
             timeout=_timeout_seconds(), prev_shot=prev, assets=asset_map,
+            episode_idx=episode_idx, episode_shot_ids=episode_shot_ids,
         )
     except Exception as e:  # noqa: BLE001  预算熔断等前置失败也要落到镜头状态
         logger.warning("[drama] 单镜补跑前置失败 shot=%s: %s: %s", shot_id, type(e).__name__, e)

@@ -1,0 +1,299 @@
+"""生成前自检规则库（W76）：纯函数，不读写数据库、不 import ORM、只用标准库。
+
+判定原则：
+- **L0**：谓词精确、没有歧义，命中就阻断生成（调用方抛 ValueError / 落 failed）；
+- **L1**：语义类判断误报率高，只告警并写 `drama_shots.preflight_warn_json`，不阻断。
+
+每个问题项统一结构：
+    {"where": "第1集·镜3", "rule": "g0_duration_sum", "kind": "L0", "msg": "中文可定位说明"}
+"""
+from __future__ import annotations
+
+import json
+import re
+from pathlib import Path
+
+# 与 services/drama/prompts.py 的映射保持同步（本模块只用标准库，故本地定义；
+# test_drama_precheck.py 有断言防止两处漂移）。
+EMOTIONS = (
+    "calm", "happy", "sad", "angry", "fearful", "surprised", "disgusted", "tense",
+)
+CAMERA_MOVES = ("static", "push_in", "pull_out", "pan", "tilt", "shake")
+
+#: 实测正常语速约 5 字/秒；超过 6 字/秒才认为台词塞不下
+MAX_CHARS_PER_SECOND = 6.0
+#: G0 时长合计允许偏差
+DURATION_SUM_TOLERANCE = 0.10
+#: G3 整集时长允许偏差
+BATCH_DURATION_TOLERANCE = 0.15
+
+_PNG = b"\x89PNG\r\n\x1a\n"
+_JPEG = b"\xff\xd8\xff"
+_QUOTE_RE = re.compile(r"「[^」]{1,200}」|“[^”]{1,200}”")
+_WS_RE = re.compile(r"\s+")
+
+
+def _issue(where: str, rule: str, kind: str, msg: str) -> dict:
+    return {"where": where, "rule": rule, "kind": kind, "msg": msg}
+
+
+def image_bytes_ok(data: bytes | None) -> bool:
+    """PNG/JPEG 魔数判定（video/image 通道实际都只接受这两种）。"""
+    if not data:
+        return False
+    return data.startswith(_PNG) or data.startswith(_JPEG)
+
+
+def first_frame_state(path: str | None) -> str:
+    """首帧文件状态：missing / not_image / ok（读取失败按 missing）。"""
+    if not path:
+        return "missing"
+    try:
+        data = Path(path).read_bytes()
+    except OSError:
+        return "missing"
+    return "ok" if image_bytes_ok(data) else "not_image"
+
+
+def raise_for_l0(issues: list[dict], *, header: str = "生成前自检未通过") -> None:
+    """把所有 L0 合并成一条可定位的 ValueError；无 L0 时不动。"""
+    blocked = [i for i in issues if i.get("kind") == "L0"]
+    if not blocked:
+        return
+    detail = "；".join(f"{i['where']}：{i['msg']}" for i in blocked)
+    raise ValueError(f"{header}：{detail}")
+
+
+def warnings_of(issues: list[dict]) -> list[dict]:
+    return [i for i in issues if i.get("kind") == "L1"]
+
+
+def merge_warnings(existing_json: str | None, issues: list[dict]) -> str:
+    """把 L1 问题并入已有告警 JSON（按 where+rule 去重），返回可落库字符串。"""
+    try:
+        existing = json.loads(existing_json or "[]")
+    except (ValueError, TypeError):
+        existing = []
+    if not isinstance(existing, list):
+        existing = []
+    seen = {(str(x.get("where")), str(x.get("rule"))) for x in existing
+            if isinstance(x, dict)}
+    out = list(existing)
+    for item in warnings_of(issues):
+        key = (str(item.get("where")), str(item.get("rule")))
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(item)
+    return json.dumps(out, ensure_ascii=False)
+
+
+def _line_text(shot) -> str:
+    total = 0
+    for line in (getattr(shot, "lines", None) or []):
+        text = getattr(line, "text", "") if not isinstance(line, dict) else line.get("text", "")
+        total += len(_WS_RE.sub("", str(text or "")))
+    return total
+
+
+# ---------------------------------------------------------------------------
+# G0：LLM 剧本输出后
+# ---------------------------------------------------------------------------
+
+def check_after_llm(result, *, idx: int, target_duration_sec: int) -> list[dict]:
+    """校验 ScriptResult（结构校验之后调用）：时长合计 / 漏台词 / 枚举 / 台词容量。"""
+    issues: list[dict] = []
+    shots = list(getattr(result, "shots", None) or [])
+    target = int(target_duration_sec or 0)
+
+    total = sum(int(getattr(s, "duration_sec", 0) or 0) for s in shots)
+    if target > 0 and abs(total - target) / float(target) > DURATION_SUM_TOLERANCE:
+        issues.append(_issue(
+            f"第{idx}集·镜合计", "g0_duration_sum", "L0",
+            f"各镜时长合计 {total} 秒，与目标 {target} 秒偏差超过 10%",
+        ))
+
+    for i, shot in enumerate(shots, 1):
+        where = f"第{idx}集·镜{i}"
+        duration = max(1, int(getattr(shot, "duration_sec", 5) or 5))
+
+        if not (getattr(shot, "lines", None) or []) and _QUOTE_RE.search(
+            str(getattr(shot, "scene_desc", "") or "")
+        ):
+            issues.append(_issue(
+                where, "g0_missing_lines", "L1",
+                "scene_desc 里有引号对白但 lines 为空，可能漏了台词",
+            ))
+
+        emotion = str(getattr(shot, "emotion", "") or "")
+        if emotion not in EMOTIONS:
+            issues.append(_issue(
+                where, "g0_emotion_enum", "L0",
+                f"emotion 非法：{emotion or '（空）'}，只能是 {'/'.join(EMOTIONS)}",
+            ))
+        camera = str(getattr(shot, "camera_move", "") or "")
+        if camera not in CAMERA_MOVES:
+            issues.append(_issue(
+                where, "g0_camera_enum", "L0",
+                f"camera_move 非法：{camera or '（空）'}，只能是 {'/'.join(CAMERA_MOVES)}",
+            ))
+
+        chars = _line_text(shot)
+        rate = chars / float(duration)
+        if rate > MAX_CHARS_PER_SECOND:
+            issues.append(_issue(
+                where, "g0_speech_rate", "L1",
+                f"台词 {chars} 字 / {duration} 秒 = {rate:.1f} 字/秒，超过 "
+                f"{MAX_CHARS_PER_SECOND:.0f} 字/秒，配音可能超长",
+            ))
+    return issues
+
+
+# ---------------------------------------------------------------------------
+# G1：分镜图生成前
+# ---------------------------------------------------------------------------
+
+def check_before_image(
+    *, scene_mode: bool, ref_images: list[bytes] | None,
+    truncated: bool = False,
+) -> list[dict]:
+    refs = list(ref_images or [])
+    issues: list[dict] = []
+    if scene_mode and not refs:
+        issues.append(_issue(
+            "本镜", "g1_scene_no_ref", "L0",
+            "scene 模式必须有参考图，当前 0 张（会静默降级成纯文字出图，角色必崩）",
+        ))
+    for i, data in enumerate(refs, 1):
+        if not image_bytes_ok(data):
+            issues.append(_issue(
+                f"参考图{i}", "g1_ref_not_image", "L0",
+                "参考图不是有效 PNG/JPEG（魔数不符），上传后模型无法读取",
+            ))
+    if truncated:
+        issues.append(_issue(
+            "本镜", "g1_ref_truncated", "L1",
+            f"参考图超过上限被截断（只保留前 4 张），一致性可能下降",
+        ))
+    return issues
+
+
+# ---------------------------------------------------------------------------
+# G2：视频生成前（最贵）
+# ---------------------------------------------------------------------------
+
+def check_before_video(
+    *, model: str, duration_max: int, duration_sec: int,
+    first_frame_path: str | None, video_prompt: str | None,
+    chain_from_shot_id: int | None, episode_shot_ids: set[int] | None,
+    shot_idx: int = 1, episode_idx: int = 1,
+) -> list[dict]:
+    issues: list[dict] = []
+    where = f"第{episode_idx}集·镜{shot_idx}"
+    dur = int(duration_sec or 0)
+
+    if duration_max > 0 and dur > int(duration_max):
+        issues.append(_issue(
+            where, "g2_duration_over_model", "L0",
+            f"模型 {model} 上限 {int(duration_max)} 秒，本镜 {dur} 秒，"
+            "请换模型或拆段（提交会被静默截成残片）",
+        ))
+
+    state = first_frame_state(first_frame_path)
+    if state == "missing":
+        issues.append(_issue(
+            where, "g2_first_frame_missing", "L0",
+            "首帧文件不存在（或不可读），图生视频无法提交",
+        ))
+    elif state == "not_image":
+        issues.append(_issue(
+            where, "g2_first_frame_not_image", "L0",
+            "首帧不是有效 PNG/JPEG（魔数不符），无法解码",
+        ))
+
+    if not str(video_prompt or "").strip():
+        issues.append(_issue(
+            where, "g2_empty_prompt", "L0",
+            "video_prompt 为空，视频模型缺少动作/运镜指令",
+        ))
+
+    if chain_from_shot_id is not None and episode_shot_ids is not None:
+        try:
+            chain_id = int(chain_from_shot_id)
+        except (TypeError, ValueError):
+            chain_id = -1
+        if chain_id not in {int(x) for x in episode_shot_ids}:
+            issues.append(_issue(
+                where, "g2_chain_not_same_episode", "L0",
+                f"chain_from_shot_id={chain_from_shot_id} 不是本集存在的镜头",
+            ))
+    return issues
+
+
+# ---------------------------------------------------------------------------
+# G3：整集视频批处理前
+# ---------------------------------------------------------------------------
+
+def check_before_batch(
+    *, shots: list[dict], target_duration_sec: int,
+    focus_names: list[str] | None = None,
+) -> list[dict]:
+    """shots 每项：{"id": int, "idx": int, "scene_no": str|None,
+    "duration_sec": int, "chain_from_shot_id": int|None}。"""
+    issues: list[dict] = []
+    items = list(shots or [])
+    target = int(target_duration_sec or 0)
+    total = sum(int(x.get("duration_sec") or 0) for x in items)
+    if target > 0 and abs(total - target) / float(target) > BATCH_DURATION_TOLERANCE:
+        issues.append(_issue(
+            "整集", "g3_duration_sum", "L1",
+            f"全镜合计 {total} 秒，与目标 {target} 秒偏差超过 15%",
+        ))
+
+    names = [str(n).strip() for n in (focus_names or []) if str(n or "").strip()]
+    if len(set(names)) > 1:
+        issues.append(_issue(
+            "整集", "g3_multi_focus", "L1",
+            f"本集出现 {len(set(names))} 个不同的清晰焦点角色（{('、'.join(sorted(set(names))))[:80]}），"
+            "需确认单焦点约束是否被破坏",
+        ))
+
+    nos = [str(x.get("scene_no") or "") for x in items if str(x.get("scene_no") or "")]
+    if len(set(nos)) != len(nos):
+        dup = sorted({n for n in nos if nos.count(n) > 1})
+        issues.append(_issue(
+            "整集", "g3_scene_dup", "L1", f"scene_no 重复：{('、'.join(dup))[:80]}",
+        ))
+    seqs: list[int] = []
+    for no in nos:
+        try:
+            seqs.append(int(no.split("-", 1)[1]))
+        except (IndexError, ValueError):
+            continue
+    ordered = list(dict.fromkeys(seqs))
+    if ordered:
+        expected = list(range(min(ordered), max(ordered) + 1))
+        if ordered != expected:
+            issues.append(_issue(
+                "整集", "g3_scene_gap", "L1",
+                f"scene_no 场序不连续：{('、'.join(map(str, ordered)))[:80]}",
+            ))
+
+    by_id = {int(x.get("id")): x.get("chain_from_shot_id") for x in items
+             if x.get("id") is not None}
+    for start in by_id:
+        seen: set[int] = set()
+        cur: int | None = start
+        while cur is not None and cur in by_id:
+            if cur in seen:
+                issues.append(_issue(
+                    "整集", "g3_chain_cycle", "L1",
+                    f"chain_from_shot_id 成环（涉及镜 id {start}）",
+                ))
+                break
+            seen.add(cur)
+            nxt = by_id.get(cur)
+            cur = int(nxt) if nxt is not None else None
+        if any(i["rule"] == "g3_chain_cycle" for i in issues):
+            break
+    return issues

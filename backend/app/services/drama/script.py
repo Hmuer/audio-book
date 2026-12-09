@@ -18,6 +18,7 @@ from ...core.config import settings
 from ...db.models import DramaAsset, DramaEpisode, DramaProject, DramaShot, DramaVolume
 from ...db.session import get_session_factory
 from . import facts as facts_mod
+from . import precheck
 from .prompts import CAMERA_MAP, EMOTION_MAP, SCRIPT_PROMPT, SCRIPT_SYSTEM
 from .schemas import ScriptResult, script_max_shots, validate_script_result
 from .usage import check_budget, estimate_cost, record_usage
@@ -432,6 +433,14 @@ async def generate_script(
                     scene_ids=scene_ids,
                     prop_ids=prop_ids,
                 )
+            # G0 生成前自检：L0 抛错（同一重试逻辑），L1 留到 persist_script 落库
+            precheck.raise_for_l0(
+                precheck.check_after_llm(
+                    result, idx=idx,
+                    target_duration_sec=int(project.duration_target_sec or 90),
+                ),
+                header=f"第{idx}集剧本自检未通过",
+            )
             return result
         except Exception as e:  # noqa: BLE001
             last = e
@@ -533,8 +542,16 @@ async def persist_script(
             if block.scene_asset_id is not None:
                 scene_chars_by_asset[int(block.scene_asset_id)] = chars
         rows = shots_for_persist(result)
+        g0_issues = precheck.check_after_llm(
+            result, idx=int(result.idx or 0),
+            target_duration_sec=int(result.target_duration_sec or 0),
+        )
         for i, spec in enumerate(rows, 1):
             warns = speaker_binding_warnings(spec, scene_chars, scene_chars_by_asset)
+            shot_preflight = [
+                x for x in precheck.warnings_of(g0_issues)
+                if x.get("where", "").endswith(f"镜{i}")
+            ]
             if warns:
                 logger.warning(
                     "[drama] 说话人绑定告警 episode=%s shot_idx=%d: %s",
@@ -554,6 +571,7 @@ async def persist_script(
                 duration_sec=int(spec.duration_sec or 5),
                 lines_json=jdump([line.model_dump() for line in spec.lines]),
                 speaker_warn_json=jdump(warns),
+                preflight_warn_json=jdump(shot_preflight),
                 image_status="pending",
                 audio_status="pending",
             ))

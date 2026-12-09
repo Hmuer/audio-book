@@ -14,6 +14,7 @@ from ...db.session import get_session_factory
 from .archive import archive_in_background, set_shot_key
 from .prompts import CAMERA_MAP, EMOTION_MAP, STYLE_BASE
 from .usage import check_budget, estimate_cost, record_usage
+from . import precheck
 from .util import aspect_size, fit_image_to, jdump, jload, sha256_short, stable_hash
 
 logger = logging.getLogger(__name__)
@@ -278,11 +279,31 @@ async def generate_shot_image(
         prompt = build_image_prompt(project, shot, assets)
         refs: list[bytes] = []
         manifest: list[dict] = []
+        candidates = 0
         if image_provider is not None and image_provider.supports_ref_images():
+            candidates = len(_ref_order(shot, assets, prev))
             refs, manifest = await asyncio.to_thread(
                 ref_images_and_manifest, shot, assets,
                 drama_id=drama_id, aspect=aspect, prev_shot=prev,
             )
+        # G1 分镜图前自检：L0（scene 模式 0 参考图 / 参考图坏图）阻断本镜出图
+        from .script import shot_mode
+        issues = precheck.check_before_image(
+            scene_mode=shot_mode() == "scene", ref_images=refs,
+            truncated=candidates > len(refs),
+        ) if image_provider is not None else []
+        shot.preflight_warn_json = precheck.merge_warnings(
+            shot.preflight_warn_json, issues,
+        )
+        blocked = [i for i in issues if i.get("kind") == "L0"]
+        if blocked:
+            shot.image_status = "failed"
+            shot.error = "生成前自检未通过：" + "；".join(
+                f"{i['where']}：{i['msg']}" for i in blocked
+            )
+            await s.commit()
+            logger.warning("[drama] 分镜图自检阻断 shot=%s: %s", shot_id, shot.error)
+            return
         ref_digest = "|".join(str(m.get("hash") or "") for m in manifest)
         seed = stable_hash(drama_id, shot.episode_id, shot.idx, ref_digest, seed_offset)
         shot.image_prompt = prompt
