@@ -14,6 +14,7 @@ from ...db.session import get_session_factory
 from .archive import archive_in_background, set_shot_key
 from .prompts import CAMERA_MAP, EMOTION_MAP, STYLE_BASE
 from .usage import check_budget, estimate_cost, record_usage
+from . import asset_states
 from . import precheck
 from .util import aspect_size, fit_image_to, jdump, jload, sha256_short, stable_hash
 
@@ -26,8 +27,13 @@ _SCENE_TYPE_HINT = {
 }
 
 
-def _locked(asset: DramaAsset) -> str:
-    return jload(asset.desc_json, {}).get("locked_prompt") or asset.name
+def _state_text(asset: DramaAsset, state: "asset_states.DramaAssetState | None") -> str:
+    """本镜该资产用的文字锚：状态版本的 locked_prompt 优先，空则回退资产自身。"""
+    return asset_states.state_prompt_text(asset, state)
+
+
+def _state_of(states, asset_id: int):
+    return (states or {}).get(int(asset_id))
 
 
 def focus_character_name(shot: DramaShot, assets: dict[int, DramaAsset] | None) -> str:
@@ -59,12 +65,16 @@ def single_focus_clause(focus_name: str = "") -> str:
 
 def build_image_prompt(
     project: DramaProject, shot: DramaShot, assets: dict[int, DramaAsset],
-    *, scene_mode: bool | None = None,
+    *, scene_mode: bool | None = None, states: dict | None = None,
 ) -> str:
     """文字锚（§8.3）：风格基底 + 本场核心瞬间 + 空间约束 + 角色/道具锁定 + 情绪/机位。
 
     scene 模式（一场一镜）下**不复述角色外观**：有参考图时冗长外观描述会与参考图抢
     权重，反而让模型重设角色。此时角色只保留名字与「外观以参考图为准」。
+
+    `states` 为本镜解析出的资产状态版本（{asset_id: DramaAssetState}，W78 由
+    `asset_states.resolve_shot_states` 按 `shot.asset_state_map_json` 计算）；
+    省略 = 全用资产自身字段，与 W78 之前完全一致。
     """
     if scene_mode is None:
         from .script import shot_mode  # 延迟导入：script 反向依赖本模块的常量
@@ -76,7 +86,7 @@ def build_image_prompt(
     scene = assets.get(shot.scene_asset_id) if shot.scene_asset_id else None
     if scene is not None and scene.kind == "scene":
         profile = jload(scene.profile_json, {})
-        parts.append(f"场景「{scene.name}」：{_locked(scene)}")
+        parts.append(f"场景「{scene.name}」：{_state_text(scene, _state_of(states, scene.id))}")
         constraints = (profile.get("action_constraints") or "").strip()
         if constraints:
             parts.append("空间限制：" + constraints)
@@ -99,15 +109,18 @@ def build_image_prompt(
         if asset is None:
             continue
         seen.add(key)
+        state = _state_of(states, asset.id)
+        clause = asset_states.state_label_clause(state)
+        body = _state_text(asset, state)
         if asset.kind == "character":
             if scene_mode:
-                parts.append(f"角色「{asset.name}」：外观、服装以参考图为准，不得改换")
+                parts.append(f"角色「{asset.name}」{clause}：外观、服装以参考图为准，不得改换")
             else:
-                parts.append(f"角色「{asset.name}」外观：{_locked(asset)}")
+                parts.append(f"角色「{asset.name}」外观{clause}：{body}")
         elif asset.kind == "prop":
-            parts.append(f"道具「{asset.name}」：{_locked(asset)}")
+            parts.append(f"道具「{asset.name}」{clause}：{body}")
         elif asset.kind == "scene":
-            parts.append(f"场景「{asset.name}」：{_locked(asset)}")
+            parts.append(f"场景「{asset.name}」{clause}：{body}")
 
     parts.append("情绪：" + EMOTION_MAP.get(shot.emotion or "calm", "平静"))
     parts.append("镜头：" + CAMERA_MAP.get(shot.camera_move or "static", "固定机位"))
@@ -128,22 +141,28 @@ def _fit_ref_to_aspect(data: bytes, aspect: str) -> bytes:
 
 
 def _asset_ref(
-    drama_id: str, asset: DramaAsset, aspect: str, cache: dict[int, bytes],
+    drama_id: str, asset: DramaAsset, aspect: str, cache: dict[tuple[int, int], bytes],
+    state: "asset_states.DramaAssetState | None" = None,
 ) -> bytes | None:
-    """读单个资产的参考图字节（按画幅拟合，落缓存文件避免反复 ffmpeg）。"""
-    if asset.id in cache:
-        return cache[asset.id]
-    path = (asset.image_path or "").strip()
+    """读单个资产（某状态版本）的参考图字节（按画幅拟合，落缓存文件避免反复 ffmpeg）。
+
+    状态版本用自己的 `image_path/image_status`；无状态行时回退资产字段（老数据）。
+    缓存键含状态行 id，避免换状态后命中旧缓存图。
+    """
+    state_key = int(getattr(state, "id", 0) or 0)
+    cache_key = (int(asset.id), state_key)
+    if cache_key in cache:
+        return cache[cache_key]
+    path, status = asset_states.state_image_ref(asset, state)
     if not path:
         return None
     src = Path(path)
     if not src.is_file():
         return None
-    status = str(getattr(asset, "status", "") or "")
     if status and status not in _REF_OK_STATUS:
         return None
     w, h = aspect_size(aspect)
-    out = Path(settings.DATA_DIR) / "drama" / drama_id / "ref_cache" / f"{asset.id}_{w}x{h}.png"
+    out = Path(settings.DATA_DIR) / "drama" / drama_id / "ref_cache" / f"{asset.id}_s{state_key}_{w}x{h}.png"
     try:
         if out.is_file() and out.stat().st_mtime >= src.stat().st_mtime:
             data = out.read_bytes()
@@ -153,13 +172,19 @@ def _asset_ref(
             out.write_bytes(data)
     except OSError:
         return None
-    cache[asset.id] = data
+    cache[cache_key] = data
     return data
 
 
-def _ref_order(shot: DramaShot, assets: dict[int, DramaAsset], prev_shot: DramaShot | None):
-    """参考图优先级：角色 > 场景 > 上一镜成图（链式） > 道具。"""
-    order: list[tuple[str, object]] = []
+def _ref_order(
+    shot: DramaShot, assets: dict[int, DramaAsset], prev_shot: DramaShot | None,
+    states: dict | None = None,
+):
+    """参考图优先级：角色 > 场景 > 上一镜成图（链式） > 道具。
+
+    返回 (来源, 资产/分镜, 状态版本或 None)——状态版本决定用哪张图。
+    """
+    order: list[tuple[str, object, object]] = []
     scene = assets.get(shot.scene_asset_id) if shot.scene_asset_id else None
     for aid in jload(shot.asset_ids_json, []) or []:
         try:
@@ -168,13 +193,13 @@ def _ref_order(shot: DramaShot, assets: dict[int, DramaAsset], prev_shot: DramaS
             continue
         asset = assets.get(key)
         if asset is not None and asset.kind == "character":
-            order.append(("character", asset))
+            order.append(("character", asset, _state_of(states, asset.id)))
     if scene is not None and scene.kind == "scene":
-        order.append(("scene", scene))
+        order.append(("scene", scene, _state_of(states, scene.id)))
     if prev_shot is not None and (prev_shot.image_path or "").strip():
         prev_path = Path(prev_shot.image_path)
         if prev_path.is_file() and (prev_shot.image_status or "") in _REF_OK_STATUS:
-            order.append(("prev_shot", prev_shot))
+            order.append(("prev_shot", prev_shot, None))
     for aid in jload(shot.asset_ids_json, []) or []:
         try:
             key = int(aid)
@@ -182,13 +207,13 @@ def _ref_order(shot: DramaShot, assets: dict[int, DramaAsset], prev_shot: DramaS
             continue
         asset = assets.get(key)
         if asset is not None and asset.kind == "prop":
-            order.append(("prop", asset))
+            order.append(("prop", asset, _state_of(states, asset.id)))
     return order
 
 
 def ref_images_and_manifest(
     shot: DramaShot, assets: dict[int, DramaAsset], *, drama_id: str = "",
-    aspect: str = "9:16", prev_shot: DramaShot | None = None,
+    aspect: str = "9:16", prev_shot: DramaShot | None = None, states: dict | None = None,
 ) -> tuple[list[bytes], list[dict]]:
     """参考图锚 + 清单：角色 + 主场景 + 道具全纳；同场非首镜追加上一镜成图。
 
@@ -197,9 +222,9 @@ def ref_images_and_manifest(
     """
     out: list[bytes] = []
     manifest: list[dict] = []
-    cache: dict[int, bytes] = {}
+    cache: dict[tuple[int, int], bytes] = {}
     did = drama_id or shot.drama_id
-    for source, obj in _ref_order(shot, assets, prev_shot)[:_MAX_REF_IMAGES]:
+    for source, obj, state in _ref_order(shot, assets, prev_shot, states)[:_MAX_REF_IMAGES]:
         if source == "prev_shot":
             try:
                 data = Path(obj.image_path).read_bytes()
@@ -215,24 +240,32 @@ def ref_images_and_manifest(
             })
             continue
         asset = obj
-        data = _asset_ref(did, asset, aspect, cache)
+        data = _asset_ref(did, asset, aspect, cache, state=state)
         if not data:
             continue
         out.append(data)
-        manifest.append({
+        entry: dict = {
             "source": source, "asset_id": int(asset.id), "shot_id": None,
-            "hash": sha256_short(data), "status": getattr(asset, "status", ""),
-        })
+            "hash": sha256_short(data),
+            "status": (str(getattr(state, "image_status", "") or "")
+                       or getattr(asset, "status", "")),
+        }
+        if state is not None:  # W78：记下用的是哪一版状态图，便于复现与追溯
+            entry["state_id"] = int(state.id)
+            entry["state_version"] = int(state.version or 1)
+            entry["state_key"] = str(state.state_key or "")
+            entry["state_label"] = state.label
+        manifest.append(entry)
     return out, manifest
 
 
 def ref_images_for_shot(
     shot: DramaShot, assets: dict[int, DramaAsset], *, drama_id: str = "",
-    aspect: str = "9:16", prev_shot: DramaShot | None = None,
+    aspect: str = "9:16", prev_shot: DramaShot | None = None, states: dict | None = None,
 ) -> list[bytes]:
     """兼容入口：只取参考图字节，不返回清单。"""
     return ref_images_and_manifest(
-        shot, assets, drama_id=drama_id, aspect=aspect, prev_shot=prev_shot,
+        shot, assets, drama_id=drama_id, aspect=aspect, prev_shot=prev_shot, states=states,
     )[0]
 
 
@@ -270,21 +303,25 @@ async def generate_shot_image(
         if shot is None:
             return
         assets = await load_assets(drama_id)
+        # W78：本镜锁定哪一版状态图（映射为空 → default 当前版本）
+        shot_states = asset_states.resolve_shot_states(
+            shot, await asset_states.load_states(drama_id),
+        )
         prev = (await s.execute(
             select(DramaShot).where(
                 DramaShot.episode_id == shot.episode_id, DramaShot.idx == shot.idx - 1,
             )
         )).scalar_one_or_none()
         await check_budget(s, drama_id)
-        prompt = build_image_prompt(project, shot, assets)
+        prompt = build_image_prompt(project, shot, assets, states=shot_states)
         refs: list[bytes] = []
         manifest: list[dict] = []
         candidates = 0
         if image_provider is not None and image_provider.supports_ref_images():
-            candidates = len(_ref_order(shot, assets, prev))
+            candidates = len(_ref_order(shot, assets, prev, shot_states))
             refs, manifest = await asyncio.to_thread(
                 ref_images_and_manifest, shot, assets,
-                drama_id=drama_id, aspect=aspect, prev_shot=prev,
+                drama_id=drama_id, aspect=aspect, prev_shot=prev, states=shot_states,
             )
         # G1 分镜图前自检：L0（scene 模式 0 参考图 / 参考图坏图）阻断本镜出图
         from .script import shot_mode
@@ -304,7 +341,9 @@ async def generate_shot_image(
             await s.commit()
             logger.warning("[drama] 分镜图自检阻断 shot=%s: %s", shot_id, shot.error)
             return
-        ref_digest = "|".join(str(m.get("hash") or "") for m in manifest)
+        ref_digest = "|".join(
+            f"{m.get('state_id') or 0}:{m.get('hash') or ''}" for m in manifest
+        )
         seed = stable_hash(drama_id, shot.episode_id, shot.idx, ref_digest, seed_offset)
         shot.image_prompt = prompt
         shot.image_seed = seed

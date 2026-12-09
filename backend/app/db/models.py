@@ -1078,6 +1078,40 @@ class DramaAsset(Base):
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow, onupdate=_utcnow)
 
 
+class DramaAssetState(Base):
+    """资产「剧情状态」的不可变图片版本（W78，方案 B：独立状态版本表）。
+
+    三个维度分离：角色身份（`drama_assets`）/ 剧情状态（本表 `state_key`）/
+    图片版本（本表一行）。一行 = 该状态的一个**不可变**版本，当前版本 =
+    同 (asset_id, state_key) 下 `MAX(version)`；分镜用 `asset_state_map_json`
+    锁定具体行 id，因此改当前状态不会回写历史镜头用过的图。
+
+    `locked_prompt` 为该状态出图用的文字锚（空 = 回退 `drama_assets.desc_json` 的
+    locked_prompt）；`overrides_json` 预留给结构化差异（服装/伤势等），本轮不参与 prompt。
+    """
+    __tablename__ = "drama_asset_states"
+    __table_args__ = (
+        UniqueConstraint("asset_id", "state_key", "version", name="ux_drama_asset_states_ver"),
+        Index("ix_drama_asset_states_asset_key", "asset_id", "state_key"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    asset_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("drama_assets.id", ondelete="CASCADE")
+    )
+    state_key: Mapped[str] = mapped_column(String(64))  # default | 服装/受伤/年龄等业务键
+    label: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    overrides_json: Mapped[str] = mapped_column(Text, default="{}")
+    locked_prompt: Mapped[str | None] = mapped_column(Text, nullable=True)
+    image_path: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    image_key: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    image_seed: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    image_status: Mapped[str] = mapped_column(String(16), default="pending")
+    version: Mapped[int] = mapped_column(Integer, default=1)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow, onupdate=_utcnow)
+
+
 class DramaShot(Base):
     """集内的一个分镜（图 / 音 / 视频最小单元）。"""
     __tablename__ = "drama_shots"
@@ -1116,6 +1150,9 @@ class DramaShot(Base):
     audio_warn: Mapped[str | None] = mapped_column(String(256), nullable=True)
     # 说话人绑定告警（JSON 数组：line_index / speaker_asset_id / text / note）
     speaker_warn_json: Mapped[str] = mapped_column(Text, default="[]")
+    # 本镜锁定的资产状态版本（W78）：{asset_id: drama_asset_states.id}；
+    # 空 = 回退该资产的 default 当前版本（旧分镜一律回退 default）
+    asset_state_map_json: Mapped[str] = mapped_column(Text, default="{}")
     # 本次出图实际使用的参考图清单（L1 契约断言 / 复现依据）：
     # [{"source":"character|scene|prop|prev_shot","asset_id":int|null,"shot_id":int|null,
     #   "hash":str,"width":int,"height":int}]

@@ -18,11 +18,12 @@ from pathlib import Path
 from sqlalchemy import select
 
 from ...core.config import settings
-from ...db.models import DramaAsset, DramaEpisode, DramaProject
+from ...db.models import DramaAsset, DramaAssetState, DramaEpisode, DramaProject
 from ...db.session import get_session_factory
-from .archive import archive_in_background, set_asset_key
+from .archive import archive_in_background, set_asset_state_key
 from .usage import check_budget, estimate_cost, record_usage
-from .util import fit_image_to, jload, stable_hash
+from .util import fit_image_to, stable_hash
+from . import asset_states
 from . import voice_casting
 
 logger = logging.getLogger(__name__)
@@ -123,24 +124,29 @@ def _frame_word(aspect_ratio: str | None) -> tuple[str, str]:
 
 def build_asset_prompt(
     asset: DramaAsset, project: DramaProject, *, aspect_ratio: str | None = None,
+    state: "asset_states.DramaAssetState | None" = None,
 ) -> tuple[str, str]:
     """按资产类型拼「英文风格锁 + 中文内容 + 中英负向词」，返回 (正向, 负向)。
 
     英文只做风格与技术控制，中文负责内容描述；两段都进 prompt，负向词同时以
     `negative_prompt` 参数下发（Gemini 通道认该字段，OpenAI 兼容通道忽略，故也写进正向）。
+
+    `state` 给出时按该状态版本的 `locked_prompt` 出图（W78）；为空回退资产自身的
+    locked_prompt，与 W78 之前完全一致。
     """
     kind = asset.kind if asset.kind in _STYLE_LOCK else "character"
-    locked = jload(asset.desc_json, {}).get("locked_prompt") or ""
+    locked = asset_states.state_prompt_text(asset, state)
     body = sanitize_locked_prompt(locked, asset.name)
     if not body:
         body = sanitize_locked_prompt(asset.name, asset.name)
+    state_clause = asset_states.state_label_clause(state)
     style_hint = str(project.style or "2D国漫厚涂").strip()
     frame_en, frame_zh = _frame_word(aspect_ratio if aspect_ratio is not None
                                     else getattr(project, "aspect_ratio", None))
     prompt = (
         f"{_STYLE_LOCK[kind].format(frame_en=frame_en)}. "
         f"画风：{style_hint}，{frame_zh}。"
-        + _CONTENT_TMPL[kind].format(body=body, frame_zh=frame_zh)
+        + _CONTENT_TMPL[kind].format(body=body + state_clause, frame_zh=frame_zh)
         + "。"
         + _NEGATIVE_ZH[kind]
     )
@@ -169,9 +175,14 @@ async def recommend_voice(gender: str, exclude: set[str]) -> str:
 
 async def generate_asset_image(
     drama_id: str, owner_user_id: int | None, asset_id: int, project: DramaProject,
-    seed_offset: int = 0,
+    seed_offset: int = 0, *, state_id: int | None = None,
 ) -> None:
-    """生成单条资产定妆图（seed 固定；重生成增 seed_offset）。道具不出图。"""
+    """生成单条资产定妆图（seed 固定；重生成增 seed_offset）。道具不出图。
+
+    `state_id` 指定要出图的状态版本；省略 = 该资产的 default 当前形态（W78）。
+    目标状态已有图时会先推进一个新版本（v2/v3…），图名
+    `asset_{asset_id}_state_{state_id}_v{version}.png`，旧版本文件永不覆盖。
+    """
     from ...ai.factory import get_image_provider
     from ...ai.image_context import media_gen_context
 
@@ -182,16 +193,23 @@ async def generate_asset_image(
             return
         await check_budget(s, drama_id)
         aspect = project.aspect_ratio or "9:16"
-        prompt, negative = build_asset_prompt(asset, project, aspect_ratio=aspect)
-        seed = stable_hash(drama_id, "asset", asset_id, prompt, seed_offset)
+        state = await asset_states.state_for_image(s, asset, state_id=state_id)
+        prompt, negative = build_asset_prompt(
+            asset, project, aspect_ratio=aspect, state=state,
+        )
+        seed = stable_hash(drama_id, "asset", asset_id, state.state_key, prompt, seed_offset)
+        # 先把状态版本行落盘，出图上下文与失败标记都按它定位（幂等键含版本）
+        target_state_id = int(state.id)
+        target_version = int(state.version or 1)
+        request_key = f"asset_{asset_id}_state_{target_state_id}_v{target_version}"
         await s.commit()
 
-    with media_gen_context(drama_id=drama_id, request_key=f"asset_{asset_id}", kind="asset"):
+    with media_gen_context(drama_id=drama_id, request_key=request_key, kind="asset"):
         image_provider = get_image_provider()
     if image_provider is None:
         raise RuntimeError("请先激活图片模型")
     try:
-        with media_gen_context(drama_id=drama_id, request_key=f"asset_{asset_id}", kind="asset"):
+        with media_gen_context(drama_id=drama_id, request_key=request_key, kind="asset"):
             data = await image_provider.generate(
                 prompt, aspect_ratio=aspect, negative_prompt=negative,
             )
@@ -201,17 +219,40 @@ async def generate_asset_image(
             asset = await s.get(DramaAsset, asset_id)
             if asset is not None:
                 asset.status = "failed"
-                await s.commit()
+            state = await s.get(DramaAssetState, target_state_id)
+            if state is not None:
+                # 本次为「已有图的状态」新开的空版本：失败就撤掉，
+                # 让当前版本回落到上一张好图（否则 MAX(version) 会指向一张空图）
+                if (not str(state.image_path or "").strip()
+                        and int(state.version or 1) > 1):
+                    await s.delete(state)
+                else:
+                    state.image_status = "failed"
+            await s.commit()
         raise RuntimeError(f"资产图生成失败：{type(e).__name__}: {e}") from e
 
     async with factory() as s:
         asset = await s.get(DramaAsset, asset_id)
         if asset is None:
             return
-        path = await _save_local_image(drama_id, "assets", asset_id, data)
-        asset.image_path = path
-        asset.image_seed = seed
-        asset.status = "imaged"
+        state = await s.get(DramaAssetState, target_state_id)
+        path = await _save_local_image(
+            drama_id, "assets", asset_id, data,
+            state_id=target_state_id, version=target_version,
+        )
+        if state is not None:
+            state.image_path = path
+            state.image_seed = seed
+            state.image_status = "imaged"
+            # default 状态同时回写资产字段：历史读取路径（分镜/媒体接口/归档）零改动
+            if state.state_key == asset_states.DEFAULT_STATE_KEY:
+                asset.image_path = path
+                asset.image_seed = seed
+                asset.status = "imaged"
+        else:  # 极老数据（无状态表）兜底
+            asset.image_path = path
+            asset.image_seed = seed
+            asset.status = "imaged"
         image_model = getattr(image_provider, "model", "") or "image"
         cost = estimate_cost("image", chars=0, calls=1, model=image_model)
         await record_usage(
@@ -219,9 +260,14 @@ async def generate_asset_image(
             kind="image", calls=1, chars=1, cost_cny=cost, owner_user_id=owner_user_id,
         )
         await s.commit()
+
+    def _on_key(k: str) -> None:
+        # 状态版本的 key 落到状态行；default 同时写资产（旧读取路径依赖它）
+        return set_asset_state_key(target_state_id, k)
+
     archive_in_background(
         drama_id, "asset", path, filename=Path(path).name,
-        on_key=lambda k: set_asset_key(asset_id, k),
+        on_key=_on_key,
     )
 
 
@@ -321,11 +367,31 @@ async def generate_episode_assets(
     }
 
 
-async def _save_local_image(drama_id: str, sub: str, asset_id: int, data: bytes) -> str:
+async def _save_local_image(
+    drama_id: str, sub: str, asset_id: int, data: bytes, *,
+    state_id: int | None = None, version: int = 1,
+) -> str:
+    """落盘定妆图。状态版本用 `asset_{asset_id}_state_{state_id}_v{version}.png`。
+
+    **禁止覆盖**：文件名由 (state_id, version) 决定，同状态新版本必然是另一个文件名；
+    万一同名文件已存在（异常重入），退到 `_r{n}` 后缀并告警，绝不静默覆盖旧图。
+    """
     from pathlib import Path
 
     base = Path(settings.DATA_DIR) / "drama" / drama_id / sub
     base.mkdir(parents=True, exist_ok=True)
-    p = base / f"asset_{asset_id}.png"
+    if state_id is None:
+        name = asset_states.legacy_image_filename(asset_id)
+    else:
+        name = asset_states.state_image_filename(asset_id, state_id, version)
+    p = base / name
+    if p.exists():
+        logger.warning("[drama] 定妆图目标文件已存在，改写副本避免覆盖: %s", p.name)
+        stem, suffix = p.stem, p.suffix
+        for i in range(1, 1000):
+            cand = base / f"{stem}_r{i}{suffix}"
+            if not cand.exists():
+                p = cand
+                break
     p.write_bytes(data)
     return str(p)

@@ -16,11 +16,13 @@ from typing import Awaitable, Callable
 from sqlalchemy import select
 
 from ...core.config import settings
-from ...db.models import DramaAsset, DramaEpisode, DramaShot
+from ...db.models import DramaAsset, DramaAssetState, DramaEpisode, DramaShot
 from ...db.session import get_session_factory
 from ..storage import get_storage
 
 logger = logging.getLogger(__name__)
+
+DEFAULT_STATE_KEY = "default"
 
 KIND_IMAGE = "image"
 KIND_AUDIO = "audio"
@@ -127,6 +129,21 @@ async def set_asset_key(asset_id: int, key: str) -> None:
         if asset is not None:
             asset.image_key = key
             await s.commit()
+
+
+async def set_asset_state_key(state_id: int, key: str) -> None:
+    """W78：把归档 key 写回状态版本行；default 状态同时写资产（旧读取路径依赖它）。"""
+    factory = get_session_factory()
+    async with factory() as s:
+        state = await s.get(DramaAssetState, state_id)
+        if state is None:
+            return
+        state.image_key = key
+        if state.state_key == DEFAULT_STATE_KEY:
+            asset = await s.get(DramaAsset, state.asset_id)
+            if asset is not None:
+                asset.image_key = key
+        await s.commit()
 
 
 async def set_episode_key(episode_id: str, key: str) -> None:

@@ -183,6 +183,8 @@ _DRAMA_SHOT_NEW_COLUMNS = {
     "ref_manifest_json": "TEXT DEFAULT '[]'",
     "preflight_warn_json": "TEXT DEFAULT '[]'",
     "chain_from_shot_id": "INTEGER",
+    # W78 资产状态版本：本镜锁定的 {asset_id: drama_asset_states.id}（空 = 回退 default）
+    "asset_state_map_json": "TEXT DEFAULT '{}'",
 }
 
 # 需要在旧库上补建的索引（SQLAlchemy 的 create_all 只对「新建的表」建索引，
@@ -322,6 +324,19 @@ _NEW_INDEXES: tuple[tuple[str, str, str], ...] = (
         "drama_assets",
         "CREATE UNIQUE INDEX IF NOT EXISTS ux_drama_assets_drama_kind_name "
         "ON drama_assets (drama_id, kind, name)",
+    ),
+    # W78 资产状态版本：业务键 (asset_id, state_key, version) 唯一 + 按资产取版本
+    (
+        "ux_drama_asset_states_ver",
+        "drama_asset_states",
+        "CREATE UNIQUE INDEX IF NOT EXISTS ux_drama_asset_states_ver "
+        "ON drama_asset_states (asset_id, state_key, version)",
+    ),
+    (
+        "ix_drama_asset_states_asset_key",
+        "drama_asset_states",
+        "CREATE INDEX IF NOT EXISTS ix_drama_asset_states_asset_key "
+        "ON drama_asset_states (asset_id, state_key)",
     ),
 )
 
@@ -516,6 +531,60 @@ def _backfill_drama_three_layer_sync(conn, tables) -> None:
                        type(e).__name__, e)
 
 
+def _backfill_drama_asset_states_sync(conn, tables) -> None:
+    """W78 旧库回填：每条既有资产补一条 default 状态（state_key='default', version=1）。
+
+    幂等：只处理「还没有任何状态行」的资产（NOT EXISTS 子查询），重复启动不重复插入。
+    字段来源：locked_prompt ← `desc_json.locked_prompt`；image_path / image_key /
+    image_seed ← 资产同名字段（default 状态首次沿用既有文件，不重出图）；
+    image_status：有图 imaged，无图 pending。
+    """
+    if "drama_assets" not in tables or "drama_asset_states" not in tables:
+        return
+    try:
+        rows = conn.execute(text(
+            "SELECT a.id, a.desc_json, a.image_path, a.image_key, a.image_seed "
+            "FROM drama_assets a WHERE NOT EXISTS ("
+            "SELECT 1 FROM drama_asset_states st WHERE st.asset_id = a.id)"
+        )).fetchall()
+    except Exception as e:  # noqa: BLE001 - 回填失败不阻断启动（读取侧有 default 回落）
+        logger.warning("[migrate] W78 资产状态回填读取失败: %s: %s", type(e).__name__, e)
+        return
+    if not rows:
+        return
+    from datetime import datetime as _dt
+
+    now = _dt.utcnow()
+    inserted = 0
+    for asset_id, desc_json, image_path, image_key, image_seed in rows:
+        locked = ""
+        try:
+            desc = json.loads(desc_json or "{}")
+        except (TypeError, ValueError):
+            desc = {}
+        if isinstance(desc, dict):
+            locked = str(desc.get("locked_prompt") or "")
+        has_image = bool(str(image_path or "").strip())
+        try:
+            conn.execute(text(
+                "INSERT INTO drama_asset_states "
+                "(asset_id, state_key, label, overrides_json, locked_prompt, image_path, "
+                " image_key, image_seed, image_status, version, created_at, updated_at) "
+                "VALUES (:aid, 'default', '默认', '{}', :locked, :path, :key, :seed, "
+                " :status, 1, :now, :now)"
+            ), {
+                "aid": asset_id, "locked": locked or None, "path": image_path,
+                "key": image_key, "seed": image_seed,
+                "status": "imaged" if has_image else "pending", "now": now,
+            })
+            inserted += 1
+        except Exception as e:  # noqa: BLE001 - 逐条容错
+            logger.warning("[migrate] W78 资产 %s 默认状态回填失败: %s: %s",
+                           asset_id, type(e).__name__, e)
+    if inserted:
+        logger.info("[migrate] W78 已为 %d 条资产 backfill default 状态 v1", inserted)
+
+
 def _migrate_existing_sync(conn) -> None:
     """检测旧 schema 的 jobs/projects/builds 表，自动 ALTER TABLE 补齐缺失字段。"""
     insp = inspect(conn)
@@ -605,6 +674,9 @@ def _migrate_existing_sync(conn) -> None:
 
     # W66：旧库回填卷归属 + text_status（幂等；新库无旧数据时是空操作）
     _backfill_drama_three_layer_sync(conn, tables)
+
+    # W78：旧库给每条资产补一条 default 状态版本（幂等；已有状态行的资产跳过）
+    _backfill_drama_asset_states_sync(conn, tables)
 
     # F-4：把老库的 Project.chapters_json 快照回填进 project_chapters（一行一章）。
     # 读取侧保留了 chapters_json 回落，所以这里失败只丢优化、不影响功能 —— 逐项目容错，
