@@ -320,9 +320,11 @@ def test_image_prompt_has_single_focus_clause(monkeypatch):
     prompt = shots.build_image_prompt(
         SimpleNamespace(style="2D国漫厚涂"), _shot(1, asset_ids_json="[10]"), {10: asset},
     )
-    assert "单焦点" in prompt
+    assert "单清晰脸防复制" in prompt
     assert "「张羽」" in prompt
     assert "严禁同一人物复制出现" in prompt
+    # W123 负向契约：旧的「其他在场人物一律虚化」不得再出现
+    assert "一律虚化" not in prompt
 
 
 def test_video_prompt_has_single_focus_clause(monkeypatch):
@@ -331,8 +333,9 @@ def test_video_prompt_has_single_focus_clause(monkeypatch):
     shot = _prompt_shot(scene_desc="擂台", duration_sec=20)
     shot.asset_ids_json = "[10]"
     prompt = video.build_video_prompt(shot, assets={10: asset})
-    assert "单焦点" in prompt and "「张羽」" in prompt
-    assert "严禁出现两个及以上清晰人物" in prompt
+    assert "单清晰脸防复制" in prompt and "「张羽」" in prompt
+    assert "严禁同一人物复制出现" in prompt
+    assert "角色面向镜头" not in prompt
 
 
 def test_single_focus_clause_without_character_is_generic():

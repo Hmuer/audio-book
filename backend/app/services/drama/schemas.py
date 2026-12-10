@@ -425,6 +425,9 @@ class ShotSpec(BaseModel):
     scene_tags: list[str] = Field(default_factory=list, alias="sceneTags")
     lighting_and_atmosphere: str = Field(default="", alias="lightingAndAtmosphere")
     audio_effects: str = Field(default="", alias="audioEffects")
+    # W123 站位与视线：只接受对象（枚举与 id 由 shot_language 编译期校验降级）
+    staging: dict = Field(default_factory=dict)
+    eyeline: dict = Field(default_factory=dict)
 
     @field_validator("scene_desc")
     @classmethod
@@ -486,6 +489,12 @@ class ShotSpec(BaseModel):
     @classmethod
     def _v_audio_effects(cls, v: str) -> str:
         return _text(v or "", "audioEffects", required=False, max_len=200)
+
+    @field_validator("staging", "eyeline")
+    @classmethod
+    def _v_blocking(cls, v: dict) -> dict:
+        """W123：只接受对象；非对象一律降级为空对象（由编译器补默认值，不阻断整镜）。"""
+        return v if isinstance(v, dict) else {}
 
     @field_validator("duration_sec")
     @classmethod

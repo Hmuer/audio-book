@@ -1169,6 +1169,10 @@ class DramaShot(Base):
         "lightingAndAtmosphere", Text, default="")
     audio_effects: Mapped[str] = mapped_column("audioEffects", Text, default="")
     shot_language_json: Mapped[str] = mapped_column(Text, default="{}")
+    # 站位与视线（W123）：shot_language_json.normalized.staging/eyeline 的 JSON 投影，
+    # 供 HITL 查询与旧字段兜底；空 {} = 渲染时按资产确定性补默认值
+    staging: Mapped[str] = mapped_column(Text, default="{}")
+    eyeline: Mapped[str] = mapped_column(Text, default="{}")
     # 链式续接来源：本镜首帧取自哪一镜成片尾帧（同场拆段 30+15 的第二段）
     chain_from_shot_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
     video_task_id: Mapped[str | None] = mapped_column(String(128), nullable=True)

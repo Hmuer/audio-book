@@ -163,6 +163,9 @@ def _shot_public(s: DramaShot) -> dict:
         "lighting_and_atmosphere": getattr(s, "lighting_and_atmosphere", ""),
         "audio_effects": getattr(s, "audio_effects", ""),
         "shot_language_json": jload(getattr(s, "shot_language_json", "{}"), {}),
+        # W123 站位与视线（顶层列是 normalized 的 JSON 投影；老数据 {} 由渲染期补默认）
+        "staging": jload(getattr(s, "staging", "{}"), {}),
+        "eyeline": jload(getattr(s, "eyeline", "{}"), {}),
         "audio_path": s.audio_path, "audio_status": s.audio_status,
         "audio_warn": s.audio_warn,
         "speaker_warnings": jload(s.speaker_warn_json, []),
@@ -732,6 +735,9 @@ class ShotPatch(BaseModel):
     lighting_and_atmosphere: str | None = None
     audio_effects: str | None = None
     shot_language_json: dict | None = None
+    # W123 站位与视线（None = 沿用旧值，避免旧前端提交把新字段清空）
+    staging: dict | None = None
+    eyeline: dict | None = None
 
 
 class ShotsPatchReq(BaseModel):
@@ -750,12 +756,30 @@ async def patch_shots(ep_id: str, req: ShotsPatchReq, user: User = Depends(get_c
             select(DramaShot).where(DramaShot.episode_id == ep_id)
         )).scalars().all()}
         old_by_id = dict(existing)
+        # W123：只有显式提交站位/视线时才做编译+校验，旧前端提交不受影响
+        blocking_requested = any(
+            x.staging is not None or x.eyeline is not None for x in req.shots
+        )
+        character_ids: set[int] = set()
+        if blocking_requested:
+            character_ids = {int(x) for x in (await s.execute(
+                select(DramaAsset.id).where(
+                    DramaAsset.drama_id == ep.drama_id, DramaAsset.kind == "character",
+                )
+            )).scalars().all()}
         # 整批重建：先删旧镜并 flush 释放 (episode_id, idx) 唯一索引，再按请求重建
         for shot in existing.values():
             await s.delete(shot)
         await s.flush()
         for i, spec in enumerate(req.shots, 1):
             old = old_by_id.get(spec.id) if spec.id else None
+            staging_val, eyeline_val = _normalized_shot_blocking(
+                spec, old, character_ids) if blocking_requested else (
+                spec.staging if spec.staging is not None
+                else jload(getattr(old, "staging", "{}"), {}),
+                spec.eyeline if spec.eyeline is not None
+                else jload(getattr(old, "eyeline", "{}"), {}),
+            )
             shot = DramaShot(
                 owner_user_id=user.id, drama_id=ep.drama_id, episode_id=ep_id, idx=i,
                 scene_no=(spec.scene_no or None),
@@ -781,6 +805,8 @@ async def patch_shots(ep_id: str, req: ShotsPatchReq, user: User = Depends(get_c
                 shot_language_json=jdump(spec.shot_language_json
                                          if spec.shot_language_json is not None
                                          else jload(getattr(old, "shot_language_json", "{}"), {})),
+                staging=jdump(staging_val or {}),
+                eyeline=jdump(eyeline_val or {}),
             )
             # 继承旧产物；改动过的镜图/音置 stale（产物保留，黄点提示重新生成）
             if old is not None:
@@ -808,6 +834,60 @@ def _audio_changed(old: DramaShot, spec: ShotPatch) -> bool:
     return (old.lines_json or "[]") != jdump(spec.lines or [])
 
 
+def _normalized_shot_blocking(
+    spec: ShotPatch, old: DramaShot | None, character_ids: set[int],
+) -> tuple[dict, dict]:
+    """HITL 提交的站位/视线：按真实角色 id 编译并逐项降级，非法字段绝不落库。
+
+    与设计 §5.7「ShotPatch 复用 schema 校验」对应：结构非法不报错阻断编辑，
+    而是回落到确定性默认值（用户可再次修改）。
+    """
+    from ..services.drama import shot_language as lang
+
+    lines = [x for x in (spec.lines or []) if isinstance(x, dict)]
+    speakers = [
+        int(ln.get("speaker_asset_id") or 0) for ln in lines
+        if ln.get("speaker_asset_id") is not None
+    ]
+    chars: list[int] = []
+    for raw in spec.asset_ids or []:
+        try:
+            aid = int(raw)
+        except (TypeError, ValueError):
+            continue
+        if aid in character_ids and aid not in chars:
+            chars.append(aid)
+    scene_type = lang.classify_scene(chars, speakers)
+    existing_staging = spec.staging if spec.staging is not None else jload(
+        getattr(old, "staging", "{}"), {})
+    existing_eyeline = spec.eyeline if spec.eyeline is not None else jload(
+        getattr(old, "eyeline", "{}"), {})
+    staging = lang.compile_staging(
+        scene_type, chars[0] if chars else None, chars, speakers,
+        existing=existing_staging or None,
+    )
+    eyeline = lang.compile_eyeline(
+        scene_type, staging, existing=existing_eyeline or None,
+        character_ids=chars, speaker_ids=speakers,
+    )
+    if lang.validate_blocking(staging, eyeline, chars, speakers):
+        staging = lang.default_staging(
+            scene_type, chars[0] if chars else None, chars, speakers)
+        eyeline = lang.default_eyeline(scene_type, staging)
+    return staging, eyeline
+
+
+def _blocking_differs(old: DramaShot, spec: ShotPatch) -> bool:
+    """站位/视线变化同样属于视觉变化：图与视频 stale，音频不受影响。"""
+    for col, field in (("staging", "staging"), ("eyeline", "eyeline")):
+        new_val = getattr(spec, field, None)
+        if new_val is None:      # None = 沿用旧值；{} 是显式重置，同样算变化
+            continue
+        if jload(getattr(old, col, "{}"), {}) != new_val:
+            return True
+    return False
+
+
 def _visual_changed(old: DramaShot, spec: ShotPatch) -> bool:
     """画面/表演/镜头语言变化 → 图与视频 stale。"""
     return (
@@ -816,6 +896,7 @@ def _visual_changed(old: DramaShot, spec: ShotPatch) -> bool:
         or (old.camera_move or "") != (spec.camera_move or "")
         or int(old.duration_sec or 5) != int(spec.duration_sec or 5)
         or jload(old.asset_ids_json, []) != list(spec.asset_ids or [])
+        or _blocking_differs(old, spec)
         or (getattr(old, "shot_size", "") or "") != (
             spec.shot_size if spec.shot_size is not None else (getattr(old, "shot_size", "") or ""))
         or (getattr(old, "character_action", "") or "") != (

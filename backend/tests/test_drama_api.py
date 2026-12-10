@@ -1,6 +1,7 @@
 """AI 漫剧 API 单测：创建/列表/集/阶段依赖链/HITL 乐观锁/状态/成本/降级。"""
 from __future__ import annotations
 
+import json
 import urllib.parse
 from datetime import UTC, datetime
 from pathlib import Path
@@ -703,3 +704,114 @@ async def test_drama_voices_and_patch_voice_tuning(_isolate_data_dir, admin_toke
         # 越界音高被 schema 拒绝
         r = await c.patch(f"/api/drama/assets/{char_id}", json={"voice_pitch": 99})
         assert r.status_code == 422
+
+
+@pytest.mark.asyncio
+async def test_shots_patch_sanitizes_staging_and_eyeline(_isolate_data_dir, admin_token):
+    """W123：HITL 提交的站位/视线按真实角色 id 编译、逐项降级后落库并透出。"""
+    from backend.app.db.session import get_session_factory
+
+    async with _client(admin_token) as c:
+        proj = await _create_project(c)
+        ep = await _add_episode(c, proj["id"])
+        async with get_session_factory()() as s:
+            s.add(DramaAsset(owner_user_id=1, drama_id=proj["id"], kind="character",
+                             name="沈砚", desc_json="{}", profile_json="{}"))
+            s.add(DramaAsset(owner_user_id=1, drama_id=proj["id"], kind="character",
+                             name="皇帝", desc_json="{}", profile_json="{}"))
+            await s.commit()
+            assets = (await s.execute(
+                select(DramaAsset).where(DramaAsset.drama_id == proj["id"])
+            )).scalars().all()
+            aid = {a.name: a.id for a in assets}
+            s.add(DramaShot(owner_user_id=1, drama_id=proj["id"], episode_id=ep["id"],
+                            idx=1, scene_desc="金銮殿", asset_ids_json=json.dumps(
+                                [aid["沈砚"], aid["皇帝"]]),
+                            scene_asset_id=None, staging="{}", eyeline="{}",
+                            lines_json=json.dumps([{"speaker_asset_id": aid["沈砚"],
+                                                    "text": "臣遵旨。", "emotion": "calm"}],
+                                                  ensure_ascii=False)))
+            await s.commit()
+
+        r = await c.get(f"/api/drama/episodes/{ep['id']}")
+        shot = r.json()["shots"][0]
+        assert shot["staging"] == {} and shot["eyeline"] == {}
+
+        r = await c.patch(f"/api/drama/episodes/{ep['id']}/shots", json={
+            "shots_version": 0,
+            "shots": [{
+                "id": shot["id"], "scene_no": None, "scene_desc": "金銮殿",
+                "lines": [{"speaker_asset_id": aid["沈砚"], "text": "臣遵旨。",
+                           "emotion": "calm"}],
+                "emotion": "calm", "camera_move": "static", "duration_sec": 20,
+                "asset_ids": [aid["沈砚"], aid["皇帝"]],
+                # 两张清晰正脸 + 未知资产 + 焦点正对镜头
+                "staging": {
+                    "mode": "over_shoulder", "focusAssetId": aid["沈砚"],
+                    "continuity": "keep_relative_positions",
+                    "participants": [
+                        {"assetId": aid["沈砚"], "screenPosition": "right_middle",
+                         "bodyFacing": "camera", "visibility": "single_clear_face"},
+                        {"assetId": aid["皇帝"], "screenPosition": "left_foreground",
+                         "bodyFacing": "right", "visibility": "single_clear_face"},
+                        {"assetId": 99999, "screenPosition": "background",
+                         "bodyFacing": "away", "visibility": "background_silhouette"},
+                    ],
+                },
+                # 对象指向自己 + 角度 88 + 允许直视镜头
+                "eyeline": {
+                    "mode": "partner", "fromAssetId": aid["沈砚"],
+                    "toAssetId": aid["沈砚"], "direction": "screen_right",
+                    "faceTurnDegrees": 88, "cameraContact": "allowed",
+                    "mouthVisibility": "unobstructed",
+                },
+            }],
+        })
+        assert r.status_code == 200, r.text
+
+        async with get_session_factory()() as s:
+            row = (await s.execute(
+                select(DramaShot).where(DramaShot.id == shot["id"])
+            )).scalar_one()
+            staging = json.loads(row.staging)
+            eyeline = json.loads(row.eyeline)
+            # 图/视频 stale（站位是视觉变化），音频不受影响
+            assert row.image_status == "stale"
+            assert row.video_status == "stale"
+
+        ids = [p["assetId"] for p in staging["participants"]]
+        assert 99999 not in ids
+        clear = [p for p in staging["participants"]
+                 if p["visibility"] == "single_clear_face"]
+        assert len(clear) == 1 and clear[0]["assetId"] == aid["沈砚"]
+        focus = next(p for p in staging["participants"]
+                     if p["assetId"] == aid["沈砚"])
+        assert focus["bodyFacing"] != "camera"
+        assert eyeline["toAssetId"] == aid["皇帝"]
+        assert eyeline["direction"] == "screen_left"
+        assert eyeline["cameraContact"] == "forbidden"
+        assert 20 <= eyeline["faceTurnDegrees"] <= 45
+
+        # 透出解析后的字段（前端可直接展示/编辑）
+        r = await c.get(f"/api/drama/episodes/{ep['id']}")
+        pub = r.json()["shots"][0]
+        assert pub["staging"]["mode"] == "over_shoulder"
+        assert pub["eyeline"]["mode"] == "partner"
+
+        # 旧前端不提交两字段时沿用旧值，不被清空
+        r = await c.patch(f"/api/drama/episodes/{ep['id']}/shots", json={
+            "shots_version": 1,
+            "shots": [{
+                "id": shot["id"], "scene_desc": "金銮殿（改）",
+                "asset_ids": [aid["沈砚"], aid["皇帝"]], "duration_sec": 20,
+                "lines": [{"speaker_asset_id": aid["沈砚"], "text": "臣遵旨。",
+                           "emotion": "calm"}],
+            }],
+        })
+        assert r.status_code == 200, r.text
+        async with get_session_factory()() as s:
+            row = (await s.execute(
+                select(DramaShot).where(DramaShot.id == shot["id"])
+            )).scalar_one()
+            assert json.loads(row.staging)["mode"] == "over_shoulder"
+            assert json.loads(row.eyeline)["mode"] == "partner"

@@ -92,10 +92,11 @@ def _shot_language(shot) -> dict:
 def build_video_prompt(
     shot: DramaShot, *, scene_mode: bool | None = None, assets: dict | None = None,
 ) -> str:
-    """图生视频提示词：首帧 + 场级景别路线 + 唯一主运镜 + 动作/台词时间轴。
+    """图生视频提示词：首帧 + 站位/视线 + 场级景别路线 + 唯一主运镜 + 动作/台词时间轴。
 
     场级一镜到底：景别路线来自 shot_language（GVLM 编译或旧字段降级），
-    不再无条件追加「全景→中景→近景」。
+    不再无条件追加「全景→中景→近景」。W123 起站位/视线排在景别之前，
+    避免模型把「推近」理解成「转向观众推近」。
     """
     if scene_mode is None:
         from .script import shot_mode
@@ -105,19 +106,38 @@ def build_video_prompt(
     beats = _line_beats(shot, dur)
     parts: list[str] = []
     normalized = _shot_language(shot)
+    lines: list = []
+    try:
+        lines = json.loads(shot.lines_json or "[]")
+    except (ValueError, TypeError):
+        lines = []
+    if not isinstance(lines, list):
+        lines = []
+
+    from .shot_language import continuity_clause, render_blocking_parts, render_video_parts
+    from .shots import (
+        asset_name_map, focus_character_name, shot_blocking, single_focus_clause,
+    )
+
+    blocking = shot_blocking(shot, assets)
+    names = asset_name_map(assets)
+    rendered_blocking = render_blocking_parts(
+        blocking["staging"], blocking["eyeline"], names)
+
+    def _append_blocking() -> None:
+        # 渲染句自带「过肩构图/视线」标签，不要再加前缀（会变成「视线：视线：」）
+        if rendered_blocking.get("staging"):
+            parts.append(rendered_blocking["staging"])
+        if rendered_blocking.get("eyeline"):
+            parts.append(rendered_blocking["eyeline"])
+
     if scene_mode:
         parts.append("以给定首帧为起点做图生视频，一镜到底的连续画面，全场不切镜、不换机位、不重新构图")
         if shot.scene_desc:
             parts.append("本场情节：" + shot.scene_desc)
+        _append_blocking()
         if normalized:
-            from .shot_language import render_video_parts
-
-            lines = []
-            try:
-                lines = json.loads(shot.lines_json or "[]")
-            except (ValueError, TypeError):
-                lines = []
-            rendered = render_video_parts(normalized, lines, dur)
+            rendered = render_video_parts(normalized, lines, dur, names)
             if rendered.get("shot_size_route"):
                 parts.append("景别路线：" + rendered["shot_size_route"])
             if rendered.get("camera_phrases"):
@@ -146,6 +166,7 @@ def build_video_prompt(
             )
     else:
         parts.append(f"以给定首帧图为起点做图生视频。画面：{shot.scene_desc or ''}")
+        _append_blocking()
         size = str(getattr(shot, "shot_size", "") or "").strip()
         if size:
             parts.append(f"景别：{size}")
@@ -155,16 +176,27 @@ def build_video_prompt(
         parts.append(f"运镜：{shot.camera_move}")
     if shot.emotion:
         parts.append(f"情绪基调：{shot.emotion}")
-    # 单焦点约束（实测：同框两个以上清晰角色，模型必然复制同一个人）
-    from .shots import focus_character_name, single_focus_clause
-
-    focus = focus_character_name(shot, assets) if assets is not None else ""
-    parts.append(single_focus_clause(focus))
-    parts.append(
+    # 单清晰脸 + 防克隆约束（实测：同框两个以上清晰角色，模型必然复制同一个人）
+    eyeline = blocking.get("eyeline") or {}
+    partner_id = eyeline.get("toAssetId")
+    partner_name = names.get(partner_id, "") if partner_id is not None else ""
+    parts.append(single_focus_clause(
+        focus_character_name(shot, assets) if assets is not None else "",
+        scene_type=blocking.get("sceneType", ""),
+        staging=blocking.get("staging"),
+        eyeline=eyeline,
+        partner_name=partner_name,
+    ))
+    continuity = continuity_clause(blocking.get("staging") or {}, eyeline)
+    tail = (
         f"时长 {dur} 秒；人物外观、服装、场景陈设、光线方向与首帧保持一致；"
-        "禁止换装、换景、镜面翻转、人物消失或新增人物；禁止跳切、反打、新机位"
+        "禁止换装、换景、镜面翻转、人物消失或新增人物"
     )
+    # 对话场把「禁止反打」改写成可执行正句；其它场沿用原句
+    tail += ("；" + continuity) if continuity else "；禁止跳切、反打、新机位"
+    parts.append(tail)
     return "。".join(x for x in parts if x.strip())
+
 
 def _extract_last_frame(video_path: str, out_path: Path) -> bool:
     """用 ffmpeg 取视频尾帧存为 PNG；失败返回 False（调用方回退原首帧）。"""
@@ -290,19 +322,48 @@ async def _verify_shot_dialogue(shot, local_path: str, *, episode_idx: int) -> d
     return result
 
 
+def dialogue_retry_hint(shot) -> str:
+    """台词重试追加句（纯函数，便于离线契约测试）。
+
+    W123：只纠正发音与完整度，不写任何朝向镜头的话术——重试不得改构图。
+    纯旁白（speaker 全为 0）改用旁白修正句，不要求人物口型。
+    """
+    raw_lines = jload(getattr(shot, "lines_json", "[]"), []) or []
+    if not isinstance(raw_lines, list):
+        return ""
+    lines = dialogue_check.line_texts(raw_lines)
+    if not lines:
+        return ""
+    entries = [
+        ln for ln in raw_lines
+        if isinstance(ln, dict) and str(ln.get("text") or "").strip()
+    ]
+    # 只有「显式写了 speaker_asset_id=0」才算纯旁白；缺字段的老数据按角色台词修正，
+    # 否则会误放宽成「不要求口型」。
+    explicit_zero = [ln for ln in entries if ln.get("speaker_asset_id") is not None]
+    speakers = [int(ln.get("speaker_asset_id") or 0) for ln in explicit_zero]
+    spoken = "／".join(lines)
+    if speakers and len(explicit_zero) == len(entries) and all(x == 0 for x in speakers):
+        return (
+            "。旁白完整性修正：保持首帧构图与人物朝向不变，完整清晰说出以下旁白，"
+            "不新增人物口播或口型要求：" + spoken
+        )
+    return (
+        "。台词完整性修正：严格保持首帧的站位、视线、景别和运镜不变，"
+        "不得改成正面口播或重新构图。当前说话焦点维持 20–45° 侧身并看向既定对话对象，"
+        "口部无遮挡，逐句完整说出以下台词，不得省略、不得含糊带过：" + spoken
+    )
+
+
 async def _retry_video_for_dialogue(
     provider, shot, *, drama_id: str, episode_id: str, video_dir: Path,
     timeout: int, prev_shot=None, assets: dict | None = None, token: str = "",
 ) -> tuple[str, str] | None:
     """台词覆盖不足时带纠正提示重生成一次（换幂等键，避免网关返回旧任务）。"""
-    lines = dialogue_check.line_texts(jload(shot.lines_json, []) or [])
-    if not lines:
+    hint = dialogue_retry_hint(shot)
+    if not hint:
         return None
     frame = _first_frame_path(shot, prev_shot, video_dir)
-    hint = (
-        "。台词完整性修正：角色面向镜头、口型清晰，逐句完整说出以下台词"
-        "（不得省略、不得含糊带过）：" + "／".join(lines)
-    )
     prompt = build_video_prompt(shot, assets=assets) + hint
     try:
         task_id = await provider.submit(

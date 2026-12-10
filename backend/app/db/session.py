@@ -191,6 +191,9 @@ _DRAMA_SHOT_NEW_COLUMNS = {
     "lightingAndAtmosphere": "TEXT NOT NULL DEFAULT ''",
     "audioEffects": "TEXT NOT NULL DEFAULT ''",
     "shot_language_json": "TEXT NOT NULL DEFAULT '{}'",
+    # W123 站位与视线（JSON 投影；老行读回 {}，渲染时确定性补默认值）
+    "staging": "TEXT NOT NULL DEFAULT '{}'",
+    "eyeline": "TEXT NOT NULL DEFAULT '{}'",
     "chain_from_shot_id": "INTEGER",
     # W78 资产状态版本：本镜锁定的 {asset_id: drama_asset_states.id}（空 = 回退 default）
     "asset_state_map_json": "TEXT DEFAULT '{}'",

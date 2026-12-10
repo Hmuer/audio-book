@@ -62,6 +62,9 @@ class MergedShot:
     lighting_and_atmosphere: str = ""
     audio_effects: str = ""
     shot_language: dict = field(default_factory=dict)
+    # W123 站位与视线（shot_language.normalized.staging/eyeline 的顶层投影）
+    staging: dict = field(default_factory=dict)
+    eyeline: dict = field(default_factory=dict)
 
 
 def shot_mode() -> str:
@@ -127,7 +130,7 @@ def split_lines_across(lines: list, parts: list[int]) -> list[list]:
     return buckets
 
 
-def merge_shots_to_scenes(result) -> list[MergedShot]:
+def merge_shots_to_scenes(result, *, character_ids: set[int] | None = None) -> list[MergedShot]:
     """scene 模式：同一场景内的逐镜合并成一个长镜，超出单段上限再均分。
 
     - 时长 = 场内各镜之和；台词按字数比例分到各段；
@@ -169,8 +172,25 @@ def merge_shots_to_scenes(result) -> list[MergedShot]:
         parts = split_duration(total, max_sec)
         buckets = split_lines_across(lines, parts)
         entry = (getattr(result, "_director", {}) or {}).get(key) or {}
+        # W123：本场出场角色（按资产顺序），用于站位默认焦点与场景分档；
+        # 不知道角色类型时留空，只用 speaker 分类（不把道具误当角色）
+        scene_chars: list[int] = []
+        if character_ids is not None:
+            for m in members:
+                for aid in (m.asset_ids or []):
+                    if int(aid) in character_ids and int(aid) not in scene_chars:
+                        scene_chars.append(int(aid))
+        # LLM（SCRIPT_PROMPT）给出的站位/视线：GVLM 行里没有时作为兜底输入
+        member_staging = next(
+            (m.staging for m in members
+             if isinstance(getattr(m, "staging", None), dict) and m.staging), None)
+        member_eyeline = next(
+            (m.eyeline for m in members
+             if isinstance(getattr(m, "eyeline", None), dict) and m.eyeline), None)
         # 先按整场编译一次，再按拆段窗口切片：避免每段复制整场动作/整场时间锚点
-        base = _scene_language_base(entry, members, total, lines, camera, desc)
+        base = _scene_language_base(
+            entry, members, total, lines, camera, desc, scene_chars,
+            member_staging, member_eyeline)
         offset = 0
         line_offset = 0
         for part_dur, part_lines in zip(parts, buckets):
@@ -196,7 +216,10 @@ def merge_shots_to_scenes(result) -> list[MergedShot]:
 
 
 def _scene_language_base(entry: dict, members: list, duration: int, lines: list,
-                         camera: str, desc: str) -> dict:
+                         camera: str, desc: str,
+                         character_ids: list[int] | None = None,
+                         existing_staging: dict | None = None,
+                         existing_eyeline: dict | None = None) -> dict:
     rows = entry.get("rows") or []
     cached = entry.get("normalized")
     if rows:
@@ -204,15 +227,40 @@ def _scene_language_base(entry: dict, members: list, duration: int, lines: list,
             scene_no=str(getattr(members[0], "scene_no", "") or ""),
             rows=rows, db_lines=lines, duration_sec=max(1, int(duration)),
             camera_hint=camera, scene_desc=desc,
+            character_ids=character_ids or [],
+            existing_staging=existing_staging, existing_eyeline=existing_eyeline,
         )
     if isinstance(cached, dict) and cached.get("shotSizeRoute"):
-        return _clamp_normalized(cached, max(1, int(duration)))
+        base = _clamp_normalized(cached, max(1, int(duration)))
+        if not base.get("staging") or not base.get("eyeline"):
+            # 旧缓存没有站位字段：确定性补齐，保证渲染期不依赖 GVLM
+            speakers = [
+                int(getattr(ln, "speaker_asset_id", 0) or 0) for ln in lines
+            ]
+            chars = list(character_ids or [])
+            scene_type = lang_mod.classify_scene(chars, speakers)
+            staging = lang_mod.compile_staging(
+                scene_type, chars[0] if chars else None, chars, speakers,
+                existing=(base.get("staging") if isinstance(base.get("staging"), dict)
+                          and base.get("staging") else existing_staging),
+            )
+            base = dict(base)
+            base["staging"] = staging
+            base["eyeline"] = lang_mod.compile_eyeline(
+                scene_type, staging,
+                existing=(base.get("eyeline") if isinstance(base.get("eyeline"), dict)
+                          and base.get("eyeline") else existing_eyeline),
+                character_ids=chars, speaker_ids=speakers,
+            )
+        return base
     return lang_mod.build_legacy_language({
         "scene_desc": desc,
         "camera_move": camera,
         "duration_sec": duration,
         "lines": lines,
-    })
+        "staging": existing_staging or {},
+        "eyeline": existing_eyeline or {},
+    }, character_ids=list(character_ids or []))
 
 
 def _clamp_normalized(normalized: dict, duration: int) -> dict:
@@ -267,14 +315,24 @@ def _language_columns(normalized: dict, entry: dict) -> dict:
             (normalized.get("lightingAndAtmosphere") or {}).get("base") or ""),
         "audio_effects": audio,
         "shot_language": payload,
+        # W123：顶层两列是 normalized 的同内容 JSON 投影（HITL/查询/旧字段兜底）
+        "staging": normalized.get("staging") or {},
+        "eyeline": normalized.get("eyeline") or {},
     }
 
 
-def shots_for_persist(result) -> list[MergedShot]:
+def shots_for_persist(result, *, character_ids: set[int] | None = None) -> list[MergedShot]:
     """按 DRAMA_SHOT_MODE 产出落库行：scene=合场，shot=原样一对多。"""
     if shot_mode() == "shot":
-        return [
-            MergedShot(
+        rows: list[MergedShot] = []
+        for sp in result.shots:
+            chars: list[int] = []
+            if character_ids is not None:
+                for aid in (sp.asset_ids or []):
+                    if int(aid) in character_ids and int(aid) not in chars:
+                        chars.append(int(aid))
+            normalized = lang_mod.build_legacy_language(sp, character_ids=chars)
+            rows.append(MergedShot(
                 scene_no=sp.scene_no,
                 scene_desc=sp.scene_desc or "",
                 asset_ids=[int(x) for x in (sp.asset_ids or [])],
@@ -292,13 +350,14 @@ def shots_for_persist(result) -> list[MergedShot]:
                     "schemaVersion": lang_mod.SCHEMA_VERSION,
                     "source": {"provider": "script", "status": "legacy"},
                     "raw": {"rows": []},
-                    "normalized": lang_mod.build_legacy_language(sp),
+                    "normalized": normalized,
                     "warnings": [],
                 },
-            )
-            for sp in result.shots
-        ]
-    return merge_shots_to_scenes(result)
+                staging=normalized.get("staging") or {},
+                eyeline=normalized.get("eyeline") or {},
+            ))
+        return rows
+    return merge_shots_to_scenes(result, character_ids=character_ids)
 
 
 def _outline_block(project: DramaProject, outline: dict | None) -> str:
@@ -589,6 +648,8 @@ async def generate_script(
                         result._director = await lang_mod.enhance_episode(
                             project, episode_id, int(result.idx or idx),
                             result.title or "", result.scenes, result.shots,
+                            character_ids=char_ids,
+                            character_names={int(a.id): a.name for a in characters},
                         )
                 except Exception as e:  # noqa: BLE001
                     logger.warning("[drama] 导演增强异常，降级: %s: %s",
@@ -929,14 +990,14 @@ async def persist_script(
                 scene_chars[block.scene_no] = chars
             if block.scene_asset_id is not None:
                 scene_chars_by_asset[int(block.scene_asset_id)] = chars
-        char_names = [
-            a.name for a in (await s.execute(
-                select(DramaAsset).where(
-                    DramaAsset.drama_id == drama_id, DramaAsset.kind == "character",
-                )
-            )).scalars().all()
-        ]
-        rows = shots_for_persist(result)
+        character_rows = (await s.execute(
+            select(DramaAsset).where(
+                DramaAsset.drama_id == drama_id, DramaAsset.kind == "character",
+            )
+        )).scalars().all()
+        char_names = [a.name for a in character_rows]
+        char_ids = {int(a.id) for a in character_rows}
+        rows = shots_for_persist(result, character_ids=char_ids)
         g0_issues = precheck.check_after_llm(
             result, idx=int(result.idx or 0),
             target_duration_sec=int(result.target_duration_sec or 0),
@@ -998,6 +1059,8 @@ async def persist_script(
                 lighting_and_atmosphere=spec.lighting_and_atmosphere or "",
                 audio_effects=spec.audio_effects or "",
                 shot_language_json=jdump(spec.shot_language or {}),
+                staging=jdump(spec.staging or {}),
+                eyeline=jdump(spec.eyeline or {}),
                 image_status="pending",
                 audio_status="pending",
             ))

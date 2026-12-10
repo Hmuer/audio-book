@@ -212,7 +212,24 @@ SCRIPT_PROMPT = """你是资深漫剧编剧与分镜导演。请为第 {idx} 集
       "lightingAndAtmosphere": "同场统一的主光方向、色温与氛围",
       "audioEffects": "至多一个必要音效",
       "duration_sec": 5,
-      "lines": [{{"speaker_asset_id": 1, "text": "台词", "emotion": "calm"}}]
+      "lines": [{{"speaker_asset_id": 1, "text": "台词", "emotion": "calm"}}],
+      "staging": {{
+        "mode": "over_shoulder",
+        "focusAssetId": 1,
+        "participants": [
+          {{"assetId": 1, "screenPosition": "right_middle", "bodyFacing": "left",
+            "visibility": "single_clear_face"}},
+          {{"assetId": 3, "screenPosition": "left_foreground", "bodyFacing": "right",
+            "visibility": "shoulder_back_blurred"}}
+        ],
+        "continuity": "keep_relative_positions"
+      }},
+      "eyeline": {{
+        "mode": "partner", "fromAssetId": 1, "toAssetId": 3,
+        "direction": "screen_left", "faceTurnDegrees": 35,
+        "allowedRangeDegrees": [20, 45], "cameraContact": "forbidden",
+        "mouthVisibility": "unobstructed"
+      }}
     }}
   ],
   "prev_summary": "本集结尾的前情摘要（供下一集用，≤500 字）"
@@ -234,10 +251,29 @@ SCRIPT_PROMPT = """你是资深漫剧编剧与分镜导演。请为第 {idx} 集
 9. shotSize 只能是 {shot_sizes}；同场应有一条景别路线，允许全程固定中景/近景，
    禁止机械套用「全景→中景→近景」；
 10. 场级最终画面是一镜到底：短镜只是导演构思，不得写跳切、反打、换机位；
+    同机位内允许过肩、肩背前景、三分之四侧身，不允许以「禁止反打」为由并排正脸摆拍；
     单角色以台词/微表情为主的场用 static，不要为了「结束有情绪」强行推镜；
 11. characterAction 每短镜只写一个主动作（可含一个微表情），同场可合并成 2–3 个节拍，
     不堆无意义动作；lightingAndAtmosphere 同场保持同一光向/色温，不逐镜换光；
-12. lines 仍是唯一的台词来源，不得在别的字段另写一套台词。
+12. lines 仍是唯一的台词来源，不得在别的字段另写一套台词；
+13. staging / eyeline（站位与视线，每镜必填）：
+    - 双人/多人对话必须给对视目标，禁止角色无对象地面向观众念台词；
+    - 只保留焦点一张清晰人脸（visibility=single_clear_face），其他角色用虚化肩背
+      （shoulder_back_blurred）/画外（offscreen）/远景剪影（background_silhouette），
+      不得为每人轮流出正脸；
+    - 说话焦点身体 3/4 侧向对象、面部相对镜头光轴 20–45°（默认 35°），
+      口部无遮挡、cameraContact 只能为 forbidden，严禁直视镜头；
+    - staging.mode 只能取 over_shoulder/side_profile/single/action/narration；
+      screenPosition 只能取 left_foreground/right_foreground/left_middle/right_middle/
+      center_middle/background/offscreen_left/offscreen_right；bodyFacing 只能取
+      left/right/camera/away/action_target；visibility 只能取 single_clear_face/
+      shoulder_back_blurred/background_silhouette/offscreen/full_body_action；
+      continuity 只能是 keep_relative_positions；
+    - 单人独白（mode=single）看向道具/动作目标/画外点，不默认看观众，不虚构第二个角色；
+    - 纯旁白（所有台词 speaker_asset_id=0）不要求人物口型，不得写「面对观众念旁白」；
+    - 对话双方不在同一空间（隔空传音、两地同时发生等）时 staging.mode 写 single，
+      对方只以 visibility=offscreen 的画外声音参与，不得同框过肩或给第二张正脸；
+    - staging/eyeline 只能引用上面「可用资产」里的真实 id，不能新增对话角色。
 """
 
 

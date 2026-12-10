@@ -50,17 +50,86 @@ def focus_character_name(shot: DramaShot, assets: dict[int, DramaAsset] | None) 
     return ""
 
 
-def single_focus_clause(focus_name: str = "") -> str:
-    """单焦点约束（实测必需：同框两个以上清晰角色，模型必然复制同一个人）。
+_ANTI_CLONE = (
+    "严禁同一人物复制出现（同框重复、镜像复制、多胞胎式重复、"
+    "画面里出现两个一模一样的角色）"
+)
 
-    一场一镜的 25–30 秒长镜头里出现复制人物即判废，因此 image / video prompt 都要带。
+
+def single_focus_clause(
+    focus_name: str = "", *, scene_type: str = "", staging: dict | None = None,
+    eyeline: dict | None = None, partner_name: str = "",
+) -> str:
+    """单清晰脸 + 防克隆约束（实测必需：同框两个以上清晰角色，模型必然复制同一个人）。
+
+    W123 重写：保留「只允许一张清晰正脸、禁止复制」，删掉把其他在场人物无差别
+    压成背影的旧措辞，改为按场景分档——对话场让对话对象以虚化肩背/画外声音承接，
+    焦点因此有可对视的对象，而不是被迫正对镜头。位置与视线细节由
+    `shot_language.render_blocking_parts()` 在更早的位置给出，这里只做最终护栏。
     """
     who = f"「{focus_name}」" if focus_name else "唯一主角"
+    if scene_type in ("dialogue", "over_shoulder", "side_profile"):
+        partner = f"「{partner_name}」" if partner_name else "对话对象"
+        return (
+            f"单清晰脸防复制：全场只允许 {who} 一张人脸清晰可辨。{partner}"
+            "只以左侧或右侧前景的虚化肩部、肩背、后脑入画，或仅以画外声音承接，"
+            "不展示第二张清晰人脸；其余在场人物仅作远景剪影。"
+            f"{_ANTI_CLONE}；禁止两人交换站位。"
+        )
+    if scene_type == "action":
+        return (
+            f"单清晰脸防复制：全场只允许 {who} 一张清晰人脸；本镜无角色台词，"
+            f"不要求口型。{_ANTI_CLONE}。"
+        )
+    if scene_type == "narration":
+        return (
+            f"单清晰脸防复制：全场只允许 {who} 一张清晰人脸可辨；本镜为旁白，"
+            f"不对人物口型提要求，人物不得转向镜头念旁白。{_ANTI_CLONE}。"
+        )
     return (
-        f"单焦点：画面只允许 {who} 一人清晰完整，其他在场人物一律虚化、只留背影或剪影，"
-        "不得给面部细节；严禁出现两个及以上清晰人物，严禁同一人物复制出现"
-        "（同框重复、镜像复制、多胞胎式重复、画面里出现两个一模一样的角色）"
+        f"单清晰脸防复制：全场只允许 {who} 一人清晰完整，不得虚构第二个对话角色；"
+        f"人物保持 20–45° 侧身、不直视镜头。{_ANTI_CLONE}。"
     )
+
+
+def character_ids_of(shot: DramaShot, assets: dict[int, DramaAsset] | None) -> list[int]:
+    """本镜出场角色 id（按资产顺序，供站位默认焦点使用）。"""
+    if not assets:
+        return []
+    out: list[int] = []
+    for aid in jload(getattr(shot, "asset_ids_json", "[]"), []) or []:
+        try:
+            key = int(aid)
+        except (TypeError, ValueError):
+            continue
+        asset = assets.get(key)
+        if asset is not None and asset.kind == "character" and key not in out:
+            out.append(key)
+    return out
+
+
+def asset_name_map(assets: dict[int, DramaAsset] | None) -> dict[int, str]:
+    return {int(a.id): str(a.name or "") for a in (assets or {}).values()}
+
+
+def shot_blocking(shot: DramaShot, assets: dict[int, DramaAsset] | None) -> dict:
+    """本镜站位/视线（顶层列优先，老数据确定性补默认）。"""
+    from . import shot_language
+
+    return shot_language.resolve_shot_blocking(shot, assets or {})
+
+
+def _blocking_parts(shot: DramaShot, assets: dict[int, DramaAsset] | None) -> dict:
+    from . import shot_language
+
+    blocking = shot_blocking(shot, assets)
+    return {
+        "blocking": blocking,
+        "rendered": shot_language.render_blocking_parts(
+            blocking["staging"], blocking["eyeline"], asset_name_map(assets)),
+        "continuity": shot_language.continuity_clause(
+            blocking["staging"], blocking["eyeline"]),
+    }
 
 
 def build_image_prompt(
@@ -113,6 +182,7 @@ def build_image_prompt(
             parts.append(hint)
 
     seen: set[int] = {scene.id} if scene is not None else set()
+    has_character = False
     for aid in jload(shot.asset_ids_json, []) or []:
         try:
             key = int(aid)
@@ -128,6 +198,7 @@ def build_image_prompt(
         clause = asset_states.state_label_clause(state)
         body = _state_text(asset, state)
         if asset.kind == "character":
+            has_character = True
             if scene_mode:
                 parts.append(f"角色「{asset.name}」{clause}：外观、服装以参考图为准，不得改换")
             else:
@@ -146,7 +217,28 @@ def build_image_prompt(
     parts.append("镜头：" + CAMERA_MAP.get(shot.camera_move or "static", "固定机位"))
     if scene_mode:
         parts.append("构图：同一空间内连续布景，不拼接、不叠多视图、不加文字与标注")
-    parts.append(single_focus_clause(focus_character_name(shot, assets)))
+    # W123：定妆图只锁身份，不继承正面站姿（assets.py 的 looking forward 只作身份参考）
+    if has_character:
+        parts.append(
+            "定妆图仅提供五官、发型、服装与身份参考，不继承其正面站姿、视线方向和"
+            "镜头关系，本镜一律以站位与视线约束为准"
+        )
+    blocked = _blocking_parts(shot, assets)
+    rendered = blocked["rendered"]
+    if rendered.get("staging"):
+        parts.append(rendered["staging"])
+    if rendered.get("eyeline"):
+        parts.append(rendered["eyeline"])
+    eyeline = blocked["blocking"].get("eyeline") or {}
+    partner_id = eyeline.get("toAssetId")
+    partner_name = asset_name_map(assets).get(partner_id, "") if partner_id is not None else ""
+    parts.append(single_focus_clause(
+        focus_character_name(shot, assets),
+        scene_type=blocked["blocking"].get("sceneType", ""),
+        staging=blocked["blocking"].get("staging"),
+        eyeline=eyeline,
+        partner_name=partner_name,
+    ))
     return "。".join(p for p in parts if p)
 
 
@@ -196,6 +288,36 @@ def _asset_ref(
     return data
 
 
+def _prev_ref_compatible(
+    shot: DramaShot, prev_shot: DramaShot, assets: dict[int, DramaAsset],
+    blocking: dict,
+) -> bool:
+    """对话场上一镜参考图是否可用：同场号、焦点一致、双方左右位置一致。
+
+    旧正面首帧（朝向/站位不兼容）直接跳过，避免把「正对镜头」的构图链式继承下去。
+    """
+    if prev_shot is None:
+        return False
+    if (getattr(shot, "scene_no", None) or "") != (getattr(prev_shot, "scene_no", None) or ""):
+        return False
+    prev_blocking = shot_blocking(prev_shot, assets)
+    cur_st = blocking.get("staging") or {}
+    prev_st = prev_blocking.get("staging") or {}
+    if cur_st.get("mode") != prev_st.get("mode"):
+        return False
+    if cur_st.get("focusAssetId") != prev_st.get("focusAssetId"):
+        return False
+
+    def _positions(staging: dict) -> dict:
+        return {
+            p.get("assetId"): p.get("screenPosition")
+            for p in staging.get("participants") or []
+            if p.get("visibility") != "offscreen"
+        }
+
+    return _positions(cur_st) == _positions(prev_st)
+
+
 def _ref_order(
     shot: DramaShot, assets: dict[int, DramaAsset], prev_shot: DramaShot | None,
     states: dict | None = None,
@@ -203,31 +325,44 @@ def _ref_order(
     """参考图优先级：角色 > 场景 > 上一镜成图（链式） > 道具。
 
     返回 (来源, 资产/分镜, 状态版本或 None)——状态版本决定用哪张图。
+    W123：双人/多人对话场改为「焦点角色 > 主场景 > 兼容的上一镜 > 道具」，
+    非焦点角色的正面定妆图默认不进参考图，避免强化第二张正脸。
     """
     order: list[tuple[str, object, object]] = []
     scene = assets.get(shot.scene_asset_id) if shot.scene_asset_id else None
+    characters: list[DramaAsset] = []
+    props: list[DramaAsset] = []
     for aid in jload(shot.asset_ids_json, []) or []:
         try:
             key = int(aid)
         except (TypeError, ValueError):
             continue
         asset = assets.get(key)
-        if asset is not None and asset.kind == "character":
-            order.append(("character", asset, _state_of(states, asset.id)))
+        if asset is None:
+            continue
+        if asset.kind == "character":
+            characters.append(asset)
+        elif asset.kind == "prop":
+            props.append(asset)
+    blocking = shot_blocking(shot, assets)
+    is_dialogue = blocking.get("sceneType") == "dialogue"
+    if is_dialogue:
+        focus_id = blocking.get("focusAssetId")
+        focus = [a for a in characters if int(a.id) == focus_id]
+        order.extend(("character", a, _state_of(states, a.id)) for a in focus)
+    else:
+        order.extend(("character", a, _state_of(states, a.id)) for a in characters)
     if scene is not None and scene.kind == "scene":
         order.append(("scene", scene, _state_of(states, scene.id)))
     if prev_shot is not None and (prev_shot.image_path or "").strip():
         prev_path = Path(prev_shot.image_path)
-        if prev_path.is_file() and (prev_shot.image_status or "") in _REF_OK_STATUS:
+        ready = (prev_shot.image_status or "") in _REF_OK_STATUS
+        compatible = True if not is_dialogue else _prev_ref_compatible(
+            shot, prev_shot, assets, blocking)
+        if ready and compatible and prev_path.is_file():
             order.append(("prev_shot", prev_shot, None))
-    for aid in jload(shot.asset_ids_json, []) or []:
-        try:
-            key = int(aid)
-        except (TypeError, ValueError):
-            continue
-        asset = assets.get(key)
-        if asset is not None and asset.kind == "prop":
-            order.append(("prop", asset, _state_of(states, asset.id)))
+    for asset in props:
+        order.append(("prop", asset, _state_of(states, asset.id)))
     return order
 
 

@@ -847,7 +847,8 @@ NOVEL_TTS_HOME="${NOVEL_TTS_HOME:-$HOME/.novel-tts}" \
   用 pypinyin 去声调后与剧本台词算「最长公共子串覆盖率」——同音误判（低劣/低裂、玉符/御夫、测灵根/侧铃根）
   不影响判定；单句低于 `DRAMA_DIALOGUE_MIN_COVERAGE`（默认 0.7）判不达标。**两档护栏（W110）**：
   低于 `DRAMA_DIALOGUE_REGEN_COVERAGE`（默认 0.45）才算「确实没说」，带纠正提示
-  （「角色面向镜头、口型清晰、逐句完整说出以下台词」）重生成 **1 次**（换幂等键、成本照记），
+  （W123 起为「严格保持首帧站位/视线/景别/运镜不变，不得改成正面口播或重新构图，逐句完整说出
+  以下台词」；纯旁白改用「旁白完整性修正」，不要求人物口型）重生成 **1 次**（换幂等键、成本照记），
   仍不达标才 `video_status=dialogue_failed`；0.45–0.7 的灰色区（大概率 ASR 异读或叙事包装句）
   **不重生成**，标 `video_status=dialogue_warn` 并在 `preflight_warn_json` 记低覆盖句与分数，
   照常进 compose（`dialogue_warn` 与 `ready` 同等视为可用）。存在 `dialogue_failed` 镜时
@@ -974,6 +975,21 @@ NOVEL_TTS_HOME="${NOVEL_TTS_HOME:-$HOME/.novel-tts}" \
   shot_language_json`（含原始 rows、normalized、source、requestHash），`video.py`/`shots.py`
   只消费编译结果；旧数据无字段时走 `build_legacy_language()` 回退句。GVLM 超时/畸形/未配置
   一律降级主剧本，不阻断整集；同一 requestHash 重试优先复用已存结果。
+- **站位与视线（W123，角色朝向修复）**：只保留**一张清晰人脸**（防角色复制约束不变），但这张脸
+  必须朝交流对象而不是观众。`shot_language.classify_scene()` 由画面角色数 + 非零 speaker 数确定性
+  分出 `dialogue/monologue/action/narration`；`compile_staging()/compile_eyeline()` 给默认契约——
+  对话场焦点 `right_middle/朝左`、对象 `left_foreground/虚化肩背`（或画外声音），说话焦点面部
+  相对镜头光轴 **20–45°（默认 35°）**、`cameraContact=forbidden`（严禁直视镜头/对观众口播）、
+  `mouthVisibility=unobstructed`；单人独白看向动作目标或画外点、不虚构第二人；纯旁白不要求口型。
+  契约落 `drama_shots.staging` / `drama_shots.eyeline`（JSON 投影，与
+  `shot_language_json.normalized` 同源；旧库启动自动 `ALTER TABLE` 加列，老行读回 `{}` 并由编译器
+  补默认值，**不迁移、不自动重跑旧产物**）。首帧 prompt 追加「定妆图仅提供五官/发型/服装/身份参考，
+  不继承其正面站姿、视线方向和镜头关系」；`单清晰脸防复制` 句按场景分档，不再输出「其他在场人物
+  一律虚化/只留背影」。参考图顺序在对话场改为「焦点角色 > 主场景 > 兼容的上一镜 > 道具」，
+  非焦点角色的正面定妆图不进参考图；上一镜仅在同一场号、同一焦点、双方左右位置一致时才续用。
+  对话场的「禁止反打」改写为可执行正句（同一机位保持相对站位、不切镜/不反打/不交换站位）。
+  `PROMPT_VERSION=w122-facing-1` 使旧导演缓存自然失效；`staging/eyeline` 经
+  `GET /episodes/{ep}` 的 shots 与 `PATCH` 透出（改动即让该镜图/视频 stale，音频不受影响）。
 - **LibTV CLI 通道（参考图一致性，W71）**：`DRAMA_IMAGE_PROVIDER=libtv` 时漫剧分镜图/定妆图
   改走本地 `libtv` CLI 画布（`LIBTV_CLI_PATH`，默认 `/root/.libtv/libtv`）：
   `upload` 参考图 → `node create -t image --left ... --run`（同步到终态）→ `download` 取回；
