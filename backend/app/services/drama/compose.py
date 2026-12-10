@@ -146,7 +146,12 @@ async def compose_storyboard_mp4(
     if not out.is_file():
         raise RuntimeError("合成产物未生成")
 
-    _finalize_compose(out, drama_id, episode_id, variant, aspect_ratio, shots)
+    cues = compute_cues(shots)
+    burned = _burn_subtitles_enabled() and bool(cues)
+    if burned:
+        await asyncio.to_thread(_burn_subtitles, out, cues, w, h)
+        await asyncio.to_thread(_verify_subtitle_burn, out, cues, w, h)
+    _finalize_compose(out, drama_id, episode_id, variant, aspect_ratio, shots, cues=cues)
     return str(out)
 
 
@@ -183,12 +188,211 @@ def scene_map(shots) -> list[dict]:
     return out
 
 
+# =====================================================================
+# 字幕烧录（W98）：ASS 渲染 → ffmpeg ass 滤镜烧进画面 + 底部字幕区自检
+# =====================================================================
+
+_ASS_FONT = "Noto Sans CJK SC"
+#: 字幕区自检阈值：底部 20% 灰度的方差低于它 → 疑似没烧上/被画面吃掉（只告警）
+_SUBTITLE_MIN_VARIANCE = 120.0
+_ASS_CLOSING_PUNCT = "，。！？、；：」』）】…—,.!?;:)]}"
+
+
+def _burn_subtitles_enabled() -> bool:
+    return bool(getattr(settings, "DRAMA_BURN_SUBTITLES", True))
+
+
+def _ass_ts(ms: int) -> str:
+    """毫秒 → ASS 时间戳 H:MM:SS.cc（厘秒）。"""
+    cs = max(0, int(round(int(ms) / 10)))
+    h, rem = divmod(cs, 360000)
+    m, rem = divmod(rem, 6000)
+    s, c = divmod(rem, 100)
+    return f"{h}:{m:02d}:{s:02d}.{c:02d}"
+
+
+def _char_units(ch: str) -> float:
+    """排版宽度（以字号为 1em）：中文/全角 1em，ASCII 约 0.55em，空格 0.35em。"""
+    if ch.isspace():
+        return 0.35
+    return 0.55 if ord(ch) < 128 else 1.0
+
+
+def _ass_escape(text: str) -> str:
+    """转义 ASS 控制符，避免台词里的 { } \\ 被当成样式标签。"""
+    return (str(text or "")
+            .replace("\\", "＼")
+            .replace("{", "｛")
+            .replace("}", "｝"))
+
+
+def _wrap_subtitle_lines(text: str, max_units: float) -> list[str]:
+    """按可用宽度折行；中文按 1em 计，行首不留收尾标点。"""
+    lines: list[str] = []
+    for para in _ass_escape(text).split("\n"):
+        cur: list[str] = []
+        used = 0.0
+        for ch in para:
+            unit = _char_units(ch)
+            if cur and used + unit > max_units and ch not in _ASS_CLOSING_PUNCT:
+                lines.append("".join(cur).strip())
+                cur, used = [], 0.0
+            cur.append(ch)
+            used += unit
+        if cur:
+            lines.append("".join(cur).strip())
+    return [x for x in lines if x]
+
+
+def _split_cue(cue: tuple[int, int, str], max_units: float) -> list[tuple[int, int, str]]:
+    """把一条 cue 折成 ≤2 行；超长时在同一时间窗内按字数比例拆成多条，不延长时长。"""
+    start, end, text = cue
+    lines = _wrap_subtitle_lines(text, max_units)
+    if not lines:
+        return []
+    if len(lines) <= 2:
+        return [(start, end, "\\N".join(lines))]
+    chunks = [lines[i:i + 2] for i in range(0, len(lines), 2)]
+    weights = [max(1, sum(len(x) for x in chunk)) for chunk in chunks]
+    total = sum(weights)
+    out: list[tuple[int, int, str]] = []
+    cursor = start
+    acc = 0
+    for i, (chunk, weight) in enumerate(zip(chunks, weights)):
+        acc += weight
+        seg_end = end if i == len(chunks) - 1 else start + round((end - start) * acc / total)
+        if seg_end <= cursor:
+            seg_end = cursor + 1
+        out.append((cursor, min(seg_end, end), "\\N".join(chunk)))
+        cursor = seg_end
+    return [x for x in out if x[1] > x[0]]
+
+
+def subtitle_layout(w: int, h: int) -> dict:
+    """按画幅算字幕排版：字号随短边、左右 24–32px、底部安全区约 h*7%。"""
+    short = max(1, min(int(w), int(h)))
+    font = max(28, round(short * 0.0583))  # 720 短边 → 42px（40–44 区间）
+    return {
+        "font_size": font,
+        "outline": max(2.0, round(font * 0.06, 1)),   # 42 → 2.5px
+        "shadow": max(1.0, round(font * 0.035, 1)),   # 42 → 1.5px
+        "margin_lr": max(24, min(32, round(int(w) * 0.025))),
+        "margin_v": max(24, round(int(h) * 0.07)),
+        "max_units": max(4.0, (int(w) - 2 * max(24, min(32, round(int(w) * 0.025))))
+                         / float(font)),
+    }
+
+
+def render_ass(cues: list[tuple[int, int, str]], w: int, h: int) -> str:
+    """生成 ASS v4.00+ 字幕文本；Style 行严格 23 个字段（libass 少一个就整条丢弃）。"""
+    layout = subtitle_layout(w, h)
+    font = layout["font_size"]
+    header = [
+        "[Script Info]",
+        "Title: AI Manga",
+        "ScriptType: v4.00+",
+        f"PlayResX: {int(w)}",
+        f"PlayResY: {int(h)}",
+        "WrapStyle: 2",
+        "ScaledBorderAndShadow: yes",
+        "YCbCr Matrix: TV.601",
+        "",
+        "[V4+ Styles]",
+        # 23 个字段：Name, Fontname, Fontsize, Primary, Secondary, Outline,
+        # Back, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing,
+        # Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR,
+        # MarginV, Encoding
+        "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, "
+        "OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, "
+        "ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, "
+        "Alignment, MarginL, MarginR, MarginV, Encoding",
+        (
+            f"Style: Default,{_ASS_FONT},{font},&H00FFFFFF,&H000000FF,"
+            f"&H00000000,&H80000000,0,0,0,0,100,100,0,0,1,"
+            f"{layout['outline']},{layout['shadow']},2,"
+            f"{layout['margin_lr']},{layout['margin_lr']},{layout['margin_v']},1"
+        ),
+        "",
+        "[Events]",
+        "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
+    ]
+    events: list[str] = []
+    for cue in cues:
+        for start, end, text in _split_cue(cue, layout["max_units"]):
+            events.append(
+                f"Dialogue: 0,{_ass_ts(start)},{_ass_ts(end)},Default,,0,0,0,,{text}"
+            )
+    return "\n".join(header + events) + "\n"
+
+
+def _burn_subtitles(out: Path, cues: list[tuple[int, int, str]], w: int, h: int) -> Path | None:
+    """用 ass 滤镜把字幕烧进成片（libx264 crf20 veryfast 重编码）；无 cue 直接跳过。"""
+    if not cues:
+        return None
+    ass = out.with_suffix(".ass")
+    ass.write_text(render_ass(cues, w, h), encoding="utf-8")
+    tmp = out.with_name(out.stem + ".burn.mp4")
+    # 用相对文件名 + cwd=out.parent，规避 ass 滤镜里路径的冒号/反斜杠转义问题
+    _run_ffmpeg([
+        "-i", out.name,
+        "-vf", f"ass={ass.name}",
+        "-c:v", "libx264", "-preset", "veryfast", "-crf", "20",
+        "-pix_fmt", "yuv420p", "-c:a", "copy", "-movflags", "+faststart",
+        tmp.name,
+    ], out.parent)
+    if not tmp.is_file():
+        raise RuntimeError("字幕烧录产物未生成")
+    tmp.replace(out)
+    return ass
+
+
+def _subtitle_region_variance(video: Path, t_sec: float, w: int, h: int) -> float | None:
+    """抽一帧，算底部 20% 区域的灰度方差（字幕白字+描边会显著拉高方差）。"""
+    crop_h = max(2, int(int(h) * 0.2))
+    proc = subprocess.run(
+        ["ffmpeg", "-v", "error", "-ss", f"{max(0.0, t_sec):.3f}", "-i", str(video),
+         "-frames:v", "1", "-vf",
+         f"crop={int(w)}:{crop_h}:0:{int(h) - crop_h},format=gray",
+         "-f", "rawvideo", "-"],
+        capture_output=True,
+    )
+    if proc.returncode != 0 or not proc.stdout:
+        return None
+    import statistics
+
+    return float(statistics.pvariance(proc.stdout))
+
+
+def _verify_subtitle_burn(video: Path, cues: list[tuple[int, int, str]], w: int, h: int,
+                          *, offset_s: float = 0.0) -> None:
+    """烧录自检：在最长 cue 的时间中点抽帧，看底部字幕区是否不是纯背景（只告警）。"""
+    if not cues:
+        return
+    start, end, _text = max(cues, key=lambda c: c[1] - c[0])
+    mid = offset_s + (start + end) / 2000.0
+    var = _subtitle_region_variance(video, mid, w, h)
+    if var is None:
+        logger.warning("[drama] 字幕自检：抽帧失败 video=%s t=%.2fs", video.name, mid)
+        return
+    if var < _SUBTITLE_MIN_VARIANCE:
+        logger.warning(
+            "[drama] 字幕自检可疑：底部 20%% 方差 %.1f < %.1f video=%s t=%.2fs "
+            "（可能未烧上或字幕区被画面占满）",
+            var, _SUBTITLE_MIN_VARIANCE, video.name, mid,
+        )
+    else:
+        logger.info("[drama] 字幕自检通过：底部方差 %.1f video=%s t=%.2fs",
+                    var, video.name, mid)
+
+
 def _finalize_compose(
     out: Path, drama_id: str, episode_id: str, variant: str,
     aspect_ratio: str, shots: list[DramaShot],
+    cues: list[tuple[int, int, str]] | None = None,
 ) -> None:
     """SRT + sidecar + 后台归档（图文版 / 完整版共用，行为与旧版一致）。"""
-    cues = compute_cues(shots)
+    if cues is None:
+        cues = compute_cues(shots)
     srt = out.with_suffix(".srt")
     srt.write_text(render_srt(cues), encoding="utf-8")
     sidecar = out.with_suffix(".json")
@@ -468,9 +672,17 @@ async def compose_video_mp4(
     if not out.is_file():
         raise RuntimeError("合成产物未生成")
 
+    # 字幕烧录（W98）：在 concat 之后、终混之前把 ASS 烧进画面（无 cue 不重编码）
+    cues = compute_cues(shots)
+    burned = _burn_subtitles_enabled() and bool(cues)
+    if burned:
+        await asyncio.to_thread(_burn_subtitles, out, cues, w, h)
+
     # 终混：全片响度标准化（-16 LUFS / TP -1 dBTP），再做交付
     await asyncio.to_thread(_master_audio, out)
-    _finalize_compose(out, drama_id, episode_id, variant, aspect_ratio, shots)
+    _finalize_compose(out, drama_id, episode_id, variant, aspect_ratio, shots, cues=cues)
+    if burned:
+        await asyncio.to_thread(_verify_subtitle_burn, out, cues, w, h)
 
     # 每集合成后一条审计日志：各镜音频时长/超长过短 + 终混整体响度
     loud = await asyncio.to_thread(_measure_loudness, out)

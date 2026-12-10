@@ -2495,6 +2495,10 @@ _EDITABLE_SETTINGS = {
         "float", "AI漫剧",
         "台词单句拼音覆盖率下限（默认 0.7，低于则判不达标）",
     ),
+    "DRAMA_BURN_SUBTITLES": (
+        "bool", "AI漫剧",
+        "合成时把字幕烧进画面（默认开；关闭则只保留旁挂 .srt）",
+    ),
     "DRAMA_BUDGET_CNY_PER_PROJECT": ("float", "AI漫剧", "单项目成本熔断阈值（元）"),
     "DRAMA_MODEL_PRICES": (
         "json", "AI漫剧",

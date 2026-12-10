@@ -511,6 +511,9 @@ class Settings(BaseSettings):
     DRAMA_DIALOGUE_VERIFY_ENABLED: bool = True
     DRAMA_ASR_MODEL_DIR: str = "/root/asr-models"  # faster-whisper small 模型目录（仓库外）
     DRAMA_DIALOGUE_MIN_COVERAGE: float = 0.7  # 单句拼音覆盖率下限（低于即判不达标）
+    # 字幕烧录（W98）：合成后把 ASS 字幕烧进画面（Noto Sans CJK SC + 黑描边 + 底居中）；
+    # 关闭时行为与旧版一致（只写旁挂 .srt）。
+    DRAMA_BURN_SUBTITLES: bool = True
 
     # 漫剧图片/视频走哪个 provider：magpie（HTTP，默认）或 libtv（本地 CLI 画布，支持参考图）
     DRAMA_IMAGE_PROVIDER: str = "magpie"

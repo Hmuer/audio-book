@@ -850,6 +850,14 @@ NOVEL_TTS_HOME="${NOVEL_TTS_HOME:-$HOME/.novel-tts}" \
   无台词镜不触发 ASR（省 CPU）；模型单例 + 转写串行；转写异常只记 `dialogue_check_error` 告警不拦截。
   总开关 `DRAMA_DIALOGUE_VERIFY_ENABLED`（默认开）。部署：`pip install -r requirements.txt` 后，用
   `HF_ENDPOINT=https://hf-mirror.com` 预下载 small 模型到 `DRAMA_ASR_MODEL_DIR`（仓库外、不入 git）。
+- **字幕烧录（W98）**：合成在 concat 之后、终混之前用 `-vf ass=...` 把字幕烧进画面（libx264
+  `crf 20` / `veryfast` 重编码；视频无 cue 时跳过、不空跑重编码），旁挂 `.srt` 继续写、另存 `.ass`。
+  样式：ASS v4.00+（Style 行严格 23 字段）、`Noto Sans CJK SC`、白字 + 黑描边 + 半透明阴影、
+  底部居中；字号按短边 `min(w,h)*0.0583`（720 短边 ≈42px）、左右 24–32px、底部安全区 `h*7%`。
+  每行按字号宽度折行（中文 1em），最多 2 行；超长台词在同一时间窗内按字数比例拆成多条 cue，不延长时长。
+  竖屏 720×1280 与横屏 1280×720 均按画幅计算。烧录后自检：取最长 cue 中点抽帧，底部 20% 灰度方差
+  低于阈值（120）记 warning 不阻塞。开关 `DRAMA_BURN_SUBTITLES`（默认开）；关闭时行为与旧版一致
+  （只写旁挂 SRT，不重编码）。
 - **无视频降级**：`get_video()` 为空时 `video` stage 409「未配置视频模型」，
   集 `video_status=pending_model`；`compose` 在 `voiced` 状态直接出图文版（静帧 + 音轨 + 字幕）。
 - **视频模型（magpie `/v1/videos` 通道）**：激活厂商为 `magpie`（或 base_url 含 magpie）时启用，
