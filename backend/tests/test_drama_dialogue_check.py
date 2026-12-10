@@ -37,6 +37,18 @@ def test_coverage_ratio_exact_and_homophone():
     assert coverage_ratio("孩子，那枚玉符……来历不明。", "孩子那枚御夫来历不明") == 1.0
 
 
+def test_coverage_ratio_single_midline_mismatch_is_not_penalized():
+    """W109：句中一处 ASR 异读（唰地→刷得，de≠di）不该把整句从 0.98 砍到 0.63。"""
+    from backend.app.services.drama.dialogue_check import coverage_ratio
+
+    line = "冷柜霜面唰地退开，窗外云层被顶高了一截。"
+    transcript = "冷贵双面刷得退开 窗外云层被顶高了一截"  # 柜/贵、霜/双 同音，地/得 异读
+    assert coverage_ratio(line, transcript) >= 0.9
+
+    # 整句没念仍然要判出来（不能因为改口径变成「什么都没说也给高分」）
+    assert coverage_ratio(line, "借道行一次扣一门分数") < 0.3
+
+
 def test_coverage_ratio_missing_line_is_low():
     from backend.app.services.drama.dialogue_check import coverage_ratio
 

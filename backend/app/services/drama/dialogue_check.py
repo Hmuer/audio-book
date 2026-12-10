@@ -43,17 +43,20 @@ def _pinyin(text: str) -> str:
 
 
 def coverage_ratio(reference: str, transcript: str) -> float:
-    """单句覆盖率：剧本拼音与转写拼音的最长公共子串 / 剧本长度，封顶 1.0。
+    """单句覆盖率：剧本拼音被转写拼音「匹配块」覆盖的比例（封顶 1.0）。
 
-    纯函数，便于单测；不是编辑距离——漏句/乱说会显著降低，而同音字不受影响。
+    用所有匹配块之和 / 剧本长度，而不是单个最长公共子串：后者对句中一处 ASR
+    形近/异读（实测「唰地退开」被转成「刷得退开」，de≠di）会把整句从 0.98 砍到
+    0.63；按块累计只扣那一处，同时「整句没念」仍然接近 0，判漏句不受影响。
+    同音字（低劣/低裂、玉符/御夫、测灵根/侧铃根）拼音一致，本来就不掉分。
     """
     ref = _pinyin(reference)
     hyp = _pinyin(transcript)
     if not ref:
         return 1.0
     matcher = difflib.SequenceMatcher(None, ref, hyp, autojunk=False)
-    match = matcher.find_longest_match(0, len(ref), 0, len(hyp))
-    return min(1.0, match.size / len(ref))
+    matched = sum(block.size for block in matcher.get_matching_blocks())
+    return min(1.0, matched / len(ref))
 
 
 def line_texts(lines: Any) -> list[str]:
