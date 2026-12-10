@@ -15,7 +15,7 @@ import {
 import { formatDateTime, relativeTime } from '@/lib/time';
 import {
   STEPS, canRunStage, dramaErrInfo, episodeStatusMeta, explainConflict, fmtMoney,
-  isBudgetExhausted, projectProgressPct, projectStatusMeta, shotStatusMeta,
+  isBudgetExhausted, isShotVideoReady, projectProgressPct, projectStatusMeta, shotStatusMeta,
   shotsReadyRatio, stageLabel, stageReachedIndex, taskStatusMeta, toneChipStyle, videoStatusMeta,
   isProjectStage, assetKindLabel, roleTypeLabel, sourceLabel, isFieldLocked, stageActionLabel,
   GLOBAL_TABS, EPISODE_TABS, WORKSPACES, buildWorkbenchHash, resolvePromptView,
@@ -1134,7 +1134,7 @@ export default function DramaWorkbenchPage({ id, vol, ep, stage, globalTab }: {
             <div className="text-[12.5px] font-semibold text-white">视频</div>
             <div className="text-[11px] text-ink-500 mt-0.5">
               {videoActive
-                ? `视频就绪 ${shots.filter(s => s.video_status === 'ready').length} / ${shots.length} 镜`
+                ? `视频就绪 ${shots.filter(s => isShotVideoReady(s.video_status)).length} / ${shots.length} 镜`
                 : '未配置视频模型：完整版暂不可用，配置后可对已配音的集补跑视频'}
             </div>
           </div>

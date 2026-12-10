@@ -54,9 +54,31 @@ export function videoStatusMeta(s?: string | null): { label: string; tone: Tone 
   return VIDEO_STATUS[String(s || '')] ?? { label: s || '—', tone: 'muted' };
 }
 
-/** 镜产物状态：pending / ready / failed / stale */
-export function shotStatusMeta(s?: string | null): { label: string; tone: Tone } {
+/**
+ * 镜级视频「已生成」的状态集合（与后端 `READY_VIDEO_STATUSES` 对齐）。
+ * `dialogue_warn` 是台词覆盖率 0.45–0.7 的护栏档：视频已生成、可正常出片与合成，
+ * 只是台词可能存在识别误差，需要一眼看到但**不能当失败拦掉**。
+ */
+export const VIDEO_READY_STATUSES = ['ready', 'dialogue_warn'] as const;
+
+/** 镜级视频是否已生成（进度计数 / 可用性判断统一走这里，避免各处漏判 dialogue_warn） */
+export function isShotVideoReady(s?: string | null): boolean {
+  return VIDEO_READY_STATUSES.includes(String(s || '') as typeof VIDEO_READY_STATUSES[number]);
+}
+
+/**
+ * 镜产物状态：pending / ready / dialogue_warn / failed / stale / skipped / submitted / rendering
+ * `title` 供 Chip 的 tooltip 使用。
+ */
+export function shotStatusMeta(s?: string | null): { label: string; tone: Tone; title?: string } {
   if (s === 'ready') return { label: '已生成', tone: 'ok' };
+  if (s === 'dialogue_warn') {
+    return {
+      label: '已生成（台词告警）',
+      tone: 'warn',
+      title: '台词覆盖率偏低，可能是识别误差；已正常出片与合成',
+    };
+  }
   if (s === 'failed') return { label: '失败', tone: 'bad' };
   if (s === 'stale') return { label: '待重生成', tone: 'warn' };
   if (s === 'skipped') return { label: '已跳过', tone: 'muted' };
