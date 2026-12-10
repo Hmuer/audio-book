@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import difflib
 import hashlib
+import re
 import json
 import logging
 import threading
@@ -27,6 +28,24 @@ logger = logging.getLogger(__name__)
 _MODEL: Any | None = None
 _MODEL_LOCK = threading.Lock()
 _TRANSCRIBE_LOCK = threading.Lock()
+
+
+#: 中文引号（含全角/半角）：叙事包装句里「引号内才是真正说出来的话」
+_QUOTE_RE = re.compile(r"[「『“\"‘]([^」』”\"’]+)[」』”\"’]")
+
+
+def spoken_text(text: str) -> str:
+    """一条 line 里真正会被念出来的文本。
+
+    实测数据里有大量「叙事包装 + 引号台词」：「冷柜里传来一句含糊的：‘有没有人……帮帮忙……’」。
+    引号外是画面描述，视频模型不一定照念，拿整句比覆盖会把好镜头判死；
+    有引号时只取引号内文本（多段引号拼接）。无引号则整句当台词。
+    """
+    raw = str(text or "").strip()
+    quoted = [x.strip() for x in _QUOTE_RE.findall(raw) if x.strip()]
+    if quoted:
+        return "".join(quoted)
+    return raw
 
 
 def _pinyin(text: str) -> str:
@@ -242,7 +261,11 @@ def coverage(video_path: str | Path, lines: Any) -> dict:
         logger.warning("[drama] 台词校验转写失败 file=%s: %s", path.name, e)
         return result
 
-    scored = [(text, round(coverage_ratio(text, transcript), 4)) for text in texts]
+    # 只拿「真正会被念出来」的部分算覆盖：叙事包装句取引号内文本
+    scored = [
+        (text, round(coverage_ratio(spoken_text(text), transcript), 4))
+        for text in texts
+    ]
     threshold = float(getattr(settings, "DRAMA_DIALOGUE_MIN_COVERAGE", 0.7) or 0.7)
     low = [{"text": text, "cover": score} for text, score in scored if score < threshold]
     avg = round(sum(score for _, score in scored) / len(scored), 4)
@@ -254,6 +277,35 @@ def coverage(video_path: str | Path, lines: Any) -> dict:
         "checked": True,
     })
     return result
+
+
+def regen_coverage_threshold() -> float:
+    """低于它才算「确实没说」→ 重生成；默认 0.45（见 W110 两档策略）。"""
+    try:
+        return float(getattr(settings, "DRAMA_DIALOGUE_REGEN_COVERAGE", 0.45) or 0.45)
+    except (TypeError, ValueError):
+        return 0.45
+
+
+def classify(result: dict | None) -> str:
+    """把覆盖结果分成 pass / warn / fail / skip 四档（W110 两档护栏）。
+
+    - fail：最低覆盖 < REGEN_COVERAGE（默认 0.45）→ 才值得重生成；
+    - warn：REGEN_COVERAGE ≤ 最低覆盖 < MIN_COVERAGE（默认 0.7）→ 大概率 ASR 异读/
+      叙事包装句，标 dialogue_warn 照常进 compose，不花钱重拍；
+    - pass：全部 ≥ MIN_COVERAGE；
+    - skip：没跑/无法校验（异常、无台词）。
+    """
+    if not result or not result.get("checked"):
+        return "skip"
+    minimum = result.get("min")
+    if minimum is None:
+        return "skip"
+    if minimum < regen_coverage_threshold():
+        return "fail"
+    if minimum < float(getattr(settings, "DRAMA_DIALOGUE_MIN_COVERAGE", 0.7) or 0.7):
+        return "warn"
+    return "pass"
 
 
 def format_failure(result: dict) -> str:

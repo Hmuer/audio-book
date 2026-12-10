@@ -11,6 +11,7 @@ import asyncio
 import json
 import logging
 import math
+import re
 from dataclasses import dataclass, field
 
 from sqlalchemy import select
@@ -755,6 +756,62 @@ def _looks_like_action(suffix: str) -> bool:
     return any(body.startswith(lead) for lead in _ACTION_LEADS)
 
 
+#: 中文/半角引号：叙事包装句里引号内才是真正说出来的台词
+_WRAP_QUOTE_RE = re.compile(r"[「『“\"‘]([^」』”\"’]+)[」』”\"’]")
+
+
+def _line_payload(line) -> dict:
+    if isinstance(line, dict):
+        return dict(line)
+    if hasattr(line, "model_dump"):
+        return dict(line.model_dump())
+    return {"text": getattr(line, "text", ""),
+            "speaker_asset_id": getattr(line, "speaker_asset_id", 0)}
+
+
+def _line_with(line, payload: dict):
+    """保持原对象类型（落库要 `.model_dump()`），只覆盖文本与说话人。"""
+    if isinstance(line, dict):
+        return {**line, "text": payload["text"],
+                "speaker_asset_id": payload["speaker_asset_id"]}
+    if hasattr(line, "model_copy"):
+        return line.model_copy(update={"text": payload["text"],
+                                       "speaker_asset_id": payload["speaker_asset_id"]})
+    return payload
+
+
+def split_wrapped_lines(lines: list) -> tuple[list, list[dict]]:
+    """把「叙事包装 + 引号台词」拆成旁白 + 台词两行（W110）。
+
+    实测：「冷柜里传来一句含糊的：‘有没有人……帮帮忙……’」被当成一整句台词时，
+    引号外的包装词视频模型不会念，台词覆盖闸门会误判成漏台词。落库阶段拆开更稳：
+    包装句 → `speaker_asset_id=0` 的旁白；引号内 → 原说话人的台词。
+    没有引号、或引号外为空（整句就是一句台词）时原样保留。
+    """
+    out: list = []
+    notes: list[dict] = []
+    for line in lines or []:
+        payload = _line_payload(line)
+        text = str(payload.get("text") or "").strip()
+        matches = list(_WRAP_QUOTE_RE.finditer(text))
+        if not matches:
+            out.append(line)
+            continue
+        # 包装句取「第一个引号之前」的部分（引号之间/之后的连接词不进旁白）
+        wrapper = text[:matches[0].start()].strip(" 　：:，,。.；;")
+        if not wrapper:
+            out.append(line)  # 整句只有引号内容，不动
+            continue
+        speaker = int(payload.get("speaker_asset_id") or 0)
+        out.append(_line_with(line, {"text": wrapper, "speaker_asset_id": 0}))
+        quotes = [m.group(1).strip() for m in matches if m.group(1).strip()]
+        for quote in quotes:
+            out.append(_line_with(line, {"text": quote, "speaker_asset_id": speaker}))
+        notes.append({"text": text[:120], "wrapper": wrapper[:60],
+                      "quotes": len(quotes)})
+    return out, notes
+
+
 def filter_action_lines(
     lines: list, character_names: list[str],
 ) -> tuple[list, list[dict]]:
@@ -886,6 +943,7 @@ async def persist_script(
         )
         for i, spec in enumerate(rows, 1):
             kept, dropped = filter_action_lines(spec.lines, char_names)
+            kept, wrapped = split_wrapped_lines(kept)
             spec.lines = kept
             warns = speaker_binding_warnings(spec, scene_chars, scene_chars_by_asset)
             shot_preflight = [
@@ -902,6 +960,17 @@ async def persist_script(
                     "rule": "script_action_in_lines", "kind": "L1",
                     "msg": f"已从台词删除 {len(dropped)} 条动作描述："
                            + "；".join(x["text"][:40] for x in dropped[:3]),
+                })
+            if wrapped:
+                logger.info(
+                    "[drama] 叙事包装句已拆成旁白+台词 episode=%s shot_idx=%d: %s",
+                    episode_id[:8], i, wrapped,
+                )
+                shot_preflight.append({
+                    "where": f"第{int(result.idx or 0)}集·镜{i}",
+                    "rule": "script_wrapped_dialogue_split", "kind": "L1",
+                    "msg": f"已把 {len(wrapped)} 条「叙事包装+引号台词」拆成旁白与台词："
+                           + "；".join(x["wrapper"][:30] for x in wrapped[:3]),
                 })
             if warns:
                 logger.warning(

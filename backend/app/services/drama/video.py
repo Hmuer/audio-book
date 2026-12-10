@@ -44,6 +44,10 @@ _FETCH_RETRY_DELAY_SECONDS = 5.0
 
 ProgressCb = Callable[[dict], Awaitable[None]]
 
+#: 可视为「出片可用」的视频状态：dialogue_warn 是台词覆盖 0.45~0.7 的护栏档
+#: （W110）——字幕承载台词、ASR 异读概率高，不重拍但要留痕。
+READY_VIDEO_STATUSES = ("ready", "dialogue_warn")
+
 
 def _poll_start_seconds() -> float:
     return max(5.0, float(settings.DRAMA_VIDEO_POLL_INTERVAL_SEC or 10))
@@ -186,7 +190,7 @@ def _first_frame_path(shot, prev, video_dir: Path) -> str | None:
         prev is not None
         and shot.scene_no
         and shot.scene_no == prev.scene_no
-        and (prev.video_status or "") == "ready"
+        and (prev.video_status or "") in READY_VIDEO_STATUSES
         and (prev.video_path or "").strip()
         and Path(prev.video_path).is_file()
     )
@@ -342,7 +346,7 @@ async def _generate_one_shot(
         return "skipped"
     # 已是台词不达标的镜被再次提交（用户点「重新生成视频」/重跑视频阶段）：
     # 换一个一次性 token，否则幂等键会命中上一次的旧任务，重跑等于没跑。
-    manual_retry = (shot.video_status or "") == "dialogue_failed"
+    manual_retry = (shot.video_status or "") in ("dialogue_failed", "dialogue_warn")
     retry_token = uuid.uuid4().hex[:12] if manual_retry else ""
     try:
         result: dict | None = None
@@ -410,11 +414,14 @@ async def _generate_one_shot(
                 return "failed"
             await _record_video_cost(drama_id, episode_id, owner_user_id, shot)
 
-            # 台词覆盖闸门（W97）：视频自带对白是唯一音源，出片后必须机器验证。
+            # 台词覆盖闸门（W97/W110）：视频自带对白是唯一音源，出片后必须机器验证。
             verdict = await _verify_shot_dialogue(shot, local, episode_idx=episode_idx)
-            if verdict and verdict.get("checked") and not verdict.get("passed"):
+            tier = dialogue_check.classify(verdict)
+            if tier == "fail":
+                # 只有「确实没说」（< REGEN_COVERAGE）才重生成；0.45~0.7 属于
+                # ASR 异读/叙事包装句的灰色区，重拍整镜不划算 → 只告警。
                 logger.warning(
-                    "[drama] 台词覆盖不足，重生成一次 shot=%s idx=%s avg=%s min=%s low=%s",
+                    "[drama] 台词覆盖低于重生成线，重生成一次 shot=%s idx=%s avg=%s min=%s low=%s",
                     shot.id, shot.idx, verdict.get("avg"), verdict.get("min"),
                     [x.get("text") for x in (verdict.get("low_lines") or [])],
                 )
@@ -429,7 +436,8 @@ async def _generate_one_shot(
                     verdict = await _verify_shot_dialogue(
                         shot, local, episode_idx=episode_idx,
                     )
-                if verdict and verdict.get("checked") and not verdict.get("passed"):
+                    tier = dialogue_check.classify(verdict)
+                if tier == "fail":
                     error = dialogue_check.format_failure(verdict)
                     await _set_video_status(
                         shot.id, "dialogue_failed", url=local or remote, error=error,
@@ -438,15 +446,26 @@ async def _generate_one_shot(
                                    shot.id, shot.idx, error)
                     return "dialogue_failed"
 
-            await _set_video_status(
-                shot.id, "ready", url=local or remote, error=None,
-            )
+            if tier == "warn":
+                await _set_video_status(
+                    shot.id, "dialogue_warn", url=local or remote, error=None,
+                )
+                logger.warning(
+                    "[drama] 台词覆盖偏低但保留（不重生成）shot=%s idx=%s avg=%s min=%s",
+                    shot.id, shot.idx, verdict.get("avg"), verdict.get("min"),
+                )
+                outcome = "dialogue_warn"
+            else:
+                await _set_video_status(
+                    shot.id, "ready", url=local or remote, error=None,
+                )
+                outcome = "ready"
             if local:
                 archive_in_background(
                     drama_id, "video", local, filename=Path(local).name,
                     on_key=lambda k: set_shot_key(shot.id, "video_key", k),
                 )
-            return "ready"
+            return outcome
         await _set_video_status(shot.id, "failed", error=result.get("error"))
         return "failed"
     except Exception as e:  # noqa: BLE001  单镜失败隔离
@@ -471,8 +490,11 @@ async def _reconcile_episode_video(episode_id: str) -> dict:
         latest = (await s.execute(
             select(DramaShot).where(DramaShot.episode_id == episode_id)
         )).scalars().all()
-        ready_now = sum(1 for x in latest if x.video_status == "ready")
-        skipped_now = sum(1 for x in latest if x.video_status in ("skipped", "failed"))
+        ready_now = sum(1 for x in latest if x.video_status in READY_VIDEO_STATUSES)
+        skipped_now = sum(
+            1 for x in latest
+            if x.video_status in ("skipped", "failed", "dialogue_failed")
+        )
         episode = await s.get(DramaEpisode, episode_id)
         if episode is not None:
             if ready_now == len(latest) and latest:
@@ -487,7 +509,7 @@ async def _reconcile_episode_video(episode_id: str) -> dict:
 
 
 def _shot_done(shot: DramaShot) -> bool:
-    return bool(shot.video_status == "ready" and shot.video_path
+    return bool(shot.video_status in READY_VIDEO_STATUSES and shot.video_path
                 and Path(shot.video_path).is_file())
 
 
@@ -571,7 +593,7 @@ async def generate_episode_video(
                     episode_shot_ids={sh.id for sh in shots},
                 )
         counts["done"] += 1
-        if outcome == "ready":
+        if outcome in ("ready", "dialogue_warn"):
             counts["ready"] += 1
         elif outcome in ("failed", "dialogue_failed"):
             counts["failed"] += 1

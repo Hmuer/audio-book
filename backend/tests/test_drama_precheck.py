@@ -244,11 +244,20 @@ def test_g3_multi_focus_l1():
 
 
 def test_g3_scene_dup_and_gap_l1():
-    shots = [
+    # W110：同场拆段连续出现同一 scene_no 属正常，不算重复
+    split_parts = [
         {"id": 1, "idx": 1, "scene_no": "1-1", "duration_sec": 45, "chain_from_shot_id": None},
         {"id": 2, "idx": 2, "scene_no": "1-1", "duration_sec": 45, "chain_from_shot_id": None},
     ]
-    assert "g3_scene_dup" in _rules(_batch(shots), "L1")
+    assert "g3_scene_dup" not in _rules(_batch(split_parts), "L1")
+
+    # 真正的跨场重复（被别的场隔开后再次出现）仍要报
+    interleaved = [
+        {"id": 1, "idx": 1, "scene_no": "1-1", "duration_sec": 45, "chain_from_shot_id": None},
+        {"id": 2, "idx": 2, "scene_no": "1-2", "duration_sec": 45, "chain_from_shot_id": None},
+        {"id": 3, "idx": 3, "scene_no": "1-1", "duration_sec": 45, "chain_from_shot_id": None},
+    ]
+    assert "g3_scene_dup" in _rules(_batch(interleaved), "L1")
 
     gap = [
         {"id": 1, "idx": 1, "scene_no": "1-1", "duration_sec": 45, "chain_from_shot_id": None},
@@ -473,3 +482,33 @@ async def test_duration_shortfall_within_tolerance_does_not_fail_and_adjusts(
     assert payload["target_duration_sec"] == 160
     assert payload["_duration_adjusted"]["from"] == 180
     assert payload["_duration_adjusted"]["to"] == 160
+
+
+def test_scene_dup_ignores_split_parts_of_same_scene():
+    """W110：拆段会让同一 scene_no 连续出现多次，不是重复。"""
+    from backend.app.services.drama import precheck
+
+    shots = [
+        {"id": 1, "idx": 1, "scene_no": "1-1", "duration_sec": 30, "chain_from_shot_id": None},
+        {"id": 2, "idx": 2, "scene_no": "1-1", "duration_sec": 5, "chain_from_shot_id": 1},
+        {"id": 3, "idx": 3, "scene_no": "1-2", "duration_sec": 30, "chain_from_shot_id": None},
+        {"id": 4, "idx": 4, "scene_no": "1-2", "duration_sec": 30, "chain_from_shot_id": 2},
+    ]
+    issues = precheck.check_before_batch(
+        shots=shots, target_duration_sec=95, focus_names=[],
+    )
+    assert not any(i["rule"] == "g3_scene_dup" for i in issues), issues
+
+
+def test_scene_dup_still_detects_true_cross_scene_repeat():
+    from backend.app.services.drama import precheck
+
+    shots = [
+        {"id": 1, "idx": 1, "scene_no": "1-1", "duration_sec": 10, "chain_from_shot_id": None},
+        {"id": 2, "idx": 2, "scene_no": "1-2", "duration_sec": 10, "chain_from_shot_id": None},
+        {"id": 3, "idx": 3, "scene_no": "1-1", "duration_sec": 10, "chain_from_shot_id": None},
+    ]
+    issues = precheck.check_before_batch(
+        shots=shots, target_duration_sec=30, focus_names=[],
+    )
+    assert any(i["rule"] == "g3_scene_dup" for i in issues), issues

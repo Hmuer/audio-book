@@ -155,3 +155,37 @@ def test_merge_split_cuts_action_anchor_to_segment(monkeypatch):
     assert "沈砺抬眼" in merged[1].character_action
     tail = merged[1].shot_language["normalized"]
     assert all(int(b["endSec"]) <= 5 for b in tail["characterAction"])
+
+
+def test_wrapped_narration_split_into_narration_and_dialogue():
+    """W110：叙事包装句「冷柜里传来一句含糊的：‘…’」拆成旁白 + 台词。"""
+    from backend.app.services.drama.script import split_wrapped_lines
+
+    lines = [{"text": "冷柜里传来一句含糊的：‘有没有人……帮帮忙……’", "speaker_asset_id": 51},
+             {"text": "这冷柜结霜结得跟考场答题卡似的。", "speaker_asset_id": 51}]
+    out, notes = split_wrapped_lines(lines)
+    assert [x["text"] for x in out] == [
+        "冷柜里传来一句含糊的", "有没有人……帮帮忙……",
+        "这冷柜结霜结得跟考场答题卡似的。",
+    ]
+    assert out[0]["speaker_asset_id"] == 0          # 包装句 → 旁白
+    assert out[1]["speaker_asset_id"] == 51         # 引号内 → 原说话人
+    assert notes and notes[0]["quotes"] == 1
+
+
+def test_wrapped_split_keeps_plain_and_quote_only_lines():
+    from backend.app.services.drama.script import split_wrapped_lines
+
+    plain = {"text": "没有引号的一句台词。", "speaker_asset_id": 7}
+    quote_only = {"text": "‘只有一句台词’", "speaker_asset_id": 7}
+    out, notes = split_wrapped_lines([plain, quote_only])
+    assert [x["text"] for x in out] == ["没有引号的一句台词。", "‘只有一句台词’"]
+    assert notes == []
+
+
+def test_wrapped_split_multiple_quotes():
+    from backend.app.services.drama.script import split_wrapped_lines
+
+    out, _ = split_wrapped_lines([{"text": "老人低声道：‘甲。’又说：‘乙。’",
+                                   "speaker_asset_id": 9}])
+    assert [x["text"] for x in out] == ["老人低声道", "甲。", "乙。"]

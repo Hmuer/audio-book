@@ -2495,6 +2495,10 @@ _EDITABLE_SETTINGS = {
         "float", "AI漫剧",
         "台词单句拼音覆盖率下限（默认 0.7，低于则判不达标）",
     ),
+    "DRAMA_DIALOGUE_REGEN_COVERAGE": (
+        "float", "AI漫剧",
+        "低于该覆盖率才重生成（默认 0.45；0.45~0.7 只标 dialogue_warn 不重拍）",
+    ),
     "DRAMA_BURN_SUBTITLES": (
         "bool", "AI漫剧",
         "合成时把字幕烧进画面（默认开；关闭则只保留旁挂 .srt）",

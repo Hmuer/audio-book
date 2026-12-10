@@ -127,6 +127,139 @@ def test_coverage_scores_lines(monkeypatch, tmp_path):
 
 
 # ---------------------------------------------------------------------------
+# 两档护栏（W110）：<0.45 才重生成；0.45~0.7 只标 dialogue_warn 不花钱
+# ---------------------------------------------------------------------------
+
+def test_classify_two_tiers(monkeypatch):
+    from backend.app.core.config import settings
+    from backend.app.services.drama import dialogue_check as dc
+
+    monkeypatch.setattr(settings, "DRAMA_DIALOGUE_MIN_COVERAGE", 0.7)
+    monkeypatch.setattr(settings, "DRAMA_DIALOGUE_REGEN_COVERAGE", 0.45)
+
+    assert dc.classify({"checked": True, "min": 0.30}) == "fail"
+    assert dc.classify({"checked": True, "min": 0.44}) == "fail"
+    assert dc.classify({"checked": True, "min": 0.45}) == "warn"
+    assert dc.classify({"checked": True, "min": 0.63}) == "warn"
+    assert dc.classify({"checked": True, "min": 0.70}) == "pass"
+    assert dc.classify({"checked": False, "min": None}) == "skip"
+    assert dc.classify(None) == "skip"
+
+
+def test_quoted_text_only_is_scored():
+    """叙事包装句只拿引号内文本算覆盖（W110）。"""
+    from backend.app.services.drama.dialogue_check import coverage, spoken_text
+
+    line = "冷柜里传来一句含糊的：‘有没有人……帮帮忙……’"
+    assert spoken_text(line) == "有没有人……帮帮忙……"
+    assert spoken_text("没有引号的一句台词。") == "没有引号的一句台词。"
+    assert spoken_text("两段：‘甲’与‘乙’") == "甲乙"
+
+
+def test_coverage_uses_quoted_part(monkeypatch, tmp_path):
+    from backend.app.services.drama import dialogue_check as dc
+
+    video = tmp_path / "v.mp4"
+    video.write_bytes(b"x")
+    monkeypatch.setattr(dc, "transcribe_segments", lambda p: [
+        {"start_ms": 0, "end_ms": 2000, "text": "有没有人帮帮忙"},
+    ])
+    res = dc.coverage(video, [{"text": "冷柜里传来一句含糊的：‘有没有人……帮帮忙……’"}])
+    assert res["checked"] is True and res["min"] >= 0.9  # 引号外包装词不算
+
+
+@pytest.mark.asyncio
+async def test_warn_tier_does_not_regenerate(
+    _isolate_data_dir, db_session, tmp_path, monkeypatch, patch_sleep,
+):
+    from backend.app.db.models import DramaShot
+    from backend.app.core.config import settings
+    from backend.app.services.drama import video as video_mod
+
+    shot_id = await _seed("d_dlgw", "ep_dlgw", tmp_path, lines=["这句其实念了七成。"])
+    monkeypatch.setattr(settings, "DRAMA_DIALOGUE_MIN_COVERAGE", 0.7)
+    monkeypatch.setattr(settings, "DRAMA_DIALOGUE_REGEN_COVERAGE", 0.45)
+    _coverage_seq(monkeypatch, [_fail(0.5)])
+    prov = _Prov()
+    video_dir = tmp_path / "video"
+    video_dir.mkdir()
+    async with get_session_factory()() as s:
+        shot = await s.get(DramaShot, shot_id)
+    outcome = await video_mod._generate_one_shot(
+        prov, shot, drama_id="d_dlgw", episode_id="ep_dlgw", owner_user_id=1,
+        video_dir=video_dir, timeout=60, prev_shot=None, assets={},
+        episode_idx=1, episode_shot_ids={shot_id},
+    )
+    assert outcome == "dialogue_warn"
+    assert len(prov.submits) == 1  # 没有重生成
+    async with get_session_factory()() as s:
+        shot = await s.get(DramaShot, shot_id)
+        assert shot.video_status == "dialogue_warn"
+        assert shot.error is None
+        warns = json.loads(shot.preflight_warn_json or "[]")
+        assert any(w["rule"] == "dialogue_coverage" for w in warns)
+
+
+@pytest.mark.asyncio
+async def test_low_tier_regenerates_and_recovers_to_warn(
+    _isolate_data_dir, db_session, tmp_path, monkeypatch, patch_sleep,
+):
+    from backend.app.db.models import DramaShot
+    from backend.app.services.drama import video as video_mod
+
+    shot_id = await _seed("d_dlgr", "ep_dlgr", tmp_path, lines=["这句视频里基本没说。"])
+    _coverage_seq(monkeypatch, [_fail(0.2), _fail(0.5)])  # 第一次 <0.45 → 重生成；重生成后 0.5
+    prov = _Prov()
+    video_dir = tmp_path / "video"
+    video_dir.mkdir()
+    async with get_session_factory()() as s:
+        shot = await s.get(DramaShot, shot_id)
+    outcome = await video_mod._generate_one_shot(
+        prov, shot, drama_id="d_dlgr", episode_id="ep_dlgr", owner_user_id=1,
+        video_dir=video_dir, timeout=60, prev_shot=None, assets={},
+        episode_idx=1, episode_shot_ids={shot_id},
+    )
+    assert outcome == "dialogue_warn"
+    assert len(prov.submits) == 2
+    async with get_session_factory()() as s:
+        assert (await s.get(DramaShot, shot_id)).video_status == "dialogue_warn"
+
+
+@pytest.mark.asyncio
+async def test_dialogue_warn_does_not_block_compose(
+    _isolate_data_dir, db_session, tmp_path, monkeypatch,
+):
+    from backend.app.db.models import DramaEpisode, DramaShot
+    from backend.app.db.session import get_session_factory
+    from backend.app.services.drama import compose as cm
+    from sqlalchemy import select
+
+    img = tmp_path / "i.png"
+    img.write_bytes(_png())
+    db_session.add(DramaEpisode(id="ep_warn1", drama_id="d_warn1", idx=1, status="voiced",
+                                created_at=_now(), updated_at=_now()))
+    db_session.add(DramaShot(drama_id="d_warn1", episode_id="ep_warn1", idx=1,
+                             scene_desc="x", duration_sec=5, lines_json="[]",
+                             image_path=str(img)))
+    await db_session.commit()
+    async with get_session_factory()() as s2:
+        shot = (await s2.execute(select(DramaShot))).scalars().one()
+        shot.video_status = "dialogue_warn"
+        await s2.commit()
+
+    calls: list = []
+
+    def _fake(args, cwd):
+        calls.append(args)
+        Path(cwd, args[-1]).write_bytes(b"X")
+
+    monkeypatch.setattr(cm, "_run_ffmpeg", _fake)
+    monkeypatch.setattr(cm, "archive_in_background", lambda *a, **k: None)
+    out = await cm.compose_storyboard_mp4("d_warn1", "ep_warn1", "9:16", "storyboard")
+    assert Path(out).is_file()
+
+
+# ---------------------------------------------------------------------------
 # video.py：不达标重生成 1 次；仍不达标标 dialogue_failed
 # ---------------------------------------------------------------------------
 

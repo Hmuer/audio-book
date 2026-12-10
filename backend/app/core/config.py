@@ -511,6 +511,9 @@ class Settings(BaseSettings):
     DRAMA_DIALOGUE_VERIFY_ENABLED: bool = True
     DRAMA_ASR_MODEL_DIR: str = "/root/asr-models"  # faster-whisper small 模型目录（仓库外）
     DRAMA_DIALOGUE_MIN_COVERAGE: float = 0.7  # 单句拼音覆盖率下限（低于即判不达标）
+    # 两档护栏（W110）：< 该值才算「确实没说」→ 重生成；该值到 MIN_COVERAGE 之间只标
+    # dialogue_warn（大概率 ASR 异读/叙事包装句），不花钱重拍，照常进 compose。
+    DRAMA_DIALOGUE_REGEN_COVERAGE: float = 0.45
     # 字幕烧录（W98）：合成后把 ASS 字幕烧进画面（Noto Sans CJK SC + 黑描边 + 底居中）；
     # 关闭时行为与旧版一致（只写旁挂 .srt）。
     DRAMA_BURN_SUBTITLES: bool = True

@@ -843,10 +843,14 @@ NOVEL_TTS_HOME="${NOVEL_TTS_HOME:-$HOME/.novel-tts}" \
 - **台词覆盖闸门（W97）**：TTS 默认关闭后，成片唯一对白来源是视频原声，因此每镜视频取回后自动跑
   离线 ASR（faster-whisper small / int8 / CPU，模型目录 `DRAMA_ASR_MODEL_DIR`，默认 `/root/asr-models`），
   用 pypinyin 去声调后与剧本台词算「最长公共子串覆盖率」——同音误判（低劣/低裂、玉符/御夫、测灵根/侧铃根）
-  不影响判定；单句低于 `DRAMA_DIALOGUE_MIN_COVERAGE`（默认 0.7）判不达标。不达标带纠正提示
-  （「角色面向镜头、口型清晰、逐句完整说出以下台词」）重生成 **1 次**（换幂等键，成本照记），
-  仍不达标该镜 `video_status=dialogue_failed`、`error` 写明低覆盖台词，`preflight_warn_json` 记
-  `dialogue_coverage`；存在 `dialogue_failed` 镜时 `compose` 直接拒绝并报出镜号与低覆盖台词，绝不静默出片。
+  不影响判定；单句低于 `DRAMA_DIALOGUE_MIN_COVERAGE`（默认 0.7）判不达标。**两档护栏（W110）**：
+  低于 `DRAMA_DIALOGUE_REGEN_COVERAGE`（默认 0.45）才算「确实没说」，带纠正提示
+  （「角色面向镜头、口型清晰、逐句完整说出以下台词」）重生成 **1 次**（换幂等键、成本照记），
+  仍不达标才 `video_status=dialogue_failed`；0.45–0.7 的灰色区（大概率 ASR 异读或叙事包装句）
+  **不重生成**，标 `video_status=dialogue_warn` 并在 `preflight_warn_json` 记低覆盖句与分数，
+  照常进 compose（`dialogue_warn` 与 `ready` 同等视为可用）。存在 `dialogue_failed` 镜时
+  `compose` 直接拒绝并报出镜号与低覆盖台词，绝不静默出片。落库阶段会把「叙事包装 + 引号台词」
+  （如「冷柜里传来一句：‘…’」）拆成旁白 + 台词两行，覆盖比对本身也只算引号内文本（`spoken_text()`）。
   无台词镜不触发 ASR（省 CPU）；模型单例 + 转写串行；转写异常只记 `dialogue_check_error` 告警不拦截。
   总开关 `DRAMA_DIALOGUE_VERIFY_ENABLED`（默认开）。部署：`pip install -r requirements.txt` 后，用
   `HF_ENDPOINT=https://hf-mirror.com` 预下载 small 模型到 `DRAMA_ASR_MODEL_DIR`（仓库外、不入 git）。

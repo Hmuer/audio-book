@@ -292,9 +292,22 @@ def check_before_batch(
             "需确认单焦点约束是否被破坏",
         ))
 
+    # W110：拆段本来就会让同一 scene_no 连续出现多次，那是正常的；
+    # 只有「同一个 scene_no 在中间被别的场隔开后再次出现」才是真正的跨场重复。
     nos = [str(x.get("scene_no") or "") for x in items if str(x.get("scene_no") or "")]
-    if len(set(nos)) != len(nos):
-        dup = sorted({n for n in nos if nos.count(n) > 1})
+    runs: list[str] = []
+    for no in (str(x.get("scene_no") or "") for x in items):
+        if not no:
+            continue
+        if not runs or runs[-1] != no:
+            runs.append(no)
+    seen_runs: set[str] = set()
+    dup: list[str] = []
+    for no in runs:
+        if no in seen_runs and no not in dup:
+            dup.append(no)
+        seen_runs.add(no)
+    if dup:
         issues.append(_issue(
             "整集", "g3_scene_dup", "L1", f"scene_no 重复：{('、'.join(dup))[:80]}",
         ))
