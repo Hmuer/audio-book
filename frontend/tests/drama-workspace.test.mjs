@@ -65,13 +65,20 @@ function episodeProgressMeta(ep) {
 
 // --- mirror: prompt 三段解析 ---
 function pickText(v) { return (typeof v === 'string' && v.trim()) ? v : null; }
+function asObj(v) {
+  return (v && typeof v === 'object' && !Array.isArray(v)) ? v : {};
+}
 function resolvePromptView(shot) {
   const s = shot || {};
-  const p = (s.prompt && typeof s.prompt === 'object') ? s.prompt : {};
-  const styleLock = pickText(p.style_lock) ?? pickText(s.style_lock);
-  const contentZh = pickText(p.content) ?? pickText(s.content) ?? pickText(s.image_prompt);
-  const contentEn = pickText(p.content_en) ?? pickText(s.content_en);
-  const negative = pickText(p.negative) ?? pickText(s.negative);
+  const pj = asObj(s.prompt_json);
+  const pl = asObj(s.prompt);
+  const styleLock = pickText(pj.style_lock) ?? pickText(pl.style_lock) ?? pickText(s.style_lock);
+  const contentZh = pickText(pj.content_cn) ?? pickText(pj.content)
+    ?? pickText(pl.content_cn) ?? pickText(pl.content)
+    ?? pickText(s.content_cn) ?? pickText(s.content)
+    ?? pickText(s.image_prompt);
+  const contentEn = pickText(pj.content_en) ?? pickText(pl.content_en) ?? pickText(s.content_en);
+  const negative = pickText(pj.negative) ?? pickText(pl.negative) ?? pickText(s.negative);
   const sections = [
     { key: 'style_lock', label: '英文风格锁', text: styleLock, chars: styleLock?.length ?? 0, lang: 'en' },
     { key: 'content', label: '中文内容', text: contentZh, chars: contentZh?.length ?? 0, lang: 'zh' },
@@ -85,8 +92,9 @@ function resolvePromptView(shot) {
 }
 function resolveContentEn(shot) {
   const s = shot || {};
-  const p = (s.prompt && typeof s.prompt === 'object') ? s.prompt : {};
-  return pickText(p.content_en) ?? pickText(s.content_en);
+  const pj = asObj(s.prompt_json);
+  const pl = asObj(s.prompt);
+  return pickText(pj.content_en) ?? pickText(pl.content_en) ?? pickText(s.content_en);
 }
 
 // ============ 1. 卷集路由 ============
@@ -239,4 +247,77 @@ test('prompt：优先 prompt 对象，其次顶层同名（不串味）', () => 
     content: '顶层的旧值',
   });
   strictEqual(v.sections[1].text, '对象里的中文');
+});
+
+// ============ 4. 后端契约：prompt_json + content_cn ============
+test('契约：只给 prompt_json 也能解析出中文段（content_cn）', () => {
+  const v = resolvePromptView({
+    prompt_json: {
+      style_lock: 'cinematic lighting, 2D chinese animation',
+      content_cn: '暴雨中少年跪在青石板上',
+      negative: 'blurry, deformed hands',
+    },
+  });
+  strictEqual(v.sections[0].text, 'cinematic lighting, 2D chinese animation');
+  strictEqual(v.sections[1].text, '暴雨中少年跪在青石板上');
+  strictEqual(v.sections[1].chars, '暴雨中少年跪在青石板上'.length);
+  strictEqual(v.sections[2].text, 'blurry, deformed hands');
+  strictEqual(v.hasAny, true);
+});
+
+test('契约：prompt_json 优先于旧 prompt 容器', () => {
+  const v = resolvePromptView({
+    prompt_json: { content_cn: '新契约的中文' },
+    prompt: { content: '旧容器的中文' },
+  });
+  strictEqual(v.sections[1].text, '新契约的中文');
+});
+
+test('契约：prompt_json 为空占位时不遮蔽 image_prompt 回退', () => {
+  const v = resolvePromptView({
+    prompt_json: { style_lock: '', content_cn: '', negative: '' },
+    image_prompt: '现有出图 prompt 全文',
+  });
+  strictEqual(v.sections[1].text, '现有出图 prompt 全文');
+  strictEqual(v.sections[0].text, null);
+  strictEqual(v.sections[2].text, null);
+});
+
+test('契约：prompt_json 缺某段时逐字段回退到旧 prompt 容器', () => {
+  const v = resolvePromptView({
+    prompt_json: { content_cn: '新中文' },
+    prompt: { style_lock: '旧风格锁', negative: '旧负向词' },
+  });
+  strictEqual(v.sections[0].text, '旧风格锁');
+  strictEqual(v.sections[1].text, '新中文');
+  strictEqual(v.sections[2].text, '旧负向词');
+});
+
+test('契约：content_cn 优先于 content（同名不同容器不串味）', () => {
+  const v = resolvePromptView({
+    prompt_json: { content_cn: 'content_cn 的值', content: 'content 的值' },
+  });
+  strictEqual(v.sections[1].text, 'content_cn 的值');
+});
+
+test('契约：prompt_json 暂无 content_en 键，英文对照保持 null（不编造）', () => {
+  const v = resolvePromptView({
+    prompt_json: { style_lock: 'style', content_cn: '中文', negative: 'neg' },
+  });
+  strictEqual(resolveContentEn({ prompt_json: { content_cn: '中文' } }), null);
+  // 段内 content_en 存在时才读得到
+  strictEqual(
+    resolveContentEn({ prompt_json: { content_cn: '中文', content_en: 'rain, boy kneeling' } }),
+    'rain, boy kneeling',
+  );
+  // 顶层 content_en 仍兼容
+  strictEqual(resolveContentEn({ prompt_json: { content_cn: '中文' }, content_en: 'flat en' }), 'flat en');
+  ok(v.sections.every(s => s.text), '三段都有值');
+});
+
+test('契约：prompt_json 不是对象时按没有处理', () => {
+  for (const bad of ['string', 123, null, [1, 2]]) {
+    const v = resolvePromptView({ prompt_json: bad, image_prompt: '回退值' });
+    strictEqual(v.sections[1].text, '回退值');
+  }
 });

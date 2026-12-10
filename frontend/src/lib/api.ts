@@ -1824,9 +1824,18 @@ export interface DramaShot {
   /** 所属分场场号（如 1-1），可空 */
   scene_no?: string | null;
   /**
-   * prompt 三段（阶段 1 后端可能尚未提供，全部可空）：
-   * 优先 `prompt.{style_lock,content,content_en,negative}`，其次顶层同名字段。
+   * prompt 三段容器（后端 `_shot_public` 契约）：`prompt_json`，键为
+   * `{style_lock, content_cn, negative}`；现阶段为空占位，阶段 2 才填值。
+   * 旧容器 `prompt`（键含 `content`）仍兼容，解析顺序见 lib/drama.resolvePromptView。
    */
+  prompt_json?: {
+    style_lock?: string | null;
+    content_cn?: string | null;
+    negative?: string | null;
+    /** 后端暂无此键；保留为可空扩展位 */
+    content_en?: string | null;
+  } | null;
+  /** 旧容器（兼容） */
   prompt?: {
     style_lock?: string | null;
     content?: string | null;
@@ -1835,6 +1844,8 @@ export interface DramaShot {
   } | null;
   style_lock?: string | null;
   content?: string | null;
+  /** 中文段的顶层别名（与 prompt_json.content_cn 同义） */
+  content_cn?: string | null;
   content_en?: string | null;
   negative?: string | null;
   /** 现有出图 prompt（DB 已有字段；当前接口未返回时为 undefined） */

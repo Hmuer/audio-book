@@ -444,23 +444,36 @@ function pickText(v: unknown): string | null {
   return null;
 }
 
+/** 取对象容器：非对象 / 数组一律当作没有 */
+function asObj(v: unknown): Record<string, any> {
+  return (v && typeof v === 'object' && !Array.isArray(v)) ? (v as Record<string, any>) : {};
+}
+
 /**
  * 从分镜对象解析 prompt 三段。
  *
- * 阶段 1 后端可能尚未提供三段字段，因此全部按可空处理，**不编造字段**：
- *   1. 优先读 `shot.prompt.{style_lock, content, content_en, negative}`（后端三段结构）；
- *   2. 其次读顶层同名字段（后端可能平铺返回）；
- *   3. `content` 回退到现有字段 `image_prompt`（DB 已有、当前接口未返回，为空即显示未提供）。
- * 英文段（style_lock / content_en / negative）缺失时保持 null，不做任何推断或补写。
+ * 【后端契约】`_shot_public` 返回的容器名是 `prompt_json`，三段键为
+ * `{style_lock, content_cn, negative}`（现阶段为空占位，阶段 2 才填值）。
+ * 解析顺序（逐字段回退；任一段为空串都继续往下找，不被空占位遮蔽）：
+ *   1. 容器：`shot.prompt_json` 优先，兼容旧 `shot.prompt`；
+ *   2. 英文风格锁：`style_lock`（容器 → 顶层）；
+ *   3. 中文内容：`content_cn` → `content`（容器 → 顶层）→ 现有字段 `image_prompt`；
+ *   4. 英文对照：`content_en`（容器 → 顶层；后端 `prompt_json` 暂无此键，保持 null，**不编造**）；
+ *   5. 负向词：`negative`（容器 → 顶层）。
+ * 全部按可空处理：缺失即 null，UI 显示「未提供」，不做任何推断或补写。
  */
 export function resolvePromptView(shot: Record<string, any> | null | undefined): PromptView {
   const s = shot || {};
-  const p = (s.prompt && typeof s.prompt === 'object') ? s.prompt : {};
+  const pj = asObj(s.prompt_json); // 后端契约容器
+  const pl = asObj(s.prompt);      // 旧容器（兼容）
 
-  const styleLock = pickText(p.style_lock) ?? pickText(s.style_lock);
-  const contentZh = pickText(p.content) ?? pickText(s.content) ?? pickText(s.image_prompt);
-  const contentEn = pickText(p.content_en) ?? pickText(s.content_en);
-  const negative = pickText(p.negative) ?? pickText(s.negative);
+  const styleLock = pickText(pj.style_lock) ?? pickText(pl.style_lock) ?? pickText(s.style_lock);
+  const contentZh = pickText(pj.content_cn) ?? pickText(pj.content)
+    ?? pickText(pl.content_cn) ?? pickText(pl.content)
+    ?? pickText(s.content_cn) ?? pickText(s.content)
+    ?? pickText(s.image_prompt);
+  const contentEn = pickText(pj.content_en) ?? pickText(pl.content_en) ?? pickText(s.content_en);
+  const negative = pickText(pj.negative) ?? pickText(pl.negative) ?? pickText(s.negative);
 
   const sections: PromptSection[] = [
     { key: 'style_lock', label: '英文风格锁', text: styleLock, chars: styleLock?.length ?? 0, lang: 'en' },
@@ -476,9 +489,10 @@ export function resolvePromptView(shot: Record<string, any> | null | undefined):
   };
 }
 
-/** 英文对照参考（content 段的英译），没有就是 null */
+/** 英文对照参考（中文内容段的英译）；后端 prompt_json 暂无 content_en 键，读不到就是 null */
 export function resolveContentEn(shot: Record<string, any> | null | undefined): string | null {
   const s = shot || {};
-  const p = (s.prompt && typeof s.prompt === 'object') ? s.prompt : {};
-  return pickText(p.content_en) ?? pickText(s.content_en);
+  const pj = asObj(s.prompt_json);
+  const pl = asObj(s.prompt);
+  return pickText(pj.content_en) ?? pickText(pl.content_en) ?? pickText(s.content_en);
 }
