@@ -815,3 +815,138 @@ async def test_shots_patch_sanitizes_staging_and_eyeline(_isolate_data_dir, admi
             )).scalar_one()
             assert json.loads(row.staging)["mode"] == "over_shoulder"
             assert json.loads(row.eyeline)["mode"] == "partner"
+
+
+@pytest.mark.asyncio
+async def test_shots_patch_hitl_contact_source_preserved(_isolate_data_dir, admin_token):
+    """W128：HITL 写 hitl_override 时 API 打 contactSource=hitl，后续读取/PATCH 不洗掉。"""
+    from backend.app.db.session import get_session_factory
+
+    async with _client(admin_token) as c:
+        proj = await _create_project(c)
+        ep = await _add_episode(c, proj["id"])
+        async with get_session_factory()() as s:
+            s.add(DramaAsset(owner_user_id=1, drama_id=proj["id"], kind="character",
+                             name="沈砚", desc_json="{}", profile_json="{}"))
+            s.add(DramaAsset(owner_user_id=1, drama_id=proj["id"], kind="character",
+                             name="皇帝", desc_json="{}", profile_json="{}"))
+            await s.commit()
+            assets = (await s.execute(
+                select(DramaAsset).where(DramaAsset.drama_id == proj["id"])
+            )).scalars().all()
+            aid = {a.name: a.id for a in assets}
+            s.add(DramaShot(owner_user_id=1, drama_id=proj["id"], episode_id=ep["id"],
+                            idx=1, scene_desc="对峙",
+                            asset_ids_json=json.dumps([aid["沈砚"], aid["皇帝"]]),
+                            staging="{}", eyeline="{}",
+                            lines_json=json.dumps([{"speaker_asset_id": aid["沈砚"],
+                                                    "text": "臣遵旨。",
+                                                    "emotion": "calm"}],
+                                                  ensure_ascii=False)))
+            await s.commit()
+
+        r = await c.patch(f"/api/drama/episodes/{ep['id']}/shots", json={
+            "shots_version": 0,
+            "shots": [{
+                "id": None, "scene_desc": "对峙", "duration_sec": 12,
+                "asset_ids": [aid["沈砚"], aid["皇帝"]],
+                "lines": [{"speaker_asset_id": aid["沈砚"], "text": "臣遵旨。",
+                           "emotion": "calm"}],
+                # HITL 只写接触意图，不写角度/构图
+                "eyeline": {"cameraContact": "hitl_override"},
+            }],
+        })
+        assert r.status_code == 200, r.text
+
+        async with get_session_factory()() as s:
+            row = (await s.execute(
+                select(DramaShot).where(DramaShot.episode_id == ep["id"])
+            )).scalar_one()
+            ey = json.loads(row.eyeline)
+            st = json.loads(row.staging)
+        assert ey["cameraContact"] == "hitl_override"
+        assert ey["contactSource"] == "hitl"
+        assert ey["allowedRangeDegrees"] == [0, 15]
+        assert ey["faceTurnDegrees"] == 10
+        focus = next(p for p in st["participants"]
+                     if p["assetId"] == aid["沈砚"])
+        assert focus["bodyFacing"] == "camera"
+
+        # 旧前端后续 PATCH 不带两字段：人工接触不得被覆盖（需带旧镜 id 才会继承）
+        async with get_session_factory()() as s:
+            shot_id = (await s.execute(
+                select(DramaShot).where(DramaShot.episode_id == ep["id"])
+            )).scalar_one().id
+        r = await c.patch(f"/api/drama/episodes/{ep['id']}/shots", json={
+            "shots_version": 1,
+            "shots": [{
+                "id": shot_id, "scene_desc": "对峙（改）", "duration_sec": 12,
+                "asset_ids": [aid["沈砚"], aid["皇帝"]],
+                "lines": [{"speaker_asset_id": aid["沈砚"], "text": "臣遵旨。",
+                           "emotion": "calm"}],
+            }],
+        })
+        assert r.status_code == 200, r.text
+        async with get_session_factory()() as s:
+            row = (await s.execute(
+                select(DramaShot).where(DramaShot.episode_id == ep["id"])
+            )).scalar_one()
+            assert json.loads(row.eyeline)["contactSource"] == "hitl"
+
+        # 透出给前端
+        r = await c.get(f"/api/drama/episodes/{ep['id']}")
+        pub = r.json()["shots"][0]["eyeline"]
+        assert pub["cameraContact"] == "hitl_override"
+        assert pub["cameraPerspective"] in ("observer", "character_pov", "audience")
+
+
+@pytest.mark.asyncio
+async def test_shots_patch_hitl_invalid_pov_target_keeps_contact(
+    _isolate_data_dir, admin_token,
+):
+    """HITL 改对象后 POV 目标失效：保留人工接触、清除无效目标、转 audience。"""
+    from backend.app.db.session import get_session_factory
+
+    async with _client(admin_token) as c:
+        proj = await _create_project(c)
+        ep = await _add_episode(c, proj["id"])
+        async with get_session_factory()() as s:
+            s.add(DramaAsset(owner_user_id=1, drama_id=proj["id"], kind="character",
+                             name="沈砚", desc_json="{}", profile_json="{}"))
+            await s.commit()
+            asset = (await s.execute(
+                select(DramaAsset).where(DramaAsset.drama_id == proj["id"])
+            )).scalar_one()
+            s.add(DramaShot(owner_user_id=1, drama_id=proj["id"], episode_id=ep["id"],
+                            idx=1, scene_desc="独白",
+                            asset_ids_json=json.dumps([asset.id]),
+                            staging="{}", eyeline="{}",
+                            lines_json=json.dumps([{"speaker_asset_id": asset.id,
+                                                    "text": "这一局。",
+                                                    "emotion": "calm"}],
+                                                  ensure_ascii=False)))
+            await s.commit()
+            aid = asset.id
+
+        r = await c.patch(f"/api/drama/episodes/{ep['id']}/shots", json={
+            "shots_version": 0,
+            "shots": [{
+                "id": None, "scene_desc": "独白", "duration_sec": 8,
+                "asset_ids": [aid],
+                "lines": [{"speaker_asset_id": aid, "text": "这一局。",
+                           "emotion": "calm"}],
+                "eyeline": {"cameraContact": "hitl_override",
+                            "cameraPerspective": "character_pov",
+                            "toAssetId": 999999},
+            }],
+        })
+        assert r.status_code == 200, r.text
+        async with get_session_factory()() as s:
+            row = (await s.execute(
+                select(DramaShot).where(DramaShot.episode_id == ep["id"])
+            )).scalar_one()
+            ey = json.loads(row.eyeline)
+        assert ey["cameraContact"] == "hitl_override"
+        assert ey["contactSource"] == "hitl"
+        assert ey["cameraPerspective"] == "audience"
+        assert ey["toAssetId"] is None

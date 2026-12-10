@@ -990,6 +990,31 @@ NOVEL_TTS_HOME="${NOVEL_TTS_HOME:-$HOME/.novel-tts}" \
   对话场的「禁止反打」改写为可执行正句（同一机位保持相对站位、不切镜/不反打/不交换站位）。
   `PROMPT_VERSION=w122-facing-1` 使旧导演缓存自然失效；`staging/eyeline` 经
   `GET /episodes/{ep}` 的 shots 与 `PATCH` 透出（改动即让该镜图/视频 stale，音频不受影响）。
+- **朝向轻量松绑 + ModelCapabilityProfile（W128）**：`cameraContact` 不再是固定洗回值，而是
+  `forbidden/intent_pov/intent_fourth_wall/hitl_override` 四态推导结果——先解析视线目标与
+  `cameraPerspective`（observer/character_pov/audience），再决定是否接触镜头。禁止接触时说话焦点
+  仍 20–45°；POV / 第四墙 / 人工保留用 0–15°，`direction=camera`。编译优先级：
+  HITL(`contactSource=hitl`) > 结构完整的 intent_pov/fourth_wall > 显式 forbidden > 推导 > 默认。
+  LLM/GVLM 写 `hitl_override` 但来源不是 hitl 会被忽略；HITL 改对象导致 POV 目标失效时保留人工
+  接触并降为 audience 表达（写 warning），不偷偷改回 forbidden。`compile_blocking()` 统一编译
+  staging+eyeline；`validate_blocking()` 按四分支校验；`render_blocking_parts()` 用
+  `allowedRangeDegrees`。首帧/视频/台词重试共用同一份 eyeline（重试只读已落库契约，不再重新推导）。
+- **视频模型能力档案（W128）**：新增 `services/drama/model_capabilities.py`，不可变
+  `ModelCapabilityProfile` 承接「单清晰脸、剔除非焦点正面定妆图、单场不切机位/不反打、动作节拍
+  上限、参考图上限」等模型短板补丁：`happywan_v1`（LibTV 且 model 含 happywan）与
+  `conservative_v1`（未识别 provider/model 的默认保守档，永不删除）。动作上限
+  `min(max_action_beats, max(1,时长//seconds_per_action))`，台词密（≥40 字或 ≥2 句）再压到
+  `dialogue_action_cap`。Profile id/version 纳入 `requestHash`（切档不复活旧导演缓存），并把
+  `capability{profileId,provider,model,version,ruleHits}` 写进 `shot_language_json`；不新增 DB 列。
+- **构图池与轴线（W128）**：6 套安全构图模板（右/左过肩、右/左画外侧身、右/左纵深对象）作为
+  缺省与跨场去重模板：HITL 构图永不轮换；导演漏填时沿用同空间上一场轴线；只有同一项目、同一有序
+  角色组、同一空间内连续 3 个不同场同 `compositionKey` 时才允许换到另一侧，且不得造成同场/拆段
+  左右交换（否则放弃并记 `axis_preserved`）。通用禁词只保留物理防崩坏项（人物复制/越轴/换装等），
+  不再把「希区柯克变焦」一类美学选择当禁词。
+- **构图风险观测（W128）**：`risk.py` 新增 `compositionKey` 与 `composition_unique_ratio`、
+  `composition_max_run`（同场拆段只算一次）、`over_shoulder_ratio`、`camera_contact_ratio` +
+  四态 counts、`axis_override_count`、`composition_missing`。沿用整卷/整项目聚合与 n<8 样本不足
+  口径，**只观测不设阈值**。
 - **LibTV CLI 通道（参考图一致性，W71）**：`DRAMA_IMAGE_PROVIDER=libtv` 时漫剧分镜图/定妆图
   改走本地 `libtv` CLI 画布（`LIBTV_CLI_PATH`，默认 `/root/.libtv/libtv`）：
   `upload` 参考图 → `node create -t image --left ... --run`（同步到终态）→ `download` 取回；

@@ -493,8 +493,36 @@ class ShotSpec(BaseModel):
     @field_validator("staging", "eyeline")
     @classmethod
     def _v_blocking(cls, v: dict) -> dict:
-        """W123：只接受对象；非对象一律降级为空对象（由编译器补默认值，不阻断整镜）。"""
-        return v if isinstance(v, dict) else {}
+        """W123/W128：只接受对象；非对象降级为空（由编译器补默认值，不阻断整镜）。
+
+        W128 额外收敛 eyeline 枚举，并**剥掉 LLM 伪造的 hitl 特权**：
+        `contactSource=hitl` / `hitl_override` 只能由 API/HITL 写入，模型输出一律
+        按 generated 重新推导（编译期还会再校验一次）。
+        """
+        if not isinstance(v, dict):
+            return {}
+        out = dict(v)
+        if out.get("contactSource") not in (None, "generated"):
+            out["contactSource"] = "generated"
+        if out.get("contactSource") == "generated" \
+                and out.get("cameraContact") == "hitl_override":
+            out.pop("cameraContact", None)   # 生成侧不认人工枚举
+        directions = {
+            "screen_left", "screen_right", "action_target",
+            "offscreen_left", "offscreen_right", "none", "camera",
+        }
+        if out.get("direction") not in directions:
+            out.pop("direction", None)
+        if out.get("cameraPerspective") not in (
+            None, "observer", "character_pov", "audience"):
+            out.pop("cameraPerspective", None)
+        for key in ("fromAssetId", "toAssetId"):
+            if key in out and not isinstance(out[key], (int, type(None))):
+                try:
+                    out[key] = int(out[key])
+                except (TypeError, ValueError):
+                    out.pop(key, None)
+        return out
 
     @field_validator("duration_sec")
     @classmethod

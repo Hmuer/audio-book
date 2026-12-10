@@ -842,6 +842,7 @@ def _normalized_shot_blocking(
     与设计 §5.7「ShotPatch 复用 schema 校验」对应：结构非法不报错阻断编辑，
     而是回落到确定性默认值（用户可再次修改）。
     """
+    from ..services.drama import model_capabilities as cap_mod
     from ..services.drama import shot_language as lang
 
     lines = [x for x in (spec.lines or []) if isinstance(x, dict)]
@@ -862,14 +863,28 @@ def _normalized_shot_blocking(
         getattr(old, "staging", "{}"), {})
     existing_eyeline = spec.eyeline if spec.eyeline is not None else jload(
         getattr(old, "eyeline", "{}"), {})
-    staging = lang.compile_staging(
-        scene_type, chars[0] if chars else None, chars, speakers,
-        existing=existing_staging or None,
-    )
-    eyeline = lang.compile_eyeline(
-        scene_type, staging, existing=existing_eyeline or None,
+    # W128：HITL 明确要求镜头接触时打上 contactSource=hitl；后续编译/拆段/重试
+    # 不得洗掉。普通编辑不动来源（保持 generated，避免误给特权）。
+    if isinstance(existing_eyeline, dict):
+        contact = str(existing_eyeline.get("cameraContact") or "")
+        if contact == "hitl_override" or existing_eyeline.get("contactSource") == "hitl":
+            existing_eyeline = dict(existing_eyeline)
+            existing_eyeline["contactSource"] = "hitl"
+            if contact not in lang.CAMERA_CONTACTS:
+                existing_eyeline["cameraContact"] = "hitl_override"
+    profile = cap_mod.resolve_video_profile()
+    warnings: list[str] = []
+    blocking = lang.compile_blocking(
+        scene_type=scene_type, focus_id=chars[0] if chars else None,
         character_ids=chars, speaker_ids=speakers,
+        staging=existing_staging or None, eyeline=existing_eyeline or None,
+        capability=profile,
+        # HITL 提交了 staging 才视为人工构图（永不轮换）；只改 eyeline 时允许
+        # 编译器按 contact 收敛构图（如 hitl_override 自动转为正视镜头）。
+        preserve_composition=spec.staging is not None, warnings=warnings,
     )
+    staging = blocking["staging"]
+    eyeline = blocking["eyeline"]
     if lang.validate_blocking(staging, eyeline, chars, speakers):
         staging = lang.default_staging(
             scene_type, chars[0] if chars else None, chars, speakers)

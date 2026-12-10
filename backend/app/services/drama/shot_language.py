@@ -59,11 +59,23 @@ VISIBILITIES = (
 EYELINE_MODES = ("partner", "object", "offscreen", "action", "narration")
 EYELINE_DIRECTIONS = (
     "screen_left", "screen_right", "action_target",
-    "offscreen_left", "offscreen_right", "none",
+    "offscreen_left", "offscreen_right", "none", "camera",
 )
+CAMERA_PERSPECTIVES = ("observer", "character_pov", "audience")
+CAMERA_CONTACTS = ("forbidden", "intent_pov", "intent_fourth_wall", "hitl_override")
+CONTACT_SOURCES = ("generated", "hitl")
+#: 禁止镜头接触时说话焦点允许的面部转角
 FACE_TURN_RANGE = (20, 45)
 DEFAULT_FACE_TURN = 35
+#: 允许镜头接触（POV / 第四墙 / 人工保留）时允许的面部转角
+CONTACT_RANGE = (0, 15)
+DEFAULT_CONTACT_DEGREES = 10
 _BLOCKING_KEYS = ("staging", "eyeline")
+#: 单清晰脸 + 防克隆的最终护栏（防的是模型复制人物，不是审美选择）
+_ANTI_CLONE_SHOT = (
+    "严禁同一人物复制出现（同框重复、镜像复制、多胞胎式重复、"
+    "画面里出现两个一模一样的角色）"
+)
 
 _POSITION_ZH = {
     "left_foreground": "左侧前景", "right_foreground": "右侧前景",
@@ -85,7 +97,48 @@ _VISIBILITY_ZH = {
 _DIRECTION_ZH = {
     "screen_right": "画面右侧", "screen_left": "画面左侧",
     "action_target": "画面内的动作目标或画外一点",
-    "offscreen_right": "画外右侧", "offscreen_left": "画外左侧", "none": "",
+    "offscreen_right": "画外右侧", "offscreen_left": "画外左侧",
+    "camera": "镜头", "none": "",
+}
+
+#: 安全构图池（§4.1）：缺省/跨场去重模板，不是每镜轮盘。
+#: side = 焦点所在侧；同场拆段必须继承同一模板，绝不左右交换。
+COMPOSITION_TEMPLATES: dict[str, dict] = {
+    "right_ots_left": {
+        "mode": "over_shoulder", "side": "right",
+        "focus": ("right_middle", "left"),
+        "partner": ("left_foreground", "right", "shoulder_back_blurred"),
+    },
+    "left_ots_right": {
+        "mode": "over_shoulder", "side": "left",
+        "focus": ("left_middle", "right"),
+        "partner": ("right_foreground", "left", "shoulder_back_blurred"),
+    },
+    "right_profile_left": {
+        "mode": "side_profile", "side": "right",
+        "focus": ("right_middle", "left"),
+        "partner": ("offscreen_left", "right", "offscreen"),
+    },
+    "left_profile_right": {
+        "mode": "side_profile", "side": "left",
+        "focus": ("left_middle", "right"),
+        "partner": ("offscreen_right", "left", "offscreen"),
+    },
+    "right_deep_partner": {
+        "mode": "over_shoulder", "side": "right",
+        "focus": ("right_foreground", "left"),
+        "partner": ("left_middle", "right", "background_silhouette"),
+    },
+    "left_deep_partner": {
+        "mode": "over_shoulder", "side": "left",
+        "focus": ("left_foreground", "right"),
+        "partner": ("right_middle", "left", "background_silhouette"),
+    },
+}
+_OPPOSITE_TEMPLATE = {
+    "right_ots_left": "left_ots_right", "left_ots_right": "right_ots_left",
+    "right_profile_left": "left_profile_right", "left_profile_right": "right_profile_left",
+    "right_deep_partner": "left_deep_partner", "left_deep_partner": "right_deep_partner",
 }
 
 
@@ -119,6 +172,26 @@ def _jd(raw, default):
             return default
         return val if isinstance(val, dict) else default
     return default
+
+
+def _append_warn(warnings: list | None, text: str) -> None:
+    if isinstance(warnings, list) and text and text not in warnings:
+        warnings.append(text)
+
+
+def _capability_block(capability, meta: dict | None, action_limit: int | None) -> dict:
+    """`shot_language_json.capability` 产物元数据（profileId/provider/model/ruleHits）。"""
+    from .model_capabilities import CONSERVATIVE_V1, PROFILE_VERSION
+
+    profile = capability or CONSERVATIVE_V1
+    meta = meta if isinstance(meta, dict) else {}
+    return {
+        "profileId": profile.profile_id,
+        "provider": str(meta.get("provider") or profile.provider),
+        "model": str(meta.get("model") or ""),
+        "version": PROFILE_VERSION,
+        "ruleHits": profile.rule_hits(action_limit=action_limit),
+    }
 
 
 def classify_scene(character_ids, speaker_ids=None) -> str:
@@ -212,30 +285,269 @@ def _sanitize_participants(raw, valid_ids: set[int]) -> list[dict] | None:
     return out or None
 
 
-def _only_one_clear_face(participants: list[dict], focus: int | None) -> list[dict]:
-    """单清晰脸防复制：最多一张；焦点优先，其余降为远景剪影。"""
+def _only_one_clear_face(participants: list[dict], focus: int | None,
+                         max_clear_faces: int = 1) -> list[dict]:
+    """单清晰脸防复制：按 Profile 上限保留；焦点优先，其余降为远景剪影。"""
+    limit = max(1, int(max_clear_faces or 1))
     fixed: list[dict] = []
-    clear_taken = False
+    clear_taken = 0
     for item in participants:
         if item.get("visibility") == "single_clear_face":
-            if clear_taken or (focus is not None and item.get("assetId") != focus):
+            if clear_taken >= limit or (focus is not None
+                                        and item.get("assetId") != focus):
                 item = dict(item)
                 item["visibility"] = "background_silhouette"
             else:
-                clear_taken = True
+                clear_taken += 1
         fixed.append(item)
     return fixed
 
 
+def _partner_of(staging: dict) -> dict | None:
+    focus = _int_or_none((staging or {}).get("focusAssetId"))
+    for item in (staging or {}).get("participants") or []:
+        if item.get("assetId") == focus:
+            continue
+        if item.get("visibility") in (
+            "shoulder_back_blurred", "offscreen", "background_silhouette",
+        ):
+            return item
+    return None
+
+
+def _direction_to(position: str) -> str:
+    if position in ("left_foreground", "left_middle"):
+        return "screen_left"
+    if position in ("right_foreground", "right_middle"):
+        return "screen_right"
+    if position == "offscreen_left":
+        return "offscreen_left"
+    if position == "offscreen_right":
+        return "offscreen_right"
+    return "screen_left"
+
+
+def _template_staging(
+    template_key: str, *, focus: int, partner_id: int | None,
+    character_ids: list[int], speaker_ids: list[int],
+    max_clear_faces: int = 1,
+) -> dict:
+    """按安全构图池模板生成 staging（同场拆段共用同一份）。"""
+    tpl = COMPOSITION_TEMPLATES[template_key]
+    fpos, ffacing = tpl["focus"]
+    participants = [_participant(focus, fpos, ffacing, "single_clear_face")]
+    if partner_id is not None:
+        ppos, pfacing, pvis = tpl["partner"]
+        participants.append(_participant(partner_id, ppos, pfacing, pvis))
+    for aid in character_ids:
+        if aid in (focus, partner_id):
+            continue
+        participants.append(_participant(aid, "background", "action_target",
+                                         "background_silhouette"))
+    participants = _only_one_clear_face(participants, focus, max_clear_faces)
+    return {"mode": tpl["mode"], "focusAssetId": focus,
+            "participants": participants, "continuity": "keep_relative_positions"}
+
+
+def _template_key_of(staging: dict) -> str | None:
+    """识别 staging 属于哪个安全构图池模板（用于跨场去重/轴线继承）。"""
+    if not isinstance(staging, dict):
+        return None
+    focus = _int_or_none(staging.get("focusAssetId"))
+    participants = staging.get("participants") or []
+    focus_part = next(
+        (p for p in participants if _int_or_none(p.get("assetId")) == focus), None)
+    if focus_part is None:
+        return None
+    partner = _partner_of(staging)
+    for key, tpl in COMPOSITION_TEMPLATES.items():
+        if staging.get("mode") != tpl["mode"]:
+            continue
+        if (focus_part.get("screenPosition"), focus_part.get("bodyFacing")) != tpl["focus"]:
+            continue
+        if partner is None:
+            if tpl["partner"][2] == "offscreen":
+                continue
+        else:
+            ppos, pfacing, pvis = tpl["partner"]
+            if (partner.get("screenPosition"), partner.get("bodyFacing"),
+                    partner.get("visibility")) != (ppos, pfacing, pvis):
+                continue
+        return key
+    return None
+
+
+def composition_key(staging: dict, eyeline: dict) -> str:
+    """§4.4 的 compositionKey（字符串化，便于统计与去重）。"""
+    st = staging or {}
+    ey = eyeline or {}
+    focus = _int_or_none(st.get("focusAssetId"))
+    focus_part = next(
+        (p for p in st.get("participants") or []
+         if _int_or_none(p.get("assetId")) == focus), None)
+    partner = _partner_of(st)
+    parts = [
+        str(st.get("mode") or ""),
+        str((focus_part or {}).get("screenPosition") or ""),
+        str((focus_part or {}).get("bodyFacing") or ""),
+        str((partner or {}).get("screenPosition") or "none"),
+        str(ey.get("mode") or ""),
+        str(ey.get("cameraContact") or "forbidden"),
+    ]
+    return "|".join(parts)
+
+
+def _history_run(history: list[dict] | None, key: str,
+                 scene_asset_id: int | None, character_ids: list[int]) -> int:
+    """从末尾数连续相同 compositionKey 的场次数（只认同项目同空间同角色组）。"""
+    run = 0
+    chars = list(character_ids)
+    for item in reversed(history or []):
+        if not isinstance(item, dict):
+            break
+        if int(item.get("scene_asset_id") or 0) != int(scene_asset_id or 0):
+            break
+        if list(item.get("character_ids") or []) != chars:
+            break
+        if str(item.get("compositionKey") or "") != key:
+            break
+        run += 1
+    return run
+
+
+def _history_template(history: list[dict] | None, scene_asset_id: int | None,
+                      character_ids: list[int]) -> str | None:
+    """沿用同一空间上一场已建立的轴线（返回模板 key）。"""
+    chars = list(character_ids)
+    for item in reversed(history or []):
+        if not isinstance(item, dict):
+            continue
+        if int(item.get("scene_asset_id") or 0) != int(scene_asset_id or 0):
+            continue
+        if list(item.get("character_ids") or []) != chars:
+            continue
+        key = str(item.get("templateKey") or "")
+        if key in COMPOSITION_TEMPLATES:
+            return key
+    return None
+
+
+# ---------------------------------------------------------------------------
+# 镜头接触（cameraContact）解析：先弄清意图，再决定是否允许焦点朝镜头
+# ---------------------------------------------------------------------------
+
+def _read_contact_intent(
+    raw_eyeline, *, focus_id: int | None, valid_ids: set[int],
+    warnings: list | None = None,
+) -> dict:
+    """返回 {contact, perspective, source, toAssetId, allowed}。
+
+    优先级：HITL(hitl_override + contactSource=hitl) > 结构完整的 intent_pov /
+    intent_fourth_wall > 显式 forbidden > 由目标与视角推导 > 默认 forbidden。
+    LLM/GVLM 伪造 hitl_override（没有 hitl 来源）不获特权，按普通输入重新推导。
+    """
+    raw = raw_eyeline if isinstance(raw_eyeline, dict) else {}
+    contact = str(raw.get("cameraContact") or "")
+    source = str(raw.get("contactSource") or "generated")
+    if source not in CONTACT_SOURCES:
+        source = "generated"
+    perspective = str(raw.get("cameraPerspective") or "")
+    if perspective not in CAMERA_PERSPECTIVES:
+        perspective = ""
+    to_id = _int_or_none(raw.get("toAssetId"))
+    focus = _int_or_none(focus_id)
+    result = {"contact": "forbidden", "perspective": perspective or "observer",
+              "source": "generated", "toAssetId": None, "allowed": False}
+
+    def _valid_target(aid: int | None) -> bool:
+        if aid is None or aid == focus:
+            return False
+        return (not valid_ids) or aid in valid_ids
+
+    if contact == "hitl_override":
+        if source != "hitl":
+            _append_warn(warnings, "hitl_override_without_source_ignored")
+            contact = ""
+        else:
+            if perspective == "character_pov" and not _valid_target(to_id):
+                # HITL 改对象后目标失效：保留人工接触决定，降为 audience 表达
+                _append_warn(warnings, "hitl_pov_target_invalid_kept_contact")
+                perspective = "audience"
+                to_id = None
+            elif perspective in ("observer", "audience"):
+                to_id = None
+            else:
+                perspective = "observer"
+                to_id = None
+            result.update({"contact": "hitl_override", "perspective": perspective,
+                           "source": "hitl", "toAssetId": to_id, "allowed": True})
+            return result
+    if contact == "intent_pov":
+        if perspective == "character_pov" and _valid_target(to_id):
+            result.update({"contact": "intent_pov", "perspective": "character_pov",
+                           "source": "generated", "toAssetId": to_id, "allowed": True})
+            return result
+        _append_warn(warnings, "intent_pov_invalid_downgraded")
+        return result
+    if contact == "intent_fourth_wall":
+        if perspective == "audience":
+            result.update({"contact": "intent_fourth_wall", "perspective": "audience",
+                           "source": "generated", "toAssetId": None, "allowed": True})
+            return result
+        _append_warn(warnings, "intent_fourth_wall_invalid_downgraded")
+        return result
+    if contact == "forbidden":
+        return result
+    # 未显式给 contact：由目标与视角推导
+    if perspective == "character_pov" and _valid_target(to_id):
+        result.update({"contact": "intent_pov", "perspective": "character_pov",
+                       "source": "generated", "toAssetId": to_id, "allowed": True})
+        return result
+    if perspective == "audience":
+        result.update({"contact": "intent_fourth_wall", "perspective": "audience",
+                       "source": "generated", "toAssetId": None, "allowed": True})
+        return result
+    if str(raw.get("direction") or "") == "camera":
+        _append_warn(warnings, "camera_direction_without_contact")
+    return result
+
+
+def _camera_staging(scene_type: str, focus: int | None,
+                    character_ids: list[int], *, exclude=()) -> dict:
+    """允许镜头接触时的构图：焦点正视镜头，对象不在画面内（POV/第四墙）。"""
+    skip = {int(x) for x in (exclude or ())}
+    participants: list[dict] = []
+    if focus is not None:
+        participants.append(_participant(focus, "center_middle", "camera",
+                                         "single_clear_face"))
+    for aid in character_ids:
+        if aid == focus or aid in skip:
+            continue
+        participants.append(_participant(aid, "background", "action_target",
+                                         "background_silhouette"))
+    if scene_type == "dialogue" and len(character_ids) <= 1:
+        mode = "single"
+    elif scene_type == "action":
+        mode = "action"
+    else:
+        mode = "single"
+    return {"mode": mode, "focusAssetId": focus,
+            "participants": participants, "continuity": "keep_relative_positions"}
+
+
 def compile_staging(
     scene_type: str, focus_id=None, character_ids=None, speaker_ids=None,
-    existing: dict | None = None,
+    existing: dict | None = None, *, allow_camera_contact: bool = False,
+    max_clear_faces: int = 1,
 ) -> dict:
     """默认站位 + 用户/HITL/GVLM 合法字段逐项覆盖（非法字段降级，不丢整场）。"""
     default = default_staging(scene_type, focus_id, character_ids, speaker_ids)
     raw = existing if isinstance(existing, dict) else None
     if not raw:
-        return default
+        out = dict(default)
+        out["participants"] = _only_one_clear_face(
+            default["participants"], default.get("focusAssetId"), max_clear_faces)
+        return out
     valid_ids = set(_int_list(character_ids)) | {
         x for x in _int_list(speaker_ids) if x > 0}
     out = dict(default)
@@ -251,12 +563,14 @@ def compile_staging(
         out["continuity"] = "keep_relative_positions"
 
     focus = out.get("focusAssetId")
-    # 焦点必须在画面内且是唯一清晰脸（HITL 改焦点时补一条焦点参与者）
+    # 焦点必须在画面内且是清晰脸（HITL 改焦点时补一条焦点参与者）
     if focus is not None:
         by_id = {p["assetId"]: p for p in out["participants"]}
         if focus not in by_id:
             pos, face = ("right_middle", "left") if scene_type == "dialogue" \
                 else ("center_middle", "action_target")
+            if allow_camera_contact:
+                pos, face = "center_middle", "camera"
             out["participants"].insert(
                 0, _participant(focus, pos, face, "single_clear_face"))
         else:
@@ -266,9 +580,10 @@ def compile_staging(
                 by_id[p["assetId"]] if p["assetId"] == focus else p
                 for p in out["participants"]
             ]
-    out["participants"] = _only_one_clear_face(out["participants"], focus)
-    if focus is not None:
-        # 生成器默认不得给焦点 bodyFacing=camera（正对镜头是本次要修的病）
+    out["participants"] = _only_one_clear_face(
+        out["participants"], focus, max_clear_faces)
+    if focus is not None and not allow_camera_contact:
+        # 生成器默认不得给焦点正对镜头；只有允许镜头接触时才保留 camera
         facing_fix = "left" if scene_type == "dialogue" else "action_target"
         out["participants"] = [
             dict(item, bodyFacing=facing_fix)
@@ -289,85 +604,118 @@ def compile_staging(
     return out
 
 
-def _direction_to(position: str) -> str:
-    if position in ("left_foreground", "left_middle"):
-        return "screen_left"
-    if position in ("right_foreground", "right_middle"):
-        return "screen_right"
-    if position == "offscreen_left":
-        return "offscreen_left"
-    if position == "offscreen_right":
-        return "offscreen_right"
-    return "screen_left"
-
-
-def _partner_of(staging: dict) -> dict | None:
-    focus = _int_or_none((staging or {}).get("focusAssetId"))
-    for item in (staging or {}).get("participants") or []:
-        if item.get("assetId") == focus:
-            continue
-        if item.get("visibility") in (
-            "shoulder_back_blurred", "offscreen", "background_silhouette",
-        ):
-            return item
-    return None
-
-
 def default_eyeline(scene_type: str, staging: dict) -> dict:
-    """设计 §3 的默认视线：说话焦点 20–45° 侧身看对象，绝不直视镜头。"""
+    """默认视线：说话焦点 20–45° 侧身看对象，绝不直视镜头（observer/forbidden）。"""
     staging = staging or {}
     focus = _int_or_none(staging.get("focusAssetId"))
     partner = _partner_of(staging) if scene_type == "dialogue" else None
+    base = {
+        "mode": "partner" if partner is not None else "offscreen",
+        "fromAssetId": focus, "toAssetId": None,
+        "direction": "screen_left",
+        "faceTurnDegrees": DEFAULT_FACE_TURN,
+        "allowedRangeDegrees": list(FACE_TURN_RANGE),
+        "cameraPerspective": "observer",
+        "cameraContact": "forbidden",
+        "contactSource": "generated",
+        "mouthVisibility": "unobstructed",
+    }
     if scene_type == "dialogue":
         if partner is not None:
-            pos = str(partner.get("screenPosition") or "")
-            return {
-                "mode": "partner", "fromAssetId": focus,
+            base.update({
                 "toAssetId": _int_or_none(partner.get("assetId")),
-                "direction": _direction_to(pos),
-                "faceTurnDegrees": DEFAULT_FACE_TURN,
-                "allowedRangeDegrees": list(FACE_TURN_RANGE),
-                "cameraContact": "forbidden", "mouthVisibility": "unobstructed",
-            }
-        return {
-            "mode": "offscreen", "fromAssetId": focus, "toAssetId": None,
-            "direction": "offscreen_left", "faceTurnDegrees": DEFAULT_FACE_TURN,
-            "allowedRangeDegrees": list(FACE_TURN_RANGE),
-            "cameraContact": "forbidden", "mouthVisibility": "unobstructed",
-        }
+                "direction": _direction_to(str(partner.get("screenPosition") or "")),
+            })
+            return base
+        base.update({"mode": "offscreen", "direction": "offscreen_left"})
+        return base
     if scene_type == "monologue":
-        return {
-            "mode": "object", "fromAssetId": focus, "toAssetId": None,
-            "direction": "action_target", "faceTurnDegrees": DEFAULT_FACE_TURN,
-            "allowedRangeDegrees": list(FACE_TURN_RANGE),
-            "cameraContact": "forbidden", "mouthVisibility": "unobstructed",
-        }
+        base.update({"mode": "object", "direction": "action_target"})
+        return base
     if scene_type == "action":
         return {
             "mode": "action", "fromAssetId": focus, "toAssetId": None,
             "direction": "action_target", "faceTurnDegrees": None,
             "allowedRangeDegrees": None,
-            "cameraContact": "forbidden", "mouthVisibility": "not_required",
+            "cameraPerspective": "observer", "cameraContact": "forbidden",
+            "contactSource": "generated", "mouthVisibility": "not_required",
         }
     return {
         "mode": "narration", "fromAssetId": focus, "toAssetId": None,
         "direction": "none", "faceTurnDegrees": None, "allowedRangeDegrees": None,
-        "cameraContact": "forbidden", "mouthVisibility": "not_required",
+        "cameraPerspective": "observer", "cameraContact": "forbidden",
+        "contactSource": "generated", "mouthVisibility": "not_required",
     }
+
+
+def _contact_eyeline(
+    default: dict, intent: dict, *, focus: int | None, valid_ids: set[int],
+    warnings: list | None = None, raw: dict | None = None,
+) -> dict:
+    """把已解析的镜头接触意图渲染成 eyeline 字段（保留合法的 0–15 角度）。"""
+    out = dict(default)
+    contact = intent.get("contact") or "forbidden"
+    if contact == "forbidden":
+        return out
+    perspective = intent.get("perspective") or "observer"
+    raw = raw if isinstance(raw, dict) else {}
+    raw_degrees = _int_or_none(raw.get("faceTurnDegrees"))
+    degrees = (raw_degrees if raw_degrees is not None
+               and CONTACT_RANGE[0] <= raw_degrees <= CONTACT_RANGE[1]
+               else DEFAULT_CONTACT_DEGREES)
+    out.update({
+        "cameraContact": contact,
+        "cameraPerspective": perspective,
+        "contactSource": intent.get("source") or "generated",
+        "direction": "camera",
+        "allowedRangeDegrees": list(CONTACT_RANGE),
+        "faceTurnDegrees": degrees,
+        "mouthVisibility": out.get("mouthVisibility") or "unobstructed",
+    })
+    if contact == "intent_pov" or (contact == "hitl_override"
+                                   and perspective == "character_pov"):
+        to_id = intent.get("toAssetId")
+        if to_id is None or to_id == focus or (valid_ids and to_id not in valid_ids):
+            # 结构不完整的 POV 已在上游降级；这里兜底为 audience 表达
+            _append_warn(warnings, "intent_pov_target_missing_audience_fallback")
+            out.update({"cameraPerspective": "audience", "toAssetId": None,
+                        "mode": "object"})
+            if contact == "intent_pov":
+                out["cameraContact"] = "forbidden"
+                out["direction"] = default.get("direction") or "screen_left"
+                out["allowedRangeDegrees"] = default.get("allowedRangeDegrees")
+                out["faceTurnDegrees"] = default.get("faceTurnDegrees")
+            return out
+        out["toAssetId"] = to_id
+        out["mode"] = "partner"
+    else:
+        out["toAssetId"] = None
+        out["mode"] = "object"
+    return out
 
 
 def compile_eyeline(
     scene_type: str, staging: dict, existing: dict | None = None,
-    character_ids=None, speaker_ids=None,
+    character_ids=None, speaker_ids=None, *,
+    warnings: list | None = None, contact_intent: dict | None = None,
 ) -> dict:
-    """默认视线 + 合法字段覆盖；左右/对象/角度矛盾一律回落到默认。"""
+    """默认视线 + 合法字段覆盖；先定 contact/range，再校验角度。"""
     default = default_eyeline(scene_type, staging)
     raw = existing if isinstance(existing, dict) else None
-    if not raw:
-        return default
     valid_ids = set(_int_list(character_ids)) | {
         x for x in _int_list(speaker_ids) if x > 0}
+    focus = _int_or_none((staging or {}).get("focusAssetId"))
+    if contact_intent is None:
+        contact_intent = _read_contact_intent(
+            raw, focus_id=focus, valid_ids=valid_ids, warnings=warnings)
+    if not raw:
+        return _contact_eyeline(default, contact_intent, focus=focus,
+                                valid_ids=valid_ids, warnings=warnings)
     out = dict(default)
+    if contact_intent.get("contact") != "forbidden":
+        # 允许接触：contact 才是真相，其余字段按 intent 重写
+        return _contact_eyeline(out, contact_intent, focus=focus,
+                                valid_ids=valid_ids, warnings=warnings, raw=raw)
     if raw.get("mode") in EYELINE_MODES:
         out["mode"] = raw["mode"]
     for key in ("fromAssetId", "toAssetId"):
@@ -380,24 +728,25 @@ def compile_eyeline(
         elif aid is not None and (not valid_ids or aid in valid_ids) \
                 and aid != out.get("fromAssetId"):
             out[key] = aid
-    if raw.get("direction") in EYELINE_DIRECTIONS:
+    if raw.get("direction") in EYELINE_DIRECTIONS and raw.get("direction") != "camera":
         out["direction"] = raw["direction"]
-    degrees = _int_or_none(raw.get("faceTurnDegrees"))
-    if out.get("mouthVisibility") == "unobstructed" \
-            and degrees is not None and FACE_TURN_RANGE[0] <= degrees <= FACE_TURN_RANGE[1]:
-        out["faceTurnDegrees"] = degrees
-    # 固定契约：只允许禁止直视镜头；说话焦点口部必须无遮挡
-    out["cameraContact"] = "forbidden"
+    # 禁止接触：口型无遮挡时保持 [20,45]，默认 35°
     if out.get("mouthVisibility") == "unobstructed":
         out["allowedRangeDegrees"] = list(FACE_TURN_RANGE)
-        if out.get("faceTurnDegrees") is None:
+        degrees = _int_or_none(raw.get("faceTurnDegrees"))
+        if degrees is not None and FACE_TURN_RANGE[0] <= degrees <= FACE_TURN_RANGE[1]:
+            out["faceTurnDegrees"] = degrees
+        else:
             out["faceTurnDegrees"] = DEFAULT_FACE_TURN
+    else:
+        out["allowedRangeDegrees"] = None
+        out["faceTurnDegrees"] = None
     # partner 必须指向真实存在的对话对象，且方向与站位左右一致
     if out.get("mode") == "partner":
         partner = None
-        focus = out.get("fromAssetId")
+        partner_focus = out.get("fromAssetId")
         for item in (staging or {}).get("participants") or []:
-            if item.get("assetId") == focus:
+            if item.get("assetId") == partner_focus:
                 continue
             if item.get("visibility") in (
                 "shoulder_back_blurred", "offscreen", "background_silhouette",
@@ -405,9 +754,8 @@ def compile_eyeline(
                 partner = item
                 break
         expected_to = _int_or_none(partner.get("assetId")) if partner else None
-        if expected_to is None or expected_to == focus:
-            fallback = default_eyeline(scene_type, staging)
-            return fallback
+        if expected_to is None or expected_to == partner_focus:
+            return default
         if out.get("toAssetId") != expected_to:
             out["toAssetId"] = expected_to
         out["direction"] = _direction_to(str(partner.get("screenPosition") or ""))
@@ -416,9 +764,150 @@ def compile_eyeline(
     return out
 
 
+def _apply_contact_composition(
+    staging: dict, eyeline: dict, contact_intent: dict, *, scene_type: str,
+    focus: int | None, characters: list[int], preserve_composition: bool,
+    staging_provided: bool,
+) -> tuple[dict, dict]:
+    """允许镜头接触时把构图收敛为「焦点正视镜头、对象不在画面内」。
+
+    唯一例外：HITL 明确提交了完整 staging（preserve_composition + 有 participants）时
+    尊重人工构图，只保留 camera facing 的镜头接触表达。
+    """
+    contact = contact_intent.get("contact")
+    if contact == "forbidden":
+        return staging, eyeline
+    keep_hitl_staging = preserve_composition and staging_provided
+    if not keep_hitl_staging:
+        # POV 的镜头代表对象本人：该角色在镜头背后，不能作为背景人物入画
+        exclude = ()
+        if contact_intent.get("perspective") == "character_pov":
+            exclude = (contact_intent.get("toAssetId"),)
+        staging = _camera_staging(scene_type, focus, characters, exclude=exclude)
+    return staging, eyeline
+
+
+def compile_blocking(
+    *, scene_type: str, focus_id=None, character_ids=None, speaker_ids=None,
+    staging: dict | None = None, eyeline: dict | None = None,
+    capability=None, history: list[dict] | None = None,
+    scene_asset_id: int | None = None, preserve_composition: bool = False,
+    warnings: list | None = None,
+) -> dict:
+    """统一入口：一次性编译 staging + eyeline（含 contact、构图池、轴线）。
+
+    返回 {sceneType, focusAssetId, staging, eyeline, compositionKey, axisPreserved}。
+    """
+    chars = _int_list(character_ids)
+    speakers = _int_list(speaker_ids)
+    focus = _int_or_none(focus_id) if focus_id is not None else (chars[0] if chars else None)
+    valid_ids = set(chars) | {x for x in speakers if x > 0}
+    raw_staging = staging if isinstance(staging, dict) else None
+    raw_eyeline = eyeline if isinstance(eyeline, dict) else None
+    staging_provided = bool(
+        raw_staging and isinstance(raw_staging.get("participants"), list)
+        and raw_staging.get("participants"))
+    max_faces = int(getattr(capability, "max_clear_faces", 1) or 1)
+
+    contact_intent = _read_contact_intent(
+        raw_eyeline, focus_id=focus, valid_ids=valid_ids, warnings=warnings)
+    allow_contact = contact_intent.get("allowed", False)
+    hitl_contact = (contact_intent.get("source") == "hitl")
+
+    compiled_staging = compile_staging(
+        scene_type, focus, chars, speakers, existing=raw_staging,
+        allow_camera_contact=allow_contact, max_clear_faces=max_faces,
+    )
+
+    # ---- 构图池：只处理双人对话；HITL 永不轮换 ----
+    axis_preserved = False
+    if scene_type == "dialogue" and not hitl_contact and not preserve_composition:
+        partner = _partner_of(compiled_staging)
+        partner_id = _int_or_none(partner.get("assetId")) if partner else None
+        missing = not bool(raw_staging and (raw_staging.get("participants")))
+        if missing:
+            key = _history_template(history, scene_asset_id, chars)
+            if key is not None and partner_id is not None:
+                compiled_staging = _template_staging(
+                    key, focus=focus, partner_id=partner_id,
+                    character_ids=chars, speaker_ids=speakers,
+                    max_clear_faces=max_faces)
+            elif partner_id is not None:
+                compiled_staging = _template_staging(
+                    "right_ots_left", focus=focus, partner_id=partner_id,
+                    character_ids=chars, speaker_ids=speakers,
+                    max_clear_faces=max_faces)
+        else:
+            current_key = _template_key_of(compiled_staging)
+            ey_key = composition_key(compiled_staging, raw_eyeline or {})
+            run = _history_run(history, ey_key, scene_asset_id, chars)
+            if current_key is not None and run + 1 >= 3 and partner_id is not None:
+                opposite = _OPPOSITE_TEMPLATE.get(current_key)
+                if opposite is not None:
+                    rotated = _template_staging(
+                        opposite, focus=focus, partner_id=partner_id,
+                        character_ids=chars, speaker_ids=speakers,
+                        max_clear_faces=max_faces)
+                    # 换模板不得把对象移出画面、不得改变视线目标
+                    if _partner_of(rotated) is not None:
+                        compiled_staging = rotated
+                    else:
+                        axis_preserved = True
+                else:
+                    axis_preserved = True
+            elif current_key is None and run + 1 >= 3:
+                axis_preserved = True
+    if axis_preserved:
+        _append_warn(warnings, "axis_preserved")
+
+    compiled_eyeline = compile_eyeline(
+        scene_type, compiled_staging, existing=raw_eyeline,
+        character_ids=chars, speaker_ids=speakers,
+        warnings=warnings, contact_intent=contact_intent,
+    )
+    compiled_staging, compiled_eyeline = _apply_contact_composition(
+        compiled_staging, compiled_eyeline, contact_intent,
+        scene_type=scene_type, focus=focus, characters=chars,
+        preserve_composition=preserve_composition or hitl_contact,
+        staging_provided=staging_provided,
+    )
+    # 构图变了（POV 等）要按最终 staging 重算一次视线方向/POV 目标
+    if contact_intent.get("contact") != "forbidden":
+        compiled_eyeline = _contact_eyeline(
+            compiled_eyeline, contact_intent, focus=focus,
+            valid_ids=valid_ids, warnings=warnings, raw=raw_eyeline)
+
+    errors = validate_blocking(compiled_staging, compiled_eyeline, chars, speakers)
+    if errors:
+        # 兜底：回落到确定性默认值（HITL 接触意图尽量保留）
+        fallback_staging = default_staging(scene_type, focus, chars, speakers)
+        fallback_staging["participants"] = _only_one_clear_face(
+            fallback_staging["participants"], focus, max_faces)
+        fallback_default = default_eyeline(scene_type, fallback_staging)
+        fallback_eyeline = _contact_eyeline(
+            fallback_default, contact_intent, focus=focus,
+            valid_ids=valid_ids, warnings=warnings,
+            raw=raw_eyeline) if contact_intent.get(
+                "contact") != "forbidden" else fallback_default
+        _append_warn(warnings, "blocking_fallback_default")
+        compiled_staging, compiled_eyeline = fallback_staging, fallback_eyeline
+        if validate_blocking(compiled_staging, compiled_eyeline, chars, speakers):
+            compiled_staging = default_staging(scene_type, focus, chars, speakers)
+            compiled_eyeline = default_eyeline(scene_type, compiled_staging)
+
+    return {
+        "sceneType": scene_type,
+        "focusAssetId": focus,
+        "staging": compiled_staging,
+        "eyeline": compiled_eyeline,
+        "compositionKey": composition_key(compiled_staging, compiled_eyeline),
+        "axisPreserved": axis_preserved,
+    }
+
+
 def validate_blocking(staging, eyeline, valid_asset_ids=None,
                       valid_speaker_ids=None) -> list[str]:
-    """设计 §5.1 / §7.1 的严格校验；返回错误清单（空 = 合法）。"""
+    """严格校验：staging 结构 + 四种 cameraContact 分支（§2.3 / §7）。"""
     errors: list[str] = []
 
     def _valid_ids() -> set[int]:
@@ -428,6 +917,13 @@ def validate_blocking(staging, eyeline, valid_asset_ids=None,
     valid = _valid_ids()
     if not isinstance(staging, dict):
         return ["staging 必须是对象"]
+
+    eyeline = eyeline if isinstance(eyeline, dict) else {}
+    contact = str(eyeline.get("cameraContact") or "")
+    if contact and contact not in CAMERA_CONTACTS:
+        errors.append(f"eyeline.cameraContact 非法：{contact}")
+    allow_contact = contact not in ("", "forbidden")
+
     if staging.get("mode") not in STAGING_MODES:
         errors.append("staging.mode 非法")
     if staging.get("continuity") != "keep_relative_positions":
@@ -462,8 +958,8 @@ def validate_blocking(staging, eyeline, valid_asset_ids=None,
             errors.append(f"visibility 非法：{item.get('visibility')}")
         if item.get("visibility") == "single_clear_face":
             clear_faces += 1
-        if aid == focus and item.get("bodyFacing") == "camera":
-            errors.append("焦点人物不得正面朝镜头")
+        if aid == focus and item.get("bodyFacing") == "camera" and not allow_contact:
+            errors.append("焦点人物不得正面朝镜头（未允许镜头接触）")
     if clear_faces > 1:
         errors.append("画面出现多张清晰人脸（防复制约束被破坏）")
     if focus is not None and seen and focus not in seen:
@@ -474,43 +970,88 @@ def validate_blocking(staging, eyeline, valid_asset_ids=None,
         return errors
     if eyeline.get("mode") not in EYELINE_MODES:
         errors.append("eyeline.mode 非法")
-    if eyeline.get("cameraContact") != "forbidden":
-        errors.append("eyeline.cameraContact 只允许 forbidden")
+    if eyeline.get("contactSource") not in CONTACT_SOURCES:
+        errors.append("eyeline.contactSource 非法")
+    if eyeline.get("cameraPerspective") not in CAMERA_PERSPECTIVES:
+        errors.append("eyeline.cameraPerspective 非法")
     from_id = _int_or_none(eyeline.get("fromAssetId"))
     to_id = _int_or_none(eyeline.get("toAssetId"))
     if from_id is not None and valid and from_id not in valid:
         errors.append("eyeline.fromAssetId 不属于本镜角色资产")
     if to_id is not None and valid and to_id not in valid:
         errors.append("eyeline.toAssetId 不属于本镜角色或 speaker")
-    if eyeline.get("mode") == "partner":
-        if to_id is None:
+    direction = eyeline.get("direction")
+    if direction not in EYELINE_DIRECTIONS:
+        errors.append(f"eyeline.direction 非法：{direction}")
+    source = eyeline.get("contactSource")
+    perspective = eyeline.get("cameraPerspective")
+    degrees = _int_or_none(eyeline.get("faceTurnDegrees"))
+    allowed = eyeline.get("allowedRangeDegrees")
+    mouth = eyeline.get("mouthVisibility")
+
+    if contact in ("", "forbidden"):
+        if direction == "camera":
+            errors.append("禁止镜头接触时 direction 不得为 camera")
+        if eyeline.get("mode") == "partner" and to_id is None:
             errors.append("eyeline.mode=partner 必须给 toAssetId")
-        elif to_id == from_id:
+        if mouth == "unobstructed":
+            if list(allowed or []) != list(FACE_TURN_RANGE):
+                errors.append("禁止接触时 allowedRangeDegrees 必须为 [20, 45]")
+            if degrees is None or not FACE_TURN_RANGE[0] <= degrees <= FACE_TURN_RANGE[1]:
+                errors.append("说话焦点的 faceTurnDegrees 必须在 20–45")
+        if direction != "camera" and eyeline.get("mode") == "partner" and to_id is not None:
+            target = next(
+                (p for p in participants if _int_or_none(p.get("assetId")) == to_id), None)
+            if target is not None:
+                expected = _direction_to(str(target.get("screenPosition") or ""))
+                if direction != expected:
+                    errors.append("eyeline.direction 与 staging 的左右位置矛盾")
+        if to_id is not None and to_id == from_id:
             errors.append("eyeline 的对话对象不能是焦点自己")
-    if eyeline.get("direction") not in EYELINE_DIRECTIONS:
-        errors.append(f"eyeline.direction 非法：{eyeline.get('direction')}")
-    if eyeline.get("mouthVisibility") == "unobstructed":
-        degrees = _int_or_none(eyeline.get("faceTurnDegrees"))
-        if degrees is None or not FACE_TURN_RANGE[0] <= degrees <= FACE_TURN_RANGE[1]:
-            errors.append("说话焦点的 faceTurnDegrees 必须在 20–45")
-        if degrees is not None and degrees > 60:
-            errors.append("faceTurnDegrees 不得大于 60")
-    # partner 方向必须与 staging 的左右位置一致
-    if eyeline.get("mode") == "partner" and to_id is not None:
-        target = next(
-            (p for p in participants if _int_or_none(p.get("assetId")) == to_id), None)
-        if target is not None:
-            expected = _direction_to(str(target.get("screenPosition") or ""))
-            if eyeline.get("direction") != expected:
-                errors.append("eyeline.direction 与 staging 的左右位置矛盾")
+        return errors
+
+    # 允许镜头接触的四类分支：方向必须是 camera，角度 0–15
+    if direction != "camera":
+        errors.append("允许镜头接触时 direction 必须为 camera")
+    if list(allowed or []) != list(CONTACT_RANGE):
+        errors.append("允许接触时 allowedRangeDegrees 必须为 [0, 15]")
+    if contact == "intent_pov":
+        if source != "generated":
+            errors.append("intent_pov 只能来自生成（contactSource=generated）")
+        if perspective != "character_pov":
+            errors.append("intent_pov 必须 cameraPerspective=character_pov")
+        if to_id is None or to_id == from_id:
+            errors.append("intent_pov 的 toAssetId 必须是镜头所代表的角色")
+    elif contact == "intent_fourth_wall":
+        if source != "generated":
+            errors.append("intent_fourth_wall 只能来自生成（contactSource=generated）")
+        if perspective != "audience":
+            errors.append("intent_fourth_wall 必须 cameraPerspective=audience")
+        if to_id is not None:
+            errors.append("intent_fourth_wall 不得给 toAssetId")
+    elif contact == "hitl_override":
+        if source != "hitl":
+            errors.append("hitl_override 必须 contactSource=hitl")
+        if perspective == "character_pov":
+            if to_id is None or to_id == from_id:
+                errors.append("hitl_override 的 POV 目标必须有效且不是焦点自己")
+        elif to_id is not None:
+            errors.append("hitl_override 非 POV 时不得给 toAssetId")
+    if mouth == "unobstructed":
+        if degrees is None or not CONTACT_RANGE[0] <= degrees <= CONTACT_RANGE[1]:
+            errors.append("允许接触时说话焦点 faceTurnDegrees 必须在 0–15")
     return errors
 
 
-def resolve_shot_blocking(shot, assets: dict | None = None) -> dict:
+def resolve_shot_blocking(shot, assets: dict | None = None, *,
+                          capability=None, history: list[dict] | None = None,
+                          preserve_composition: bool = True) -> dict:
     """渲染时解析本镜 staging/eyeline（老数据 {} 也补出合法默认值）。
 
     staging/eyeline 顶层列优先，其次 shot_language_json.normalized；两者都没有时
-    按资产表 kind 重新分类并确定性编译，不依赖 GVLM。
+    按资产表 kind 重新分类并确定性编译，不依赖 GVLM。HITL 的 contactSource=hitl
+    在这里同样保留（后续编译/渲染/拆段不得洗掉）。默认 preserve_composition=True：
+    渲染阶段只消费已落库契约，不在生成视频前重新轮换构图。
     """
     from .util import jload  # 延迟导入：shot_language 被 script 与 shots 共用
 
@@ -541,14 +1082,17 @@ def resolve_shot_blocking(shot, assets: dict | None = None) -> dict:
     existing_eyeline = _jd(_get("eyeline", "{}"), {}) or _jd(normalized.get("eyeline"), {})
     scene_type = classify_scene(characters, speakers)
     focus = characters[0] if characters else None
-    staging = compile_staging(
-        scene_type, focus, characters, speakers, existing=existing_staging or None)
-    eyeline = compile_eyeline(
-        scene_type, staging, existing=existing_eyeline or None,
-        character_ids=characters, speaker_ids=speakers,
+    warnings: list[str] = []
+    blocking = compile_blocking(
+        scene_type=scene_type, focus_id=focus, character_ids=characters,
+        speaker_ids=speakers, staging=existing_staging or None,
+        eyeline=existing_eyeline or None, capability=capability,
+        history=history, scene_asset_id=_int_or_none(
+            _get("scene_asset_id", None)),
+        preserve_composition=preserve_composition, warnings=warnings,
     )
-    return {"sceneType": scene_type, "focusAssetId": focus,
-            "staging": staging, "eyeline": eyeline}
+    blocking["warnings"] = warnings
+    return blocking
 
 
 def render_blocking_parts(staging: dict, eyeline: dict,
@@ -608,17 +1152,36 @@ def render_blocking_parts(staging: dict, eyeline: dict,
 
     eyeline_text = ""
     emode = str(eyeline.get("mode") or "")
-    if emode in ("partner", "object", "offscreen") and focus_part is not None:
-        degrees = _int_or_none(eyeline.get("faceTurnDegrees")) or DEFAULT_FACE_TURN
-        lo, hi = FACE_TURN_RANGE
-        direction = _DIRECTION_ZH.get(str(eyeline.get("direction") or ""), "")
-        target = ""
-        to_id = _int_or_none(eyeline.get("toAssetId"))
-        if to_id is not None:
-            target = "的" + name_of(to_id, "对话对象")
+    contact = str(eyeline.get("cameraContact") or "forbidden")
+    degrees = _int_or_none(eyeline.get("faceTurnDegrees"))
+    allowed = eyeline.get("allowedRangeDegrees")
+    lo, hi = (allowed[0], allowed[1]) if isinstance(allowed, (list, tuple)) \
+        and len(allowed) == 2 else (CONTACT_RANGE if contact != "forbidden"
+                                    else FACE_TURN_RANGE)
+    to_id = _int_or_none(eyeline.get("toAssetId"))
+    target_name = name_of(to_id, "对话对象") if to_id is not None else ""
+    if contact == "intent_pov":
         eyeline_text = (
-            f"视线：{focus_name}面部相对镜头光轴约{degrees}°（允许{lo}–{hi}°），"
-            f"视线落向{direction}{target}，口部无遮挡，严禁直视镜头或对观众口播")
+            f"镜头即「{target_name}」的视角；{focus_name}看向镜头即看向{target_name}，"
+            f"面部相对镜头 {degrees or DEFAULT_CONTACT_DEGREES}°（{lo}–{hi}°），"
+            "口部无遮挡；这是角色间对视，不是对观众口播")
+    elif contact == "intent_fourth_wall":
+        eyeline_text = (
+            f"有意打破第四墙，{focus_name}短暂直视观众，"
+            f"面部相对镜头 {degrees or DEFAULT_CONTACT_DEGREES}°（{lo}–{hi}°），"
+            "其余站位不变")
+    elif contact == "hitl_override":
+        eyeline_text = (
+            f"人工指定镜头接触（{eyeline.get('cameraPerspective') or 'observer'}），"
+            f"{focus_name}面部相对镜头 {degrees or DEFAULT_CONTACT_DEGREES}°"
+            f"（{lo}–{hi}°），保持首帧站位与运镜，不擅自改回侧身")
+    elif emode in ("partner", "object", "offscreen") and focus_part is not None:
+        eyeline_text = (
+            f"视线：{focus_name}面部相对镜头光轴约{degrees or DEFAULT_FACE_TURN}°"
+            f"（允许{lo}–{hi}°），"
+            f"视线落向{_DIRECTION_ZH.get(str(eyeline.get('direction') or ''), '')}"
+            f"{('的' + target_name) if target_name else ''}，口部无遮挡，"
+            "严禁直视镜头或对观众口播")
     elif emode == "action":
         eyeline_text = "视线：朝向动作目标，无口型要求；严禁无理由转向镜头"
     elif emode == "narration":
@@ -629,6 +1192,9 @@ def render_blocking_parts(staging: dict, eyeline: dict,
 
 def continuity_clause(staging: dict, eyeline: dict) -> str:
     """把「禁止反打」改写成可执行正句（对话场专用，其它场沿用原句）。"""
+    contact = str((eyeline or {}).get("cameraContact") or "forbidden")
+    if contact not in ("", "forbidden"):
+        return "保持既定镜头视角与相对站位，不切镜、不换机位、不新增站位之外的人物"
     mode = str((staging or {}).get("mode") or "")
     if mode not in ("over_shoulder", "side_profile"):
         return ""
@@ -645,7 +1211,6 @@ def continuity_clause(staging: dict, eyeline: dict) -> str:
     bits.append("视线彼此有依据")
     bits.append("不切镜、不反打、不交换站位、不新增站位之外的人物")
     return "，".join(bits)
-
 
 # ---------------------------------------------------------------------------
 # 行归一化
@@ -873,6 +1438,7 @@ def _snap_to_lines(t: int, db_lines: list[dict], duration_sec: int) -> int:
 
 def _action_beats(
     rows: list[dict], db_lines: list[dict], duration_sec: int, fixed: bool,
+    *, limit: int | None = None,
 ) -> list[dict]:
     candidates = [(i, r) for i, r in enumerate(rows) if str(r.get("action") or "").strip()]
     if not candidates:
@@ -880,13 +1446,16 @@ def _action_beats(
     max_actions = min(3, max(1, duration_sec // 8))
     if _dialogue_chars(db_lines) >= 40 or len(db_lines) >= 2:
         max_actions = min(max_actions, 2)
+    if limit is not None:
+        max_actions = max(1, min(max_actions, int(limit)))
     if fixed:
         texts = []
         for _, r in candidates:
             text = str(r.get("action") or "").strip()
             if text and text not in texts:
                 texts.append(text)
-        return [{"startSec": 0, "endSec": duration_sec, "text": "；".join(texts[:3])}] if texts else []
+        return [{"startSec": 0, "endSec": duration_sec,
+                 "text": "；".join(texts[:max_actions])}] if texts else []
 
     picked = candidates[:max_actions]
     if len(picked) > max_actions:
@@ -935,8 +1504,15 @@ def compile_scene_language(
     explicit_route: list[dict] | None = None, scene_desc: str = "",
     character_ids: list[int] | None = None,
     existing_staging: dict | None = None, existing_eyeline: dict | None = None,
+    capability=None, capability_meta: dict | None = None,
+    history: list[dict] | None = None, scene_asset_id: int | None = None,
 ) -> dict:
-    """把同场短镜压缩成场级 NormalizedSceneLanguage（纯函数）。"""
+    """把同场短镜压缩成场级 NormalizedSceneLanguage（纯函数）。
+
+    `capability` 为 ModelCapabilityProfile（缺省按保守档）；`history` 是同一项目
+    前面场次的构图记录（{scene_no, scene_asset_id, character_ids, compositionKey,
+    templateKey, side}），用于跨场去重与轴线继承。
+    """
     duration = max(1, int(duration_sec or 1))
     lines = _as_lines(db_lines)
     rows = [r for r in (rows or []) if isinstance(r, dict)]
@@ -953,18 +1529,19 @@ def compile_scene_language(
         (r.get("eyeline") for r in rows if isinstance(r.get("eyeline"), dict) and r.get("eyeline")),
         None,
     ) or existing_eyeline
-    staging = compile_staging(
-        scene_type, chars[0] if chars else None, chars, speakers, existing=row_staging)
-    eyeline = compile_eyeline(
-        scene_type, staging, existing=row_eyeline,
+    blocking = compile_blocking(
+        scene_type=scene_type,
+        focus_id=chars[0] if chars else None,
         character_ids=chars, speaker_ids=speakers,
+        staging=row_staging, eyeline=row_eyeline,
+        capability=capability, history=history, scene_asset_id=scene_asset_id,
+        warnings=warnings,
     )
-    blocking_errors = validate_blocking(staging, eyeline, chars, speakers)
-    if blocking_errors:
-        # 兜底：仍不合法就完全回落到确定性默认值（绝不把非法字段写进 prompt）
-        staging = default_staging(scene_type, chars[0] if chars else None, chars, speakers)
-        eyeline = default_eyeline(scene_type, staging)
-        warnings.append("staging/eyeline 非法已回落默认：" + "；".join(blocking_errors[:3]))
+    staging, eyeline = blocking["staging"], blocking["eyeline"]
+    action_limit = None
+    if capability is not None:
+        action_limit = capability.action_limit(
+            duration, _dialogue_chars(lines), len(lines))
 
     sizes = [normalize_shot_size(r.get("shot_size")) for r in rows]
     fixed, fixed_size = _route_fixed(sizes, duration, explicit_route)
@@ -1026,7 +1603,7 @@ def compile_scene_language(
                 plan_move = camera_hint
                 phrases = [f"主运镜：{camera_hint}", "只保留一个主运镜", "不切镜"]
 
-    actions = _action_beats(rows, lines, duration, fixed)
+    actions = _action_beats(rows, lines, duration, fixed, limit=action_limit)
     lighting = _weighted_dominant([
         (str(r.get("lighting") or ""), float(r.get("duration_sec") or 1)) for r in rows
     ])
@@ -1077,13 +1654,18 @@ def compile_scene_language(
         # W123：站位与视线（首帧/视频/重试共用同一份契约）
         "staging": staging,
         "eyeline": eyeline,
+        # W128：Profile 元数据（profileId/provider/model/ruleHits）随场落库
+        "capability": _capability_block(capability, capability_meta, action_limit),
+        "compositionKey": blocking["compositionKey"],
         "fixedShotSize": fixed,
         "warnings": warnings,
     }
 
 
 def build_legacy_language(shot: Any, *, character_ids: list[int] | None = None,
-                          speaker_ids: list[int] | None = None) -> dict:
+                          speaker_ids: list[int] | None = None,
+                          capability=None, capability_meta: dict | None = None,
+                          scene_asset_id: int | None = None) -> dict:
     """旧分镜（无 GVLM/无新字段）从 scene_desc/camera_move/lines 构造最小结果。
 
     W123：同时补出合法的 staging/eyeline，老数据无需 GVLM 也能拿到站位契约。
@@ -1103,14 +1685,16 @@ def build_legacy_language(shot: Any, *, character_ids: list[int] | None = None,
     speakers = (_int_list(speaker_ids) if speaker_ids is not None
                 else [int(x.get("speaker_asset_id") or 0) for x in lines])
     scene_type = classify_scene(chars, speakers)
-    staging = compile_staging(
-        scene_type, chars[0] if chars else None, chars, speakers,
-        existing=_jd(g("staging", {}), {}) or None,
-    )
-    eyeline = compile_eyeline(
-        scene_type, staging, existing=_jd(g("eyeline", {}), {}) or None,
+    blocking = compile_blocking(
+        scene_type=scene_type, focus_id=chars[0] if chars else None,
         character_ids=chars, speaker_ids=speakers,
+        staging=_jd(g("staging", {}), {}) or None,
+        eyeline=_jd(g("eyeline", {}), {}) or None,
+        capability=capability, scene_asset_id=scene_asset_id,
     )
+    staging, eyeline = blocking["staging"], blocking["eyeline"]
+    action_limit = capability.action_limit(
+        duration, _dialogue_chars(lines), len(lines)) if capability is not None else None
     size = size_from_text(desc) or "中景"
     fixed = True
     route = [{"startSec": 0, "endSec": duration, "shotSize": size,
@@ -1140,6 +1724,8 @@ def build_legacy_language(shot: Any, *, character_ids: list[int] | None = None,
         "sceneTags": [],
         "staging": staging,
         "eyeline": eyeline,
+        "capability": _capability_block(capability, capability_meta, action_limit),
+        "compositionKey": blocking["compositionKey"],
         "fixedShotSize": fixed,
         "warnings": ["legacy"],
     }
@@ -1231,8 +1817,12 @@ def render_video_parts(normalized: dict, db_lines: list[dict] | None,
 # LibTV GVLM / CVLM 调用封装
 # ---------------------------------------------------------------------------
 
-def _request_hash(prompt: str, model: str) -> str:
-    raw = f"{prompt}|{model}|{PROMPT_VERSION}|{SCHEMA_VERSION}"
+def _request_hash(prompt: str, model: str, profile_id: str = "conservative_v1") -> str:
+    """导演缓存指纹：含 PROMPT/SCHEMA/Profile 版本与 profile id，切档后旧缓存不复活。"""
+    from .model_capabilities import PROFILE_VERSION
+
+    raw = (f"{prompt}|{model}|{PROMPT_VERSION}|{SCHEMA_VERSION}"
+           f"|{profile_id}|{PROFILE_VERSION}")
     return "sha256:" + hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
@@ -1312,7 +1902,16 @@ def build_director_prompt(
 - 双人/多人对话必须给对视目标：禁止角色无对象地面向观众念台词。
 - 同机位允许过肩、肩背前景、三分之四侧身；不允许以「禁止反打」为由并排正脸摆拍。
 - 只保留焦点一张清晰人脸，其他角色用虚化肩背/画外声音；不得为每人轮流出正脸。
-- 说话焦点保持 20–45° 侧身，不能背对镜头，口部无遮挡；严禁直视镜头。
+- 默认 observer + forbidden：说话焦点保持 20–45° 侧身，不能背对镜头，口部无遮挡；
+  严禁直视镜头。只有剧情明确需要角色 POV 或有意打破第四墙时才可放开镜头接触。
+- 允许镜头接触时（最多两种）：
+  intent_pov：cameraPerspective=character_pov、cameraContact=intent_pov、
+  toAssetId=镜头代表的角色、direction=camera、faceTurnDegrees 0–15；
+  这是角色间对视，不是对观众口播。
+  intent_fourth_wall：cameraPerspective=audience、cameraContact=intent_fourth_wall、
+  toAssetId=null、direction=camera、faceTurnDegrees 0–15。
+- contactSource 必须写 generated；hitl / hitl_override 只由人工编辑产生，
+  你写 hitl_override 不会生效（会被重新推导）。
 - 单人独白看向道具/动作目标/画外点，不默认看观众；纯旁白不要求人物口型。
 - staging/eyeline 只能写「画面资产id」「非零speaker」里已有的真实 id，不能新增对话角色。
 - staging 结构（枚举必须用英文小写原值）：
@@ -1325,9 +1924,13 @@ def build_director_prompt(
    "continuity": "keep_relative_positions"}}
 - eyeline 结构：
   {{"mode": "partner|object|offscreen|action|narration", "fromAssetId": <资产id>,
-   "toAssetId": <对话对象资产id或null>, "direction": "screen_left|screen_right|action_target|
-   offscreen_left|offscreen_right|none", "faceTurnDegrees": <20–45的整数>,
-   "allowedRangeDegrees": [20, 45], "cameraContact": "forbidden",
+   "toAssetId": <对话对象资产id或null>,
+   "direction": "screen_left|screen_right|action_target|offscreen_left|offscreen_right|none|camera",
+   "faceTurnDegrees": <禁止接触 20–45；允许接触 0–15>,
+   "allowedRangeDegrees": <[20,45] 或 [0,15]>,
+   "cameraPerspective": "observer|character_pov|audience",
+   "cameraContact": "forbidden|intent_pov|intent_fourth_wall",
+   "contactSource": "generated",
    "mouthVisibility": "unobstructed|not_required"}}
 - 对话双方不在同一个空间时（如隔空传音、两地在同一场里交叉呈现），
   staging.mode 必须写 single，对方只能 visibility=offscreen 以画外声音参与，
@@ -1397,19 +2000,26 @@ async def _cached_director(episode_id: str | None, request_hash: str) -> dict | 
 async def enhance_episode(
     project: Any, episode_id: str | None, episode_idx: int, title: str,
     scenes: list[Any], shots: list[Any], character_ids: set[int] | None = None,
-    character_names: dict[int, str] | None = None,
+    character_names: dict[int, str] | None = None, capability=None,
+    capability_meta: dict | None = None,
 ) -> dict:
     """整集一次 GVLM；畸形时一次 CVLM 修复；任何失败返回 {}（调用方走 legacy）。
 
     `character_ids` 来自项目资产表（kind='character'），用于把 staging/eyeline 的
-    资产 id 校验成真实角色；缺省时退化为只用 speaker 判断。
+    资产 id 校验成真实角色；缺省时退化为只用 speaker 判断。`capability` 为视频
+    模型 Profile；缺省按当前视频通道解析。
     """
     if not bool(getattr(settings, "DRAMA_SHOT_LANGUAGE_ENABLED", True)):
         return {}
+    from .model_capabilities import capability_meta as _cap_meta
+    from .model_capabilities import resolve_video_profile
+
+    profile = capability or resolve_video_profile()
+    meta = capability_meta or _cap_meta(profile)
     prompt = build_director_prompt(
         project, episode_idx, title, scenes, shots, character_names=character_names)
     model = str(getattr(settings, "DRAMA_SHOT_LANGUAGE_MODEL", DEFAULT_MODEL) or DEFAULT_MODEL)
-    req_hash = _request_hash(prompt, model)
+    req_hash = _request_hash(prompt, model, profile.profile_id)
     cached = await _cached_director(episode_id, req_hash)
     if cached:
         logger.info("[drama] 镜头语言命中缓存 episode=%s", (episode_id or "")[:8])
@@ -1439,7 +2049,8 @@ async def enhance_episode(
                 "下面是一张分镜表 JSON。请只修复格式，不改剧情：每一行必须包含 "
                 "plotDescription（以「场号X-Y｜」开头）、shotSize、durationSeconds、"
                 "characterAction、lightingAndAtmosphere、audioEffects、emotion、"
-                "staging、eyeline（站位/视线；保留原有映射，缺失时补空对象 {}）。"
+                "staging、eyeline（站位/视线，含 cameraPerspective/contactSource；"
+                "保留原有映射，缺失时补空对象 {}）。"
                 f"\n原始数据：\n{json.dumps(first['rows'], ensure_ascii=False)[:12000]}"
             )
             repaired = await _call_script_node(repair_model, repair_prompt, project.id)
@@ -1455,6 +2066,7 @@ async def enhance_episode(
             logger.warning("[drama] 镜头语言无可用场，降级主剧本")
             return {}
         result: dict[str, dict] = {}
+        history: list[dict] = []
         for block in scenes:
             no = str(getattr(block, "scene_no", "") or "")
             rows = by_scene.get(no) or []
@@ -1477,13 +2089,27 @@ async def enhance_episode(
                     scene_no=no, rows=rows, db_lines=lines, duration_sec=max(1, dur),
                     camera_hint=camera,
                     scene_desc=str(getattr(block, "content", "") or ""),
-                    character_ids=scene_chars,
+                    character_ids=scene_chars, capability=profile,
+                    capability_meta=meta, history=history,
+                    scene_asset_id=getattr(block, "scene_asset_id", None),
                 )
             else:
                 normalized = build_legacy_language({
                     "scene_desc": str(getattr(block, "content", "") or ""),
                     "camera_move": camera, "duration_sec": dur, "lines": lines,
-                }, character_ids=scene_chars)
+                }, character_ids=scene_chars, capability=profile,
+                    capability_meta=meta,
+                    scene_asset_id=getattr(block, "scene_asset_id", None))
+            history.append({
+                "scene_no": no,
+                "scene_asset_id": getattr(block, "scene_asset_id", None),
+                "character_ids": scene_chars,
+                "compositionKey": normalized.get("compositionKey") or "",
+                "templateKey": _template_key_of(normalized.get("staging") or {}),
+                "side": COMPOSITION_TEMPLATES.get(
+                    _template_key_of(normalized.get("staging") or {}) or "", {}
+                ).get("side"),
+            })
             scene_raw = [
                 r for r in raw_rows if isinstance(r, dict) and _scene_no_of(r) == no
             ]

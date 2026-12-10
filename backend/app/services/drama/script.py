@@ -21,6 +21,7 @@ from ...db.models import DramaAsset, DramaEpisode, DramaProject, DramaShot, Dram
 from ...db.session import get_session_factory
 from . import facts as facts_mod
 from . import precheck
+from . import model_capabilities as cap_mod
 from . import shot_language as lang_mod
 from .prompts import CAMERA_MAP, EMOTION_MAP, SHOT_SIZES, SCRIPT_PROMPT, SCRIPT_SYSTEM
 from .schemas import ScriptResult, script_max_shots, validate_script_result
@@ -65,6 +66,8 @@ class MergedShot:
     # W123 站位与视线（shot_language.normalized.staging/eyeline 的顶层投影）
     staging: dict = field(default_factory=dict)
     eyeline: dict = field(default_factory=dict)
+    # W128 视频模型 Profile 元数据（profileId/provider/model/ruleHits）
+    capability: dict = field(default_factory=dict)
 
 
 def shot_mode() -> str:
@@ -130,7 +133,8 @@ def split_lines_across(lines: list, parts: list[int]) -> list[list]:
     return buckets
 
 
-def merge_shots_to_scenes(result, *, character_ids: set[int] | None = None) -> list[MergedShot]:
+def merge_shots_to_scenes(result, *, character_ids: set[int] | None = None,
+                          capability=None) -> list[MergedShot]:
     """scene 模式：同一场景内的逐镜合并成一个长镜，超出单段上限再均分。
 
     - 时长 = 场内各镜之和；台词按字数比例分到各段；
@@ -149,6 +153,10 @@ def merge_shots_to_scenes(result, *, character_ids: set[int] | None = None) -> l
 
     max_sec = scene_max_seconds()
     out: list[MergedShot] = []
+    # W128：整集共用同一份视频模型 Profile；构图历史用于轴线继承/跨场去重
+    profile = capability or cap_mod.resolve_video_profile()
+    capability_meta = cap_mod.capability_meta(profile)
+    composition_history: list[dict] = []
     for key in order:
         members = groups[key]
         total = sum(max(1, int(m.duration_sec or 5)) for m in members)
@@ -190,7 +198,18 @@ def merge_shots_to_scenes(result, *, character_ids: set[int] | None = None) -> l
         # 先按整场编译一次，再按拆段窗口切片：避免每段复制整场动作/整场时间锚点
         base = _scene_language_base(
             entry, members, total, lines, camera, desc, scene_chars,
-            member_staging, member_eyeline)
+            member_staging, member_eyeline, profile, capability_meta,
+            composition_history, scene_asset_id)
+        composition_history.append({
+            "scene_no": members[0].scene_no,
+            "scene_asset_id": scene_asset_id,
+            "character_ids": scene_chars,
+            "compositionKey": base.get("compositionKey") or "",
+            "templateKey": lang_mod._template_key_of(base.get("staging") or {}),
+            "side": lang_mod.COMPOSITION_TEMPLATES.get(
+                lang_mod._template_key_of(base.get("staging") or {}) or "", {}
+            ).get("side"),
+        })
         offset = 0
         line_offset = 0
         for part_dur, part_lines in zip(parts, buckets):
@@ -219,7 +238,10 @@ def _scene_language_base(entry: dict, members: list, duration: int, lines: list,
                          camera: str, desc: str,
                          character_ids: list[int] | None = None,
                          existing_staging: dict | None = None,
-                         existing_eyeline: dict | None = None) -> dict:
+                         existing_eyeline: dict | None = None,
+                         capability=None, capability_meta: dict | None = None,
+                         history: list[dict] | None = None,
+                         scene_asset_id: int | None = None) -> dict:
     rows = entry.get("rows") or []
     cached = entry.get("normalized")
     if rows:
@@ -229,6 +251,8 @@ def _scene_language_base(entry: dict, members: list, duration: int, lines: list,
             camera_hint=camera, scene_desc=desc,
             character_ids=character_ids or [],
             existing_staging=existing_staging, existing_eyeline=existing_eyeline,
+            capability=capability, capability_meta=capability_meta,
+            history=history, scene_asset_id=scene_asset_id,
         )
     if isinstance(cached, dict) and cached.get("shotSizeRoute"):
         base = _clamp_normalized(cached, max(1, int(duration)))
@@ -239,19 +263,21 @@ def _scene_language_base(entry: dict, members: list, duration: int, lines: list,
             ]
             chars = list(character_ids or [])
             scene_type = lang_mod.classify_scene(chars, speakers)
-            staging = lang_mod.compile_staging(
-                scene_type, chars[0] if chars else None, chars, speakers,
-                existing=(base.get("staging") if isinstance(base.get("staging"), dict)
-                          and base.get("staging") else existing_staging),
+            warnings: list[str] = []
+            blocking = lang_mod.compile_blocking(
+                scene_type=scene_type, focus_id=chars[0] if chars else None,
+                character_ids=chars, speaker_ids=speakers,
+                staging=(base.get("staging") if isinstance(base.get("staging"), dict)
+                         and base.get("staging") else existing_staging),
+                eyeline=(base.get("eyeline") if isinstance(base.get("eyeline"), dict)
+                         and base.get("eyeline") else existing_eyeline),
+                capability=capability, history=history,
+                scene_asset_id=scene_asset_id, warnings=warnings,
             )
             base = dict(base)
-            base["staging"] = staging
-            base["eyeline"] = lang_mod.compile_eyeline(
-                scene_type, staging,
-                existing=(base.get("eyeline") if isinstance(base.get("eyeline"), dict)
-                          and base.get("eyeline") else existing_eyeline),
-                character_ids=chars, speaker_ids=speakers,
-            )
+            base["staging"] = blocking["staging"]
+            base["eyeline"] = blocking["eyeline"]
+            base["compositionKey"] = blocking["compositionKey"]
         return base
     return lang_mod.build_legacy_language({
         "scene_desc": desc,
@@ -260,7 +286,8 @@ def _scene_language_base(entry: dict, members: list, duration: int, lines: list,
         "lines": lines,
         "staging": existing_staging or {},
         "eyeline": existing_eyeline or {},
-    }, character_ids=list(character_ids or []))
+    }, character_ids=list(character_ids or []), capability=capability,
+        capability_meta=capability_meta, scene_asset_id=scene_asset_id)
 
 
 def _clamp_normalized(normalized: dict, duration: int) -> dict:
@@ -305,6 +332,8 @@ def _language_columns(normalized: dict, entry: dict) -> dict:
         "source": source,
         "raw": {"rows": entry.get("raw") or []},
         "normalized": normalized,
+        # W128：Profile 元数据 + 构图键（供 risk 观测 / 切档追溯）
+        "capability": normalized.get("capability") or {},
         "warnings": list(normalized.get("warnings") or []) + list(entry.get("warnings") or []),
     }
     return {
@@ -318,20 +347,27 @@ def _language_columns(normalized: dict, entry: dict) -> dict:
         # W123：顶层两列是 normalized 的同内容 JSON 投影（HITL/查询/旧字段兜底）
         "staging": normalized.get("staging") or {},
         "eyeline": normalized.get("eyeline") or {},
+        "capability": normalized.get("capability") or {},
     }
 
 
-def shots_for_persist(result, *, character_ids: set[int] | None = None) -> list[MergedShot]:
+def shots_for_persist(result, *, character_ids: set[int] | None = None,
+                      capability=None) -> list[MergedShot]:
     """按 DRAMA_SHOT_MODE 产出落库行：scene=合场，shot=原样一对多。"""
     if shot_mode() == "shot":
         rows: list[MergedShot] = []
+        profile = capability or cap_mod.resolve_video_profile()
+        capability_meta = cap_mod.capability_meta(profile)
         for sp in result.shots:
             chars: list[int] = []
             if character_ids is not None:
                 for aid in (sp.asset_ids or []):
                     if int(aid) in character_ids and int(aid) not in chars:
                         chars.append(int(aid))
-            normalized = lang_mod.build_legacy_language(sp, character_ids=chars)
+            normalized = lang_mod.build_legacy_language(
+                sp, character_ids=chars, capability=profile,
+                capability_meta=capability_meta,
+                scene_asset_id=sp.scene_asset_id)
             rows.append(MergedShot(
                 scene_no=sp.scene_no,
                 scene_desc=sp.scene_desc or "",
@@ -355,9 +391,11 @@ def shots_for_persist(result, *, character_ids: set[int] | None = None) -> list[
                 },
                 staging=normalized.get("staging") or {},
                 eyeline=normalized.get("eyeline") or {},
+                capability=normalized.get("capability") or {},
             ))
         return rows
-    return merge_shots_to_scenes(result, character_ids=character_ids)
+    return merge_shots_to_scenes(result, character_ids=character_ids,
+                                 capability=capability)
 
 
 def _outline_block(project: DramaProject, outline: dict | None) -> str:

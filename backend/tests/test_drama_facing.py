@@ -608,7 +608,16 @@ def test_compile_scene_language_accepts_explicit_blocking():
                "dialogue": "", "staging": {}, "eyeline": {}}],
         db_lines=[{"text": "臣遵旨。", "speaker_asset_id": 10}],
         duration_sec=12, character_ids=[10, 11],
-        existing_staging={"mode": "side_profile", "focusAssetId": 11},
+        existing_staging={
+            "mode": "side_profile", "focusAssetId": 11,
+            "participants": [
+                {"assetId": 11, "screenPosition": "right_middle",
+                 "bodyFacing": "left", "visibility": "single_clear_face"},
+                {"assetId": 10, "screenPosition": "offscreen_left",
+                 "bodyFacing": "right", "visibility": "offscreen"},
+            ],
+            "continuity": "keep_relative_positions",
+        },
         existing_eyeline={"mode": "partner", "fromAssetId": 11, "toAssetId": 10},
     )
     assert out["staging"]["mode"] == "side_profile"

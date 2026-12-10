@@ -59,6 +59,7 @@ _ANTI_CLONE = (
 def single_focus_clause(
     focus_name: str = "", *, scene_type: str = "", staging: dict | None = None,
     eyeline: dict | None = None, partner_name: str = "",
+    camera_contact: str = "forbidden",
 ) -> str:
     """单清晰脸 + 防克隆约束（实测必需：同框两个以上清晰角色，模型必然复制同一个人）。
 
@@ -68,6 +69,19 @@ def single_focus_clause(
     `shot_language.render_blocking_parts()` 在更早的位置给出，这里只做最终护栏。
     """
     who = f"「{focus_name}」" if focus_name else "唯一主角"
+    if camera_contact not in ("", "forbidden"):
+        # 允许镜头接触（POV / 第四墙 / 人工保留）：只说单清晰脸与防克隆，
+        # 不得残留「20–45° 侧身、不直视镜头」这类冲突句。
+        intent = {
+            "intent_pov": "既定角色视角，看向镜头即看向对话对象",
+            "intent_fourth_wall": "有意打破第四墙，短暂直视观众",
+            "hitl_override": "人工指定的镜头接触",
+        }.get(camera_contact, "既定镜头接触")
+        return (
+            f"单清晰脸防复制：全场只允许 {who} 一张人脸清晰可辨；"
+            f"{who} 可看向镜头（{intent}），不展示第二张清晰人脸，"
+            f"其余人物仅作远景剪影。{_ANTI_CLONE}。"
+        )
     if scene_type in ("dialogue", "over_shoulder", "side_profile"):
         partner = f"「{partner_name}」" if partner_name else "对话对象"
         return (
@@ -112,17 +126,20 @@ def asset_name_map(assets: dict[int, DramaAsset] | None) -> dict[int, str]:
     return {int(a.id): str(a.name or "") for a in (assets or {}).values()}
 
 
-def shot_blocking(shot: DramaShot, assets: dict[int, DramaAsset] | None) -> dict:
-    """本镜站位/视线（顶层列优先，老数据确定性补默认）。"""
+def shot_blocking(shot: DramaShot, assets: dict[int, DramaAsset] | None,
+                  *, capability=None) -> dict:
+    """本镜站位/视线（顶层列优先，老数据确定性补默认；HITL 接触保留）。"""
     from . import shot_language
 
-    return shot_language.resolve_shot_blocking(shot, assets or {})
+    return shot_language.resolve_shot_blocking(shot, assets or {},
+                                               capability=capability)
 
 
-def _blocking_parts(shot: DramaShot, assets: dict[int, DramaAsset] | None) -> dict:
+def _blocking_parts(shot: DramaShot, assets: dict[int, DramaAsset] | None,
+                    capability=None) -> dict:
     from . import shot_language
 
-    blocking = shot_blocking(shot, assets)
+    blocking = shot_blocking(shot, assets, capability=capability)
     return {
         "blocking": blocking,
         "rendered": shot_language.render_blocking_parts(
@@ -135,6 +152,7 @@ def _blocking_parts(shot: DramaShot, assets: dict[int, DramaAsset] | None) -> di
 def build_image_prompt(
     project: DramaProject, shot: DramaShot, assets: dict[int, DramaAsset],
     *, scene_mode: bool | None = None, states: dict | None = None,
+    capability=None,
 ) -> str:
     """文字锚（§8.3）：风格基底 + 本场核心瞬间 + 空间约束 + 角色/道具锁定 + 情绪/机位。
 
@@ -223,7 +241,7 @@ def build_image_prompt(
             "定妆图仅提供五官、发型、服装与身份参考，不继承其正面站姿、视线方向和"
             "镜头关系，本镜一律以站位与视线约束为准"
         )
-    blocked = _blocking_parts(shot, assets)
+    blocked = _blocking_parts(shot, assets, capability=capability)
     rendered = blocked["rendered"]
     if rendered.get("staging"):
         parts.append(rendered["staging"])
@@ -238,6 +256,7 @@ def build_image_prompt(
         staging=blocked["blocking"].get("staging"),
         eyeline=eyeline,
         partner_name=partner_name,
+        camera_contact=str(eyeline.get("cameraContact") or "forbidden"),
     ))
     return "。".join(p for p in parts if p)
 
@@ -320,7 +339,7 @@ def _prev_ref_compatible(
 
 def _ref_order(
     shot: DramaShot, assets: dict[int, DramaAsset], prev_shot: DramaShot | None,
-    states: dict | None = None,
+    states: dict | None = None, capability=None,
 ):
     """参考图优先级：角色 > 场景 > 上一镜成图（链式） > 道具。
 
@@ -344,9 +363,11 @@ def _ref_order(
             characters.append(asset)
         elif asset.kind == "prop":
             props.append(asset)
-    blocking = shot_blocking(shot, assets)
+    blocking = shot_blocking(shot, assets, capability=capability)
     is_dialogue = blocking.get("sceneType") == "dialogue"
-    if is_dialogue:
+    exclude_nonfocus = bool(
+        getattr(capability, "exclude_nonfocus_front_refs", True))
+    if is_dialogue and exclude_nonfocus:
         focus_id = blocking.get("focusAssetId")
         focus = [a for a in characters if int(a.id) == focus_id]
         order.extend(("character", a, _state_of(states, a.id)) for a in focus)
@@ -369,17 +390,21 @@ def _ref_order(
 def ref_images_and_manifest(
     shot: DramaShot, assets: dict[int, DramaAsset], *, drama_id: str = "",
     aspect: str = "9:16", prev_shot: DramaShot | None = None, states: dict | None = None,
+    capability=None,
 ) -> tuple[list[bytes], list[dict]]:
     """参考图锚 + 清单：角色 + 主场景 + 道具全纳；同场非首镜追加上一镜成图。
 
     返回 (参考图字节列表, 清单)。清单落 `drama_shots.ref_manifest_json`，
     供 L1 契约断言「齐全 / status 合法 / 无 draft 混入」与复现排查。
+    上限与「剔除非焦点正面图」由 ModelCapabilityProfile 决定。
     """
     out: list[bytes] = []
     manifest: list[dict] = []
     cache: dict[tuple[int, int], bytes] = {}
     did = drama_id or shot.drama_id
-    for source, obj, state in _ref_order(shot, assets, prev_shot, states)[:_MAX_REF_IMAGES]:
+    limit = int(getattr(capability, "ref_image_limit", _MAX_REF_IMAGES) or _MAX_REF_IMAGES)
+    for source, obj, state in _ref_order(
+            shot, assets, prev_shot, states, capability=capability)[:limit]:
         if source == "prev_shot":
             try:
                 data = Path(obj.image_path).read_bytes()
@@ -417,10 +442,12 @@ def ref_images_and_manifest(
 def ref_images_for_shot(
     shot: DramaShot, assets: dict[int, DramaAsset], *, drama_id: str = "",
     aspect: str = "9:16", prev_shot: DramaShot | None = None, states: dict | None = None,
+    capability=None,
 ) -> list[bytes]:
     """兼容入口：只取参考图字节，不返回清单。"""
     return ref_images_and_manifest(
-        shot, assets, drama_id=drama_id, aspect=aspect, prev_shot=prev_shot, states=states,
+        shot, assets, drama_id=drama_id, aspect=aspect, prev_shot=prev_shot,
+        states=states, capability=capability,
     )[0]
 
 
@@ -468,15 +495,21 @@ async def generate_shot_image(
             )
         )).scalar_one_or_none()
         await check_budget(s, drama_id)
-        prompt = build_image_prompt(project, shot, assets, states=shot_states)
+        from . import model_capabilities
+
+        capability = model_capabilities.resolve_video_profile()
+        prompt = build_image_prompt(project, shot, assets, states=shot_states,
+                                    capability=capability)
         refs: list[bytes] = []
         manifest: list[dict] = []
         candidates = 0
         if image_provider is not None and image_provider.supports_ref_images():
-            candidates = len(_ref_order(shot, assets, prev, shot_states))
+            candidates = len(_ref_order(shot, assets, prev, shot_states,
+                                        capability=capability))
             refs, manifest = await asyncio.to_thread(
                 ref_images_and_manifest, shot, assets,
                 drama_id=drama_id, aspect=aspect, prev_shot=prev, states=shot_states,
+                capability=capability,
             )
         # G1 分镜图前自检：L0（scene 模式 0 参考图 / 参考图坏图）阻断本镜出图
         from .script import shot_mode

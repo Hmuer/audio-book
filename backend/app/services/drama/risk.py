@@ -34,6 +34,11 @@ _QC_PASSED_STATUS = ("video_ready", "composed", "exported")
 _MIN_SAMPLES = 8
 #: 需要写进告警的指标（其余只进 JSON）
 _WARN_METRICS = ("scene_reuse_rate", "camera_static_ratio", "desc_sim_max")
+#: 构图观测指标（W128）：只进 JSON/基线分位数，不设「重复即失败」阈值
+_COMPOSITION_METRICS = (
+    "composition_unique_ratio", "composition_max_run", "over_shoulder_ratio",
+    "camera_contact_ratio", "axis_override_count", "composition_missing",
+)
 
 
 def risk_enabled() -> bool:
@@ -103,6 +108,8 @@ def compute_metrics(shots: list) -> dict:
     dur_var = round(float(statistics.pvariance(durations)), 3) if len(durations) > 1 else 0.0
     dur_range = (max(durations) - min(durations)) if durations else 0
 
+    composition = _composition_metrics(shots)
+
     return {
         "n": n,
         "scene_reuse_max_run": int(max_run),
@@ -113,6 +120,107 @@ def compute_metrics(shots: list) -> dict:
         "duration_var": round(dur_var, 3),
         "duration_range": int(dur_range),
         "duration_mean": round(sum(durations) / len(durations), 2) if durations else 0.0,
+        **composition,
+    }
+
+
+def _blocking_of(shot) -> tuple[dict, dict]:
+    """读 staging/eyeline：顶层列优先，回退 shot_language_json.normalized。"""
+    staging = _jdict(getattr(shot, "staging", "{}"))
+    eyeline = _jdict(getattr(shot, "eyeline", "{}"))
+    if staging and eyeline:
+        return staging, eyeline
+    payload = _jdict(getattr(shot, "shot_language_json", "{}"))
+    normalized = payload.get("normalized") if isinstance(payload, dict) else None
+    if isinstance(normalized, dict):
+        staging = staging or _jdict(normalized.get("staging"))
+        eyeline = eyeline or _jdict(normalized.get("eyeline"))
+    return staging, eyeline
+
+
+def _jdict(raw) -> dict:
+    if isinstance(raw, dict):
+        return raw
+    if isinstance(raw, str) and raw.strip():
+        try:
+            val = json.loads(raw)
+        except (TypeError, ValueError):
+            return {}
+        return val if isinstance(val, dict) else {}
+    return {}
+
+
+def _composition_metrics(shots: list) -> dict:
+    """构图观测（W128 §4.4）：只输出指标，不设阈值、不下结论。"""
+    from .shot_language import composition_key as _ckey
+
+    keys: list[str] = []
+    missing = 0
+    dialogue_slots = 0
+    ots = 0
+    contact_counts: dict[str, int] = {}
+    eyeline_total = 0
+    axis_override = 0
+    for shot in shots:
+        staging, eyeline = _blocking_of(shot)
+        participants = staging.get("participants") if isinstance(staging, dict) else None
+        if not (isinstance(participants, list) and participants):
+            missing += 1
+            continue
+        keys.append(_ckey(staging, eyeline))
+        mode = str(staging.get("mode") or "")
+        if mode in ("over_shoulder", "side_profile") or eyeline.get("mode") == "partner":
+            dialogue_slots += 1
+            if mode == "over_shoulder":
+                ots += 1
+        contact = str(eyeline.get("cameraContact") or "forbidden")
+        contact_counts[contact] = contact_counts.get(contact, 0) + 1
+        eyeline_total += 1
+        payload = _jdict(getattr(shot, "shot_language_json", "{}"))
+        warnings = payload.get("warnings") if isinstance(payload, dict) else None
+        if isinstance(warnings, list) and "axis_preserved" in warnings:
+            axis_override += 1
+
+    # composition_max_run：同场拆段只算一次，按镜序压缩成「场序列」后数连续相同 key
+    scene_keys: list[str] = []
+    last_scene = object()
+    for shot in shots:
+        scene = (str(getattr(shot, "episode_id", "") or ""),
+                 str(getattr(shot, "scene_no", "") or ""))
+        staging, eyeline = _blocking_of(shot)
+        participants = staging.get("participants") if isinstance(staging, dict) else None
+        key = _ckey(staging, eyeline) if (isinstance(participants, list)
+                                          and participants) else ""
+        if scene != last_scene:
+            scene_keys.append(key)
+            last_scene = scene
+        elif key and not scene_keys[-1]:
+            scene_keys[-1] = key
+    max_run = 0
+    run = 0
+    prev = None
+    for key in scene_keys:
+        if not key:
+            run = 0
+            prev = None
+            continue
+        run = run + 1 if key == prev else 1
+        prev = key
+        max_run = max(max_run, run)
+
+    n_with = len(keys)
+    return {
+        "composition_unique_ratio": (round(len(set(keys)) / n_with, 4)
+                                     if n_with else None),
+        "composition_max_run": int(max_run),
+        "over_shoulder_ratio": (round(ots / dialogue_slots, 4)
+                                if dialogue_slots else None),
+        "camera_contact_ratio": (
+            round(sum(v for k, v in contact_counts.items() if k != "forbidden")
+                  / eyeline_total, 4) if eyeline_total else None),
+        "camera_contact_counts": dict(contact_counts),
+        "axis_override_count": int(axis_override),
+        "composition_missing": int(missing),
     }
 
 
@@ -121,6 +229,7 @@ def _metric_vector(shots: list) -> dict:
     return {k: m.get(k) for k in (
         "scene_reuse_max_run", "scene_reuse_rate", "camera_static_ratio",
         "desc_sim_max", "desc_sim_mean", "duration_var", "duration_range",
+        *_COMPOSITION_METRICS,
     )}
 
 
@@ -181,7 +290,8 @@ def _baseline(episode_rows: list, shots_by_ep: dict) -> dict:
     n = len(vectors)
     out = {"n": n, "p50": {}, "p70": {}, "p90": {}}
     for key in ("scene_reuse_max_run", "scene_reuse_rate", "camera_static_ratio",
-                "desc_sim_max", "desc_sim_mean", "duration_var", "duration_range"):
+                "desc_sim_max", "desc_sim_mean", "duration_var", "duration_range",
+                *_COMPOSITION_METRICS):
         values = [v[key] for v in vectors if v.get(key) is not None]
         out["p50"][key] = _percentile(values, 0.50)
         out["p70"][key] = _percentile(values, 0.70)

@@ -81,6 +81,30 @@ def _line_beats(shot: DramaShot, duration: int) -> list[tuple[int, str]]:
     return [(max(1, min(dur, int(round(step * i + step / 2)))), t) for i, t in enumerate(lines)]
 
 
+def _shot_eyeline(shot) -> dict:
+    """本镜已落库的 eyeline（顶层列优先，回退 normalized）；为空返回 {}。
+
+    台词重试只读这份契约，绝不重新推导 contact（HITL/导演意图不能被洗掉）。
+    """
+    def _jd(raw):
+        if isinstance(raw, dict):
+            return raw
+        if isinstance(raw, str) and raw.strip():
+            try:
+                val = json.loads(raw)
+            except (ValueError, TypeError):
+                return {}
+            return val if isinstance(val, dict) else {}
+        return {}
+
+    eyeline = _jd(getattr(shot, "eyeline", "{}"))
+    if eyeline:
+        return eyeline
+    payload = _jd(getattr(shot, "shot_language_json", "{}"))
+    normalized = payload.get("normalized") if isinstance(payload, dict) else None
+    return _jd(normalized.get("eyeline")) if isinstance(normalized, dict) else {}
+
+
 def _shot_language(shot) -> dict:
     try:
         data = json.loads(getattr(shot, "shot_language_json", "{}") or "{}")
@@ -119,7 +143,10 @@ def build_video_prompt(
         asset_name_map, focus_character_name, shot_blocking, single_focus_clause,
     )
 
-    blocking = shot_blocking(shot, assets)
+    from . import model_capabilities
+
+    capability = model_capabilities.resolve_video_profile()
+    blocking = shot_blocking(shot, assets, capability=capability)
     names = asset_name_map(assets)
     rendered_blocking = render_blocking_parts(
         blocking["staging"], blocking["eyeline"], names)
@@ -142,6 +169,10 @@ def build_video_prompt(
                 parts.append("景别路线：" + rendered["shot_size_route"])
             if rendered.get("camera_phrases"):
                 parts.append("运镜：" + rendered["camera_phrases"])
+            if (blocking.get("staging") or {}).get("mode") == "over_shoulder":
+                # W127 盲测痛点：push_in 把前景过肩角色裁成悬空手臂
+                parts.append(
+                    "保持前景过肩角色的肩背稳定在画内，避免推镜将其裁切成悬空手臂")
             if rendered.get("character_action"):
                 parts.append("动作节拍：" + rendered["character_action"])
             if rendered.get("dialogue_timeline"):
@@ -174,6 +205,9 @@ def build_video_prompt(
             parts.append("动作节奏：" + "；".join(f"第{t}秒「{x}」" for t, x in beats))
     if shot.camera_move and shot.camera_move != "static":
         parts.append(f"运镜：{shot.camera_move}")
+        if (blocking.get("staging") or {}).get("mode") == "over_shoulder":
+            parts.append(
+                "保持前景过肩角色的肩背稳定在画内，避免推镜将其裁切成悬空手臂")
     if shot.emotion:
         parts.append(f"情绪基调：{shot.emotion}")
     # 单清晰脸 + 防克隆约束（实测：同框两个以上清晰角色，模型必然复制同一个人）
@@ -186,6 +220,7 @@ def build_video_prompt(
         staging=blocking.get("staging"),
         eyeline=eyeline,
         partner_name=partner_name,
+        camera_contact=str(eyeline.get("cameraContact") or "forbidden"),
     ))
     continuity = continuity_clause(blocking.get("staging") or {}, eyeline)
     tail = (
@@ -327,6 +362,7 @@ def dialogue_retry_hint(shot) -> str:
 
     W123：只纠正发音与完整度，不写任何朝向镜头的话术——重试不得改构图。
     纯旁白（speaker 全为 0）改用旁白修正句，不要求人物口型。
+    W128：允许镜头接触时保持既定视角与 0–15° 角度，不再要求「不得改成正面口播」。
     """
     raw_lines = jload(getattr(shot, "lines_json", "[]"), []) or []
     if not isinstance(raw_lines, list):
@@ -348,9 +384,21 @@ def dialogue_retry_hint(shot) -> str:
             "。旁白完整性修正：保持首帧构图与人物朝向不变，完整清晰说出以下旁白，"
             "不新增人物口播或口型要求：" + spoken
         )
+    eyeline = _shot_eyeline(shot)
+    contact = str(eyeline.get("cameraContact") or "forbidden")
+    if contact not in ("", "forbidden"):
+        allowed = eyeline.get("allowedRangeDegrees") or [0, 15]
+        return (
+            "。台词完整性修正：严格保持首帧的既定视角、镜头接触、站位和运镜不变，"
+            "不得重新构图；说话角色面部相对镜头 "
+            f"{allowed[0]}–{allowed[1]}°、口部无遮挡，"
+            "逐句完整说出以下台词，不得省略、不得含糊带过：" + spoken
+        )
+    allowed = eyeline.get("allowedRangeDegrees") or [20, 45]
     return (
         "。台词完整性修正：严格保持首帧的站位、视线、景别和运镜不变，"
-        "不得改成正面口播或重新构图。当前说话焦点维持 20–45° 侧身并看向既定对话对象，"
+        "不得改成正面口播或重新构图。当前说话焦点维持 "
+        f"{allowed[0]}–{allowed[1]}° 侧身并看向既定对话对象，"
         "口部无遮挡，逐句完整说出以下台词，不得省略、不得含糊带过：" + spoken
     )
 

@@ -227,8 +227,9 @@ SCRIPT_PROMPT = """你是资深漫剧编剧与分镜导演。请为第 {idx} 集
       "eyeline": {{
         "mode": "partner", "fromAssetId": 1, "toAssetId": 3,
         "direction": "screen_left", "faceTurnDegrees": 35,
-        "allowedRangeDegrees": [20, 45], "cameraContact": "forbidden",
-        "mouthVisibility": "unobstructed"
+        "allowedRangeDegrees": [20, 45],
+        "cameraPerspective": "observer", "cameraContact": "forbidden",
+        "contactSource": "generated", "mouthVisibility": "unobstructed"
       }}
     }}
   ],
@@ -261,8 +262,15 @@ SCRIPT_PROMPT = """你是资深漫剧编剧与分镜导演。请为第 {idx} 集
     - 只保留焦点一张清晰人脸（visibility=single_clear_face），其他角色用虚化肩背
       （shoulder_back_blurred）/画外（offscreen）/远景剪影（background_silhouette），
       不得为每人轮流出正脸；
-    - 说话焦点身体 3/4 侧向对象、面部相对镜头光轴 20–45°（默认 35°），
-      口部无遮挡、cameraContact 只能为 forbidden，严禁直视镜头；
+    - 默认 viewer 视角：说话焦点身体 3/4 侧向对象、面部相对镜头光轴 20–45°
+      （默认 35°），口部无遮挡、cameraContact=forbidden、cameraPerspective=observer；
+      只有剧情明确需要角色 POV 或有意打破第四墙时才可放开镜头接触（见下）；
+    - 允许镜头接触（仅两种，必须显式写）：
+      intent_pov → cameraPerspective=character_pov、cameraContact=intent_pov、
+      toAssetId=镜头所代表的角色、direction=camera、0–15°；
+      intent_fourth_wall → cameraPerspective=audience、cameraContact=intent_fourth_wall、
+      toAssetId=null、direction=camera、0–15°；
+      contactSource 一律写 generated（hitl 只能由人工编辑产生，模型写无效）；
     - staging.mode 只能取 over_shoulder/side_profile/single/action/narration；
       screenPosition 只能取 left_foreground/right_foreground/left_middle/right_middle/
       center_middle/background/offscreen_left/offscreen_right；bodyFacing 只能取
