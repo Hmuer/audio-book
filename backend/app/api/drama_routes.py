@@ -1071,10 +1071,40 @@ async def create_download_ticket(
 _DOWNLOAD_URL_TTL = 60  # 预签名直链有效期（秒）：够浏览器发起下载即可
 
 
-def _download_filename(ep: DramaEpisode, variant: str) -> str:
-    """可读下载名：第N集_完整版.mp4 / 第N集_图文版.mp4。"""
+_ILLEGAL_FILENAME_CHARS = '\\/:*?"<>|\r\n\t'
+_FILENAME_TITLE_LIMIT = 40
+
+
+def _safe_filename_part(text: str, limit: int = _FILENAME_TITLE_LIMIT) -> str:
+    """文件名片段：去路径分隔符/系统保留字符/控制符，压缩空白并限长。"""
+    cleaned = "".join(
+        "" if ch in _ILLEGAL_FILENAME_CHARS else ch for ch in (text or "")
+    )
+    cleaned = " ".join(cleaned.split()).strip(" ._")
+    cleaned = cleaned.replace("：", "_").replace("·", "_").replace("…", "")
+    return cleaned[:limit].strip(" ._") or "漫剧"
+
+
+def _download_filename(ep: DramaEpisode, project: DramaProject, variant: str = "full") -> str:
+    """规范下载名：`{项目名}_第NN集_完整版_YYYYMMDD.mp4`。
+
+    - 不带内部 id、不出现 `ep1_full` 这类英文内部名；
+    - 集号补零，跨集下载后排序稳定（100 以上自然进位为三位）；
+    - 日期取成片文件 mtime（重新合成后能区分版本），取不到时用今天。
+    """
+    title = _safe_filename_part(getattr(project, "title", "") or "")
+    idx = int(getattr(ep, "idx", 0) or 0)
     label = "完整版" if variant == "full" else "图文版"
-    return f"第{int(ep.idx or 0)}集_{label}.mp4"
+    day = time.strftime("%Y%m%d")
+    try:
+        local = (
+            Path(settings.DATA_DIR) / "drama" / project.id / "compose"
+            / f"ep{ep.id[:8]}_{variant}.mp4"
+        )
+        day = time.strftime("%Y%m%d", time.localtime(local.stat().st_mtime))
+    except OSError:
+        pass
+    return f"{title}_第{idx:02d}集_{label}_{day}.mp4"
 
 
 def _presign_download_url(storage, key: str, filename: str) -> str | None:
@@ -1105,7 +1135,7 @@ async def _archived_compose_key(storage, ep: DramaEpisode, keys: list[str]) -> s
 
 
 async def _download_response(ep: DramaEpisode, project: DramaProject, variant: str):
-    filename = _download_filename(ep, variant)
+    filename = _download_filename(ep, project, variant)
     local_name = f"ep{ep.id[:8]}_{variant}.mp4"
     local = Path(settings.DATA_DIR) / "drama" / project.id / "compose" / local_name
     canonical = drama_archive.object_key(project.id, "compose", local_name)

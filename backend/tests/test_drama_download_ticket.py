@@ -147,9 +147,11 @@ async def test_archived_compose_redirects_to_cos_302(_isolate_data_dir, db_sessi
     loc = r.headers["location"]
     assert loc.startswith(f"https://cos.example.com/{key}")
     assert "sign=1" in loc and "expires=60" in loc
-    # 可读中文文件名（UTF-8 百分号编码），且按附件下载
+    # 可读中文文件名（UTF-8 百分号编码），且按附件下载：
+    # 项目名_第NN集_版本_YYYYMMDD.mp4（不含内部 id、集号补零）
     from urllib.parse import quote
-    assert quote("第1集_图文版.mp4") in loc
+    assert quote("下载票据_第01集_图文版_") in loc
+    assert ".mp4" in loc
     assert fake.sign_calls and fake.sign_calls[0]["disposition"] == "attachment"
 
 

@@ -1210,6 +1210,7 @@ export default function DramaWorkbenchPage({ id, vol, ep, stage, globalTab }: {
       {/* 产物预览与下载 */}
       <ComposeOutputs
         ep={epDetail}
+        projectTitle={project?.title}
         videoActive={videoActive}
         canFull={canComposeFull}
         push={push}
@@ -1747,8 +1748,9 @@ function ShotEditor({ shots, assets, dirty, saving, onChange, onSave, onReset, o
 }
 
 /* ============================ 成片产物 ============================ */
-function ComposeOutputs({ ep, videoActive, canFull, push }: {
+function ComposeOutputs({ ep, projectTitle, videoActive, canFull, push }: {
   ep: DramaEpisode | null;
+  projectTitle?: string;
   videoActive: boolean;
   canFull: boolean;
   push: (t: Toast['type'], title: string, desc?: string) => void;
@@ -1787,7 +1789,13 @@ function ComposeOutputs({ ep, videoActive, canFull, push }: {
    */
   const download = async () => {
     if (!ep || dlBusy) return;
-    const name = `第${ep.idx}集_完整版.mp4`;
+    // 回退方案（Blob）没有响应头可依，用与后端一致的规范名兜底：
+    // 项目名_第NN集_完整版.mp4（后端会在 Content-Disposition 里带日期版本）
+    const safeTitle = (projectTitle || '漫剧')
+      .replace(/[\\/:*?"<>|\r\n\t]/g, '')
+      .trim()
+      .slice(0, 40) || '漫剧';
+    const name = `${safeTitle}_第${String(ep.idx).padStart(2, '0')}集_完整版.mp4`;
     setDlBusy(true);
     setErr('');
     try {
@@ -1806,7 +1814,8 @@ function ComposeOutputs({ ep, videoActive, canFull, push }: {
       }
       const a = document.createElement('a');
       a.href = url;
-      a.download = name;
+      // 不设 download：让后端/对象存储的 Content-Disposition 决定文件名，
+      // 否则同源下载时这里会盖掉更规范的官方命名。
       a.rel = 'noopener';
       document.body.appendChild(a);
       a.click();
