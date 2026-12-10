@@ -518,3 +518,110 @@ export function resolveContentEn(shot: Record<string, any> | null | undefined): 
   const pl = asObj(s.prompt);
   return pickText(pj.content_en) ?? pickText(pl.content_en) ?? pickText(s.content_en);
 }
+
+/* ============================ 创建结果展示（W111 产品规则） ============================ */
+
+/**
+ * 创建响应的宽松形状：字段可能缺失
+ * （老后端、或幂等命中分支只回 aspect_ratio 与 creation_notes）。
+ */
+export interface CreationResultLike {
+  aspect_ratio?: string | null;
+  duration_target_sec?: number | string | null;
+  creation_notes?: string[] | string | null;
+}
+
+export interface CreationSummary {
+  /** 真实生效画幅（响应值）；响应没给就是 null，调用方不得回退到 drama_payload 推断值 */
+  aspect: string | null;
+  /** 真实生效单集时长（秒）；响应没给就是 null */
+  duration: number | null;
+  /** 后端给的产品规则说明；数组或字符串都归一成数组 */
+  notes: string[];
+  /** 一句话摘要（用于成功提示）；两个字段都缺时为 null，不报错 */
+  line: string | null;
+}
+
+/**
+ * 解析创建响应，供成功提示 / 工作台横幅展示。
+ *
+ * 展示必须以响应为准：灵感卡 `drama_payload` 里的画幅与时长只是内容模型的推断值，
+ * 后端创建时画幅固定 9:16、单集时长默认/上限 120 秒；继续读推断值会让用户看到与成片不符的信息。
+ * 字段缺失时安全回退为 null（老后端不报错），绝不抛异常。
+ */
+export function describeCreation(resp: CreationResultLike | null | undefined): CreationSummary {
+  const r = resp || {};
+  const aspect = typeof r.aspect_ratio === 'string' && r.aspect_ratio.trim() ? r.aspect_ratio.trim() : null;
+
+  let duration: number | null = null;
+  const rawDur = r.duration_target_sec;
+  if (rawDur != null && rawDur !== '') {
+    const n = Number(rawDur);
+    if (Number.isFinite(n) && n > 0) duration = Math.round(n);
+  }
+
+  const notesRaw = r.creation_notes;
+  const notes = Array.isArray(notesRaw)
+    ? notesRaw.filter((x): x is string => typeof x === 'string' && x.trim() !== '')
+    : (typeof notesRaw === 'string' && notesRaw.trim() ? [notesRaw.trim()] : []);
+
+  const parts: string[] = [];
+  if (aspect) parts.push(`画幅 ${aspect}`);
+  if (duration != null) parts.push(`单集 ${duration} 秒`);
+
+  return { aspect, duration, notes, line: parts.length ? parts.join(' · ') : null };
+}
+
+/**
+ * 灵感导入时的单集时长预填：镜像后端创建规则（默认 120、封顶 120、下限 30）。
+ * 只用于「从灵感带入」的预填，避免表单展示一个创建时会被产品规则改掉的推断值；
+ * 用户在表单里手动填的值不受此限制（后端允许 30–600）。
+ */
+export function creationDurationFromPayload(raw: unknown): number {
+  const DEFAULT = 120;
+  const CAP = 120;
+  const MIN = 30;
+  if (raw == null || raw === '') return DEFAULT;
+  const n = Number(raw);
+  if (!Number.isFinite(n)) return DEFAULT;
+  return Math.max(MIN, Math.min(CAP, Math.round(n)));
+}
+
+/* ---------- 创建结果暂存：详情页创建后立即跳工作台，说明不能随 toast 一起消失 ---------- */
+
+const CREATION_STASH_KEY = 'drama:creation-result';
+const CREATION_STASH_TTL_MS = 5 * 60 * 1000;
+
+interface StashedCreation extends CreationSummary {
+  projectId: string;
+  at: number;
+}
+
+export function stashCreationResult(projectId: string, summary: CreationSummary): void {
+  if (typeof window === 'undefined' || !projectId) return;
+  // 只有真拿到产品规则说明（或真实画幅/时长）才暂存，避免老后端弹空横幅
+  if (!summary.notes.length && !summary.line) return;
+  try {
+    const payload: StashedCreation = { ...summary, projectId, at: Date.now() };
+    window.sessionStorage.setItem(CREATION_STASH_KEY, JSON.stringify(payload));
+  } catch { /* sessionStorage 不可用（隐私模式等）时静默跳过 */ }
+}
+
+/** 取走某项目的创建结果（读后即清，避免重复弹）；过期或项目不匹配返回 null */
+export function takeCreationResult(projectId: string): CreationSummary | null {
+  if (typeof window === 'undefined' || !projectId) return null;
+  try {
+    const raw = window.sessionStorage.getItem(CREATION_STASH_KEY);
+    if (!raw) return null;
+    window.sessionStorage.removeItem(CREATION_STASH_KEY);
+    const d = JSON.parse(raw) as StashedCreation;
+    if (!d || d.projectId !== projectId) return null;
+    if (!Number.isFinite(d.at) || Date.now() - d.at > CREATION_STASH_TTL_MS) return null;
+    return {
+      aspect: d.aspect ?? null,
+      duration: d.duration ?? null,
+      notes: Array.isArray(d.notes) ? d.notes : [],
+      line: d.line ?? null,
+    };
+  } catch { return null; }
+}

@@ -9,6 +9,7 @@ import {
   toneChipStyle, triggerLabel,
 } from '@/lib/inspiration';
 import { NOVEL_GENRES, subsOf } from '@/lib/novelGenres';
+import { describeCreation, stashCreationResult } from '@/lib/drama';
 import CreateNovelDialog from '@/components/CreateNovelDialog';
 
 /* ============================================================
@@ -243,8 +244,16 @@ export default function InspirationDetailPage({ id }: { id: string }) {
     setCreateBusy(target);
     try {
       const r = await api.inspirationCreate(id, { target_type: target });
-      push('success', target === 'novel' ? '小说项目已创建' : '漫剧草稿已创建',
-        r.project_id ? `项目 ${r.project_id}` : undefined);
+      // 漫剧：画幅/时长/说明一律以创建响应为准（后端锁定 9:16、默认 120 秒），
+      // 不读灵感卡 drama_payload 的推断值；老后端缺字段时安全回退
+      if (target === 'drama') {
+        const c = describeCreation(r);
+        const desc = [c.line, ...c.notes].filter(Boolean).join('；');
+        push('success', '漫剧项目已创建', desc || (r.project_id ? `项目 ${r.project_id}` : undefined));
+        if (r.project_id) stashCreationResult(r.project_id, c);
+      } else {
+        push('success', '小说项目已创建', r.project_id ? `项目 ${r.project_id}` : undefined);
+      }
       notifyInspirationRefreshed();
       if (r.redirect) { goto(r.redirect); return; }
       load();
@@ -434,8 +443,20 @@ export default function InspirationDetailPage({ id }: { id: string }) {
             <Row label="题材">{d.genre_major || '—'}{d.genre_minor ? ` · ${d.genre_minor}` : ''}</Row>
             <Row label="视觉风格">{dramaPayload.style || '2D国漫厚涂'}</Row>
             <Row label="目标集数">{dramaPayload.episodes_target != null ? `${dramaPayload.episodes_target} 集` : '—'}</Row>
-            <Row label="单集时长">{dramaPayload.duration_target_sec != null ? `${dramaPayload.duration_target_sec} 秒（${(Number(dramaPayload.duration_target_sec) / 60).toFixed(1)} 分钟）` : '—'}</Row>
-            <Row label="画幅">{dramaPayload.aspect_ratio || '9:16'}</Row>
+            <Row label="推荐单集时长">
+              {dramaPayload.duration_target_sec != null
+                ? `${dramaPayload.duration_target_sec} 秒（${(Number(dramaPayload.duration_target_sec) / 60).toFixed(1)} 分钟）`
+                : '—'}
+              <span className="block text-[10.5px] text-ink-500 mt-0.5">
+                推荐值（实际默认 120 秒、上限 120 秒，可在项目设置里手动调大）
+              </span>
+            </Row>
+            <Row label="推荐画幅">
+              {dramaPayload.aspect_ratio || '9:16'}
+              <span className="block text-[10.5px] text-ink-500 mt-0.5">
+                推荐（实际按产品形态固定 9:16）
+              </span>
+            </Row>
             <Row label="视觉参考">{dramaPayload.visual_refs}</Row>
             <ExtraRows obj={dramaPayload} knownKeys={['style', 'episodes_target', 'duration_target_sec', 'aspect_ratio', 'visual_refs']} />
           </SectionPanel>

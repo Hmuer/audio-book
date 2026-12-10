@@ -251,8 +251,12 @@ export default function DramaPage() {
         onClose={() => setCreateOpen(false)}
         onCreated={(project, idempotent) => {
           setCreateOpen(false);
-          if (idempotent) push('info', '该灵感已有漫剧项目', '已直接打开原项目');
-          else push('success', '漫剧项目已创建', '已进入工作台，可开始生成剧本');
+          // 画幅/时长以创建响应为准（响应就是落库后的项目），不读灵感推断值
+          const real = [project.aspect_ratio ? `画幅 ${project.aspect_ratio}` : '',
+            project.duration_target_sec ? `单集 ${project.duration_target_sec} 秒` : '']
+            .filter(Boolean).join(' · ');
+          if (idempotent) push('info', '该灵感已有漫剧项目', real ? `已直接打开原项目：${real}` : '已直接打开原项目');
+          else push('success', '漫剧项目已创建', real || '已进入工作台，可开始生成剧本');
           goto(`#/drama/${project.id}`);
         }}
         push={push}

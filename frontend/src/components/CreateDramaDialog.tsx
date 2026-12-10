@@ -4,7 +4,7 @@ import { useEffect, useMemo, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { api, type DramaProject, type DramaVoiceOption, type InspirationListItem } from '@/lib/api';
 import { genresForAudience, subsOf, NOVEL_GENRES, type Audience } from '@/lib/novelGenres';
-import { dramaErrInfo } from '@/lib/drama';
+import { creationDurationFromPayload, dramaErrInfo } from '@/lib/drama';
 
 /* ============================================================
    新建漫剧项目弹窗（PS §5.2）
@@ -132,9 +132,11 @@ export default function CreateDramaDialog({ open, onClose, onCreated, push }: Pr
           : (d.drama_payload_json || {});
         if (dp.style) setStyle(String(dp.style));
         if (Number(dp.episodes_target) > 0) setEpisodesTarget(Number(dp.episodes_target));
-        if (Number(dp.duration_target_sec) > 0) setDurationSec(Number(dp.duration_target_sec));
-        if (dp.aspect_ratio === '16:9' || dp.aspect_ratio === '9:16') setAspectRatio(dp.aspect_ratio);
-        push('info', `已带入灵感 #${id}`, '可继续修改后创建');
+        // 画幅不采用推断值：产品形态固定竖屏 9:16（否则表单显示 16:9、成片却是竖屏）
+        setAspectRatio('9:16');
+        // 时长按创建规则预填（默认 120、封顶 120、下限 30），用户仍可手动改大
+        setDurationSec(creationDurationFromPayload(dp.duration_target_sec));
+        push('info', `已带入灵感 #${id}`, '画幅固定 9:16、单集默认 120 秒，可继续修改后创建');
       }
     } catch (e) {
       setError(`灵感 #${id} 读取失败：${dramaErrInfo(e).detail}`);

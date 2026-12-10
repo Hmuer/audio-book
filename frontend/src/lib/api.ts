@@ -1717,6 +1717,14 @@ export interface InspirationCreateResp {
   project_type: 'novel' | 'drama';
   project_id: string;
   redirect: string;
+  /**
+   * 漫剧创建的产品规则回传（W111）：画幅固定 9:16、单集时长默认/上限 120 秒。
+   * 展示必须以这三个字段为准，不要读灵感卡 drama_payload 的推断值。
+   * 老后端 / 幂等命中分支可能缺 duration_target_sec，调用方需能安全回退。
+   */
+  aspect_ratio?: string | null;
+  duration_target_sec?: number | null;
+  creation_notes?: string[] | null;
 }
 
 // =====================================================================

@@ -321,3 +321,96 @@ test('契约：prompt_json 不是对象时按没有处理', () => {
     strictEqual(v.sections[1].text, '回退值');
   }
 });
+
+// ============ 5. 创建结果展示（W111 产品规则） ============
+// --- mirror: describeCreation / creationDurationFromPayload ---
+function describeCreation(resp) {
+  const r = resp || {};
+  const aspect = typeof r.aspect_ratio === 'string' && r.aspect_ratio.trim() ? r.aspect_ratio.trim() : null;
+  let duration = null;
+  const rawDur = r.duration_target_sec;
+  if (rawDur != null && rawDur !== '') {
+    const n = Number(rawDur);
+    if (Number.isFinite(n) && n > 0) duration = Math.round(n);
+  }
+  const notesRaw = r.creation_notes;
+  const notes = Array.isArray(notesRaw)
+    ? notesRaw.filter(x => typeof x === 'string' && x.trim() !== '')
+    : (typeof notesRaw === 'string' && notesRaw.trim() ? [notesRaw.trim()] : []);
+  const parts = [];
+  if (aspect) parts.push(`画幅 ${aspect}`);
+  if (duration != null) parts.push(`单集 ${duration} 秒`);
+  return { aspect, duration, notes, line: parts.length ? parts.join(' · ') : null };
+}
+function creationDurationFromPayload(raw) {
+  const DEFAULT = 120, CAP = 120, MIN = 30;
+  if (raw == null || raw === '') return DEFAULT;
+  const n = Number(raw);
+  if (!Number.isFinite(n)) return DEFAULT;
+  return Math.max(MIN, Math.min(CAP, Math.round(n)));
+}
+
+test('创建响应带 9:16 / 120 时，展示 9:16 与 120', () => {
+  const c = describeCreation({
+    aspect_ratio: '9:16',
+    duration_target_sec: 120,
+    creation_notes: [
+      '画幅已按产品形态锁定 9:16（灵感里推断出的画幅只作记录，不用于建项目）',
+      '单集目标时长默认 120 秒（上限 120；可在项目设置里手动调大）',
+    ],
+  });
+  strictEqual(c.aspect, '9:16');
+  strictEqual(c.duration, 120);
+  ok(c.line.includes('9:16'), `摘要应含画幅：${c.line}`);
+  ok(c.line.includes('120'), `摘要应含时长：${c.line}`);
+  strictEqual(c.notes.length, 2);
+  ok(c.notes[0].includes('9:16'));
+});
+
+test('创建响应：推断值 16:9 不应被当成生效画幅（以响应为准）', () => {
+  // 响应锁定 9:16，即使灵感卡 drama_payload 推断 16:9，展示也必须是响应值
+  const c = describeCreation({ aspect_ratio: '9:16', duration_target_sec: 120 });
+  strictEqual(c.aspect, '9:16');
+  ok(c.line.includes('9:16') && !c.line.includes('16:9'));
+});
+
+test('创建响应缺字段（老后端 / 幂等分支）时安全回退，不报错', () => {
+  // 幂等命中分支只回 aspect_ratio + creation_notes，没有 duration
+  const idem = describeCreation({ aspect_ratio: '9:16', creation_notes: ['画幅已按产品形态锁定 9:16'] });
+  strictEqual(idem.aspect, '9:16');
+  strictEqual(idem.duration, null);
+  ok(idem.line.includes('9:16'));
+  ok(!idem.line.includes('单集'), '缺时长时摘要不应出现时长');
+
+  // 老后端两个字段都没有
+  for (const empty of [{}, null, undefined, { aspect_ratio: null, duration_target_sec: null }]) {
+    const c = describeCreation(empty);
+    strictEqual(c.aspect, null);
+    strictEqual(c.duration, null);
+    strictEqual(c.line, null);
+    deepStrictEqual(c.notes, []);
+  }
+});
+
+test('创建响应：脏值不崩（空串 / 非法时长 / notes 非数组）', () => {
+  const c = describeCreation({ aspect_ratio: '  ', duration_target_sec: 'abc', creation_notes: '单条说明' });
+  strictEqual(c.aspect, null);
+  strictEqual(c.duration, null);
+  deepStrictEqual(c.notes, ['单条说明']);
+
+  const c2 = describeCreation({ aspect_ratio: '9:16', duration_target_sec: '120' });
+  strictEqual(c2.duration, 120, '字符串数字应能解析');
+
+  const c3 = describeCreation({ duration_target_sec: 0 });
+  strictEqual(c3.duration, null, '0 视为未提供');
+});
+
+test('灵感导入时长预填：默认 120、封顶 120、下限 30', () => {
+  strictEqual(creationDurationFromPayload(null), 120);
+  strictEqual(creationDurationFromPayload(''), 120);
+  strictEqual(creationDurationFromPayload('abc'), 120);
+  strictEqual(creationDurationFromPayload(90), 90);
+  strictEqual(creationDurationFromPayload(300), 120, '推断值超过上限时封顶');
+  strictEqual(creationDurationFromPayload(10), 30, '低于下限时抬到 30');
+  strictEqual(creationDurationFromPayload('150'), 120);
+});

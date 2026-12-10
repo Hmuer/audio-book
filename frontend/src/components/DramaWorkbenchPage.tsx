@@ -19,6 +19,7 @@ import {
   shotsReadyRatio, stageLabel, stageReachedIndex, taskStatusMeta, toneChipStyle, videoStatusMeta,
   isProjectStage, assetKindLabel, roleTypeLabel, sourceLabel, isFieldLocked, stageActionLabel,
   GLOBAL_TABS, EPISODE_TABS, WORKSPACES, buildWorkbenchHash, resolvePromptView,
+  takeCreationResult, type CreationSummary,
   type GlobalTabKey, type EpisodeTabKey, type WorkspaceKey,
 } from '@/lib/drama';
 
@@ -388,6 +389,8 @@ export default function DramaWorkbenchPage({ id, vol, ep, stage, globalTab }: {
   const [mobileActionOpen, setMobileActionOpen] = useState(false);
   const [lightboxShot, setLightboxShot] = useState<DramaShot | null>(null);
   const [promptOpenId, setPromptOpenId] = useState<number | null>(null);
+  // 创建结果说明（画幅锁定 / 时长默认）：详情页创建后暂存，跳转过来读一次即清
+  const [creation, setCreation] = useState<CreationSummary | null>(null);
 
   // ---- 分镜 HITL 编辑态 ----
   const [draftShots, setDraftShots] = useState<DramaShotInput[]>([]);
@@ -467,6 +470,9 @@ export default function DramaWorkbenchPage({ id, vol, ep, stage, globalTab }: {
       setError(errMsg(e));
     } finally { setLoading(false); }
   }, [loadProject, loadEpisode, loadSide, epId]);
+
+  // 创建说明：只在本项目首次进入时读一次（读后即清，避免刷新重复弹）
+  useEffect(() => { setCreation(takeCreationResult(id)); }, [id]);
 
   // URL 的 stage → 集内阶段 Tab（仅接受已知阶段，非法值忽略）
   useEffect(() => {
@@ -1282,6 +1288,24 @@ export default function DramaWorkbenchPage({ id, vol, ep, stage, globalTab }: {
           {' · '}花费 {fmtMoney(project.spent_cny)} / {fmtMoney(project.budget_cny)}
         </div>
       </div>
+
+      {/* 创建说明：画幅锁定 9:16 / 单集默认 120 秒（来自创建响应，非灵感推断值） */}
+      {creation && (
+        <div className="glass-panel px-4 py-3 flex items-start gap-2.5 text-[12.5px] flex-wrap"
+          style={{ background: 'rgba(var(--status-info-bg),0.06)', borderColor: 'rgba(var(--status-info-bg),0.35)' }}>
+          <span className="badge-dot shrink-0 mt-1" style={{ background: 'rgb(var(--status-info-dot))' }} />
+          <div className="flex-1 min-w-0 space-y-1">
+            <div className="text-ink-700">
+              已按产品规则创建{creation.line ? `：${creation.line}` : ''}
+            </div>
+            {creation.notes.map((n, i) => (
+              <div key={i} className="text-[11.5px] text-ink-500 leading-5">{n}</div>
+            ))}
+          </div>
+          <button type="button" className="btn-ghost !py-1 !px-2.5 text-[11.5px] shrink-0"
+            onClick={() => setCreation(null)}>知道了</button>
+        </div>
+      )}
 
       {/* 状态横幅 */}
       {runningTask && (
