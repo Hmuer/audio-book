@@ -28,3 +28,9 @@ boto3>=1.34
 
 # docx 导出（AI 小说创作 P1，可选）
 python-docx>=1.1.0
+
+# 漫剧台词覆盖闸门（W97）：离线 ASR（faster-whisper）+ 拼音比对（pypinyin）。
+# 模型不进仓库：部署机用 HF_ENDPOINT=https://hf-mirror.com 预下载 small 到
+# DRAMA_ASR_MODEL_DIR（默认 /root/asr-models）。
+faster-whisper==1.2.1
+pypinyin==0.55.0

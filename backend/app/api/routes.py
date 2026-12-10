@@ -2483,6 +2483,18 @@ _EDITABLE_SETTINGS = {
         "bool", "AI漫剧",
         "TTS 配音阶段开关（默认关：成片用视频自带对白，tts 阶段标 skipped 不合成）",
     ),
+    "DRAMA_DIALOGUE_VERIFY_ENABLED": (
+        "bool", "AI漫剧",
+        "台词覆盖闸门：每镜出片后 ASR 转写比对台词（不达标重生成 1 次）",
+    ),
+    "DRAMA_ASR_MODEL_DIR": (
+        "str", "AI漫剧",
+        "台词校验 ASR 模型目录（faster-whisper small，默认 /root/asr-models，仓库外）",
+    ),
+    "DRAMA_DIALOGUE_MIN_COVERAGE": (
+        "float", "AI漫剧",
+        "台词单句拼音覆盖率下限（默认 0.7，低于则判不达标）",
+    ),
     "DRAMA_BUDGET_CNY_PER_PROJECT": ("float", "AI漫剧", "单项目成本熔断阈值（元）"),
     "DRAMA_MODEL_PRICES": (
         "json", "AI漫剧",

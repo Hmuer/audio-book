@@ -506,6 +506,12 @@ class Settings(BaseSettings):
     # TTS 阶段开关：默认关（成片直接用视频自带对白），关闭时 tts 阶段只标 skipped 不合成。
     # 显式打开后仍按旧逻辑逐镜配音；已生成过 TTS 的旧集不受影响。
     DRAMA_TTS_ENABLED: bool = False
+    # 台词覆盖闸门（W97）：每镜出片后离线 ASR 转写视频对白，按拼音覆盖率比对剧本；
+    # 不达标重生成 1 次，仍不达标标 dialogue_failed 并拒绝合成。
+    DRAMA_DIALOGUE_VERIFY_ENABLED: bool = True
+    DRAMA_ASR_MODEL_DIR: str = "/root/asr-models"  # faster-whisper small 模型目录（仓库外）
+    DRAMA_DIALOGUE_MIN_COVERAGE: float = 0.7  # 单句拼音覆盖率下限（低于即判不达标）
+
     # 漫剧图片/视频走哪个 provider：magpie（HTTP，默认）或 libtv（本地 CLI 画布，支持参考图）
     DRAMA_IMAGE_PROVIDER: str = "magpie"
     DRAMA_VIDEO_PROVIDER: str = "magpie"

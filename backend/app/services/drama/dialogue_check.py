@@ -1,0 +1,161 @@
+"""台词覆盖闸门：ASR 转写视频自带对白，与剧本文案按拼音覆盖率比对（W97）。
+
+为什么用拼音而不是汉字：中文 ASR 同音误判很常见（实测「低劣」→「低裂」、
+「玉符」→「御夫」、「测灵根」→「侧铃根」），汉字比对会把正确出片判成失败；
+去声调后的拼音对这些同音字完全一致，只对真的漏句/乱说敏感。
+
+重量级依赖（faster-whisper / pypinyin）只在真正转写时延迟导入：环境没装 ASR
+依赖时返回 check_error，不阻塞流水线。模型是进程级单例，转写串行（CPU 推理
+本身跑在 `asyncio.to_thread` 里，锁保证同一时刻只有一个转写）。
+"""
+from __future__ import annotations
+
+import difflib
+import logging
+import threading
+from pathlib import Path
+from typing import Any
+
+from ...core.config import settings
+
+logger = logging.getLogger(__name__)
+
+# 进程级模型单例 + 锁：faster-whisper 的 WhisperModel 不保证多线程并发安全，
+# 且 CPU 推理并发只会互相抢核，串行反而更稳。
+_MODEL: Any | None = None
+_MODEL_LOCK = threading.Lock()
+_TRANSCRIBE_LOCK = threading.Lock()
+
+
+def _pinyin(text: str) -> str:
+    """汉字转去声调拼音；非中文只保留字母数字（标点/空白不影响比对）。"""
+    from pypinyin import Style, lazy_pinyin
+
+    out: list[str] = []
+    for ch in str(text or ""):
+        if "\u4e00" <= ch <= "\u9fff":
+            out.extend(lazy_pinyin(ch, style=Style.NORMAL))
+        elif ch.isalnum():
+            out.append(ch.lower())
+    return "".join(out)
+
+
+def coverage_ratio(reference: str, transcript: str) -> float:
+    """单句覆盖率：剧本拼音与转写拼音的最长公共子串 / 剧本长度，封顶 1.0。
+
+    纯函数，便于单测；不是编辑距离——漏句/乱说会显著降低，而同音字不受影响。
+    """
+    ref = _pinyin(reference)
+    hyp = _pinyin(transcript)
+    if not ref:
+        return 1.0
+    matcher = difflib.SequenceMatcher(None, ref, hyp, autojunk=False)
+    match = matcher.find_longest_match(0, len(ref), 0, len(hyp))
+    return min(1.0, match.size / len(ref))
+
+
+def line_texts(lines: Any) -> list[str]:
+    """兼容 lines_json 的 dict / pydantic 两种形态，只取非空 text。"""
+    out: list[str] = []
+    for line in lines or []:
+        text = line.get("text", "") if isinstance(line, dict) else getattr(line, "text", "")
+        text = str(text or "").strip()
+        if text:
+            out.append(text)
+    return out
+
+
+def _load_model():
+    """懒加载 WhisperModel 单例（small / int8 / CPU，模型目录走 settings）。"""
+    global _MODEL
+    if _MODEL is not None:
+        return _MODEL
+    with _MODEL_LOCK:
+        if _MODEL is not None:
+            return _MODEL
+        model_dir = str(getattr(settings, "DRAMA_ASR_MODEL_DIR", "/root/asr-models") or "")
+        if model_dir and not Path(model_dir).is_dir():
+            # 不在这里自动下载：运行时静默拉几百 MB 模型会卡住出片且不可预期，
+            # 部署阶段用 HF_ENDPOINT=https://hf-mirror.com 预下载到该目录。
+            raise RuntimeError(
+                f"ASR 模型目录不存在：{model_dir}（请预下载 faster-whisper small）"
+            )
+        from faster_whisper import WhisperModel
+
+        logger.info("[drama] 加载台词校验 ASR 模型（small/int8/cpu）dir=%s", model_dir)
+        _MODEL = WhisperModel(
+            "small", device="cpu", compute_type="int8",
+            download_root=model_dir or None,
+        )
+    return _MODEL
+
+
+def _transcribe(video_path: str) -> str:
+    model = _load_model()
+    with _TRANSCRIBE_LOCK:
+        segments, _info = model.transcribe(
+            str(video_path), language="zh", beam_size=1, vad_filter=True,
+        )
+        return "".join(seg.text for seg in segments)
+
+
+def dialogue_verify_enabled() -> bool:
+    return bool(getattr(settings, "DRAMA_DIALOGUE_VERIFY_ENABLED", True))
+
+
+def coverage(video_path: str | Path, lines: Any) -> dict:
+    """校验一镜视频是否把台词说全（同步，调用方应放进 `asyncio.to_thread`）。
+
+    返回 `{avg, min, low_lines, passed, checked, check_error}`：
+    - 无台词 / 视频文件不存在 / 开关关闭 → `checked=False`，不参与判定；
+    - 转写异常 → `check_error` 记录原因且 `passed=True`（只告警，不阻塞出片）；
+    - 其余按 `DRAMA_DIALOGUE_MIN_COVERAGE`（默认 0.7）判 `passed`。
+    """
+    texts = line_texts(lines)
+    result: dict = {
+        "avg": None, "min": None, "low_lines": [],
+        "passed": True, "checked": False, "check_error": None,
+    }
+    if not texts:
+        return result
+    if not dialogue_verify_enabled():
+        return result
+    path = Path(video_path) if video_path else None
+    if path is None or not path.is_file():
+        result["check_error"] = "视频文件不存在，跳过台词校验"
+        logger.warning("[drama] 台词校验跳过：视频文件不存在 %s", video_path)
+        return result
+
+    try:
+        transcript = _transcribe(str(path))
+    except Exception as e:  # noqa: BLE001  ASR 依赖缺失/解码失败都只告警
+        result["check_error"] = f"{type(e).__name__}: {e}"
+        logger.warning("[drama] 台词校验转写失败 file=%s: %s", path.name, e)
+        return result
+
+    scored = [(text, round(coverage_ratio(text, transcript), 4)) for text in texts]
+    threshold = float(getattr(settings, "DRAMA_DIALOGUE_MIN_COVERAGE", 0.7) or 0.7)
+    low = [{"text": text, "cover": score} for text, score in scored if score < threshold]
+    avg = round(sum(score for _, score in scored) / len(scored), 4)
+    result.update({
+        "avg": avg,
+        "min": min(score for _, score in scored),
+        "low_lines": low,
+        "passed": not low,
+        "checked": True,
+    })
+    return result
+
+
+def format_failure(result: dict) -> str:
+    """把低覆盖结果压成一句可定位的中文错误（写 shot.error）。"""
+    low = result.get("low_lines") or []
+    if not low:
+        return "台词覆盖校验未通过"
+    parts = [f"「{x['text'][:40]}」覆盖 {x['cover']:.2f}" for x in low[:4]]
+    more = f" 等 {len(low)} 句" if len(low) > 4 else ""
+    return (
+        f"台词覆盖不足（最低 {result.get('min'):.2f} / 阈值 "
+        f"{float(getattr(settings, 'DRAMA_DIALOGUE_MIN_COVERAGE', 0.7)):.2f}）："
+        + "；".join(parts) + more
+    )

@@ -15,6 +15,7 @@ import json
 import logging
 import subprocess
 import time
+import uuid
 from pathlib import Path
 from typing import Awaitable, Callable
 
@@ -26,7 +27,7 @@ from ...db.models import DramaEpisode, DramaProject, DramaShot
 from ...db.session import get_session_factory
 from .archive import archive_in_background, set_shot_key
 from .usage import check_budget, estimate_cost, record_usage
-from . import precheck
+from . import dialogue_check, precheck
 from .util import jload, sha256_short
 
 logger = logging.getLogger(__name__)
@@ -232,6 +233,98 @@ async def _merge_preflight(episode_id: str, issues: list[dict]) -> None:
         await s.commit()
 
 
+async def _append_shot_warn(shot_id: int, *, rule: str, msg: str, where: str) -> None:
+    """单镜告警写进 preflight_warn_json（同 where+rule 覆盖旧值；不新增迁移列）。
+
+    台词覆盖值每次重跑都会变，必须覆盖而不是按 precheck.merge_warnings 去重保留旧值。
+    """
+    factory = get_session_factory()
+    async with factory() as s:
+        shot = await s.get(DramaShot, shot_id)
+        if shot is None:
+            return
+        current = jload(shot.preflight_warn_json, []) or []
+        if not isinstance(current, list):
+            current = []
+        current = [
+            x for x in current
+            if not (isinstance(x, dict) and x.get("where") == where and x.get("rule") == rule)
+        ]
+        current.append({"where": where, "rule": rule, "kind": "L1", "msg": msg})
+        shot.preflight_warn_json = json.dumps(current, ensure_ascii=False)
+        await s.commit()
+
+
+async def _verify_shot_dialogue(shot, local_path: str, *, episode_idx: int) -> dict | None:
+    """有台词的镜才跑 ASR；无台词/开关关闭/校验不可用时返回 None（不拦截出片）。"""
+    lines = jload(shot.lines_json, []) or []
+    if not dialogue_check.line_texts(lines):
+        return None
+    if not dialogue_check.dialogue_verify_enabled():
+        return None
+    where = f"第{episode_idx}集·镜{shot.idx}"
+    if not local_path:
+        await _append_shot_warn(
+            shot.id, rule="dialogue_check_error", where=where,
+            msg="无本地视频文件，台词校验跳过（未拦截）",
+        )
+        return None
+    result = await asyncio.to_thread(dialogue_check.coverage, local_path, lines)
+    if result.get("check_error"):
+        await _append_shot_warn(
+            shot.id, rule="dialogue_check_error", where=where,
+            msg=f"台词校验不可用：{result['check_error']}（未拦截）",
+        )
+        return None
+    if result.get("checked"):
+        threshold = float(getattr(settings, "DRAMA_DIALOGUE_MIN_COVERAGE", 0.7) or 0.7)
+        await _append_shot_warn(
+            shot.id, rule="dialogue_coverage", where=where,
+            msg=(f"台词覆盖 avg={result['avg']:.2f} min={result['min']:.2f} "
+                 f"（阈值 {threshold:.2f}）"),
+        )
+    return result
+
+
+async def _retry_video_for_dialogue(
+    provider, shot, *, drama_id: str, episode_id: str, video_dir: Path,
+    timeout: int, prev_shot=None, assets: dict | None = None, token: str = "",
+) -> tuple[str, str] | None:
+    """台词覆盖不足时带纠正提示重生成一次（换幂等键，避免网关返回旧任务）。"""
+    lines = dialogue_check.line_texts(jload(shot.lines_json, []) or [])
+    if not lines:
+        return None
+    frame = _first_frame_path(shot, prev_shot, video_dir)
+    hint = (
+        "。台词完整性修正：角色面向镜头、口型清晰，逐句完整说出以下台词"
+        "（不得省略、不得含糊带过）：" + "／".join(lines)
+    )
+    prompt = build_video_prompt(shot, assets=assets) + hint
+    try:
+        task_id = await provider.submit(
+            prompt, image_path=frame, seconds=int(shot.duration_sec or 5),
+            idem_key=_shot_idempotency_key(
+                drama_id, episode_id, shot, frame_path_override=frame, attempt=1,
+                token=token,
+            ),
+        )
+    except Exception as e:  # noqa: BLE001  重生成失败保留原片，最终按未达标处理
+        logger.warning("[drama] 台词重生成提交失败 shot=%s: %s: %s",
+                       shot.id, type(e).__name__, e)
+        return None
+    await _set_video_status(shot.id, "submitted", task_id=task_id, prompt=prompt)
+    result = await _poll_until_done(provider, task_id, timeout)
+    if result.get("status") != "ready":
+        logger.warning("[drama] 台词重生成未成功 shot=%s status=%s",
+                       shot.id, result.get("status"))
+        return None
+    local = await _fetch_video(provider, task_id, video_dir, shot)
+    remote = result.get("url") or ""
+    if not local and not remote:
+        return None
+    return local, remote
+
+
 async def _generate_one_shot(
     provider, shot, *, drama_id: str, episode_id: str, owner_user_id: int | None,
     video_dir: Path, timeout: int, prev_shot=None, assets: dict | None = None,
@@ -247,6 +340,10 @@ async def _generate_one_shot(
     if not shot.image_path:
         await _set_video_status(shot.id, "skipped")
         return "skipped"
+    # 已是台词不达标的镜被再次提交（用户点「重新生成视频」/重跑视频阶段）：
+    # 换一个一次性 token，否则幂等键会命中上一次的旧任务，重跑等于没跑。
+    manual_retry = (shot.video_status or "") == "dialogue_failed"
+    retry_token = uuid.uuid4().hex[:12] if manual_retry else ""
     try:
         result: dict | None = None
         task_id = (shot.video_task_id or "").strip()
@@ -290,6 +387,7 @@ async def _generate_one_shot(
                 seconds=int(shot.duration_sec or 5),
                 idem_key=_shot_idempotency_key(
                     drama_id, episode_id, shot, frame_path_override=frame,
+                    token=retry_token,
                 ),
             )
             await _set_video_status(shot.id, "submitted", task_id=task_id, prompt=prompt)
@@ -302,7 +400,6 @@ async def _generate_one_shot(
             # 优先取回 MP4 落本地；取回失败则保留网关返回的远端 URL
             local = await _fetch_video(provider, task_id, video_dir, shot)
             remote = result.get("url") or ""
-            await _record_video_cost(drama_id, episode_id, owner_user_id, shot)
             if not local and not remote:
                 # 既没落地、也没有可用远端地址：绝不能标 ready，
                 # 否则合成阶段读到 video_path 为空会静默丢镜（实测场5 就是这样消失的）。
@@ -311,6 +408,36 @@ async def _generate_one_shot(
                     error="产物取回失败且无远端地址（任务报成功但资源不可下载）",
                 )
                 return "failed"
+            await _record_video_cost(drama_id, episode_id, owner_user_id, shot)
+
+            # 台词覆盖闸门（W97）：视频自带对白是唯一音源，出片后必须机器验证。
+            verdict = await _verify_shot_dialogue(shot, local, episode_idx=episode_idx)
+            if verdict and verdict.get("checked") and not verdict.get("passed"):
+                logger.warning(
+                    "[drama] 台词覆盖不足，重生成一次 shot=%s idx=%s avg=%s min=%s low=%s",
+                    shot.id, shot.idx, verdict.get("avg"), verdict.get("min"),
+                    [x.get("text") for x in (verdict.get("low_lines") or [])],
+                )
+                retried = await _retry_video_for_dialogue(
+                    provider, shot, drama_id=drama_id, episode_id=episode_id,
+                    video_dir=video_dir, timeout=timeout, prev_shot=prev_shot,
+                    assets=assets, token=retry_token,
+                )
+                if retried is not None:
+                    local, remote = retried
+                    await _record_video_cost(drama_id, episode_id, owner_user_id, shot)
+                    verdict = await _verify_shot_dialogue(
+                        shot, local, episode_idx=episode_idx,
+                    )
+                if verdict and verdict.get("checked") and not verdict.get("passed"):
+                    error = dialogue_check.format_failure(verdict)
+                    await _set_video_status(
+                        shot.id, "dialogue_failed", url=local or remote, error=error,
+                    )
+                    logger.warning("[drama] 台词校验最终未通过 shot=%s idx=%s: %s",
+                                   shot.id, shot.idx, error)
+                    return "dialogue_failed"
+
             await _set_video_status(
                 shot.id, "ready", url=local or remote, error=None,
             )
@@ -446,7 +573,7 @@ async def generate_episode_video(
         counts["done"] += 1
         if outcome == "ready":
             counts["ready"] += 1
-        elif outcome == "failed":
+        elif outcome in ("failed", "dialogue_failed"):
             counts["failed"] += 1
         elif outcome == "skipped":
             counts["skipped"] += 1
@@ -542,8 +669,12 @@ async def generate_shot_video(
 
 def _shot_idempotency_key(
     drama_id: str, episode_id: str, shot: DramaShot, *, frame_path_override: str | None = None,
+    attempt: int = 0, token: str = "",
 ) -> str:
-    """同 (drama, episode, shot, 首帧内容, 时长) 的重试共用一个幂等键。"""
+    """同 (drama, episode, shot, 首帧内容, 时长) 的重试共用一个幂等键。
+
+    attempt>0 用于台词不达标后的纠正重生成：必须换键，否则网关直接返回旧任务。
+    """
     from ...ai.providers.magpie_video import idempotency_key
 
     # 首帧内容 hash 进键：重出首帧（链式上游变化）后必须换键，否则网关直接返回旧任务，
@@ -555,8 +686,13 @@ def _shot_idempotency_key(
             frame_hash = sha256_short(Path(frame).read_bytes())
         except OSError:
             frame_hash = ""
-    return idempotency_key(drama_id, episode_id, shot.id, frame,
-                           int(shot.duration_sec or 5), frame_hash)
+    parts: list = [drama_id, episode_id, shot.id, frame,
+                   int(shot.duration_sec or 5), frame_hash]
+    if token:
+        parts.append(f"manual-retry-{token}")
+    if attempt:
+        parts.append(f"dialogue-retry-{attempt}")
+    return idempotency_key(*parts)
 
 
 async def _poll_until_done(provider, task_id: str, timeout: int) -> dict:

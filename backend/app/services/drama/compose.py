@@ -80,6 +80,19 @@ def _aspect_size(aspect_ratio: str) -> tuple[int, int]:
     return _SIZE_BY_ASPECT.get(aspect_ratio or "9:16", (720, 1280))
 
 
+def _raise_if_dialogue_failed(shots: list[DramaShot]) -> None:
+    """台词覆盖闸门（W97）：有镜台词没验证通过时拒绝合成，绝不静默出片。"""
+    failed = [x for x in shots if (x.video_status or "") == "dialogue_failed"]
+    if not failed:
+        return
+    details = "；".join(
+        f"镜{int(x.idx or 0)}：{(x.error or '台词覆盖校验未通过')[:160]}"
+        for x in failed[:6]
+    )
+    more = f"（共 {len(failed)} 镜）" if len(failed) > 6 else ""
+    raise RuntimeError("台词覆盖校验未通过，拒绝合成" + more + "：" + details)
+
+
 async def compose_storyboard_mp4(
     drama_id: str, episode_id: str, aspect_ratio: str, variant: str,
 ) -> str:
@@ -89,6 +102,8 @@ async def compose_storyboard_mp4(
         shots = (await s.execute(
             select(DramaShot).where(DramaShot.episode_id == episode_id).order_by(DramaShot.idx)
         )).scalars().all()
+
+    _raise_if_dialogue_failed(shots)
 
     w, h = _aspect_size(aspect_ratio)
     vf = f"scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2"
@@ -349,6 +364,8 @@ async def compose_video_mp4(
         shots = (await s.execute(
             select(DramaShot).where(DramaShot.episode_id == episode_id).order_by(DramaShot.idx)
         )).scalars().all()
+
+    _raise_if_dialogue_failed(shots)
 
     w, h = _aspect_size(aspect_ratio)
     vf = f"scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2"

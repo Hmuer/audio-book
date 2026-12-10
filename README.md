@@ -840,6 +840,16 @@ NOVEL_TTS_HOME="${NOVEL_TTS_HOME:-$HOME/.novel-tts}" \
   （各镜音频时长 + 超长/过短标记 + 实测整体响度）。实测真实对白 2 镜：9.08s、-15.95 LUFS、
   TP -3.64 dBTP。拼接后总时长 = 各镜 `duration_sec` 之和（实测偏差 < 0.2s），产物仍为
   `ep{episode_id[:8]}_full.mp4`，SRT/sidecar/归档照旧，字幕暂不烧录。
+- **台词覆盖闸门（W97）**：TTS 默认关闭后，成片唯一对白来源是视频原声，因此每镜视频取回后自动跑
+  离线 ASR（faster-whisper small / int8 / CPU，模型目录 `DRAMA_ASR_MODEL_DIR`，默认 `/root/asr-models`），
+  用 pypinyin 去声调后与剧本台词算「最长公共子串覆盖率」——同音误判（低劣/低裂、玉符/御夫、测灵根/侧铃根）
+  不影响判定；单句低于 `DRAMA_DIALOGUE_MIN_COVERAGE`（默认 0.7）判不达标。不达标带纠正提示
+  （「角色面向镜头、口型清晰、逐句完整说出以下台词」）重生成 **1 次**（换幂等键，成本照记），
+  仍不达标该镜 `video_status=dialogue_failed`、`error` 写明低覆盖台词，`preflight_warn_json` 记
+  `dialogue_coverage`；存在 `dialogue_failed` 镜时 `compose` 直接拒绝并报出镜号与低覆盖台词，绝不静默出片。
+  无台词镜不触发 ASR（省 CPU）；模型单例 + 转写串行；转写异常只记 `dialogue_check_error` 告警不拦截。
+  总开关 `DRAMA_DIALOGUE_VERIFY_ENABLED`（默认开）。部署：`pip install -r requirements.txt` 后，用
+  `HF_ENDPOINT=https://hf-mirror.com` 预下载 small 模型到 `DRAMA_ASR_MODEL_DIR`（仓库外、不入 git）。
 - **无视频降级**：`get_video()` 为空时 `video` stage 409「未配置视频模型」，
   集 `video_status=pending_model`；`compose` 在 `voiced` 状态直接出图文版（静帧 + 音轨 + 字幕）。
 - **视频模型（magpie `/v1/videos` 通道）**：激活厂商为 `magpie`（或 base_url 含 magpie）时启用，
