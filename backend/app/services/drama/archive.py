@@ -188,6 +188,26 @@ async def archived_local_paths(drama_id: str) -> dict[Path, str]:
     return out
 
 
+async def asr_cache_paths(drama_id: str) -> list[Path]:
+    """本项目所有镜头的 ASR 段落缓存（`shot_x.asr.json`），供清理本地产物时一并删除。
+
+    ASR 缓存是按视频同名旁挂写的（W105），没有 DB key、不在归档清单里；
+    不清理会长期留小文件，且视频重建后指纹失效也无人回收。
+    """
+    factory = get_session_factory()
+    async with factory() as s:
+        shots = (await s.execute(
+            select(DramaShot).where(DramaShot.drama_id == drama_id)
+        )).scalars().all()
+    out: list[Path] = []
+    for shot in shots:
+        if not shot.video_path:
+            continue
+        cache = Path(shot.video_path).with_suffix(".asr.json")
+        out.append(cache)
+    return out
+
+
 async def fetch_to_cache(key: str, dest: Path | None = None) -> Path | None:
     """本地缺失时从对象存储回源到本地缓存；返回可读本地路径或 None。"""
     target = dest or local_path_for(key)

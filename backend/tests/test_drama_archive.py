@@ -272,6 +272,40 @@ async def test_download_episode_falls_back_to_compose_key(_isolate_data_dir, adm
 # 本地清理
 # ---------------------------------------------------------------------------
 
+
+@pytest.mark.asyncio
+async def test_cleanup_removes_asr_cache_sidecars(_isolate_data_dir, admin_token):
+    """W109：ASR 段落缓存（shot_x.asr.json）没有 DB key，也要随清理删掉。"""
+    from backend.app.core import config as cfgmod
+
+    project, shot_id, ep_id = await _seed("d_arch_asr")
+    data_dir = Path(cfgmod.settings.DATA_DIR)
+    video = data_dir / "drama" / project.id / "video" / f"shot_{shot_id}.mp4"
+    video.parent.mkdir(parents=True, exist_ok=True)
+    video.write_bytes(b"MP4")
+    cache = video.with_suffix(".asr.json")
+    cache.write_text('{"version": 1, "fingerprint": {}, "segments": []}', encoding="utf-8")
+
+    async with get_session_factory()() as s:
+        shot = await s.get(DramaShot, shot_id)
+        shot.video_path = str(video)
+        shot.video_key = f"drama/{project.id}/video/{video.name}"
+        await s.commit()
+
+    async with _client(admin_token) as c:
+        r = await c.post(f"/api/drama/projects/{project.id}/cleanup-local")
+        assert r.status_code == 200, r.text
+        body = r.json()
+        assert body["asr_cache_deleted"] == 1
+        assert body["deleted_files"] >= 1  # 视频本体 + 缓存
+
+    assert not video.exists(), "已归档视频应被清理"
+    assert not cache.exists(), "ASR 缓存必须一并清理"
+
+
+
+
+
 @pytest.mark.asyncio
 async def test_cleanup_deletes_only_archived_local_files(_isolate_data_dir, admin_token):
     from backend.app.core import config as cfgmod

@@ -1232,6 +1232,19 @@ async def cleanup_local_artifacts(drama_id: str, user: User = Depends(get_curren
         except OSError as e:  # noqa: BLE001
             logger.warning("[drama] 清理本地产物失败 path=%s: %s", path, e)
 
+    # ASR 段落缓存（shot_x.asr.json）随视频旁挂，不在归档清单里，单独清理
+    asr_deleted = 0
+    for cache in await drama_archive.asr_cache_paths(drama_id):
+        try:
+            if cache.is_file():
+                size = cache.stat().st_size
+                cache.unlink()
+                deleted += 1
+                freed += size
+                asr_deleted += 1
+        except OSError as e:  # noqa: BLE001
+            logger.warning("[drama] 清理 ASR 缓存失败 path=%s: %s", cache, e)
+
     # 只删空目录（正在写入/播放的目录不会被误删）
     base = Path(settings.DATA_DIR) / "drama" / drama_id
     if base.is_dir():
@@ -1241,10 +1254,11 @@ async def cleanup_local_artifacts(drama_id: str, user: User = Depends(get_curren
                     sub.rmdir()
                 except OSError:
                     pass
-    logger.info("[drama] 清理本地产物 drama=%s files=%d bytes=%d",
-                drama_id[:8], deleted, freed)
+    logger.info("[drama] 清理本地产物 drama=%s files=%d bytes=%d asr_cache=%d",
+                drama_id[:8], deleted, freed, asr_deleted)
     return {"ok": True, "deleted_files": deleted, "freed_bytes": freed,
-            "archived_files": len(archived), "kept_remote": True}
+            "archived_files": len(archived), "asr_cache_deleted": asr_deleted,
+            "kept_remote": True}
 
 
 @router.post("/assets/{asset_id}/regenerate-image", status_code=202)
