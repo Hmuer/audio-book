@@ -11,6 +11,8 @@
 from __future__ import annotations
 
 import difflib
+import hashlib
+import json
 import logging
 import threading
 from pathlib import Path
@@ -90,13 +92,117 @@ def _load_model():
     return _MODEL
 
 
+#: ASR 段落缓存版本（结构变化时 +1，旧缓存自动失效）
+_ASR_CACHE_VERSION = 1
+
+
 def _transcribe(video_path: str) -> str:
+    """整段转写文本（覆盖闸门用）；保留给旧调用与测试替换。"""
+    return "".join(x["text"] for x in transcribe_segments(video_path))
+
+
+def _file_fingerprint(path: Path) -> dict:
+    """视频指纹：size + mtime_ns + sha256（内容变了必须重转，不能复用旧时间轴）。"""
+    digest = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            digest.update(chunk)
+    stat = path.stat()
+    return {
+        "size": int(stat.st_size),
+        "mtime_ns": int(stat.st_mtime_ns),
+        "sha256": digest.hexdigest(),
+    }
+
+
+def _asr_cache_path(video_path: Path) -> Path:
+    """与视频同名：shot_12.mp4 → shot_12.asr.json。"""
+    return video_path.with_suffix(".asr.json")
+
+
+def _normalize_segments(raw_segments) -> list[dict]:
+    out: list[dict] = []
+    for seg in raw_segments:
+        text = str(getattr(seg, "text", "") or "").strip()
+        if not text:
+            continue
+        start = int(round(float(getattr(seg, "start", 0.0) or 0.0) * 1000))
+        end = int(round(float(getattr(seg, "end", 0.0) or 0.0) * 1000))
+        if end <= start:
+            continue
+        out.append({"start_ms": start, "end_ms": end, "text": text})
+    return out
+
+
+def transcribe_segments(video_path: str | Path) -> list[dict]:
+    """转写视频，返回 `[{start_ms, end_ms, text}]`，并写 `*.asr.json` 缓存。
+
+    缓存带视频 size+mtime+sha256 指纹：指纹不匹配（视频被重出/替换）就重转。
+    段落级时间轴，不开 word_timestamps（中文一句台词基本落在一个 segment 内，
+    词级会让耗时显著上升）。
+    """
+    path = Path(video_path)
+    fingerprint = _file_fingerprint(path)
+    cached = load_cached_segments(path)
+    if cached is not None:
+        return cached
+
     model = _load_model()
     with _TRANSCRIBE_LOCK:
-        segments, _info = model.transcribe(
-            str(video_path), language="zh", beam_size=1, vad_filter=True,
+        raw, _info = model.transcribe(
+            str(path), language="zh", beam_size=1, vad_filter=True,
         )
-        return "".join(seg.text for seg in segments)
+        segments = _normalize_segments(raw)
+
+    payload = {
+        "version": _ASR_CACHE_VERSION,
+        "video": path.name,
+        "fingerprint": fingerprint,
+        "segments": segments,
+    }
+    try:
+        tmp = _asr_cache_path(path).with_suffix(".asr.json.tmp")
+        tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+        tmp.replace(_asr_cache_path(path))
+    except OSError as e:  # noqa: BLE001  缓存写失败只告警，不影响本次结果
+        logger.warning("[drama] ASR 缓存写入失败 file=%s: %s", path.name, e)
+    return segments
+
+
+def load_cached_segments(video_path: str | Path) -> list[dict] | None:
+    """读 ASR 段落缓存；文件不存在/版本或指纹不匹配/损坏 → None（调用方决定是否重转）。"""
+    path = Path(video_path)
+    cache = _asr_cache_path(path)
+    if not cache.is_file() or not path.is_file():
+        return None
+    try:
+        data = json.loads(cache.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict) or data.get("version") != _ASR_CACHE_VERSION:
+        return None
+    try:
+        fingerprint = _file_fingerprint(path)
+    except OSError:
+        return None
+    if data.get("fingerprint") != fingerprint:
+        return None
+    segments = data.get("segments")
+    if not isinstance(segments, list):
+        return None
+    out: list[dict] = []
+    for item in segments:
+        if not isinstance(item, dict):
+            return None
+        try:
+            start = int(item["start_ms"])
+            end = int(item["end_ms"])
+        except (KeyError, TypeError, ValueError):
+            return None
+        text = str(item.get("text") or "").strip()
+        if text and end > start:
+            out.append({"start_ms": start, "end_ms": end, "text": text})
+    return out
 
 
 def dialogue_verify_enabled() -> bool:

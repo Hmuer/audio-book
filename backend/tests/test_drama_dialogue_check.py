@@ -77,7 +77,7 @@ def test_coverage_reports_errors_without_blocking(monkeypatch, tmp_path):
     def _boom(path):
         raise RuntimeError("model missing")
 
-    monkeypatch.setattr(dc, "_transcribe", _boom)
+    monkeypatch.setattr(dc, "transcribe_segments", _boom)
     res = dc.coverage(video, [{"text": "甲"}])
     assert res["checked"] is False and res["passed"] is True
     assert "model missing" in res["check_error"]
@@ -102,7 +102,9 @@ def test_coverage_scores_lines(monkeypatch, tmp_path):
 
     video = tmp_path / "v.mp4"
     video.write_bytes(b"x")
-    monkeypatch.setattr(dc, "_transcribe", lambda p: "第七次了这回总该轮到我了吧")
+    monkeypatch.setattr(dc, "transcribe_segments", lambda p: [
+        {"start_ms": 0, "end_ms": 2000, "text": "第七次了这回总该轮到我了吧"},
+    ])
     res = dc.coverage(video, [
         {"text": "第七次了，这回总该轮到我了吧。"},
         {"text": "老人家，您别拦我，我还能再争一句。"},
@@ -419,7 +421,7 @@ _REAL_LINES = [
 
 
 @pytest.mark.slow
-def test_real_asr_coverage_on_episode_video():
+def test_real_asr_coverage_on_episode_video(tmp_path):
     pytest.importorskip("faster_whisper")
     pytest.importorskip("pypinyin")
     from backend.app.core.config import settings
@@ -429,7 +431,10 @@ def test_real_asr_coverage_on_episode_video():
     if not _REAL_VIDEO.is_file() or not model_dir.is_dir():
         pytest.skip("本机缺少真实分镜视频或 ASR 模型")
 
-    res = asyncio.run(asyncio.to_thread(dc.coverage, _REAL_VIDEO,
+    # 拷到临时目录再跑：coverage 会写同目录 *.asr.json，不能污染生产产物目录
+    video = tmp_path / _REAL_VIDEO.name
+    video.write_bytes(_REAL_VIDEO.read_bytes())
+    res = asyncio.run(asyncio.to_thread(dc.coverage, video,
                                         [{"text": x} for x in _REAL_LINES]))
     assert res["checked"] is True, res
     assert res["min"] >= 0.7, res  # 实测 6 句同音误判仍全部 1.0
