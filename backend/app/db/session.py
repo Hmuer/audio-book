@@ -161,6 +161,8 @@ _DRAMA_EPISODE_NEW_COLUMNS = {
     "outline_json": "TEXT",
     "continuity_state_json": "TEXT",
     "text_status": "VARCHAR(32) DEFAULT 'draft'",
+    # W107 结构重复风险报告（只告警，见 services/drama/risk.py）
+    "risk_warn_json": "TEXT",
 }
 _DRAMA_ASSET_NEW_COLUMNS = {
     "image_key": "VARCHAR(512)",

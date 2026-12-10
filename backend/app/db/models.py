@@ -1032,6 +1032,8 @@ class DramaEpisode(Base):
     continuity_state_json: Mapped[str | None] = mapped_column(Text, nullable=True)  # 集末状态快照
     # draft|queued|outline_ready|scripted|confirmed|degraded
     text_status: Mapped[str] = mapped_column(String(32), default="draft")
+    # W107：结构重复风险报告（只告警；与 error 分开，避免污染错误语义）
+    risk_warn_json: Mapped[str | None] = mapped_column(Text, nullable=True)
     error: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow, onupdate=_utcnow)

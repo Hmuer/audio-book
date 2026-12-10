@@ -867,6 +867,14 @@ NOVEL_TTS_HOME="${NOVEL_TTS_HOME:-$HOME/.novel-tts}" \
   避免舍入累计漂移；SRT 与 ASS 共用同一份 cue。自检：ASR 时间轴与比例法差异 >1.5 秒记 warning。
   烧录后自检：取最长 cue 中点抽帧，底部 20% 灰度方差低于阈值（120）记 warning 不阻塞。
   开关 `DRAMA_BURN_SUBTITLES`（默认开）；关闭时行为与旧版一致（只写旁挂 SRT，不重编码）。
+- **结构重复风险（W107）**：`video` 阶段开始前（即 `script` 之后、`video` 之前）跑一次结构评估，
+  只出指标与告警、**绝不阻断**（开关 `DRAMA_RISK_WARN` 默认开，无阻断开关）。只用现有字段能精确判定的
+  四类：场景复用（同 `scene_asset_id` 连续复用次数 + 全集复用率）、机位单调（`camera_move=static` 占比）、
+  描述雷同（`scene_desc` 两两 difflib 的最高分与均值）、时长分布（方差与极差）。**结论按整卷/整项目聚合**
+  （一场一镜时单集只有 4 镜，n=4 的占比/方差没有统计意义），输出带 `n`，n<8 明确标注「样本不足，仅供参考」；
+  **不设拍定阈值**，只给 p50/p70/p90 分位数，以项目里已通过质检的集（`video_ready/composed/exported`）
+  作基线，标注本卷相对基线的位置。结果写各镜 `preflight_warn_json`（沿用现有机制，`risk_*` 规则、覆盖更新）
+  与 `drama_episodes.risk_warn_json`（独立字段，**不污染 `error`**），`GET /api/drama/episodes/{id}` 透出。
 - **成片体检（W106）**：合成完成、归档前对最终 MP4 跑确定性检查，结果写旁挂 `.check.json`
   并**随成片一起归档**（`.srt`、`.ass` 也一并归档，不再只传 mp4）。检查项与阈值（EP1/EP2 + 基准片标定）：
   **B1 流完整性**（h264+aac 都在、尺寸对、全程解码 0 error，任一缺失/报错即拦）；

@@ -523,6 +523,8 @@ class Settings(BaseSettings):
     # 结果写旁挂 .check.json 并随成片归档。默认「纯报告」——只写 episode.error 不拦。
     DRAMA_POSTCHECK_ENABLED: bool = True
     DRAMA_POSTCHECK_BLOCK: bool = False
+    # 结构重复风险（W107）：只出指标与告警，不阻断；分位数对比项目内已通过质检的集
+    DRAMA_RISK_WARN: bool = True
 
     # 漫剧图片/视频走哪个 provider：magpie（HTTP，默认）或 libtv（本地 CLI 画布，支持参考图）
     DRAMA_IMAGE_PROVIDER: str = "magpie"

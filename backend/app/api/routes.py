@@ -2519,6 +2519,10 @@ _EDITABLE_SETTINGS = {
         "bool", "AI漫剧",
         "成片体检拦截级是否阻止出片（默认关=纯报告模式，先跑满 10 集再谈升级）",
     ),
+    "DRAMA_RISK_WARN": (
+        "bool", "AI漫剧",
+        "结构重复风险评分（只告警不阻断；按项目聚合、给分位数与样本量）",
+    ),
     "DRAMA_BUDGET_CNY_PER_PROJECT": ("float", "AI漫剧", "单项目成本熔断阈值（元）"),
     "DRAMA_MODEL_PRICES": (
         "json", "AI漫剧",

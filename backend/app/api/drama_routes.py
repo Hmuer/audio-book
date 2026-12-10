@@ -140,6 +140,8 @@ def _episode_public(ep: DramaEpisode) -> dict:
         "media_status": drama_service.episode_media_status(ep),
         "outline_json": _json_or_none(getattr(ep, "outline_json", None)),
         "continuity_state_json": _json_or_none(getattr(ep, "continuity_state_json", None)),
+        # W107：结构重复风险报告（只读，与 error 分开）
+        "risk_warn_json": _json_or_none(getattr(ep, "risk_warn_json", None)),
     }
 
 

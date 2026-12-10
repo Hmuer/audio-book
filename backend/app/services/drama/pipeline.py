@@ -19,6 +19,7 @@ from . import facts as facts_mod
 from . import outline as outline_mod
 from . import script as script_mod
 from . import volumes as volumes_mod
+from . import risk as risk_mod
 from . import shots as shots_mod
 from . import tts as tts_mod
 from . import video as video_mod
@@ -131,6 +132,12 @@ async def run_stage(
         await _progress(task_id, stage, res)
 
     elif stage == "video":
+        # W107：script 之后、video 之前做结构重复评估（只告警，任何异常都不影响出片）
+        try:
+            await risk_mod.run_risk_check(drama_id, episode_id)
+        except Exception as e:  # noqa: BLE001
+            logger.warning("[drama] 结构风险评估失败（跳过）ep=%s: %s: %s",
+                           (episode_id or "")[:8], type(e).__name__, e)
         await _progress(task_id, stage, {"step": "video"})
 
         async def _video_progress(state: dict) -> None:
