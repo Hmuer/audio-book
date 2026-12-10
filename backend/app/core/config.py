@@ -514,6 +514,11 @@ class Settings(BaseSettings):
     # 字幕烧录（W98）：合成后把 ASS 字幕烧进画面（Noto Sans CJK SC + 黑描边 + 底居中）；
     # 关闭时行为与旧版一致（只写旁挂 .srt）。
     DRAMA_BURN_SUBTITLES: bool = True
+    # 字幕排版（W102 短剧行业标准）：默认按画幅自动——竖屏 54px/距底 140px/每行 13 字，
+    # 横屏 42px/距底 85px；填 >0 则强制覆盖。
+    DRAMA_SUB_FONT_SIZE: int = 0
+    DRAMA_SUB_MARGIN_V: int = 0
+    DRAMA_SUB_MAX_CHARS: int = 0
 
     # 漫剧图片/视频走哪个 provider：magpie（HTTP，默认）或 libtv（本地 CLI 画布，支持参考图）
     DRAMA_IMAGE_PROVIDER: str = "magpie"

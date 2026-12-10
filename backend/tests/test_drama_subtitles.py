@@ -1,4 +1,4 @@
-"""W98：合成烧字幕（ASS 渲染 / 折行拆 cue / 无 cue 跳过 / 真实 ffmpeg 烧录）。"""
+"""W98/W102：合成烧字幕（ASS 渲染 / 分句装行 / 分档配色 / 关键词高亮 / 真实烧录）。"""
 from __future__ import annotations
 
 import json
@@ -15,7 +15,7 @@ def _now():
 
 
 # ---------------------------------------------------------------------------
-# ASS 结构
+# ASS 结构与短剧标准排版
 # ---------------------------------------------------------------------------
 
 def test_ass_style_line_has_exactly_23_fields():
@@ -30,57 +30,114 @@ def test_ass_style_line_has_exactly_23_fields():
     assert len(fmt_style.split(":", 1)[1].split(",")) == 23
     assert len(style.split(":", 1)[1].split(",")) == 23
     assert "Noto Sans CJK SC" in style
-    # 白字 + 黑描边 + 半透明阴影 + 底部居中（Alignment=2）
-    assert "&H00FFFFFF" in style and "&H00000000" in style
     fields = style.split(":", 1)[1].split(",")
-    assert fields[18] == "2"
-    dialogue = [x for x in lines if x.startswith("Dialogue:")]
-    assert dialogue and dialogue[0].split(",")[0] == "Dialogue: 0"
+    assert fields[18] == "2"  # 底部居中
+    assert "&H00FFFFFF" in style and "&H00000000" in style
 
 
-def test_subtitle_layout_portrait_and_landscape():
+def test_portrait_layout_matches_short_drama_standard():
     from backend.app.services.drama.compose import subtitle_layout
 
-    portrait = subtitle_layout(720, 1280)
-    assert 40 <= portrait["font_size"] <= 44
-    assert portrait["margin_lr"] == 24
-    assert portrait["margin_v"] == 90          # 1280 * 0.07
-    assert 2 <= portrait["outline"] <= 3
-    assert 1 <= portrait["shadow"] <= 2
-
-    landscape = subtitle_layout(1280, 720)
-    assert 40 <= landscape["font_size"] <= 44
-    assert landscape["margin_lr"] == 32       # 1280 * 0.025
-    assert landscape["margin_v"] == 50        # 720 * 0.07
-
-
-def test_wrap_at_most_two_lines_by_width():
-    from backend.app.services.drama.compose import _split_cue, subtitle_layout
-
-    layout = subtitle_layout(720, 1280)  # 每行约 16 个全角字
-    text = "第七次了，这回总该轮到我了吧。"  # 15 字 → 一行
-    cue = _split_cue((0, 3000, text), layout["max_units"])
-    assert len(cue) == 1 and "\\N" not in cue[0][2]
-
-    long_text = "沈师兄，我根骨是差了点，可我能吃苦，这次一定行。"  # >16 字 → 两行
-    cue = _split_cue((0, 5000, long_text), layout["max_units"])
-    assert len(cue) == 1 and cue[0][2].count("\\N") == 1
-    for line in cue[0][2].split("\\N"):
-        assert len(line) <= 17
-
-
-def test_overlong_text_splits_cues_within_same_window():
-    from backend.app.services.drama.compose import _split_cue, subtitle_layout
-
     layout = subtitle_layout(720, 1280)
-    text = "这是非常长的一句台词，" * 8  # 88 字 → 6 行 → 应拆 3 条 cue
-    cues = _split_cue((0, 12000, text), layout["max_units"])
-    assert len(cues) >= 3
-    assert cues[0][0] == 0 and cues[-1][1] == 12000  # 不改变时间窗
-    assert all(b[0] == a[1] for a, b in zip(cues, cues[1:]))  # 首尾相接
-    assert all(end > start for start, end, _ in cues)
-    for _s, _e, body in cues:
-        assert body.count("\\N") <= 1  # 每条 ≤2 行
+    assert layout["font_size"] == 54          # 约画面高 4.2%
+    assert layout["margin_v"] == 140          # 距底 140px
+    assert layout["max_chars"] == 13          # 每行 ≤13 字
+    assert 2.5 <= layout["outline"] <= 3.0    # 黑描边 2.5–3px
+    assert 1.0 <= layout["shadow"] <= 2.0     # 轻阴影
+    assert layout["fade_ms"] == (100, 80)
+
+
+def test_landscape_layout_matches_short_drama_standard():
+    from backend.app.services.drama.compose import subtitle_layout
+
+    layout = subtitle_layout(1280, 720)
+    assert 40 <= layout["font_size"] <= 44
+    assert 80 <= layout["margin_v"] <= 90
+    assert layout["max_chars"] >= 13 and layout["max_chars"] <= 20
+
+
+def test_layout_settings_override(monkeypatch):
+    from backend.app.core.config import settings
+    from backend.app.services.drama.compose import subtitle_layout
+
+    monkeypatch.setattr(settings, "DRAMA_SUB_FONT_SIZE", 60)
+    monkeypatch.setattr(settings, "DRAMA_SUB_MARGIN_V", 160)
+    monkeypatch.setattr(settings, "DRAMA_SUB_MAX_CHARS", 11)
+    layout = subtitle_layout(720, 1280)
+    assert layout["font_size"] == 60
+    assert layout["margin_v"] == 160
+    assert layout["max_chars"] == 11
+
+
+def test_punctuation_first_packing_never_starts_line_with_punct():
+    from backend.app.services.drama.compose import _pack_lines, _split_sentences
+
+    sentences = _split_sentences("沈砚抬头看向皇帝，说：臣，请旨。万年前云海翻涌。")
+    assert sentences[0].endswith("，")  # 标点留在句尾
+    lines = _pack_lines(sentences, 13)
+    assert all(len(x) <= 13 for x in lines)
+    assert all(x[:1] not in "。！？；，、）」』】…—" for x in lines)
+
+
+def test_cue_at_most_two_lines_and_long_text_splits_without_extending():
+    from backend.app.services.drama.compose import _split_cue
+
+    one = _split_cue((0, 3000, "第七次了，这回总该轮到我了吧。"), 13)
+    assert len(one) == 1 and len(one[0]["lines"]) <= 2
+
+    text = "这是很长的一句台词，" * 8
+    cues = _split_cue((0, 12000, text), 13)
+    assert cues[0]["start"] == 0 and cues[-1]["end"] == 12000
+    assert all(len(c["lines"]) <= 2 for c in cues)
+    assert all(b["start"] == a["end"] for a, b in zip(cues, cues[1:]))
+
+
+def test_text_with_existing_newline_is_not_rewrapped():
+    from backend.app.services.drama.compose import _wrap_for_cue
+
+    text = "第一行已经排好\\N第二行也已经排好"
+    assert _wrap_for_cue(text, 13) == ["第一行已经排好", "第二行也已经排好"]
+    # 不做二次换行：结果里不会出现 `\N` 再叠加
+    assert all("\\N" not in x for x in _wrap_for_cue(text, 13))
+
+
+def test_narration_uses_gray_and_dialogue_white():
+    from backend.app.services.drama.compose import _ASS_NARRATION, _ASS_WHITE, render_ass
+
+    ass = render_ass([
+        {"start_ms": 0, "end_ms": 2000, "text": "沈砚开口。", "narration": False},
+        {"start_ms": 2000, "end_ms": 4000, "text": "万年前，云海翻涌。", "narration": True},
+    ], 720, 1280)
+    events = [x for x in ass.splitlines() if x.startswith("Dialogue:")]
+    assert len(events) == 2
+    assert f"\\c{_ASS_WHITE}&" in events[0]
+    assert f"\\c{_ASS_NARRATION}&" in events[1]
+
+
+def test_keyword_highlight_gold_and_capped_at_two():
+    from backend.app.services.drama.compose import _ASS_KEYWORD, render_ass
+
+    ass = render_ass([{
+        "start_ms": 0, "end_ms": 3000,
+        "text": "沈砚与玉符与沈砚又与玉符又来了一次沈砚。",
+        "narration": False,
+    }], 720, 1280, keywords=["沈砚", "玉符"])
+    body = next(x for x in ass.splitlines() if x.startswith("Dialogue:"))
+    assert body.count(f"\\c{_ASS_KEYWORD}&") <= 2  # 每句最多 2 处高亮
+    assert "沈砚" in body
+
+    # 匹配不到不硬凑
+    plain = render_ass([{"start_ms": 0, "end_ms": 2000, "text": "无关内容。",
+                         "narration": False}], 720, 1280, keywords=["沈砚"])
+    assert f"\\c{_ASS_KEYWORD}&" not in plain
+
+
+def test_fade_in_out_present_on_every_event():
+    from backend.app.services.drama.compose import render_ass
+
+    ass = render_ass([(0, 2000, "甲。"), (2000, 4000, "乙。")], 720, 1280)
+    events = [x for x in ass.splitlines() if x.startswith("Dialogue:")]
+    assert events and all("\\fad(100,80)" in x for x in events)
 
 
 def test_ass_escapes_control_chars():
@@ -90,6 +147,31 @@ def test_ass_escapes_control_chars():
     ass = render_ass([(0, 1000, "别念{\\i1}这句")], 720, 1280)
     assert "{\\i1}" not in ass
     assert "｛＼i1｝" in ass
+
+
+# ---------------------------------------------------------------------------
+# 说话人分档（compute_cues_meta）
+# ---------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_compute_cues_meta_marks_narration(_isolate_data_dir, db_session):
+    from backend.app.db.models import DramaShot
+    from backend.app.services.drama.compose import compute_cues, compute_cues_meta
+
+    db_session.add(DramaShot(drama_id="d_meta", episode_id="ep_meta", idx=1,
+                             scene_desc="x", duration_sec=5,
+                             lines_json=json.dumps([
+                                 {"text": "臣请旨。", "speaker_asset_id": 7},
+                                 {"text": "万年前，云海翻涌。", "speaker_asset_id": 0},
+                             ], ensure_ascii=False)))
+    await db_session.commit()
+    shots = (await db_session.execute(
+        __import__("sqlalchemy").select(DramaShot).where(DramaShot.episode_id == "ep_meta")
+    )).scalars().all()
+    meta = compute_cues_meta(shots)
+    assert [m["text"] for m in meta] == ["臣请旨。", "万年前，云海翻涌。"]
+    assert [m["narration"] for m in meta] == [False, True]
+    assert compute_cues(shots) == [(m["start_ms"], m["end_ms"], m["text"]) for m in meta]
 
 
 # ---------------------------------------------------------------------------
@@ -128,7 +210,7 @@ def test_burn_command_uses_ass_filter(tmp_path, monkeypatch):
     assert "-c:v" in args and "libx264" in args
     assert "-crf" in args and "20" in args
     assert "veryfast" in args and "-c:a" in args and "copy" in args
-    assert out.read_bytes() == b"BURNED"  # 临时文件替换回原路径
+    assert out.read_bytes() == b"BURNED"
 
 
 @pytest.mark.asyncio
@@ -159,13 +241,21 @@ async def test_storyboard_compose_without_cues_does_not_burn(
     assert not any("ass=" in a for args in calls for a in args)
 
 
-def test_burn_switch_registered_and_default_on():
+def test_subtitle_settings_registered():
     from backend.app.api.routes import _EDITABLE_SETTINGS
     from backend.app.core.config import settings
 
-    assert _EDITABLE_SETTINGS["DRAMA_BURN_SUBTITLES"][0] == "bool"
-    assert _EDITABLE_SETTINGS["DRAMA_BURN_SUBTITLES"][1] == "AI漫剧"
+    for key, typ in (
+        ("DRAMA_BURN_SUBTITLES", "bool"),
+        ("DRAMA_SUB_FONT_SIZE", "int"),
+        ("DRAMA_SUB_MARGIN_V", "int"),
+        ("DRAMA_SUB_MAX_CHARS", "int"),
+    ):
+        assert _EDITABLE_SETTINGS[key][0] == typ
+        assert _EDITABLE_SETTINGS[key][1] == "AI漫剧"
     assert settings.DRAMA_BURN_SUBTITLES is True
+    assert settings.DRAMA_SUB_FONT_SIZE == 0
+    assert settings.DRAMA_SUB_MARGIN_V == 0
 
 
 def test_subtitle_selfcheck_warns_on_low_variance(tmp_path, monkeypatch, caplog):
@@ -187,7 +277,7 @@ def test_subtitle_selfcheck_warns_on_low_variance(tmp_path, monkeypatch, caplog)
 
 
 # ---------------------------------------------------------------------------
-# 真实 ffmpeg：compose 端到端（concat → 烧字幕 → 终混）也要带字幕（slow）
+# 真实 ffmpeg
 # ---------------------------------------------------------------------------
 
 @pytest.mark.slow
@@ -213,11 +303,11 @@ async def test_real_compose_video_burns_subtitles_end_to_end(
                                 created_at=_now(), updated_at=_now()))
     db_session.add(DramaShot(drama_id="d_burn", episode_id="ep_burn1234", idx=1,
                              scene_desc="x", duration_sec=3,
-                             lines_json=json.dumps([{"text": "这是端到端烧录的字幕"}],
+                             lines_json=json.dumps([{"text": "这是端到端烧录的字幕",
+                                                      "speaker_asset_id": 1}],
                                                    ensure_ascii=False),
                              image_path=None))
     await db_session.commit()
-    # 绑定真实视频路径（seed 后补，避免 image/video 混淆）
     from backend.app.db.session import get_session_factory
     from sqlalchemy import select
 
@@ -238,10 +328,6 @@ async def test_real_compose_video_burns_subtitles_end_to_end(
     var = cm._subtitle_region_variance(out_path, 1.5, 720, 1280)
     assert var is not None and var >= cm._SUBTITLE_MIN_VARIANCE, var
 
-
-# ---------------------------------------------------------------------------
-# 真实 ffmpeg：烧录后字幕区方差显著变化（slow）
-# ---------------------------------------------------------------------------
 
 @pytest.mark.slow
 def test_real_ffmpeg_burn_raises_subtitle_area_variance(tmp_path):
@@ -264,10 +350,9 @@ def test_real_ffmpeg_burn_raises_subtitle_area_variance(tmp_path):
     assert ass is not None
     after = cm._subtitle_region_variance(burned, 1.5, 1280, 720)
     assert before is not None and after is not None
-    assert after > before + 200  # 白字+黑描边显著拉高底部方差
+    assert after > before + 200
     assert after >= cm._SUBTITLE_MIN_VARIANCE
 
-    # 产物真的是 1280x720、带一条音轨
     probe = json.loads(subprocess.run(
         ["ffprobe", "-v", "error", "-show_entries", "stream=width,height,codec_type",
          "-of", "json", str(burned)],

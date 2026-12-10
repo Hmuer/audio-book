@@ -2499,6 +2499,18 @@ _EDITABLE_SETTINGS = {
         "bool", "AI漫剧",
         "合成时把字幕烧进画面（默认开；关闭则只保留旁挂 .srt）",
     ),
+    "DRAMA_SUB_FONT_SIZE": (
+        "int", "AI漫剧",
+        "字幕字号 px（0=按画幅自动：竖屏 54 / 横屏 42）",
+    ),
+    "DRAMA_SUB_MARGIN_V": (
+        "int", "AI漫剧",
+        "字幕距底 px（0=按画幅自动：竖屏 140 / 横屏 85）",
+    ),
+    "DRAMA_SUB_MAX_CHARS": (
+        "int", "AI漫剧",
+        "字幕每行字数上限（0=按画幅自动：竖屏 13）",
+    ),
     "DRAMA_BUDGET_CNY_PER_PROJECT": ("float", "AI漫剧", "单项目成本熔断阈值（元）"),
     "DRAMA_MODEL_PRICES": (
         "json", "AI漫剧",

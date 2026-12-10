@@ -41,9 +41,13 @@ def render_srt(cues: list[tuple[int, int, str]]) -> str:
     return "\n".join(blocks)
 
 
-def compute_cues(shots: list[DramaShot]) -> list[tuple[int, int, str]]:
-    """按镜音频时长 + 镜内台词比例分配台词字幕时间戳（纯函数）。"""
-    cues: list[tuple[int, int, str]] = []
+def compute_cues_meta(shots: list[DramaShot]) -> list[dict]:
+    """按镜音频时长 + 镜内台词比例分配时间戳，并带上说话人（字幕分档用）。
+
+    返回 `{start_ms, end_ms, text, narration}`；`narration=True` 表示旁白/场景交代
+    （`speaker_asset_id` 为 0/空/未知），字幕走淡灰而不是纯白。
+    """
+    meta: list[dict] = []
     cursor_ms = 0
     for shot in shots:
         lines = jload(shot.lines_json, []) or []
@@ -62,11 +66,24 @@ def compute_cues(shots: list[DramaShot]) -> list[tuple[int, int, str]]:
             total_w = sum(weights)
             for ln, w in zip(speaking, weights):
                 span = int(dur_ms * w / total_w)
-                cues.append((cursor_ms, cursor_ms + max(1, span), str(ln.get("text") or "").strip()))
+                text = str(ln.get("text") or "").strip()
+                speaker = ln.get("speaker_asset_id")
+                meta.append({
+                    "start_ms": cursor_ms,
+                    "end_ms": cursor_ms + max(1, span),
+                    "text": text,
+                    # 0/None/解析不出都按旁白处理（场景交代、无说话人）
+                    "narration": not bool(int(speaker or 0)),
+                })
                 cursor_ms += max(1, span)
         else:
             cursor_ms += dur_ms
-    return cues
+    return meta
+
+
+def compute_cues(shots: list[DramaShot]) -> list[tuple[int, int, str]]:
+    """SRT 用的三元组视图（与 compute_cues_meta 同一套时间轴，行为不变）。"""
+    return [(c["start_ms"], c["end_ms"], c["text"]) for c in compute_cues_meta(shots)]
 
 
 def _run_ffmpeg(args: list[str], cwd: Path) -> None:
@@ -146,12 +163,14 @@ async def compose_storyboard_mp4(
     if not out.is_file():
         raise RuntimeError("合成产物未生成")
 
-    cues = compute_cues(shots)
-    burned = _burn_subtitles_enabled() and bool(cues)
+    meta = compute_cues_meta(shots)
+    burned = _burn_subtitles_enabled() and bool(meta)
     if burned:
-        await asyncio.to_thread(_burn_subtitles, out, cues, w, h)
-        await asyncio.to_thread(_verify_subtitle_burn, out, cues, w, h)
-    _finalize_compose(out, drama_id, episode_id, variant, aspect_ratio, shots, cues=cues)
+        keywords = await _episode_keywords(drama_id)
+        await asyncio.to_thread(_burn_subtitles, out, meta, w, h, keywords)
+        await asyncio.to_thread(_verify_subtitle_burn, out, meta, w, h)
+    _finalize_compose(out, drama_id, episode_id, variant, aspect_ratio, shots,
+                      cues=[(c["start_ms"], c["end_ms"], c["text"]) for c in meta])
     return str(out)
 
 
@@ -189,13 +208,29 @@ def scene_map(shots) -> list[dict]:
 
 
 # =====================================================================
-# 字幕烧录（W98）：ASS 渲染 → ffmpeg ass 滤镜烧进画面 + 底部字幕区自检
+# 字幕烧录（W98/W102）：ASS 渲染 → ffmpeg ass 滤镜烧进画面 + 底部字幕区自检
+#
+# 样式按短剧行业标准（用户 2026-12-09 定稿）：720×1280 竖屏字号 54px、距底 140px、
+# 每行 ≤13 字、最多 2 行；横屏 1280×720 字号 42px、距底 85px；角色台词纯白、
+# 旁白/场景交代淡灰；本集角色名/道具名金色高亮（每句最多 2 处）；淡入 100ms/淡出 80ms。
 # =====================================================================
 
 _ASS_FONT = "Noto Sans CJK SC"
 #: 字幕区自检阈值：底部 20% 灰度的方差低于它 → 疑似没烧上/被画面吃掉（只告警）
 _SUBTITLE_MIN_VARIANCE = 120.0
-_ASS_CLOSING_PUNCT = "，。！？、；：」』）】…—,.!?;:)]}"
+#: 淡入 100ms / 淡出 80ms（ASS \fad 单位是毫秒）
+_SUBTITLE_FADE_MS = (100, 80)
+_MAX_HIGHLIGHTS = 2
+
+# ASS 颜色是 &HBBGGRR：白 / 淡灰 #D9D9D9 / 金色 #FFD24A
+_ASS_WHITE = "&H00FFFFFF"
+_ASS_NARRATION = "&H00D9D9D9"
+_ASS_KEYWORD = "&H004AD2FF"
+
+#: 分句标点（句内也断，短剧字幕按语义小块装行更好读）
+_SENTENCE_PUNCT = "。！？；，"
+#: 行首不允许出现的收尾标点（装行时把标点留在上一行行尾）
+_CLOSING_PUNCT = "。！？；，、）」』】…—,.!?;:)]}\"'"
 
 
 def _burn_subtitles_enabled() -> bool:
@@ -211,13 +246,6 @@ def _ass_ts(ms: int) -> str:
     return f"{h}:{m:02d}:{s:02d}.{c:02d}"
 
 
-def _char_units(ch: str) -> float:
-    """排版宽度（以字号为 1em）：中文/全角 1em，ASCII 约 0.55em，空格 0.35em。"""
-    if ch.isspace():
-        return 0.35
-    return 0.55 if ord(ch) < 128 else 1.0
-
-
 def _ass_escape(text: str) -> str:
     """转义 ASS 控制符，避免台词里的 { } \\ 被当成样式标签。"""
     return (str(text or "")
@@ -226,36 +254,124 @@ def _ass_escape(text: str) -> str:
             .replace("}", "｝"))
 
 
-def _wrap_subtitle_lines(text: str, max_units: float) -> list[str]:
-    """按可用宽度折行；中文按 1em 计，行首不留收尾标点。"""
+def _split_sentences(text: str) -> list[str]:
+    """先按标点分句（。！？；，），标点留在句尾；空句丢弃。"""
+    out: list[str] = []
+    cur: list[str] = []
+    for ch in text:
+        cur.append(ch)
+        if ch in _SENTENCE_PUNCT:
+            piece = "".join(cur).strip()
+            if piece:
+                out.append(piece)
+            cur = []
+    tail = "".join(cur).strip()
+    if tail:
+        out.append(tail)
+    return out
+
+
+def _pack_lines(sentences: list[str], max_chars: int) -> list[str]:
+    """把分句装进 ≤max_chars 的行；行首不落收尾标点，单句超长才硬切。"""
     lines: list[str] = []
-    for para in _ass_escape(text).split("\n"):
-        cur: list[str] = []
-        used = 0.0
-        for ch in para:
-            unit = _char_units(ch)
-            if cur and used + unit > max_units and ch not in _ASS_CLOSING_PUNCT:
-                lines.append("".join(cur).strip())
-                cur, used = [], 0.0
-            cur.append(ch)
-            used += unit
+    cur = ""
+    for sentence in sentences:
+        # 行首不留收尾标点：上一行把标点带走
+        if cur and sentence[:1] in _CLOSING_PUNCT:
+            cur += sentence[0]
+            sentence = sentence[1:]
+            if not sentence:
+                lines.append(cur)
+                cur = ""
+                continue
+        if len(cur) + len(sentence) <= max_chars:
+            cur += sentence
+            continue
         if cur:
-            lines.append("".join(cur).strip())
-    return [x for x in lines if x]
+            lines.append(cur)
+            cur = ""
+        while len(sentence) > max_chars:
+            cut = max_chars
+            # 硬切时也别把收尾标点留在下一行行首
+            while cut > 1 and sentence[cut:cut + 1] in _CLOSING_PUNCT:
+                cut -= 1
+            lines.append(sentence[:cut])
+            sentence = sentence[cut:]
+        cur = sentence
+    if cur:
+        lines.append(cur)
+    return [x for x in lines if x.strip()]
 
 
-def _split_cue(cue: tuple[int, int, str], max_units: float) -> list[tuple[int, int, str]]:
-    """把一条 cue 折成 ≤2 行；超长时在同一时间窗内按字数比例拆成多条，不延长时长。"""
+def _wrap_for_cue(text: str, max_chars: int) -> list[str]:
+    """一条 cue 的折行结果。
+
+    已经带 `\\N` 的文本说明上游已排好行（或用户手写），**不再二次换行**，
+    否则会出现双换行；只做去空行。
+    """
+    if "\\N" in text:
+        return [x for x in text.split("\\N") if x.strip()]
+    return _pack_lines(_split_sentences(_ass_escape(text)), max_chars)
+
+
+def subtitle_layout(w: int, h: int) -> dict:
+    """按画幅取字幕排版：字号/距底/每行字数可被 settings 覆盖，默认走短剧标准。
+
+    竖屏 720×1280：54px / 距底 140px / 每行 13 字；
+    横屏 1280×720：42px / 距底 85px / 每行按可用宽度算（封顶 20 字）。
+    """
+    w, h = int(w), int(h)
+    portrait = h >= w
+    auto_font = 54 if portrait else 42
+    font = int(getattr(settings, "DRAMA_SUB_FONT_SIZE", 0) or 0) or auto_font
+    auto_margin_v = 140 if portrait else 85
+    margin_v = int(getattr(settings, "DRAMA_SUB_MARGIN_V", 0) or 0) or auto_margin_v
+    margin_lr = max(24, min(32, round(w * 0.025)))
+    configured = int(getattr(settings, "DRAMA_SUB_MAX_CHARS", 0) or 0)
+    if configured > 0:
+        max_chars = configured
+    elif portrait:
+        max_chars = 13
+    else:
+        max_chars = max(13, min(20, (w - 2 * margin_lr) // max(1, font)))
+    return {
+        "font_size": font,
+        "margin_v": margin_v,
+        "margin_lr": margin_lr,
+        "max_chars": max_chars,
+        "outline": max(2.5, round(font * 0.05, 1)),   # 42→2.5 / 54→2.7（2.5–3px）
+        "shadow": max(1.0, round(font * 0.03, 1)),    # 42→1.3 / 54→1.6
+        "fade_ms": _SUBTITLE_FADE_MS,
+    }
+
+
+def _normalize_cue(cue) -> dict:
+    """cue 兼容 3 元组（老调用/测试）与带说话人的 dict。"""
+    if isinstance(cue, dict):
+        return {
+            "start": int(cue.get("start_ms") or cue.get("start") or 0),
+            "end": int(cue.get("end_ms") or cue.get("end") or 0),
+            "text": str(cue.get("text") or ""),
+            "narration": bool(cue.get("narration")),
+        }
     start, end, text = cue
-    lines = _wrap_subtitle_lines(text, max_units)
+    return {"start": int(start), "end": int(end), "text": str(text), "narration": True}
+
+
+def _split_cue(cue, max_chars: int) -> list[dict]:
+    """把一条 cue 折成 ≤2 行；超长时在同一时间窗内按字数比例拆成多条，不延长时长。"""
+    norm = _normalize_cue(cue)
+    start, end, text = norm["start"], norm["end"], norm["text"]
+    lines = _wrap_for_cue(text, max_chars)
     if not lines:
         return []
     if len(lines) <= 2:
-        return [(start, end, "\\N".join(lines))]
+        return [{"start": start, "end": end, "lines": lines,
+                 "narration": norm["narration"]}]
     chunks = [lines[i:i + 2] for i in range(0, len(lines), 2)]
     weights = [max(1, sum(len(x) for x in chunk)) for chunk in chunks]
     total = sum(weights)
-    out: list[tuple[int, int, str]] = []
+    out: list[dict] = []
     cursor = start
     acc = 0
     for i, (chunk, weight) in enumerate(zip(chunks, weights)):
@@ -263,30 +379,51 @@ def _split_cue(cue: tuple[int, int, str], max_units: float) -> list[tuple[int, i
         seg_end = end if i == len(chunks) - 1 else start + round((end - start) * acc / total)
         if seg_end <= cursor:
             seg_end = cursor + 1
-        out.append((cursor, min(seg_end, end), "\\N".join(chunk)))
+        out.append({"start": cursor, "end": min(seg_end, end),
+                    "lines": chunk, "narration": norm["narration"]})
         cursor = seg_end
-    return [x for x in out if x[1] > x[0]]
+    return [x for x in out if x["end"] > x["start"]]
 
 
-def subtitle_layout(w: int, h: int) -> dict:
-    """按画幅算字幕排版：字号随短边、左右 24–32px、底部安全区约 h*7%。"""
-    short = max(1, min(int(w), int(h)))
-    font = max(28, round(short * 0.0583))  # 720 短边 → 42px（40–44 区间）
-    return {
-        "font_size": font,
-        "outline": max(2.0, round(font * 0.06, 1)),   # 42 → 2.5px
-        "shadow": max(1.0, round(font * 0.035, 1)),   # 42 → 1.5px
-        "margin_lr": max(24, min(32, round(int(w) * 0.025))),
-        "margin_v": max(24, round(int(h) * 0.07)),
-        "max_units": max(4.0, (int(w) - 2 * max(24, min(32, round(int(w) * 0.025))))
-                         / float(font)),
-    }
+def _highlight_keywords(line: str, keywords: list[str], restore: str,
+                        limit: int = _MAX_HIGHLIGHTS) -> tuple[str, int]:
+    """把命中的角色名/道具名染成金色；返回 (新行, 本行用掉的高亮数)。
+
+    上限按「一条字幕」计（2 行加起来最多 2 处），匹配不到不硬凑。
+    """
+    if not keywords or not line or limit <= 0:
+        return line, 0
+    out: list[str] = []
+    pos = 0
+    used = 0
+    while pos < len(line) and used < limit:
+        best: tuple[int, str] | None = None
+        for kw in keywords:
+            if not kw:
+                continue
+            found = line.find(kw, pos)
+            if found < 0:
+                continue
+            if best is None or found < best[0] or (
+                    found == best[0] and len(kw) > len(best[1])):
+                best = (found, kw)
+        if best is None:
+            break
+        start, kw = best
+        out.append(line[pos:start])
+        out.append(f"{{\\c{_ASS_KEYWORD}&}}{kw}{{\\c{restore}&}}")
+        pos = start + len(kw)
+        used += 1
+    out.append(line[pos:])
+    return "".join(out), used
 
 
-def render_ass(cues: list[tuple[int, int, str]], w: int, h: int) -> str:
+def render_ass(cues, w: int, h: int, keywords: list[str] | None = None) -> str:
     """生成 ASS v4.00+ 字幕文本；Style 行严格 23 个字段（libass 少一个就整条丢弃）。"""
     layout = subtitle_layout(w, h)
     font = layout["font_size"]
+    kws = sorted([str(k).strip() for k in (keywords or []) if str(k or "").strip()],
+                 key=len, reverse=True)
     header = [
         "[Script Info]",
         "Title: AI Manga",
@@ -316,21 +453,34 @@ def render_ass(cues: list[tuple[int, int, str]], w: int, h: int) -> str:
         "[Events]",
         "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
     ]
+    fade = f"{{\\fad({layout['fade_ms'][0]},{layout['fade_ms'][1]})}}"
     events: list[str] = []
     for cue in cues:
-        for start, end, text in _split_cue(cue, layout["max_units"]):
+        for item in _split_cue(cue, layout["max_chars"]):
+            color = _ASS_NARRATION if item["narration"] else _ASS_WHITE
+            # 旁白/场景交代走淡灰，其余（角色台词）纯白；每行单独上色以便高亮后复原
+            prefix = f"{fade}{{\\c{color}&}}"
+            remaining = _MAX_HIGHLIGHTS
+            rendered: list[str] = []
+            for line in item["lines"]:
+                text, used = _highlight_keywords(line, kws, color, remaining)
+                rendered.append(text)
+                remaining -= used
+            body = "\\N".join(rendered)
             events.append(
-                f"Dialogue: 0,{_ass_ts(start)},{_ass_ts(end)},Default,,0,0,0,,{text}"
+                f"Dialogue: 0,{_ass_ts(item['start'])},{_ass_ts(item['end'])},"
+                f"Default,,0,0,0,,{prefix}{body}"
             )
     return "\n".join(header + events) + "\n"
 
 
-def _burn_subtitles(out: Path, cues: list[tuple[int, int, str]], w: int, h: int) -> Path | None:
+def _burn_subtitles(out: Path, cues, w: int, h: int,
+                    keywords: list[str] | None = None) -> Path | None:
     """用 ass 滤镜把字幕烧进成片（libx264 crf20 veryfast 重编码）；无 cue 直接跳过。"""
     if not cues:
         return None
     ass = out.with_suffix(".ass")
-    ass.write_text(render_ass(cues, w, h), encoding="utf-8")
+    ass.write_text(render_ass(cues, w, h, keywords=keywords), encoding="utf-8")
     tmp = out.with_name(out.stem + ".burn.mp4")
     # 用相对文件名 + cwd=out.parent，规避 ass 滤镜里路径的冒号/反斜杠转义问题
     _run_ffmpeg([
@@ -363,13 +513,14 @@ def _subtitle_region_variance(video: Path, t_sec: float, w: int, h: int) -> floa
     return float(statistics.pvariance(proc.stdout))
 
 
-def _verify_subtitle_burn(video: Path, cues: list[tuple[int, int, str]], w: int, h: int,
+def _verify_subtitle_burn(video: Path, cues, w: int, h: int,
                           *, offset_s: float = 0.0) -> None:
     """烧录自检：在最长 cue 的时间中点抽帧，看底部字幕区是否不是纯背景（只告警）。"""
-    if not cues:
+    norm = [_normalize_cue(c) for c in (cues or [])]
+    if not norm:
         return
-    start, end, _text = max(cues, key=lambda c: c[1] - c[0])
-    mid = offset_s + (start + end) / 2000.0
+    longest = max(norm, key=lambda c: c["end"] - c["start"])
+    mid = offset_s + (longest["start"] + longest["end"]) / 2000.0
     var = _subtitle_region_variance(video, mid, w, h)
     if var is None:
         logger.warning("[drama] 字幕自检：抽帧失败 video=%s t=%.2fs", video.name, mid)
@@ -383,6 +534,23 @@ def _verify_subtitle_burn(video: Path, cues: list[tuple[int, int, str]], w: int,
     else:
         logger.info("[drama] 字幕自检通过：底部方差 %.1f video=%s t=%.2fs",
                     var, video.name, mid)
+
+
+async def _episode_keywords(drama_id: str) -> list[str]:
+    """本集高亮词表：本漫剧的项目资产名（角色/道具/场景），去重后按长度倒序。"""
+    from ...db.models import DramaAsset
+
+    factory = get_session_factory()
+    async with factory() as s:
+        names = (await s.execute(
+            select(DramaAsset.name).where(DramaAsset.drama_id == drama_id)
+        )).scalars().all()
+    seen: list[str] = []
+    for name in names:
+        text = str(name or "").strip()
+        if len(text) >= 2 and text not in seen:
+            seen.append(text)
+    return sorted(seen, key=len, reverse=True)
 
 
 def _finalize_compose(
@@ -672,17 +840,19 @@ async def compose_video_mp4(
     if not out.is_file():
         raise RuntimeError("合成产物未生成")
 
-    # 字幕烧录（W98）：在 concat 之后、终混之前把 ASS 烧进画面（无 cue 不重编码）
-    cues = compute_cues(shots)
-    burned = _burn_subtitles_enabled() and bool(cues)
+    # 字幕烧录（W98/W102）：在 concat 之后、终混之前把 ASS 烧进画面（无 cue 不重编码）
+    meta = compute_cues_meta(shots)
+    burned = _burn_subtitles_enabled() and bool(meta)
     if burned:
-        await asyncio.to_thread(_burn_subtitles, out, cues, w, h)
+        keywords = await _episode_keywords(drama_id)
+        await asyncio.to_thread(_burn_subtitles, out, meta, w, h, keywords)
 
     # 终混：全片响度标准化（-16 LUFS / TP -1 dBTP），再做交付
     await asyncio.to_thread(_master_audio, out)
-    _finalize_compose(out, drama_id, episode_id, variant, aspect_ratio, shots, cues=cues)
+    _finalize_compose(out, drama_id, episode_id, variant, aspect_ratio, shots,
+                      cues=[(c["start_ms"], c["end_ms"], c["text"]) for c in meta])
     if burned:
-        await asyncio.to_thread(_verify_subtitle_burn, out, cues, w, h)
+        await asyncio.to_thread(_verify_subtitle_burn, out, meta, w, h)
 
     # 每集合成后一条审计日志：各镜音频时长/超长过短 + 终混整体响度
     loud = await asyncio.to_thread(_measure_loudness, out)

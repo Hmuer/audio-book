@@ -852,12 +852,16 @@ NOVEL_TTS_HOME="${NOVEL_TTS_HOME:-$HOME/.novel-tts}" \
   `HF_ENDPOINT=https://hf-mirror.com` 预下载 small 模型到 `DRAMA_ASR_MODEL_DIR`（仓库外、不入 git）。
 - **字幕烧录（W98）**：合成在 concat 之后、终混之前用 `-vf ass=...` 把字幕烧进画面（libx264
   `crf 20` / `veryfast` 重编码；视频无 cue 时跳过、不空跑重编码），旁挂 `.srt` 继续写、另存 `.ass`。
-  样式：ASS v4.00+（Style 行严格 23 字段）、`Noto Sans CJK SC`、白字 + 黑描边 + 半透明阴影、
-  底部居中；字号按短边 `min(w,h)*0.0583`（720 短边 ≈42px）、左右 24–32px、底部安全区 `h*7%`。
-  每行按字号宽度折行（中文 1em），最多 2 行；超长台词在同一时间窗内按字数比例拆成多条 cue，不延长时长。
-  竖屏 720×1280 与横屏 1280×720 均按画幅计算。烧录后自检：取最长 cue 中点抽帧，底部 20% 灰度方差
-  低于阈值（120）记 warning 不阻塞。开关 `DRAMA_BURN_SUBTITLES`（默认开）；关闭时行为与旧版一致
-  （只写旁挂 SRT，不重编码）。
+  样式按短剧行业标准（W102）：ASS v4.00+（Style 行严格 23 字段）、`Noto Sans CJK SC`、
+  黑描边 2.5–3px + 轻阴影、底部居中。**竖屏 720×1280**：字号 54px、距底 140px、每行 ≤13 字、最多 2 行；
+  **横屏 1280×720**：字号 42px、距底 85px、每行按可用宽度（封顶 20 字）。三项均可被
+  `DRAMA_SUB_FONT_SIZE` / `DRAMA_SUB_MARGIN_V` / `DRAMA_SUB_MAX_CHARS`（0=按画幅自动）覆盖。
+  装行先按标点分句（。！？；，），行首不落收尾标点；已含 `\N` 的文本不二次换行；
+  超长台词在同一时间窗内按字数比例拆成多条 cue，不延长时长。**配色分档**：角色台词纯白 `#FFFFFF`、
+  旁白/场景交代淡灰 `#D9D9D9`（`speaker_asset_id=0` 或未知说话人）；本集角色名/道具名（`drama_assets`
+  资产名）命中处金色 `#FFD24A` 高亮，每句最多 2 处、匹配不到不硬凑；每条字幕 `\fad(100,80)` 淡入淡出。
+  烧录后自检：取最长 cue 中点抽帧，底部 20% 灰度方差低于阈值（120）记 warning 不阻塞。
+  开关 `DRAMA_BURN_SUBTITLES`（默认开）；关闭时行为与旧版一致（只写旁挂 SRT，不重编码）。
 - **无视频降级**：`get_video()` 为空时 `video` stage 409「未配置视频模型」，
   集 `video_status=pending_model`；`compose` 在 `voiced` 状态直接出图文版（静帧 + 音轨 + 字幕）。
 - **视频模型（magpie `/v1/videos` 通道）**：激活厂商为 `magpie`（或 base_url 含 magpie）时启用，
