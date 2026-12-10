@@ -14,6 +14,7 @@ from sqlalchemy import func, select
 
 from ..core.config import settings
 from ..db.models import (
+    DramaProject,
     InspirationItem,
     InspirationItemSource,
     InspirationRun,
@@ -47,6 +48,42 @@ DRAMA_CREATION_NOTES = [
     "画幅已按产品形态锁定 9:16（灵感里推断出的画幅只作记录，不用于建项目）",
     "单集目标时长默认 120 秒（上限 120；可在项目设置里手动调大）",
 ]
+
+
+def _clamp_int(value, *, low: int, high: int, default: int) -> int:
+    try:
+        want = int(value) if value not in (None, "") else default
+    except (TypeError, ValueError):
+        want = default
+    return max(low, min(high, want))
+
+
+def _drama_creation_fields(payload: dict, overrides: dict) -> dict:
+    """drama 分支的取值：overrides 优先，再走产品规则（W111/W118）。
+
+    - aspect_ratio：无论 overrides 传什么，固定 9:16（产品形态，不采信）；
+    - duration_target_sec：clamp(overrides 或推断值, 30, 120)，一键创建不能绕过 120 封顶；
+    - episodes_target：overrides 优先，clamp(1, DRAMA_MAX_EPISODES)；
+    - style：overrides 优先，缺省用灵感 payload。
+    """
+    payload = payload or {}
+    overrides = overrides or {}
+    style = str(overrides.get("style") or payload.get("style") or "").strip() or "2D国漫厚涂"
+    episodes = _clamp_int(
+        overrides.get("episodes_target", payload.get("episodes_target")),
+        low=1, high=int(getattr(settings, "DRAMA_MAX_EPISODES", 1000) or 1000), default=10,
+    )
+    duration = _clamp_int(
+        overrides.get("duration_target_sec", payload.get("duration_target_sec")),
+        low=CREATION_DURATION_MIN, high=CREATION_DURATION_CAP,
+        default=CREATION_DURATION_DEFAULT,
+    )
+    return {
+        "style": style,
+        "episodes_target": episodes,
+        "duration_target_sec": duration,
+        "aspect_ratio": CREATION_ASPECT_RATIO,
+    }
 
 
 def _creation_duration_seconds(payload: dict) -> int:
@@ -853,13 +890,29 @@ async def create_project(item_id: int, req: CreateReq, user: User = Depends(get_
         # drama
         payload = _json_obj(item.drama_payload_json)
         if item.created_project_type == "drama" and item.created_project_id:
-            return {
+            # W118：幂等分支必须回既有项目的真实参数（历史横屏项目是 16:9 / 240），
+            # 不能返回创建常量，否则前端会用响应值展示错误画幅。
+            existing_project = await s.get(DramaProject, item.created_project_id)
+            body = {
                 "project_type": "drama",
                 "project_id": item.created_project_id,
                 "redirect": f"#/drama/{item.created_project_id}",
-                "creation_notes": DRAMA_CREATION_NOTES,
-                "aspect_ratio": CREATION_ASPECT_RATIO,
+                "creation_notes": [
+                    "该灵感已创建过项目，展示的是既有项目的真实参数",
+                    "如需新的画幅/时长，请到项目设置里修改或另建项目",
+                ],
             }
+            if existing_project is not None:
+                body.update({
+                    "aspect_ratio": existing_project.aspect_ratio,
+                    "duration_target_sec": existing_project.duration_target_sec,
+                    "style": existing_project.style,
+                    "episodes_target": existing_project.episodes_target,
+                })
+            return body
+        # W118：overrides（「补全后创建」弹窗里填的时长/集数/风格）必须并入，
+        # 并与灵感推断值一起过同一套产品规则（画幅固定 9:16、时长 clamp 到 30–120）。
+        fields = _drama_creation_fields(payload, req.overrides or {})
         project, _existed = await create_drama_project(
             s,
             owner_user_id=item.owner_user_id,
@@ -871,13 +924,10 @@ async def create_project(item_id: int, req: CreateReq, user: User = Depends(get_
             theme=item.theme,
             hook=item.hook,
             protagonist_json=item.protagonist_json,
-            style=payload.get("style") or "2D国漫厚涂",
-            episodes_target=int(payload.get("episodes_target") or 10),
-            # 产品规则（W111）：单集目标时长默认/上限 120 秒（内容模型稳定产 4 场≈120s，
-            # 设更大只会被 G0 时长自检反复拦），下限 30；要更长请在项目设置里手动改。
-            duration_target_sec=_creation_duration_seconds(payload),
-            # 产品规则（W111）：画幅锁死竖屏 9:16，不交给内容推断（payload 里推断值仅作记录）。
-            aspect_ratio=CREATION_ASPECT_RATIO,
+            style=fields["style"],
+            episodes_target=fields["episodes_target"],
+            duration_target_sec=fields["duration_target_sec"],
+            aspect_ratio=fields["aspect_ratio"],
             source_inspiration_id=item.id,
         )
         item.status = "adopted"
@@ -889,8 +939,10 @@ async def create_project(item_id: int, req: CreateReq, user: User = Depends(get_
             "project_id": project.id,
             "redirect": f"#/drama/{project.id}",
             "creation_notes": DRAMA_CREATION_NOTES,
-            "aspect_ratio": CREATION_ASPECT_RATIO,
+            "aspect_ratio": project.aspect_ratio,
             "duration_target_sec": project.duration_target_sec,
+            "style": project.style,
+            "episodes_target": project.episodes_target,
         }
 
 

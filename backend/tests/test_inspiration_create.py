@@ -294,3 +294,105 @@ async def test_existing_project_aspect_untouched(_isolate_data_dir, db_session):
     async with get_session_factory()() as s:
         project = await s.get(DramaProject, "d_legacy")
     assert project.aspect_ratio == "16:9" and project.duration_target_sec == 240
+
+
+# ---------------------------------------------------------------------------
+# W118：overrides 并入 drama 分支 + 幂等分支返回既有项目真实参数
+# ---------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_drama_overrides_duration_and_episodes_applied(_isolate_data_dir, admin_token):
+    item_id = await _seed_item(drama_payload_json=json.dumps({
+        "style": "2D国漫厚涂", "episodes_target": 10,
+        "duration_target_sec": 90, "aspect_ratio": "9:16",
+    }, ensure_ascii=False))
+    async with _client(admin_token) as c:
+        r = await c.post(f"/api/inspirations/{item_id}/create", json={
+            "target_type": "drama",
+            "overrides": {"duration_target_sec": 240, "episodes_target": 20,
+                          "style": "水墨"},
+        })
+        assert r.status_code == 200, r.text
+        body = r.json()
+    assert body["duration_target_sec"] == 120      # 240 被 clamp 到 120
+    assert body["episodes_target"] == 20
+    assert body["style"] == "水墨"
+    from backend.app.db.session import get_session_factory
+    async with get_session_factory()() as s:
+        project = await s.get(DramaProject, body["project_id"])
+    assert project.duration_target_sec == 120
+    assert project.episodes_target == 20 and project.style == "水墨"
+
+
+@pytest.mark.asyncio
+async def test_drama_overrides_cannot_change_aspect(_isolate_data_dir, admin_token):
+    item_id = await _seed_item()
+    async with _client(admin_token) as c:
+        r = await c.post(f"/api/inspirations/{item_id}/create", json={
+            "target_type": "drama",
+            "overrides": {"aspect_ratio": "16:9"},
+        })
+        assert r.status_code == 200, r.text
+        body = r.json()
+    assert body["aspect_ratio"] == "9:16"
+    from backend.app.db.session import get_session_factory
+    async with get_session_factory()() as s:
+        assert (await s.get(DramaProject, body["project_id"])).aspect_ratio == "9:16"
+
+
+@pytest.mark.asyncio
+async def test_drama_overrides_episodes_clamped_to_max(_isolate_data_dir, admin_token):
+    from backend.app.core.config import settings
+
+    item_id = await _seed_item()
+    async with _client(admin_token) as c:
+        r = await c.post(f"/api/inspirations/{item_id}/create", json={
+            "target_type": "drama",
+            "overrides": {"episodes_target": 99999},
+        })
+        body = r.json()
+    assert body["episodes_target"] == int(settings.DRAMA_MAX_EPISODES)
+
+
+@pytest.mark.asyncio
+async def test_idempotent_drama_returns_existing_project_real_params(
+    _isolate_data_dir, db_session, admin_token,
+):
+    """灵感已绑历史横屏项目时，响应必须是库里的 16:9 / 240，而不是创建常量。"""
+    legacy = DramaProject(id="d_legacy_qqq", owner_user_id=1, title="千秋契",
+                          aspect_ratio="16:9", duration_target_sec=240,
+                          style="写实电影质感", episodes_target=36,
+                          created_at=_now(), updated_at=_now())
+    db_session.add(legacy)
+    await db_session.commit()
+    item_id = await _seed_item(
+        created_project_type="drama", created_project_id="d_legacy_qqq", status="adopted",
+    )
+    async with _client(admin_token) as c:
+        r = await c.post(f"/api/inspirations/{item_id}/create", json={"target_type": "drama"})
+        assert r.status_code == 200, r.text
+        body = r.json()
+    assert body["project_type"] == "drama"
+    assert body["project_id"] == "d_legacy_qqq"
+    assert body["aspect_ratio"] == "16:9"
+    assert body["duration_target_sec"] == 240
+    assert body["style"] == "写实电影质感" and body["episodes_target"] == 36
+    assert any("既有项目" in x for x in body["creation_notes"])
+
+
+@pytest.mark.asyncio
+async def test_novel_branch_overrides_unchanged(_isolate_data_dir, admin_token):
+    """小说分支行为不动：overrides 仍按原字段合并。"""
+    item_id = await _seed_item()
+    async with _client(admin_token) as c:
+        r = await c.post(f"/api/inspirations/{item_id}/create", json={
+            "target_type": "novel",
+            "overrides": {"target_chapters": 40, "words_per_chapter": 3000},
+        })
+        assert r.status_code == 200, r.text
+        job_id = r.json()["project_id"]
+    from backend.app.db.session import get_session_factory
+    async with get_session_factory()() as s:
+        job = await s.get(CreationJob, job_id)
+    params = json.loads(job.payload_json or "{}").get("params", {})
+    assert params["target_chapters"] == 40 and params["words_per_chapter"] == 3000
