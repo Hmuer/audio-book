@@ -15,7 +15,7 @@ import {
 import { formatDateTime, relativeTime } from '@/lib/time';
 import {
   STEPS, canRunStage, dramaErrInfo, episodeStatusMeta, explainConflict, fmtMoney,
-  isBudgetExhausted, isShotVideoReady, projectProgressPct, projectStatusMeta, shotStatusMeta,
+  isBudgetExhausted, isShotDialogueFailed, isShotVideoReady, projectProgressPct, projectStatusMeta, shotStatusMeta,
   shotsReadyRatio, stageLabel, stageReachedIndex, taskStatusMeta, toneChipStyle, videoStatusMeta,
   isProjectStage, assetKindLabel, roleTypeLabel, sourceLabel, isFieldLocked, stageActionLabel,
   GLOBAL_TABS, EPISODE_TABS, WORKSPACES, buildWorkbenchHash, resolvePromptView,
@@ -1169,6 +1169,12 @@ export default function DramaWorkbenchPage({ id, vol, ep, stage, globalTab }: {
             <div key={s.id} className="glass-panel px-3.5 py-2.5 flex items-center gap-3 flex-wrap">
               <span className="text-[11px] text-ink-500 tabular-nums w-8">#{s.idx}</span>
               <Chip {...shotStatusMeta(s.video_status)} />
+              {/* 有视频、只是台词未通过：明确标出「有视频」，别和空镜混在一起 */}
+              {isShotDialogueFailed(s.video_status) && (
+                <span className="text-[10.5px] shrink-0" style={{ color: 'rgb(var(--status-error-fg))' }}>
+                  有视频 · 只需重跑此镜
+                </span>
+              )}
               <span className="text-[12px] text-ink-600 min-w-0 flex-1 truncate" title={s.scene_desc}>{s.scene_desc}</span>
               {videoActive && (
                 <>

@@ -67,8 +67,14 @@ export function isShotVideoReady(s?: string | null): boolean {
 }
 
 /**
- * 镜产物状态：pending / ready / dialogue_warn / failed / stale / skipped / submitted / rendering
+ * 镜产物状态：pending / ready / dialogue_warn / dialogue_failed / failed / stale / skipped / submitted / rendering
  * `title` 供 Chip 的 tooltip 使用。
+ *
+ * 三档台词相关状态必须互异（后端 W110 两档护栏）：
+ *   ready           绿 · 已生成
+ *   dialogue_warn   警告色 · 已生成（台词告警）· 算已生成，照常出片
+ *   dialogue_failed 红 · 已生成（台词未通过）· 不算已生成，但**有视频**，
+ *                   需手动重跑该镜而非整集重跑（整集重跑会二次花钱）
  */
 export function shotStatusMeta(s?: string | null): { label: string; tone: Tone; title?: string } {
   if (s === 'ready') return { label: '已生成', tone: 'ok' };
@@ -79,11 +85,26 @@ export function shotStatusMeta(s?: string | null): { label: string; tone: Tone; 
       title: '台词覆盖率偏低，可能是识别误差；已正常出片与合成',
     };
   }
+  if (s === 'dialogue_failed') {
+    return {
+      label: '已生成（台词未通过）',
+      tone: 'bad',
+      title: '视频已生成但台词覆盖过低，需手动重跑该镜，不要整集重跑',
+    };
+  }
   if (s === 'failed') return { label: '失败', tone: 'bad' };
   if (s === 'stale') return { label: '待重生成', tone: 'warn' };
   if (s === 'skipped') return { label: '已跳过', tone: 'muted' };
   if (s === 'submitted' || s === 'rendering') return { label: '生成中', tone: 'synth' };
   return { label: '未生成', tone: 'muted' };
+}
+
+/**
+ * 镜级视频「已生成但台词未通过」：视频文件在、只是台词闸门判定不合格。
+ * 不计入进度（与后端 failed 档一致），但界面上不能与「空镜 / 未生成」混为一谈。
+ */
+export function isShotDialogueFailed(s?: string | null): boolean {
+  return String(s || '') === 'dialogue_failed';
 }
 
 /** 任务状态：queued / running / success / failed / cancelled / blocked */

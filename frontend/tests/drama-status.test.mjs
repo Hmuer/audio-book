@@ -54,6 +54,7 @@ const VIDEO_READY_STATUSES = ['ready', 'dialogue_warn'];
 function isShotVideoReady(s) {
   return VIDEO_READY_STATUSES.includes(String(s || ''));
 }
+function isShotDialogueFailed(s) { return String(s || '') === 'dialogue_failed'; }
 function shotStatusMeta(s) {
   if (s === 'ready') return { label: '已生成', tone: 'ok' };
   if (s === 'dialogue_warn') {
@@ -61,6 +62,13 @@ function shotStatusMeta(s) {
       label: '已生成（台词告警）',
       tone: 'warn',
       title: '台词覆盖率偏低，可能是识别误差；已正常出片与合成',
+    };
+  }
+  if (s === 'dialogue_failed') {
+    return {
+      label: '已生成（台词未通过）',
+      tone: 'bad',
+      title: '视频已生成但台词覆盖过低，需手动重跑该镜，不要整集重跑',
     };
   }
   if (s === 'failed') return { label: '失败', tone: 'bad' };
@@ -227,6 +235,63 @@ test('dialogue_warn：进度与可用性上与 ready 同权', () => {
   ok(!isShotVideoReady('dialogue_failed'), 'dialogue_failed 是失败档，不算已生成');
   ok(!isShotVideoReady(null));
   ok(!isShotVideoReady(undefined));
+});
+
+// ---- dialogue_failed（W115：视频已生成但台词未通过） ----
+test('dialogue_failed：文案「已生成（台词未通过）」+ 红色', () => {
+  const m = shotStatusMeta('dialogue_failed');
+  strictEqual(m.label, '已生成（台词未通过）');
+  strictEqual(m.tone, 'bad');
+});
+
+test('dialogue_failed：tooltip 写清「手动重跑该镜、不要整集重跑」', () => {
+  const m = shotStatusMeta('dialogue_failed');
+  ok(typeof m.title === 'string' && m.title.length > 0, '应带 tooltip');
+  ok(m.title.includes('需手动重跑该镜'), `tooltip 应提示手动重跑该镜：${m.title}`);
+  ok(m.title.includes('不要整集重跑'), `tooltip 应提示不要整集重跑：${m.title}`);
+});
+
+test('三档互异：ready / dialogue_warn / dialogue_failed 文案与颜色都不相同', () => {
+  const ready = shotStatusMeta('ready');
+  const warn = shotStatusMeta('dialogue_warn');
+  const failed = shotStatusMeta('dialogue_failed');
+  const labels = new Set([ready.label, warn.label, failed.label]);
+  strictEqual(labels.size, 3, '三档文案必须互异');
+  strictEqual(ready.tone, 'ok');
+  strictEqual(warn.tone, 'warn');
+  strictEqual(failed.tone, 'bad');
+  ok(warn.tone !== failed.tone, '告警色与失败红必须区分');
+  ok(ready.tone !== failed.tone);
+});
+
+test('dialogue_failed：不算已生成（与后端 failed 档一致）', () => {
+  ok(!isShotVideoReady('dialogue_failed'));
+  ok(isShotVideoReady('ready'));
+  ok(isShotVideoReady('dialogue_warn'));
+});
+
+test('dialogue_failed：与「空镜/未生成」可区分', () => {
+  const df = shotStatusMeta('dialogue_failed');
+  const pending = shotStatusMeta('pending');
+  const failed = shotStatusMeta('failed');
+  ok(df.label !== pending.label, '不能与未生成混为一谈');
+  ok(df.label !== failed.label, '与真失败（无视频）也要区分');
+  ok(df.label.includes('已生成'), '文案要点明视频已生成');
+  ok(isShotDialogueFailed('dialogue_failed'));
+  ok(!isShotDialogueFailed('dialogue_warn'));
+  ok(!isShotDialogueFailed('failed'));
+  ok(!isShotDialogueFailed(null));
+});
+
+test('dialogue_failed：进度计数把它排除在「视频就绪」之外', () => {
+  const shots = [
+    { video_status: 'ready' },
+    { video_status: 'dialogue_warn' },
+    { video_status: 'dialogue_failed' },
+    { video_status: 'failed' },
+  ];
+  const readyCount = shots.filter(s => isShotVideoReady(s.video_status)).length;
+  strictEqual(readyCount, 2, '只算 ready + dialogue_warn');
 });
 
 test('dialogue_warn：进度计数把两档都算进「视频就绪」', () => {
