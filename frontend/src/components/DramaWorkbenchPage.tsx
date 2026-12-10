@@ -1784,13 +1784,46 @@ function ComposeOutputs({ ep, videoActive, canFull, push }: {
     }
   };
 
+  const [dlBusy, setDlBusy] = useState<'storyboard' | 'full' | null>(null);
+
+  /**
+   * 成片下载：先换短时效票据，再用 <a href> 走浏览器原生下载（有进度、可续传）。
+   * 旧方案是整文件 fetch 成 Blob 后才触发保存，24MB 要等全部传完才出现下载任务。
+   * ticket 接口未上线（404/501）时回退旧方案，保证功能不中断。
+   */
   const download = async (variant: 'storyboard' | 'full') => {
-    if (!ep) return;
+    if (!ep || dlBusy) return;
+    const name = `第${ep.idx}集_${variant === 'storyboard' ? '图文版' : '完整版'}.mp4`;
+    setDlBusy(variant);
+    setErr('');
     try {
-      await api.dramaDownload(ep.id, variant, `第${ep.idx}集_${variant === 'storyboard' ? '图文版' : '完整版'}.mp4`);
-      push('success', '已开始下载');
+      let url: string;
+      try {
+        url = await api.dramaDownloadTicket(ep.id, variant);
+      } catch (e) {
+        const st = Number((e as any)?.status) || 0;
+        if (st === 404 || st === 501) {
+          // ticket 接口未上线：回退整文件 Blob 方案（无进度，但不中断功能）
+          await api.dramaDownload(ep.id, variant, name);
+          push('success', '已开始下载');
+          return;
+        }
+        throw e;
+      }
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = name;
+      a.rel = 'noopener';
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      push('success', '已开始下载', '可在浏览器下载栏查看进度');
     } catch (e) {
-      push('error', '下载失败', errMsg(e));
+      const msg = errMsg(e);
+      setErr(msg);
+      push('error', '下载失败', msg);
+    } finally {
+      setDlBusy(null);
     }
   };
 
@@ -1816,7 +1849,10 @@ function ComposeOutputs({ ep, videoActive, canFull, push }: {
               {sbUrl
                 ? <video src={sbUrl} controls className="w-full max-h-[320px] bg-black" style={{ borderRadius: 'var(--radius-xs)' }} />
                 : <button className="btn-ghost w-full !py-1.5 text-[11.5px]" onClick={() => loadPreview('storyboard')}>加载预览</button>}
-              <button className="btn-primary w-full !py-1.5 text-[11.5px]" onClick={() => download('storyboard')}>下载图文版 MP4</button>
+              <button type="button" className="btn-primary w-full !py-1.5 text-[11.5px]"
+                disabled={dlBusy !== null} onClick={() => download('storyboard')}>
+                {dlBusy === 'storyboard' ? '准备下载…' : '下载图文版 MP4'}
+              </button>
             </>
           ) : (
             <div className="py-4 text-center text-[11px] text-ink-500">合成后可预览与下载</div>
@@ -1838,7 +1874,10 @@ function ComposeOutputs({ ep, videoActive, canFull, push }: {
               {fullUrl
                 ? <video src={fullUrl} controls className="w-full max-h-[320px] bg-black" style={{ borderRadius: 'var(--radius-xs)' }} />
                 : <button className="btn-ghost w-full !py-1.5 text-[11.5px]" onClick={() => loadPreview('full')}>加载预览</button>}
-              <button className="btn-primary w-full !py-1.5 text-[11.5px]" onClick={() => download('full')}>下载完整版 MP4</button>
+              <button type="button" className="btn-primary w-full !py-1.5 text-[11.5px]"
+                disabled={dlBusy !== null} onClick={() => download('full')}>
+                {dlBusy === 'full' ? '准备下载…' : '下载完整版 MP4'}
+              </button>
             </>
           )}
         </div>

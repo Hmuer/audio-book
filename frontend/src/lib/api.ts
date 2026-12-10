@@ -879,9 +879,25 @@ export const api = {
     _fetch<DramaProject>(`/api/drama/projects/${encodeURIComponent(id)}/unblock`, { method: 'POST' }),
   dramaCancelTask: (taskId: string) =>
     _fetch<{ task_id: string; status: string }>(`/api/drama/tasks/${encodeURIComponent(taskId)}/cancel`, { method: 'POST' }),
-  // 成片下载（本地 FileResponse / 对象存储 302）：必须带鉴权头，走 blob 保存
+  // 成片下载（旧方案：整文件 fetch 成 Blob 再触发保存；无进度、不可续传）
+  // 保留给 ticket 接口未上线时回退，以及其它调用方使用
   dramaDownload: (epId: string, variant: 'storyboard' | 'full', fallbackName: string) =>
     downloadAuthed(`/api/drama/episodes/${encodeURIComponent(epId)}/download?variant=${variant}`, fallbackName),
+  /**
+   * 成片下载票据：POST 换一张短时效（60s）直链 url，浏览器 <a href> 可原生流式下载
+   * （有进度、可续传，无需 Authorization 头）。
+   * 返回后端给的 url 原样（相对路径或绝对 URL 均可直接赋给 a.href）。
+   * 接口未上线时后端返回 404/501，错误对象带 status，调用方据此回退旧方案。
+   */
+  dramaDownloadTicket: async (epId: string, variant: 'storyboard' | 'full'): Promise<string> => {
+    const d = await _fetch<{ url: string; expires_in?: number }>(
+      `/api/drama/episodes/${encodeURIComponent(epId)}/download-ticket?variant=${variant}`,
+      { method: 'POST' },
+    );
+    const url = String(d?.url || '');
+    if (!url) throw new Error('下载票据响应缺少 url');
+    return url;
+  },
   // 成片内联预览：同一个 download 接口取字节转 Blob URL，交给 <video> 播放
   dramaPreviewUrl: (epId: string, variant: 'storyboard' | 'full') =>
     fetchMediaObjectUrl(`/api/drama/episodes/${encodeURIComponent(epId)}/download?variant=${variant}`),
