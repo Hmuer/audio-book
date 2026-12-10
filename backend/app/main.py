@@ -19,7 +19,7 @@ from .api.agent_routes import router as agent_router
 from .api.daily_routes import router as daily_router, public_router as daily_public_router
 from .api.novel_routes import router as novel_router, public_router as novel_public_router
 from .api.inspiration_routes import router as inspiration_router
-from .api.drama_routes import router as drama_router
+from .api.drama_routes import router as drama_router, ticket_router as drama_ticket_router
 from .services.auth import seed_admin_user
 
 # ---------------------------------------------------------------------------
@@ -368,6 +368,8 @@ app.include_router(novel_router)
 app.include_router(inspiration_router)
 # 漫剧草稿（浏览器 JWT）
 app.include_router(drama_router)
+# 下载票据路由：浏览器 <a href> 无法带 Authorization，入口自行校验 ticket/Bearer
+app.include_router(drama_ticket_router)
 app.include_router(api_router)
 
 # /media -> audio files（鉴权 + Range 支持）

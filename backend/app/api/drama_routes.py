@@ -1,14 +1,20 @@
 """AI 漫剧 REST 路由（§7 全部 13 组接口）。"""
 from __future__ import annotations
 
+import base64
+import hashlib
+import hmac
+import json
 import logging
 import shutil
+import time
 import urllib.parse
 from datetime import UTC, datetime
 from pathlib import Path
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import FileResponse, RedirectResponse, Response
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field
 from sqlalchemy import delete, func, select, update
 
@@ -42,6 +48,13 @@ logger = logging.getLogger(__name__)
 router = APIRouter(
     prefix="/api/drama", tags=["drama"], dependencies=[Depends(get_current_user)]
 )
+# 下载路由单独挂：浏览器 <a href> 无法带 Authorization 头，入口自己校验 ticket 或 Bearer。
+# 其余 /api/drama 路由仍由上面 router 的全局登录依赖保护。
+ticket_router = APIRouter(prefix="/api/drama", tags=["drama"])
+_optional_bearer = HTTPBearer(auto_error=False)
+
+_DOWNLOAD_TICKET_TTL = 60
+_DOWNLOAD_VARIANTS = ("storyboard", "full")
 
 
 def _utcnow() -> datetime:
@@ -999,20 +1012,71 @@ async def cancel_task(task_id: str, user: User = Depends(get_current_user)):
 # 7.8 产物访问
 # =====================================================================
 
-@router.get("/episodes/{ep_id}/download")
-async def download_episode(ep_id: str, variant: str = Query(default="storyboard", pattern="^(storyboard|full)$"),
-                           user: User = Depends(get_current_user)):
+def _ticket_key() -> bytes:
+    """下载票据 HMAC 密钥：复用 JWT_SECRET，派生专用 key，不硬编码。"""
+    secret = str(getattr(settings, "JWT_SECRET", "") or "")
+    if not secret:
+        raise HTTPException(500, "服务端未配置 JWT_SECRET，无法签发下载票据")
+    return hashlib.sha256(("drama-download-ticket:" + secret).encode("utf-8")).digest()
+
+
+def _make_download_ticket(ep_id: str, variant: str, ttl: int = _DOWNLOAD_TICKET_TTL) -> str:
+    payload = json.dumps(
+        {"ep": ep_id, "v": variant, "exp": int(time.time()) + int(ttl)},
+        ensure_ascii=False, separators=(",", ":"),
+    ).encode("utf-8")
+    body = base64.urlsafe_b64encode(payload).decode("ascii").rstrip("=")
+    sig = hmac.new(_ticket_key(), body.encode("ascii"), hashlib.sha256).hexdigest()
+    return f"{body}.{sig}"
+
+
+def _validate_download_ticket(ticket: str, ep_id: str, variant: str) -> None:
+    try:
+        body, sig = (ticket or "").split(".", 1)
+    except ValueError:
+        raise HTTPException(403, "下载票据无效") from None
+    expected = hmac.new(_ticket_key(), body.encode("ascii"), hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(sig, expected):
+        raise HTTPException(403, "下载票据签名不符")
+    try:
+        padded = body + "=" * (-len(body) % 4)
+        data = json.loads(base64.urlsafe_b64decode(padded.encode("ascii")))
+    except (ValueError, TypeError):
+        raise HTTPException(403, "下载票据内容无效") from None
+    if data.get("ep") != ep_id or data.get("v") != variant:
+        raise HTTPException(403, "下载票据与目标集/版本不匹配")
+    if int(data.get("exp") or 0) < int(time.time()):
+        raise HTTPException(403, "下载票据已过期")
+
+
+@router.post("/episodes/{ep_id}/download-ticket")
+async def create_download_ticket(
+    ep_id: str, variant: str = Query(default="storyboard", pattern="^(storyboard|full)$"),
+    user: User = Depends(get_current_user),
+):
+    """短时效下载票据（60s）：给浏览器 <a href> 原生下载用，可流式/带进度。"""
     factory = get_session_factory()
     async with factory() as s:
         ep = await _get_episode_checked(s, ep_id, user)
-        project = await _get_checked(s, ep.drama_id, user)
-    local = Path(settings.DATA_DIR) / "drama" / project.id / "compose" / f"ep{ep_id[:8]}_{variant}.mp4"
+        await _get_checked(s, ep.drama_id, user)
+    if variant not in _DOWNLOAD_VARIANTS:
+        raise HTTPException(422, "variant 不支持")
+    ticket = _make_download_ticket(ep_id, variant)
+    return {
+        "url": f"/api/drama/episodes/{ep_id}/download?variant={variant}&ticket={ticket}",
+        "expires_in": _DOWNLOAD_TICKET_TTL,
+    }
+
+
+async def _download_response(ep: DramaEpisode, project: DramaProject,
+                             variant: str):
+    local = Path(settings.DATA_DIR) / "drama" / project.id / "compose" / f"ep{ep.id[:8]}_{variant}.mp4"
     if local.is_file():
         return FileResponse(str(local), media_type="video/mp4",
                             filename=f"ep{ep.idx}_{variant}.mp4")
     # 本地缺失 → 优先按 DB 归档 key 回源；再试按 variant 推导的规范 key（历史数据）
     canonical = drama_archive.object_key(
-        project.id, "compose", f"ep{ep_id[:8]}_{variant}.mp4",
+        project.id, "compose", f"ep{ep.id[:8]}_{variant}.mp4",
     )
     candidates = [ep.compose_key] if ep.compose_key and ep.compose_key == canonical else [canonical]
     if ep.compose_key and ep.compose_key not in candidates:
@@ -1024,11 +1088,37 @@ async def download_episode(ep_id: str, variant: str = Query(default="storyboard"
                                 filename=f"ep{ep.idx}_{variant}.mp4")
     # 兼容历史 media_key（含 S3_PREFIX）的签名直链
     storage = get_storage()
-    key = media_key(f"drama/{project.id}", "compose", f"ep{ep_id[:8]}_{variant}.mp4")
+    key = media_key(f"drama/{project.id}", "compose", f"ep{ep.id[:8]}_{variant}.mp4")
     url = storage.url(key, filename=f"ep{ep.idx}_{variant}.mp4", disposition="attachment")
     if url:
         return RedirectResponse(url=url)
     raise HTTPException(404, "产物不存在，请先生成")
+
+
+@ticket_router.get("/episodes/{ep_id}/download")
+async def download_episode(
+    ep_id: str,
+    variant: str = Query(default="storyboard", pattern="^(storyboard|full)$"),
+    ticket: str | None = Query(default=None),
+    token: str | None = Query(default=None),
+    creds: HTTPAuthorizationCredentials | None = Depends(_optional_bearer),
+):
+    """下载成片：有效 ticket 与 Bearer 登录二选一（旧 Bearer 路径行为不变）。"""
+    factory = get_session_factory()
+    async with factory() as s:
+        if ticket:
+            _validate_download_ticket(ticket, ep_id, variant)
+            ep = await s.get(DramaEpisode, ep_id)
+            if ep is None:
+                raise HTTPException(404, "集不存在")
+            project = await s.get(DramaProject, ep.drama_id)
+            if project is None:
+                raise HTTPException(404, "漫剧项目不存在")
+        else:
+            user = await get_current_user(creds=creds, token=token)
+            ep = await _get_episode_checked(s, ep_id, user)
+            project = await _get_checked(s, ep.drama_id, user)
+    return await _download_response(ep, project, variant)
 
 
 @router.post("/projects/{drama_id}/cleanup-local")
