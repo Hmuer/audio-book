@@ -1301,9 +1301,9 @@ export default function DramaWorkbenchPage({ id, vol, ep, stage, globalTab }: {
           style={{ background: 'rgba(var(--status-info-bg),0.06)', borderColor: 'rgba(var(--status-info-bg),0.35)' }}>
           <span className="badge-dot shrink-0 mt-1" style={{ background: 'rgb(var(--status-info-dot))' }} />
           <div className="flex-1 min-w-0 space-y-1">
-            <div className="text-ink-700">
-              已按产品规则创建{creation.line ? `：${creation.line}` : ''}
-            </div>
+            {creation.line && (
+              <div className="text-ink-700">已按产品规则创建：{creation.line}</div>
+            )}
             {creation.notes.map((n, i) => (
               <div key={i} className="text-[11.5px] text-ink-500 leading-5">{n}</div>
             ))}

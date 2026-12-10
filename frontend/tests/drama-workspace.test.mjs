@@ -405,6 +405,68 @@ test('创建响应：脏值不崩（空串 / 非法时长 / notes 非数组）',
   strictEqual(c3.duration, null, '0 视为未提供');
 });
 
+// --- mirror: durationRisk ---
+const MODEL_STABLE_DURATION_SEC = 120;
+const DURATION_TOLERANCE_PCT = 10;
+function durationRisk(sec) {
+  const base = '当前剧本模型稳定产出约 120 秒；设置更长可能触发时长自检、连续失败。需要更长建议先换更强的剧本模型。';
+  const n = Number(sec);
+  const over = Number.isFinite(n) && n > MODEL_STABLE_DURATION_SEC;
+  if (!over) return { over: false, gapPct: 0, base, warn: '', afterCreate: null };
+  const gap = Math.round(((n - MODEL_STABLE_DURATION_SEC) / n) * 100);
+  return {
+    over: true, gapPct: gap, base,
+    warn: `预计会被拦：模型产出约 ${MODEL_STABLE_DURATION_SEC} 秒，缺口 ${gap}% 超过 ${DURATION_TOLERANCE_PCT}% 容忍度`,
+    afterCreate: (s) => `已按 ${s} 秒创建；若剧本阶段连续失败，请把目标时长调回 ${MODEL_STABLE_DURATION_SEC} 秒或换模型`,
+  };
+}
+
+test('时长提示：≤120 为普通文案、无警告、不提醒', () => {
+  for (const v of [30, 90, 120]) {
+    const r = durationRisk(v);
+    strictEqual(r.over, false, `${v} 秒不应触发警告`);
+    strictEqual(r.gapPct, 0);
+    strictEqual(r.warn, '');
+    strictEqual(r.afterCreate, null);
+    ok(r.base.includes('稳定产出约 120 秒'), '常驻说明应提及模型稳定产出');
+    ok(r.base.includes('换更强的剧本模型'));
+  }
+});
+
+test('时长提示：>120 追加警告文案与缺口百分比', () => {
+  const r = durationRisk(240);
+  strictEqual(r.over, true);
+  strictEqual(r.gapPct, 50, '(240-120)/240 = 50%');
+  ok(r.warn.includes('预计会被拦'), r.warn);
+  ok(r.warn.includes('缺口 50%'), r.warn);
+  ok(r.warn.includes('超过 10% 容忍度'), r.warn);
+  ok(r.base === durationRisk(90).base, '常驻文案不变，只追加警告');
+});
+
+test('时长提示：缺口口径与后端 deviation 一致（(target-actual)/target）', () => {
+  strictEqual(durationRisk(150).gapPct, 20);   // 30/150
+  strictEqual(durationRisk(133).gapPct, 10);   // 13/133 ≈ 9.8% → 10
+  strictEqual(durationRisk(121).gapPct, 1);    // 1/121 ≈ 0.8% → 1
+  strictEqual(durationRisk(600).gapPct, 80);   // 480/600
+});
+
+test('时长提示：提交不被阻断（afterCreate 只提示不拦截）', () => {
+  const r = durationRisk(240);
+  strictEqual(typeof r.afterCreate, 'function');
+  const msg = r.afterCreate(240);
+  ok(msg.includes('已按 240 秒创建'), msg);
+  ok(msg.includes('调回 120 秒'), msg);
+  ok(msg.includes('换模型'), msg);
+  // 非阻断：risk 本身不产生任何"禁止提交"信号，over=true 仍可创建
+  strictEqual(r.over, true);
+});
+
+test('时长提示：非法值不触发警告', () => {
+  for (const bad of [NaN, 'abc', null, undefined, '']) {
+    strictEqual(durationRisk(bad).over, false);
+  }
+});
+
 test('灵感导入时长预填：默认 120、封顶 120、下限 30', () => {
   strictEqual(creationDurationFromPayload(null), 120);
   strictEqual(creationDurationFromPayload(''), 120);

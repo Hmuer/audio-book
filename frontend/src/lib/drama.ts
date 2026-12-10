@@ -608,6 +608,50 @@ export function creationDurationFromPayload(raw: unknown): number {
   return Math.max(MIN, Math.min(CAP, Math.round(n)));
 }
 
+/* ---------- 手动新建：单集时长 >120 的后果提示（非阻断） ---------- */
+
+/** 当前剧本模型稳定产出的时长（秒） */
+export const MODEL_STABLE_DURATION_SEC = 120;
+/** 后端时长自检的放行区间：缺口 10%–15% 才按实际回写，超过即连拦失败 */
+export const DURATION_TOLERANCE_PCT = 10;
+
+export interface DurationRisk {
+  /** 是否超过模型稳定产出（需要给警告） */
+  over: boolean;
+  /** 缺口百分比（相对目标时长，与后端 deviation 同口径）；未超为 0 */
+  gapPct: number;
+  /** 常驻说明文案 */
+  base: string;
+  /** 超限时追加的警告文案；未超为空串 */
+  warn: string;
+  /** 提交成功后的提醒；未超为 null */
+  afterCreate: ((sec: number) => string) | null;
+}
+
+/**
+ * 单集时长风险提示（纯展示，不阻断提交）。
+ *
+ * 手动新建按用户填的值建项目（后端不封顶），但当前剧本模型稳定只产出约 120 秒；
+ * 目标更长时成片时长自检会在缺口处连拦 3 次并失败（兜底只在 10%–15% 缺口放行）。
+ * 缺口口径与后端一致：deviation = (target - actual) / target。
+ */
+export function durationRisk(sec: unknown): DurationRisk {
+  const base = '当前剧本模型稳定产出约 120 秒；设置更长可能触发时长自检、连续失败。需要更长建议先换更强的剧本模型。';
+  const n = Number(sec);
+  const over = Number.isFinite(n) && n > MODEL_STABLE_DURATION_SEC;
+  if (!over) {
+    return { over: false, gapPct: 0, base, warn: '', afterCreate: null };
+  }
+  const gap = Math.round(((n - MODEL_STABLE_DURATION_SEC) / n) * 100);
+  return {
+    over: true,
+    gapPct: gap,
+    base,
+    warn: `预计会被拦：模型产出约 ${MODEL_STABLE_DURATION_SEC} 秒，缺口 ${gap}% 超过 ${DURATION_TOLERANCE_PCT}% 容忍度`,
+    afterCreate: (s: number) => `已按 ${s} 秒创建；若剧本阶段连续失败，请把目标时长调回 ${MODEL_STABLE_DURATION_SEC} 秒或换模型`,
+  };
+}
+
 /* ---------- 创建结果暂存：详情页创建后立即跳工作台，说明不能随 toast 一起消失 ---------- */
 
 const CREATION_STASH_KEY = 'drama:creation-result';

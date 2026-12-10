@@ -4,7 +4,7 @@ import { useEffect, useMemo, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { api, type DramaProject, type DramaVoiceOption, type InspirationListItem } from '@/lib/api';
 import { genresForAudience, subsOf, NOVEL_GENRES, type Audience } from '@/lib/novelGenres';
-import { creationDurationFromPayload, dramaErrInfo } from '@/lib/drama';
+import { creationDurationFromPayload, dramaErrInfo, durationRisk, stashCreationResult } from '@/lib/drama';
 
 /* ============================================================
    新建漫剧项目弹窗（PS §5.2）
@@ -60,6 +60,8 @@ export default function CreateDramaDialog({ open, onClose, onCreated, push }: Pr
   const options = useMemo(() => genresForAudience(audience), [audience]);
   const subs = subsOf(genre);
   const finalStyle = style === STYLE_CUSTOM ? (customStyle.trim() || STYLES[0]) : style;
+  // 单集时长风险提示：非阻断，只如实告知后果（后端按用户填的值建，不封顶）
+  const durRisk = durationRisk(durationSec);
 
   // 打开时重置为默认态并按需拉最近灵感
   useEffect(() => {
@@ -197,6 +199,18 @@ export default function CreateDramaDialog({ open, onClose, onCreated, push }: Pr
     try {
       const project = await api.dramaCreate(body);
       const idem = !!project.idempotent;
+      // 时长超过模型稳定产出：不拦，但如实提醒后续可能连续失败（幂等命中不提醒，项目并非本次新建）
+      const realDur = Number(project?.duration_target_sec ?? dur);
+      if (!idem && Number.isFinite(realDur) && realDur > 120) {
+        const r = durationRisk(realDur);
+        if (r.afterCreate) {
+          const msg = r.afterCreate(Math.round(realDur));
+          push('info', '已按你的设置创建', msg);
+          // toast 随列表页卸载而消失（创建后立即跳工作台），所以再暂存一份，
+          // 由工作台顶部横幅展示一次，确保提醒真的被看到
+          stashCreationResult(project.id, { aspect: null, duration: null, notes: [msg], line: null });
+        }
+      }
       onCreated(project, idem);
     } catch (e) {
       const info = dramaErrInfo(e);
@@ -371,6 +385,12 @@ export default function CreateDramaDialog({ open, onClose, onCreated, push }: Pr
               <label className={label}>单集时长（秒）</label>
               <input type="number" className="input" min={30} max={600} step={5} value={durationSec}
                 onChange={e => setDurationSec(Number(e.target.value) || 90)} disabled={busy} />
+              {/* 常驻说明；超过 120 秒变警告色并追加缺口提示（不阻断提交） */}
+              <div className="mt-1 text-[10.5px] leading-4"
+                style={{ color: durRisk.over ? 'rgb(var(--status-warn-fg))' : 'rgb(var(--ink-500))' }}>
+                {durRisk.base}
+                {durRisk.over && <span className="block mt-0.5 font-medium">{durRisk.warn}</span>}
+              </div>
             </div>
             <div>
               <label className={label}>画幅</label>
