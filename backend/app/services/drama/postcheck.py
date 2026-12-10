@@ -1,0 +1,430 @@
+"""成片体检（W106）：合成完成后对最终 MP4 做确定性的结构与质量检查。
+
+阈值来自 EP1/EP2 + 基准片的实测标定（2026-12-10）：
+
+| # | 检查 | 拦截级 | 告警级 |
+| B1 流完整性 | h264+aac 都在、尺寸对、全程 decode 0 error | — |
+| B2 时长契约 | 实际与计划偏差 >10% | >5% |
+| B3 纯黑帧 | blackdetect 单段 ≥1.0s | ≥0.2s |
+| B4 音频 | 削波 max=0.0dB；总静音>30% 或单段≥3s | 单段 1–3s；均值 >-16 或 <-35dB |
+| B5 字幕带 | 首版不拦 | cue 中点抽 4 帧，字幕带 std>5 至少 3/4 |
+| B6 端到端转码 | ffmpeg -v error 非 0 退出 | — |
+
+三条纪律：
+1. 拦截级只放确定性损坏（解码错、流缺、时长崩、真削波）；质量启发式一律只告警。
+2. 阈值对已知好片留 2 倍余量：EP1 静音 1.1s、EP2 1.5s，所以单段 <3s 绝不拦。
+3. 默认纯报告模式（`DRAMA_POSTCHECK_BLOCK=false`），跑满 10 集后再谈升级拦截。
+"""
+from __future__ import annotations
+
+import json
+import logging
+import re
+import statistics
+import subprocess
+import time
+from datetime import UTC, datetime
+from pathlib import Path
+
+from ...core.config import settings
+
+logger = logging.getLogger(__name__)
+
+CHECK_VERSION = 1
+
+# B3 纯黑帧（秒）
+_BLACK_BLOCK_SECONDS = 1.0
+_BLACK_WARN_SECONDS = 0.2
+_BLACK_PIX_TH = 0.10
+# B4 音频
+_SILENCE_NOISE_DB = -50
+_SILENCE_MIN_SECONDS = 0.2
+_SILENCE_BLOCK_SECONDS = 3.0
+_SILENCE_WARN_SECONDS = 1.0
+_SILENCE_BLOCK_RATIO = 0.30
+_LOUDNESS_WARN_HIGH_DB = -16.0
+_LOUDNESS_WARN_LOW_DB = -35.0
+_CLIP_MAX_DB = -0.01  # volumedetect 满刻度报 0.0dB
+# B5 字幕带
+_SUBTITLE_BAND_RATIO = 0.20
+_SUBTITLE_BAND_STD = 5.0
+_SUBTITLE_BAND_SAMPLES = 4
+_SUBTITLE_BAND_MIN_OK = 3
+
+
+def postcheck_enabled() -> bool:
+    return bool(getattr(settings, "DRAMA_POSTCHECK_ENABLED", True))
+
+
+def postcheck_block_enabled() -> bool:
+    return bool(getattr(settings, "DRAMA_POSTCHECK_BLOCK", False))
+
+
+def _run(cmd: list[str], *, binary: bool = False) -> subprocess.CompletedProcess:
+    """统一跑 ffmpeg/ffprobe（测试可整体替换）。
+
+    binary=True 用于抽帧读原始像素：此时不能按文本解码（rawvideo 不是 UTF-8）。
+    """
+    return subprocess.run(cmd, capture_output=True, text=not binary)
+
+
+# ---------------------------------------------------------------------------
+# 各项检查
+# ---------------------------------------------------------------------------
+
+def check_streams(path: Path, w: int, h: int) -> dict:
+    """B1：h264 + aac 都在、尺寸对、全程解 0 error。"""
+    item = {"where": "B1 流完整性", "level": "pass", "block_reasons": [],
+            "warnings": [], "streams": {}, "decode_errors": ""}
+    proc = _run(["ffprobe", "-v", "error", "-show_entries",
+                 "stream=codec_type,codec_name,width,height", "-of", "json", str(path)])
+    try:
+        streams = json.loads(proc.stdout or "{}").get("streams") or []
+    except ValueError:
+        streams = []
+    kinds = {}
+    for st in streams:
+        kind = str(st.get("codec_type") or "")
+        kinds.setdefault(kind, str(st.get("codec_name") or ""))
+        if kind == "video":
+            item["streams"]["width"] = st.get("width")
+            item["streams"]["height"] = st.get("height")
+    item["streams"].update(kinds)
+    if kinds.get("video") != "h264":
+        item["block_reasons"].append(f"视频流缺失或不是 h264（实际 {kinds.get('video') or '无'}）")
+    if kinds.get("audio") != "aac":
+        item["block_reasons"].append(f"音频流缺失或不是 aac（实际 {kinds.get('audio') or '无'}）")
+    if (item["streams"].get("width"), item["streams"].get("height")) != (int(w), int(h)):
+        item["block_reasons"].append(
+            f"分辨率 {item['streams'].get('width')}x{item['streams'].get('height')} "
+            f"不等于 {int(w)}x{int(h)}"
+        )
+    # 全程解码：-v error 有任何输出即解码告警；非 0 退出即拦
+    dec = _run(["ffmpeg", "-v", "error", "-i", str(path), "-map", "0", "-f", "null", "-"])
+    err = (dec.stderr or "").strip()
+    item["decode_errors"] = err[:400]
+    if dec.returncode != 0:
+        item["block_reasons"].append(f"全程解码失败（退出码 {dec.returncode}）")
+    elif err:
+        item["warnings"].append(f"解码过程有错误输出：{err[:160]}")
+    item["level"] = "block" if item["block_reasons"] else (
+        "warn" if item["warnings"] else "pass")
+    return item
+
+
+def check_duration(path: Path, planned_seconds: float) -> dict:
+    """B2：实际时长 vs 计划时长。"""
+    item = {"where": "B2 时长契约", "level": "pass", "block_reasons": [],
+            "warnings": [], "planned_s": round(float(planned_seconds or 0), 3)}
+    proc = _run(["ffprobe", "-v", "error", "-show_entries", "format=duration",
+                 "-of", "default=nw=1:nk=1", str(path)])
+    try:
+        actual = float((proc.stdout or "").strip() or 0.0)
+    except ValueError:
+        actual = 0.0
+    item["actual_s"] = round(actual, 3)
+    if actual <= 0 or planned_seconds <= 0:
+        item["block_reasons"].append("时长无法读取")
+        item["level"] = "block"
+        return item
+    dev = abs(actual - planned_seconds) / planned_seconds
+    item["deviation"] = round(dev, 4)
+    if dev > 0.10:
+        item["block_reasons"].append(
+            f"实际 {actual:.2f}s 与计划 {planned_seconds:.2f}s 偏差 {dev:.1%}（>10%）"
+        )
+        item["level"] = "block"
+    elif dev > 0.05:
+        item["warnings"].append(
+            f"实际 {actual:.2f}s 与计划 {planned_seconds:.2f}s 偏差 {dev:.1%}（>5%）"
+        )
+        item["level"] = "warn"
+    return item
+
+
+def parse_blackdetect(stderr: str) -> list[float]:
+    """从 blackdetect 输出解析每段黑帧时长（秒）。"""
+    out: list[float] = []
+    for m in re.finditer(r"black_start:\S+\s+black_end:\S+\s+black_duration:(\S+)", stderr):
+        try:
+            out.append(float(m.group(1).rstrip("s")))
+        except ValueError:
+            continue
+    return out
+
+
+def parse_silencedetect(stderr: str) -> list[float]:
+    """从 silencedetect 输出解析每段静音时长；结尾未闭合的按 start 起未结束处理。"""
+    spans: list[float] = []
+    pending_start: float | None = None
+    for m in re.finditer(r"silence_(start|end):\s*(-?[0-9.]+)"
+                         r"(?:\s*\|\s*silence_duration:\s*(-?[0-9.]+))?", stderr):
+        if m.group(1) == "start":
+            pending_start = float(m.group(2))
+        else:
+            end = float(m.group(2))
+            if pending_start is not None:
+                spans.append(max(0.0, end - pending_start))
+                pending_start = None
+    return spans
+
+
+def check_black(path: Path) -> dict:
+    """B3：纯黑帧。单段 ≥1.0s 拦，≥0.2s 告警。"""
+    item = {"where": "B3 纯黑帧", "level": "pass", "block_reasons": [],
+            "warnings": [], "segments_s": []}
+    proc = _run(["ffmpeg", "-v", "info", "-i", str(path),
+                 "-vf", f"blackdetect=d=0.1:pix_th={_BLACK_PIX_TH}",
+                 "-an", "-f", "null", "-"])
+    spans = parse_blackdetect(proc.stderr or "")
+    item["segments_s"] = [round(x, 3) for x in spans]
+    item["max_s"] = round(max(spans), 3) if spans else 0.0
+    long_spans = [x for x in spans if x >= _BLACK_BLOCK_SECONDS]
+    warn_spans = [x for x in spans if _BLACK_WARN_SECONDS <= x < _BLACK_BLOCK_SECONDS]
+    if long_spans:
+        item["block_reasons"].append(f"纯黑帧单段最长 {max(long_spans):.2f}s（≥1.0s）")
+        item["level"] = "block"
+    elif warn_spans:
+        item["warnings"].append(
+            f"纯黑帧 {len(warn_spans)} 段（最长 {max(warn_spans):.2f}s，≥0.2s）"
+        )
+        item["level"] = "warn"
+    return item
+
+
+def parse_volumedetect(stderr: str) -> dict:
+    out = {}
+    for key, name in (("mean_volume", "mean_db"), ("max_volume", "max_db")):
+        m = re.search(rf"{key}:\s*(-?[0-9.]+) dB", stderr)
+        if m:
+            out[name] = float(m.group(1))
+    return out
+
+
+def check_audio(path: Path, duration_s: float) -> dict:
+    """B4：削波拦；总静音 >30% 或单段 ≥3s 拦；单段 1–3s 与均值异常告警。"""
+    item = {"where": "B4 音频", "level": "pass", "block_reasons": [],
+            "warnings": [], "silence_segments_s": []}
+
+    vol = _run(["ffmpeg", "-v", "info", "-i", str(path),
+                "-af", "volumedetect", "-vn", "-f", "null", "-"])
+    levels = parse_volumedetect(vol.stderr or "")
+    item.update({k: round(v, 2) for k, v in levels.items()})
+    max_db = levels.get("max_db")
+    if max_db is not None and max_db >= _CLIP_MAX_DB:
+        item["block_reasons"].append(f"音频削波（max_volume {max_db:.2f} dB，满刻度）")
+
+    sil = _run(["ffmpeg", "-v", "info", "-i", str(path),
+                "-af", f"silencedetect=noise={_SILENCE_NOISE_DB}dB:d={_SILENCE_MIN_SECONDS}",
+                "-vn", "-f", "null", "-"])
+    spans = parse_silencedetect(sil.stderr or "")
+    spans = [x for x in spans if _SILENCE_MIN_SECONDS <= x]
+    item["silence_segments_s"] = [round(x, 3) for x in spans]
+    total_silence = sum(spans)
+    item["silence_total_s"] = round(total_silence, 3)
+    ratio = (total_silence / duration_s) if duration_s > 0 else 0.0
+    item["silence_ratio"] = round(ratio, 4)
+
+    if spans and max(spans) >= _SILENCE_BLOCK_SECONDS:
+        item["block_reasons"].append(f"单段静音 {max(spans):.2f}s（≥3.0s）")
+    if ratio > _SILENCE_BLOCK_RATIO:
+        item["block_reasons"].append(f"总静音占比 {ratio:.1%}（>30%）")
+    warn_spans = [x for x in spans if _SILENCE_WARN_SECONDS <= x < _SILENCE_BLOCK_SECONDS]
+    if warn_spans:
+        item["warnings"].append(f"单段静音 {len(warn_spans)} 处（最长 {max(warn_spans):.2f}s）")
+    mean_db = levels.get("mean_db")
+    if mean_db is not None and (mean_db > _LOUDNESS_WARN_HIGH_DB
+                                or mean_db < _LOUDNESS_WARN_LOW_DB):
+        item["warnings"].append(
+            f"整体响度 {mean_db:.1f} dB（期望 {-35.0:.0f}–{-16.0:.0f} dB）"
+        )
+
+    if item["block_reasons"]:
+        item["level"] = "block"
+    elif item["warnings"]:
+        item["level"] = "warn"
+    return item
+
+
+def _band_std(path: Path, t_sec: float, w: int, h: int) -> float | None:
+    """抽一帧，算底部字幕带的灰度标准差（白字+描边会显著抬高）。"""
+    crop_h = max(2, int(int(h) * _SUBTITLE_BAND_RATIO))
+    proc = _run(["ffmpeg", "-v", "error", "-ss", f"{max(0.0, t_sec):.3f}",
+                 "-i", str(path), "-frames:v", "1", "-vf",
+                 f"crop={int(w)}:{crop_h}:0:{int(h) - crop_h},format=gray",
+                 "-f", "rawvideo", "-"], binary=True)
+    if proc.returncode != 0 or not proc.stdout:
+        return None
+    return float(statistics.pstdev(proc.stdout))
+
+
+def check_subtitle_band(path: Path, cues, w: int, h: int) -> dict:
+    """B5：cue 中点抽 4 帧看字幕带；首版不拦，std>5 至少 3/4 否则告警。
+
+    cues 必须是 ASR 对齐后的真实时间（由 compose 传入），不能是字数均分估算。
+    """
+    item = {"where": "B5 字幕带", "level": "pass", "block_reasons": [],
+            "warnings": [], "samples": []}
+    norm = [c for c in (cues or []) if int(c.get("end_ms") or 0) > int(c.get("start_ms") or 0)]
+    if not norm:
+        item["skipped"] = "无 cue（不检查）"
+        return item
+    n = len(norm)
+    picks = [norm[round(i * (n - 1) / (_SUBTITLE_BAND_SAMPLES - 1))]
+             for i in range(_SUBTITLE_BAND_SAMPLES)] if n >= _SUBTITLE_BAND_SAMPLES else norm
+    ok = 0
+    for cue in picks:
+        mid = (int(cue["start_ms"]) + int(cue["end_ms"])) / 2000.0
+        std = _band_std(path, mid, w, h)
+        ok_this = bool(std is not None and std > _SUBTITLE_BAND_STD)
+        item["samples"].append({"t_s": round(mid, 2),
+                                "std": None if std is None else round(std, 2),
+                                "has_subtitle": ok_this})
+        if ok_this:
+            ok += 1
+    item["ok"] = ok
+    item["total"] = len(picks)
+    if ok < _SUBTITLE_BAND_MIN_OK:
+        item["warnings"].append(
+            f"字幕带检测 {ok}/{len(picks)} 帧达标（阈值 std>{_SUBTITLE_BAND_STD}）"
+        )
+        item["level"] = "warn"
+    return item
+
+
+def check_transcode(path: Path) -> dict:
+    """B6：端到端重编码一次，非 0 退出即拦。"""
+    item = {"where": "B6 端到端转码", "level": "pass", "block_reasons": [],
+            "warnings": []}
+    proc = _run(["ffmpeg", "-v", "error", "-i", str(path),
+                 "-c:v", "libx264", "-preset", "ultrafast", "-crf", "28",
+                 "-c:a", "aac", "-f", "null", "-"])
+    item["returncode"] = proc.returncode
+    if proc.returncode != 0:
+        item["block_reasons"].append(
+            f"端到端转码失败（退出码 {proc.returncode}）：{(proc.stderr or '')[:160]}"
+        )
+        item["level"] = "block"
+    return item
+
+
+# ---------------------------------------------------------------------------
+# 汇总
+# ---------------------------------------------------------------------------
+
+def run_postcheck(video: str | Path, *, planned_seconds: float, cues=None,
+                  width: int = 720, height: int = 1280) -> dict:
+    """跑全部检查并返回报告（不写盘、不改库）。"""
+    path = Path(video)
+    result: dict = {
+        "version": CHECK_VERSION,
+        "video": path.name,
+        "checked_at": datetime.now(UTC).replace(tzinfo=None).isoformat(sep=" ", timespec="seconds"),
+        "planned_s": round(float(planned_seconds or 0), 3),
+        "checks": {},
+        "blocked": False,
+        "block_reasons": [],
+        "warnings": [],
+    }
+    if not path.is_file():
+        result.update(blocked=True, block_reasons=["成片文件不存在"])
+        result["checks"]["b1_streams"] = {
+            "where": "B1 流完整性", "level": "block",
+            "block_reasons": ["成片文件不存在"], "warnings": [],
+        }
+        return result
+
+    b1 = check_streams(path, width, height)
+    b2 = check_duration(path, result["planned_s"])
+    duration_s = float(b2.get("actual_s") or 0.0)
+    result["duration_s"] = duration_s
+    b3 = check_black(path)
+    b4 = check_audio(path, duration_s)
+    b5 = check_subtitle_band(path, cues, width, height)
+    b6 = check_transcode(path)
+
+    result["checks"] = {
+        "b1_streams": b1, "b2_duration": b2, "b3_black": b3,
+        "b4_audio": b4, "b5_subtitle_band": b5, "b6_transcode": b6,
+    }
+    for key in ("b1_streams", "b2_duration", "b3_black", "b4_audio",
+                "b5_subtitle_band", "b6_transcode"):
+        item = result["checks"][key]
+        result["block_reasons"].extend(f"{item['where']}：{x}" for x in item["block_reasons"])
+        result["warnings"].extend(f"{item['where']}：{x}" for x in item["warnings"])
+    result["blocked"] = bool(result["block_reasons"])
+    result["warning_count"] = len(result["warnings"])
+    return result
+
+
+def write_report(video: str | Path, result: dict) -> Path:
+    """写旁挂 `.check.json`（与 mp4 同名、随 mp4 一起归档）。"""
+    report = Path(video).with_suffix(".check.json")
+    report.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
+    return report
+
+
+def summarize(result: dict) -> str:
+    """一句话摘要（写日志 / episode.error）。"""
+    if result.get("blocked"):
+        return "成片体检未通过：" + "；".join(result.get("block_reasons") or [])[:400]
+    if result.get("warnings"):
+        return "成片体检有告警：" + "；".join(result.get("warnings") or [])[:400]
+    return "成片体检通过"
+
+
+async def record_result(episode_id: str, result: dict) -> None:
+    """把体检结论写 `episode.error`（**不改 status**，避免自动闭环把集卡死）。"""
+    from ...db.models import DramaEpisode
+    from ...db.session import get_session_factory
+
+    if not episode_id:
+        return
+    message = None
+    if result.get("blocked"):
+        message = summarize(result)
+    elif result.get("warnings"):
+        message = summarize(result)
+    if not message:
+        return
+    factory = get_session_factory()
+    async with factory() as s:
+        episode = await s.get(DramaEpisode, episode_id)
+        if episode is not None:
+            episode.error = message[:500]
+            await s.commit()
+
+
+async def maybe_postcheck(video: str | Path, *, episode_id: str,
+                          planned_seconds: float, cues=None,
+                          width: int = 720, height: int = 1280) -> dict | None:
+    """compose 调用入口：跑体检、写 `.check.json`、写 episode.error，按开关决定是否拦截。"""
+    if not postcheck_enabled():
+        return None
+    path = Path(video)
+    try:
+        result = run_postcheck(path, planned_seconds=planned_seconds, cues=cues,
+                               width=width, height=height)
+    except Exception as e:  # noqa: BLE001  体检自身异常绝不影响出片
+        logger.warning("[drama] 成片体检异常（跳过）video=%s: %s: %s",
+                       path.name, type(e).__name__, e)
+        return None
+
+    try:
+        report = write_report(path, result)
+    except OSError as e:  # noqa: BLE001
+        logger.warning("[drama] 体检报告写入失败 video=%s: %s", path.name, e)
+        report = None
+
+    level = "block" if result.get("blocked") else (
+        "warn" if result.get("warnings") else "pass")
+    log = logger.warning if level != "pass" else logger.info
+    log("[drama] 成片体检 %s video=%s dur=%.2fs blocked=%s warnings=%d report=%s",
+        level, path.name, float(result.get("duration_s") or 0.0),
+        result.get("blocked"), result.get("warning_count", 0),
+        report.name if report else "未写入")
+
+    await record_result(episode_id, result)
+    if result.get("blocked") and postcheck_block_enabled():
+        raise RuntimeError(summarize(result))
+    return result

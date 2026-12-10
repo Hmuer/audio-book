@@ -519,6 +519,10 @@ class Settings(BaseSettings):
     DRAMA_SUB_FONT_SIZE: int = 0
     DRAMA_SUB_MARGIN_V: int = 0
     DRAMA_SUB_MAX_CHARS: int = 0
+    # 成片体检（W106）：合成完成后做结构确定性检查（流/时长/黑帧/音频/字幕带/转码），
+    # 结果写旁挂 .check.json 并随成片归档。默认「纯报告」——只写 episode.error 不拦。
+    DRAMA_POSTCHECK_ENABLED: bool = True
+    DRAMA_POSTCHECK_BLOCK: bool = False
 
     # 漫剧图片/视频走哪个 provider：magpie（HTTP，默认）或 libtv（本地 CLI 画布，支持参考图）
     DRAMA_IMAGE_PROVIDER: str = "magpie"

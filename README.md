@@ -867,6 +867,16 @@ NOVEL_TTS_HOME="${NOVEL_TTS_HOME:-$HOME/.novel-tts}" \
   避免舍入累计漂移；SRT 与 ASS 共用同一份 cue。自检：ASR 时间轴与比例法差异 >1.5 秒记 warning。
   烧录后自检：取最长 cue 中点抽帧，底部 20% 灰度方差低于阈值（120）记 warning 不阻塞。
   开关 `DRAMA_BURN_SUBTITLES`（默认开）；关闭时行为与旧版一致（只写旁挂 SRT，不重编码）。
+- **成片体检（W106）**：合成完成、归档前对最终 MP4 跑确定性检查，结果写旁挂 `.check.json`
+  并**随成片一起归档**（`.srt`、`.ass` 也一并归档，不再只传 mp4）。检查项与阈值（EP1/EP2 + 基准片标定）：
+  **B1 流完整性**（h264+aac 都在、尺寸对、全程解码 0 error，任一缺失/报错即拦）；
+  **B2 时长契约**（实际 vs 计划 >10% 拦、>5% 告警）；**B3 纯黑帧**（blackdetect 单段 ≥1.0s 拦、≥0.2s 告警）；
+  **B4 音频**（削波 max=0.0dB 拦；总静音 >30% 或单段 ≥3s 拦；单段 1–3s、均值 >-16/< -35dB 告警——
+  EP1 1.1s / EP2 1.5s 静音只会告警，绝不误杀好片）；**B5 字幕带**（首版不拦：在 **ASR 真实时间**的
+  cue 中点抽 4 帧，底部字幕带 std>5 至少 3/4，否则告警）；**B6 端到端转码**（`ffmpeg -v error` 非 0 退出拦）。
+  纪律：拦截级只放确定性损坏，质量启发式只告警；开关 `DRAMA_POSTCHECK_ENABLED`（默认开）与
+  `DRAMA_POSTCHECK_BLOCK`（**默认关=纯报告模式**，先跑满 10 集再谈升级）。严重项写 `episode.error`
+  供前端显示，但**不改集状态**，避免自动闭环卡死。
 - **无视频降级**：`get_video()` 为空时 `video` stage 409「未配置视频模型」，
   集 `video_status=pending_model`；`compose` 在 `voiced` 状态直接出图文版（静帧 + 音轨 + 字幕）。
 - **视频模型（magpie `/v1/videos` 通道）**：激活厂商为 `magpie`（或 base_url 含 magpie）时启用，

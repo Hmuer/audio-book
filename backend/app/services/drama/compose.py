@@ -13,7 +13,7 @@ from ...core.config import settings
 from ...db.models import DramaShot
 from ...db.session import get_session_factory
 from ...core.mp3_util import mp3_duration_ms
-from . import dialogue_check
+from . import dialogue_check, postcheck
 from .archive import archive_in_background, set_episode_key
 from .util import jload
 
@@ -332,8 +332,12 @@ async def compose_storyboard_mp4(
         keywords = await _episode_keywords(drama_id)
         await asyncio.to_thread(_burn_subtitles, out, meta, w, h, keywords)
         await asyncio.to_thread(_verify_subtitle_burn, out, meta, w, h)
+    planned_s = sum(int(x.duration_sec or 5) for x in shots)
+    await postcheck.maybe_postcheck(out, episode_id=episode_id, planned_seconds=planned_s,
+                                    cues=meta, width=w, height=h)
     _finalize_compose(out, drama_id, episode_id, variant, aspect_ratio, shots,
-                      cues=[(c["start_ms"], c["end_ms"], c["text"]) for c in meta])
+                      cues=[(c["start_ms"], c["end_ms"], c["text"]) for c in meta],
+                      extra_files=[out.with_suffix(".ass"), out.with_suffix(".check.json")])
     return str(out)
 
 
@@ -720,8 +724,13 @@ def _finalize_compose(
     out: Path, drama_id: str, episode_id: str, variant: str,
     aspect_ratio: str, shots: list[DramaShot],
     cues: list[tuple[int, int, str]] | None = None,
+    extra_files: list[Path] | None = None,
 ) -> None:
-    """SRT + sidecar + 后台归档（图文版 / 完整版共用，行为与旧版一致）。"""
+    """SRT + sidecar + 后台归档（图文版 / 完整版共用）。
+
+    W106：除成片 mp4 外，把旁挂 `.srt`、`.ass`（烧字幕用）和 `.check.json`（体检报告）
+    一并归档到 COS —— 用户只拿到 mp4 会丢掉字幕与体检证据。
+    """
     if cues is None:
         cues = compute_cues(shots)
     srt = out.with_suffix(".srt")
@@ -740,6 +749,14 @@ def _finalize_compose(
         drama_id, "compose", out, filename=out.name,
         on_key=lambda k: set_episode_key(episode_id, k),
     )
+    # 旁挂产物（SRT/ASS/体检报告）一起归档，避免用户只拿到 mp4
+    sidecars: list[Path] = [srt, sidecar]
+    for path in list(extra_files or []):
+        if path is not None:
+            sidecars.append(Path(path))
+    for path in dict.fromkeys(sidecars):
+        if path.is_file():
+            archive_in_background(drama_id, "compose", path, filename=path.name)
 
 
 # =====================================================================
@@ -1013,10 +1030,16 @@ async def compose_video_mp4(
 
     # 终混：全片响度标准化（-16 LUFS / TP -1 dBTP），再做交付
     await asyncio.to_thread(_master_audio, out)
-    _finalize_compose(out, drama_id, episode_id, variant, aspect_ratio, shots,
-                      cues=[(c["start_ms"], c["end_ms"], c["text"]) for c in meta])
     if burned:
         await asyncio.to_thread(_verify_subtitle_burn, out, meta, w, h)
+
+    # 成片体检（W106）：合成完成、归档前；默认纯报告，不改集状态
+    planned_s = sum(int(x.duration_sec or 5) for x in shots)
+    await postcheck.maybe_postcheck(out, episode_id=episode_id, planned_seconds=planned_s,
+                                    cues=meta, width=w, height=h)
+    _finalize_compose(out, drama_id, episode_id, variant, aspect_ratio, shots,
+                      cues=[(c["start_ms"], c["end_ms"], c["text"]) for c in meta],
+                      extra_files=[out.with_suffix(".ass"), out.with_suffix(".check.json")])
 
     # 每集合成后一条审计日志：各镜音频时长/超长过短 + 终混整体响度
     loud = await asyncio.to_thread(_measure_loudness, out)

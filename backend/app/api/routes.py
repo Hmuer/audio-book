@@ -2511,6 +2511,14 @@ _EDITABLE_SETTINGS = {
         "int", "AI漫剧",
         "字幕每行字数上限（0=按画幅自动：竖屏 13）",
     ),
+    "DRAMA_POSTCHECK_ENABLED": (
+        "bool", "AI漫剧",
+        "成片体检开关（合成后检查流/时长/黑帧/音频/字幕带/转码，报告随片归档）",
+    ),
+    "DRAMA_POSTCHECK_BLOCK": (
+        "bool", "AI漫剧",
+        "成片体检拦截级是否阻止出片（默认关=纯报告模式，先跑满 10 集再谈升级）",
+    ),
     "DRAMA_BUDGET_CNY_PER_PROJECT": ("float", "AI漫剧", "单项目成本熔断阈值（元）"),
     "DRAMA_MODEL_PRICES": (
         "json", "AI漫剧",
