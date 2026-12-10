@@ -202,3 +202,95 @@ async def test_create_novel_commits_project_and_item_atomically(_isolate_data_di
         assert item.status == "new" and item.created_project_id is None
         jobs = (await s.execute(select(CreationJob))).scalars().all()
         assert jobs == [], "事务回滚：项目不落库"
+
+
+# ---------------------------------------------------------------------------
+# W111：创建漫剧的固定产品规则（画幅 9:16、单集时长默认/上限 120 秒）
+# ---------------------------------------------------------------------------
+
+async def _create_drama(item_id, client):
+    r = await client.post(f"/api/inspirations/{item_id}/create",
+                          json={"target_type": "drama"})
+    assert r.status_code == 200, r.text
+    return r.json()
+
+
+@pytest.mark.asyncio
+async def test_drama_aspect_locked_to_portrait(_isolate_data_dir, admin_token):
+    """payload 推断 16:9 也必须在落库时被产品规则覆盖成 9:16。"""
+    item_id = await _seed_item(drama_payload_json=json.dumps({
+        "style": "2D国漫厚涂", "episodes_target": 10,
+        "duration_target_sec": 90, "aspect_ratio": "16:9",
+    }, ensure_ascii=False))
+    async with _client(admin_token) as c:
+        body = await _create_drama(item_id, c)
+    assert body["aspect_ratio"] == "9:16"
+    async with _client(admin_token):
+        pass
+    from backend.app.db.session import get_session_factory
+    async with get_session_factory()() as s:
+        project = await s.get(DramaProject, body["project_id"])
+    assert project.aspect_ratio == "9:16"
+
+
+@pytest.mark.asyncio
+async def test_drama_duration_capped_at_120(_isolate_data_dir, admin_token):
+    item_id = await _seed_item(drama_payload_json=json.dumps({
+        "style": "2D国漫厚涂", "episodes_target": 10,
+        "duration_target_sec": 240, "aspect_ratio": "16:9",
+    }, ensure_ascii=False))
+    async with _client(admin_token) as c:
+        body = await _create_drama(item_id, c)
+    assert body["duration_target_sec"] == 120
+    from backend.app.db.session import get_session_factory
+    async with get_session_factory()() as s:
+        project = await s.get(DramaProject, body["project_id"])
+    assert project.duration_target_sec == 120
+
+
+@pytest.mark.asyncio
+async def test_drama_duration_defaults_to_120_when_missing(_isolate_data_dir, admin_token):
+    item_id = await _seed_item(drama_payload_json=json.dumps({
+        "style": "2D国漫厚涂", "episodes_target": 10,
+    }, ensure_ascii=False))
+    async with _client(admin_token) as c:
+        body = await _create_drama(item_id, c)
+    assert body["duration_target_sec"] == 120
+
+
+@pytest.mark.asyncio
+async def test_drama_duration_short_value_kept_with_floor_30(_isolate_data_dir, admin_token):
+    item_id = await _seed_item(drama_payload_json=json.dumps({
+        "style": "2D国漫厚涂", "episodes_target": 10,
+        "duration_target_sec": 60, "aspect_ratio": "9:16",
+    }, ensure_ascii=False))
+    async with _client(admin_token) as c:
+        body = await _create_drama(item_id, c)
+    assert body["duration_target_sec"] == 60  # 推断短于 120 时保留，不强行拉长
+
+
+@pytest.mark.asyncio
+async def test_drama_creation_notes_explain_locked_rules(_isolate_data_dir, admin_token):
+    item_id = await _seed_item()
+    async with _client(admin_token) as c:
+        body = await _create_drama(item_id, c)
+    notes = body.get("creation_notes") or []
+    joined = "".join(notes)
+    assert "9:16" in joined and "120" in joined
+    # 幂等重复点击也要带上说明，界面不会因为拿到旧项目而丢提示
+    async with _client(admin_token) as c:
+        again = await _create_drama(item_id, c)
+    assert again.get("creation_notes")
+
+
+@pytest.mark.asyncio
+async def test_existing_project_aspect_untouched(_isolate_data_dir, db_session):
+    """已有项目（历史横屏）不受新规则影响，仍可正常读回 16:9。"""
+    db_session.add(DramaProject(id="d_legacy", owner_user_id=1, title="千秋契",
+                                aspect_ratio="16:9", duration_target_sec=240,
+                                created_at=_now(), updated_at=_now()))
+    await db_session.commit()
+    from backend.app.db.session import get_session_factory
+    async with get_session_factory()() as s:
+        project = await s.get(DramaProject, "d_legacy")
+    assert project.aspect_ratio == "16:9" and project.duration_target_sec == 240

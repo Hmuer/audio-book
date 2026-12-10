@@ -38,6 +38,31 @@ from .routes import get_current_user
 
 logger = logging.getLogger(__name__)
 
+#: 漫剧创建的产品规则（W111）：画幅固定竖屏、单集时长默认与上限 120 秒
+CREATION_ASPECT_RATIO = "9:16"
+CREATION_DURATION_DEFAULT = 120
+CREATION_DURATION_CAP = 120
+CREATION_DURATION_MIN = 30
+DRAMA_CREATION_NOTES = [
+    "画幅已按产品形态锁定 9:16（灵感里推断出的画幅只作记录，不用于建项目）",
+    "单集目标时长默认 120 秒（上限 120；可在项目设置里手动调大）",
+]
+
+
+def _creation_duration_seconds(payload: dict) -> int:
+    """单集目标时长：默认 120，取 min(推断值, 120)，下限 30。
+
+    内容模型稳定只产出 4 场约 120 秒；设更大时 G0 时长自检会连续拦截（W88 兜底只在
+    10–15% 缺口放行），所以默认封顶，要更长请用户在项目设置里显式改。
+    """
+    raw = (payload or {}).get("duration_target_sec")
+    try:
+        want = int(raw) if raw not in (None, "") else CREATION_DURATION_DEFAULT
+    except (TypeError, ValueError):
+        want = CREATION_DURATION_DEFAULT
+    return max(CREATION_DURATION_MIN, min(CREATION_DURATION_CAP, want))
+
+
 router = APIRouter(
     prefix="/api/inspirations", tags=["inspiration"], dependencies=[Depends(get_current_user)]
 )
@@ -832,6 +857,8 @@ async def create_project(item_id: int, req: CreateReq, user: User = Depends(get_
                 "project_type": "drama",
                 "project_id": item.created_project_id,
                 "redirect": f"#/drama/{item.created_project_id}",
+                "creation_notes": DRAMA_CREATION_NOTES,
+                "aspect_ratio": CREATION_ASPECT_RATIO,
             }
         project, _existed = await create_drama_project(
             s,
@@ -846,8 +873,11 @@ async def create_project(item_id: int, req: CreateReq, user: User = Depends(get_
             protagonist_json=item.protagonist_json,
             style=payload.get("style") or "2D国漫厚涂",
             episodes_target=int(payload.get("episodes_target") or 10),
-            duration_target_sec=int(payload.get("duration_target_sec") or 90),
-            aspect_ratio=payload.get("aspect_ratio") or "9:16",
+            # 产品规则（W111）：单集目标时长默认/上限 120 秒（内容模型稳定产 4 场≈120s，
+            # 设更大只会被 G0 时长自检反复拦），下限 30；要更长请在项目设置里手动改。
+            duration_target_sec=_creation_duration_seconds(payload),
+            # 产品规则（W111）：画幅锁死竖屏 9:16，不交给内容推断（payload 里推断值仅作记录）。
+            aspect_ratio=CREATION_ASPECT_RATIO,
             source_inspiration_id=item.id,
         )
         item.status = "adopted"
@@ -858,6 +888,9 @@ async def create_project(item_id: int, req: CreateReq, user: User = Depends(get_
             "project_type": "drama",
             "project_id": project.id,
             "redirect": f"#/drama/{project.id}",
+            "creation_notes": DRAMA_CREATION_NOTES,
+            "aspect_ratio": CREATION_ASPECT_RATIO,
+            "duration_target_sec": project.duration_target_sec,
         }
 
 

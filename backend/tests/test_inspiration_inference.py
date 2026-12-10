@@ -124,9 +124,11 @@ def test_prompt_example_values_are_placeholders():
     text = prompts.render_distill_prompt(
         [{"id": "s0_a1b2c3d4"}], genre_map=prompts.render_genre_map(), genre_pref="",
     )
-    for field in ("episodes_target", "duration_target_sec", "style", "aspect_ratio",
+    for field in ("episodes_target", "duration_target_sec", "style",
                   "target_chapters", "words_per_chapter", "episodes", "duration_sec"):
         assert f'"{field}": "<' in text, f"{field} 的示例值必须是占位符"
+    # W111：画幅不再让模型推断，示例里固定 9:16
+    assert '"aspect_ratio": "9:16"' in text
     assert "禁止照抄" in text
     # 旧版示例里的写死值不得再出现在示例里
     assert '"episodes_target": 10' not in text
@@ -138,12 +140,13 @@ def test_prompt_states_inference_dimensions_and_notes_requirement():
     text = prompts.render_distill_prompt(
         [{"id": "s0_a1b2c3d4"}], genre_map=prompts.render_genre_map(), genre_pref="",
     )
-    for kw in ("叙事容量", "爽点密度", "平台与受众", "只有明确是竖屏短剧才用 9:16",
+    for kw in ("叙事容量", "爽点密度", "平台与受众", "固定 9:16",
                "不要一律填 2D国漫厚涂", "按题材篇幅与叙事密度推断"):
         assert kw in text, kw
     assert "inference_notes" in text
-    # notes 必须覆盖四项
-    assert "episodes_target、duration_target_sec、style、aspect_ratio" in text
+    # W111：画幅固定，不再要求模型推断，notes 覆盖三项即可
+    assert "episodes_target、duration_target_sec、style" in text
+    assert "画幅固定 9:16" in text
 
 
 def test_prompt_distinguishes_public_theme_from_novel_theme():

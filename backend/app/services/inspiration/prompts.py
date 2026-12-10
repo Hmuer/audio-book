@@ -57,10 +57,10 @@ DISTILL_PROMPT = """你是资深网文/漫剧主编。请根据下面一组「�
    - episodes_target（5–200 的整数）：按题材叙事容量与爽点密度推——快节奏复仇/打脸体 20–60 集；长线权谋/成长/种田 60–120 集；单点奇观/设定流/悬疑单元 10–20 集；
    - duration_target_sec（30–600 的整数）：按投放平台与受众推——竖屏通勤短剧 60–120 秒；下沉爽剧 90–180 秒；横屏/剧场向 180–300 秒；
    - style：按题材与受众推——古装权谋→写实电影质感或水墨，玄幻/仙侠→2D国漫厚涂或赛璐璐，都市/职场→写实生活，悬疑/刑侦→冷调写实，言情→柔光唯美；**不要一律填 2D国漫厚涂**；
-   - aspect_ratio：只有明确是竖屏短剧才用 9:16，否则按内容给 16:9 或 1:1（4:3、3:4 亦可用）并说明依据；
+   - aspect_ratio：**固定 9:16（竖屏短剧是产品形态，不要推断、不要给别的画幅）**；
    - visual_refs：写具体可执行的画面元素（场景、光源、服化道、色彩、镜头质感），不写套话；
    - platform_advice / monetization_advice 与上述推断自洽（不要一边说横屏一边按竖屏写）；
-8. inference_notes **必填**：逐行写 episodes_target、duration_target_sec、style、aspect_ratio 的推断依据（以及 novel 的章数/单章字数），必须引用信号里的具体线索（题材、榜单名次、受众、平台、同类密度），不要写"综合判断"这类空话；
+8. inference_notes **必填**：逐行写 episodes_target、duration_target_sec、style 的推断依据（以及 novel 的章数/单章字数），必须引用信号里的具体线索（题材、榜单名次、受众、平台、同类密度），不要写"综合判断"这类空话；画幅固定 9:16 无需推断；
 9. scores 含 heat/competition/gap/feasibility 四个 0–100 分与 total（total = round(0.35*heat + 0.30*gap + 0.20*(100-competition) + 0.15*feasibility)）；
 10. protagonist_json 含 identity/desire/obstacle/golden_finger 四要素。
 
@@ -88,8 +88,8 @@ JSON 结构：
   "monetization_advice": "变现建议",
   "scale_json": {{"episodes": "<按叙事容量推断>", "duration_sec": "<按平台受众推断>"}},
   "novel_payload": {{"audience": "male", "genre": "玄幻", "subgenre": "东方玄幻", "theme": "<300-800 字小说主题正文，不是一句话>", "notes": "", "target_chapters": "<按题材篇幅推断>", "words_per_chapter": "<按叙事密度推断>"}},
-  "drama_payload": {{"style": "<按题材受众推断：写实电影质感/水墨/2D国漫厚涂/赛璐璐/写实生活/冷调写实>", "episodes_target": "<按叙事容量推断>", "duration_target_sec": "<按平台受众推断>", "aspect_ratio": "<按投放形态推断：9:16 或 16:9 或 1:1>", "visual_refs": ""}},
-  "inference_notes": "episodes_target：…；duration_target_sec：…；style：…；aspect_ratio：…（逐项引用信号线索）",
+  "drama_payload": {{"style": "<按题材受众推断：写实电影质感/水墨/2D国漫厚涂/赛璐璐/写实生活/冷调写实>", "episodes_target": "<按叙事容量推断>", "duration_target_sec": "<按平台受众推断>", "aspect_ratio": "9:16", "visual_refs": ""}},
+  "inference_notes": "episodes_target：…；duration_target_sec：…；style：…（逐项引用信号线索；画幅固定 9:16 无需推断）",
   "scores": {{"heat": 88, "competition": 62, "gap": 79, "feasibility": 90, "total": 76}},
   "source_ids": ["s0", "s1", "s2"]
 }}
