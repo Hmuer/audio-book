@@ -680,7 +680,6 @@ export default function DramaWorkbenchPage({ id, vol, ep, stage, globalTab }: {
   const ratio = shotsReadyRatio(shots);
   const activeTask = project.queue || [];
   const epStatus = String(currentEp?.status || '');
-  const canComposeStoryboard = epStatus === 'voiced' || epStatus === 'video_ready' || epStatus === 'composed' || epStatus === 'exported';
   const canComposeFull = epStatus === 'video_ready' || epStatus === 'composed' || epStatus === 'exported';
 
   // 各阶段按钮可用性
@@ -702,8 +701,10 @@ export default function DramaWorkbenchPage({ id, vol, ep, stage, globalTab }: {
       return { ok: true };
     }
     if (stage === 'compose') {
-      // 已合成后允许「重新合成」（后端按集状态决定图文版 / 完整版）
-      if (!canComposeStoryboard) return { ok: false, why: '需先完成配音' };
+      // 界面只保留完整版：未激活视频模型或本集未推进到视频就绪时不可提交，
+      // 否则移动端吸底按钮会在无视频时提交 compose（后端兜底出图文版），形成间接入口
+      if (!videoActive) return { ok: false, why: '未配置视频模型' };
+      if (!canComposeFull) return { ok: false, why: '需先完成视频阶段' };
       return { ok: true };
     }
     if ((stage === 'assets' || stage === 'shots') && !imageActive) {
@@ -1134,7 +1135,7 @@ export default function DramaWorkbenchPage({ id, vol, ep, stage, globalTab }: {
             <div className="text-[11px] text-ink-500 mt-0.5">
               {videoActive
                 ? `视频就绪 ${shots.filter(s => s.video_status === 'ready').length} / ${shots.length} 镜`
-                : '未配置视频模型：可先出图文版，配置后可对已配音的集补跑'}
+                : '未配置视频模型：完整版暂不可用，配置后可对已配音的集补跑视频'}
             </div>
           </div>
           {videoActive ? (
@@ -1184,18 +1185,17 @@ export default function DramaWorkbenchPage({ id, vol, ep, stage, globalTab }: {
           <div className="min-w-0">
             <div className="text-[12.5px] font-semibold text-white">合成与导出</div>
             <div className="text-[11px] text-ink-500 mt-0.5">
-              图文版 = 分镜图静帧 + 配音 + 字幕
-              {videoActive ? '；完整版 = 分镜视频 + 配音 + 字幕' : '；完整版需先配置视频模型'}
+              完整版 = 分镜视频 + 配音 + 字幕
+              {videoActive ? '' : '；需要先配置并激活视频模型'}
             </div>
           </div>
           <div className="flex items-center gap-2 flex-wrap">
-            <StageButton stage="compose" label={epStatus === 'composed' || epStatus === 'exported' ? '重新合成图文版' : '合成图文版'} />
             <button type="button"
-              className="btn-ghost"
+              className="btn-primary"
               disabled={!videoActive || !canComposeFull || anyRunning || budgetOut}
               title={!videoActive ? '未配置视频模型' : !canComposeFull ? '需先完成视频阶段' : budgetOut ? '预算已用尽' : undefined}
               onClick={() => submitStage('compose')}>
-              合成完整版
+              {epStatus === 'composed' || epStatus === 'exported' ? '重新合成完整版' : '合成完整版'}
             </button>
           </div>
         </div>
@@ -1314,7 +1314,7 @@ export default function DramaWorkbenchPage({ id, vol, ep, stage, globalTab }: {
           style={{ background: 'rgba(var(--status-muted-bg),0.08)', borderColor: 'rgba(var(--status-muted-bg),0.4)' }}>
           <span className="badge-dot shrink-0" style={{ background: 'rgb(var(--status-muted-fg))' }} />
           <span className="text-ink-600">
-            未配置视频模型：视频阶段暂停，可先合成图文版（静态画面 + 配音 + 字幕）出片；配置后能补跑视频并合成完整版。
+            未配置视频模型：视频阶段暂停，完整版需要视频模型、暂不可下载；配置后可对已配音的集补跑视频并合成完整版。
           </span>
         </div>
       )}
@@ -1753,58 +1753,52 @@ function ComposeOutputs({ ep, videoActive, canFull, push }: {
   canFull: boolean;
   push: (t: Toast['type'], title: string, desc?: string) => void;
 }) {
-  const composed = ep?.status === 'composed' || ep?.status === 'exported';
-  const [sbUrl, setSbUrl] = useState<string | null>(null);
   const [fullUrl, setFullUrl] = useState<string | null>(null);
   const [err, setErr] = useState('');
-  const refs = useRef<{ sb: string | null; full: string | null }>({ sb: null, full: null });
+  const fullRef = useRef<string | null>(null);
 
   useEffect(() => () => {
-    if (refs.current.sb) URL.revokeObjectURL(refs.current.sb);
-    if (refs.current.full) URL.revokeObjectURL(refs.current.full);
+    if (fullRef.current) URL.revokeObjectURL(fullRef.current);
   }, []);
 
   // 集或状态变化后清空旧预览
-  useEffect(() => { setSbUrl(null); setFullUrl(null); setErr(''); }, [ep?.id, ep?.status, ep?.video_status]);
+  useEffect(() => { setFullUrl(null); setErr(''); }, [ep?.id, ep?.status, ep?.video_status]);
 
-  const loadPreview = async (variant: 'storyboard' | 'full') => {
+  const loadPreview = async () => {
     if (!ep) return;
     setErr('');
     try {
-      const u = await api.dramaPreviewUrl(ep.id, variant);
-      if (variant === 'storyboard') {
-        if (refs.current.sb) URL.revokeObjectURL(refs.current.sb);
-        refs.current.sb = u; setSbUrl(u);
-      } else {
-        if (refs.current.full) URL.revokeObjectURL(refs.current.full);
-        refs.current.full = u; setFullUrl(u);
-      }
+      const u = await api.dramaPreviewUrl(ep.id, 'full');
+      if (fullRef.current) URL.revokeObjectURL(fullRef.current);
+      fullRef.current = u;
+      setFullUrl(u);
     } catch (e) {
       setErr(errMsg(e));
     }
   };
 
-  const [dlBusy, setDlBusy] = useState<'storyboard' | 'full' | null>(null);
+  const [dlBusy, setDlBusy] = useState(false);
 
   /**
    * 成片下载：先换短时效票据，再用 <a href> 走浏览器原生下载（有进度、可续传）。
    * 旧方案是整文件 fetch 成 Blob 后才触发保存，24MB 要等全部传完才出现下载任务。
    * ticket 接口未上线（404/501）时回退旧方案，保证功能不中断。
+   * 界面只保留完整版，storyboard（图文版）不再有入口。
    */
-  const download = async (variant: 'storyboard' | 'full') => {
+  const download = async () => {
     if (!ep || dlBusy) return;
-    const name = `第${ep.idx}集_${variant === 'storyboard' ? '图文版' : '完整版'}.mp4`;
-    setDlBusy(variant);
+    const name = `第${ep.idx}集_完整版.mp4`;
+    setDlBusy(true);
     setErr('');
     try {
       let url: string;
       try {
-        url = await api.dramaDownloadTicket(ep.id, variant);
+        url = await api.dramaDownloadTicket(ep.id, 'full');
       } catch (e) {
         const st = Number((e as any)?.status) || 0;
         if (st === 404 || st === 501) {
           // ticket 接口未上线：回退整文件 Blob 方案（无进度，但不中断功能）
-          await api.dramaDownload(ep.id, variant, name);
+          await api.dramaDownload(ep.id, 'full', name);
           push('success', '已开始下载');
           return;
         }
@@ -1823,64 +1817,47 @@ function ComposeOutputs({ ep, videoActive, canFull, push }: {
       setErr(msg);
       push('error', '下载失败', msg);
     } finally {
-      setDlBusy(null);
+      setDlBusy(false);
     }
   };
 
   if (!ep) return null;
 
+  // 完整版可用 = 已激活视频模型且本集已推进到视频就绪及以后
+  const available = videoActive && canFull;
+
   return (
     <div className="glass-panel p-4 sm:p-5 space-y-3">
       <div className="text-[12.5px] font-semibold text-white">成片</div>
-      {!composed && (
-        <div className="text-[11.5px] text-ink-500">尚未合成。完成配音后点击「合成图文版」生成 MP4。</div>
-      )}
       {err && <ErrorLine text={err} />}
 
-      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-        {/* 图文版 */}
-        <div className="surface p-3 space-y-2" style={{ borderRadius: 'var(--radius-sm)' }}>
-          <div className="flex items-center gap-2">
-            <span className="text-[12px] font-medium text-white">图文版</span>
-            <Chip label="静帧 + 配音 + 字幕" tone="cold" />
-          </div>
-          {composed ? (
-            <>
-              {sbUrl
-                ? <video src={sbUrl} controls className="w-full max-h-[320px] bg-black" style={{ borderRadius: 'var(--radius-xs)' }} />
-                : <button className="btn-ghost w-full !py-1.5 text-[11.5px]" onClick={() => loadPreview('storyboard')}>加载预览</button>}
-              <button type="button" className="btn-primary w-full !py-1.5 text-[11.5px]"
-                disabled={dlBusy !== null} onClick={() => download('storyboard')}>
-                {dlBusy === 'storyboard' ? '准备下载…' : '下载图文版 MP4'}
-              </button>
-            </>
-          ) : (
-            <div className="py-4 text-center text-[11px] text-ink-500">合成后可预览与下载</div>
-          )}
+      <div className="surface p-3 space-y-2" style={{ borderRadius: 'var(--radius-sm)' }}>
+        <div className="flex items-center gap-2 flex-wrap">
+          <span className="text-[12px] font-medium text-white">完整版</span>
+          <Chip label="视频 + 配音 + 字幕" tone="cold" />
+          {!videoActive && <Chip label="待配置视频模型" tone="muted" />}
         </div>
-
-        {/* 完整版 */}
-        <div className="surface p-3 space-y-2" style={{ borderRadius: 'var(--radius-sm)' }}>
-          <div className="flex items-center gap-2">
-            <span className="text-[12px] font-medium text-white">完整版</span>
-            {!videoActive && <Chip label="待配置视频模型" tone="muted" />}
+        {available ? (
+          <>
+            {fullUrl
+              ? <video src={fullUrl} controls className="w-full max-h-[320px] bg-black" style={{ borderRadius: 'var(--radius-xs)' }} />
+              : <button type="button" className="btn-ghost w-full !py-1.5 text-[11.5px]" onClick={loadPreview}>加载预览</button>}
+            <button type="button" className="btn-primary w-full !py-1.5 text-[11.5px]"
+              disabled={dlBusy} onClick={download}>
+              {dlBusy ? '准备下载…' : '下载完整版 MP4'}
+            </button>
+          </>
+        ) : (
+          /* 视频未配置 / 未生成：明确说明，不静默隐藏 */
+          <div className="py-4 px-2 text-center space-y-1">
+            <div className="text-[12px] text-ink-700">完整版需要视频模型，暂不可下载</div>
+            <div className="text-[11px] text-ink-500">
+              {videoActive
+                ? '本集尚未完成视频阶段：先在「视频」Tab 生成本集视频，再回来合成完整版。'
+                : '在「系统 → 设置」激活视频模型后，可对已配音的集补跑视频并合成完整版。'}
+            </div>
           </div>
-          {!videoActive ? (
-            <div className="py-4 text-center text-[11px] text-ink-500">配置并激活视频模型后可生成</div>
-          ) : !canFull ? (
-            <div className="py-4 text-center text-[11px] text-ink-500">需先完成视频阶段</div>
-          ) : (
-            <>
-              {fullUrl
-                ? <video src={fullUrl} controls className="w-full max-h-[320px] bg-black" style={{ borderRadius: 'var(--radius-xs)' }} />
-                : <button className="btn-ghost w-full !py-1.5 text-[11.5px]" onClick={() => loadPreview('full')}>加载预览</button>}
-              <button type="button" className="btn-primary w-full !py-1.5 text-[11.5px]"
-                disabled={dlBusy !== null} onClick={() => download('full')}>
-                {dlBusy === 'full' ? '准备下载…' : '下载完整版 MP4'}
-              </button>
-            </>
-          )}
-        </div>
+        )}
       </div>
     </div>
   );
