@@ -163,6 +163,9 @@ async def test_tts_shorter_padded_longer_truncated_with_warning(
     long = tmp_path / "long.mp3"
     _touch(short, make_silent_mp3(800))
     _touch(long, make_silent_mp3(9000))
+    from backend.app.core.config import settings
+    # 默认 video_only 不读 TTS；本用例验证 TTS 模式的截断告警，显式切回 mix
+    monkeypatch.setattr(settings, "DRAMA_COMPOSE_AUDIO_MODE", "mix")
     await _seed(db_session, [
         {"video": str(video), "audio": str(short), "dur": 5},
         {"video": str(video), "audio": str(long), "dur": 5},

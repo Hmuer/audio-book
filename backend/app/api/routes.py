@@ -2476,7 +2476,12 @@ _EDITABLE_SETTINGS = {
     "LIBTV_TTS_TIMEOUT_SECONDS": ("int", "AI漫剧", "LibTV Seed Audio 单句配音超时（秒，默认 600）"),
     "DRAMA_COMPOSE_AUDIO_MODE": (
         "str", "AI漫剧",
-        "完整版音轨模式：mix=视频环境声0.2+TTS对白 / tts_only=仅配音 / video_only=仅视频原音",
+        "完整版音轨模式：video_only=仅视频原音（默认） / mix=视频环境声+TTS对白 / "
+        "tts_only=仅配音（丢弃视频音轨）",
+    ),
+    "DRAMA_TTS_ENABLED": (
+        "bool", "AI漫剧",
+        "TTS 配音阶段开关（默认关：成片用视频自带对白，tts 阶段标 skipped 不合成）",
     ),
     "DRAMA_BUDGET_CNY_PER_PROJECT": ("float", "AI漫剧", "单项目成本熔断阈值（元）"),
     "DRAMA_MODEL_PRICES": (

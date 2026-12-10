@@ -1068,30 +1068,76 @@ async def create_download_ticket(
     }
 
 
-async def _download_response(ep: DramaEpisode, project: DramaProject,
-                             variant: str):
-    local = Path(settings.DATA_DIR) / "drama" / project.id / "compose" / f"ep{ep.id[:8]}_{variant}.mp4"
+_DOWNLOAD_URL_TTL = 60  # 预签名直链有效期（秒）：够浏览器发起下载即可
+
+
+def _download_filename(ep: DramaEpisode, variant: str) -> str:
+    """可读下载名：第N集_完整版.mp4 / 第N集_图文版.mp4。"""
+    label = "完整版" if variant == "full" else "图文版"
+    return f"第{int(ep.idx or 0)}集_{label}.mp4"
+
+
+def _presign_download_url(storage, key: str, filename: str) -> str | None:
+    """短时效下载直链；自定义后端/测试替身没接收 expires_in 时退化为旧签名。"""
+    try:
+        return storage.url(key, filename=filename, disposition="attachment",
+                           expires_in=_DOWNLOAD_URL_TTL)
+    except TypeError:
+        return storage.url(key, filename=filename, disposition="attachment")
+
+
+async def _archived_compose_key(storage, ep: DramaEpisode, keys: list[str]) -> str | None:
+    """找出确实已归档的成片 key：DB compose_key 直接采信，其余 HEAD 探测。"""
+    if ep.compose_key and ep.compose_key in keys:
+        return ep.compose_key
+    exists = getattr(storage, "exists", None)
+    if exists is None:
+        return None
+    for key in keys:
+        if not key:
+            continue
+        try:
+            if await exists(key):
+                return key
+        except Exception as e:  # noqa: BLE001  探测失败按未归档处理，回退本地
+            logger.warning("[drama] 成片归档探测失败 key=%s: %s: %s", key, type(e).__name__, e)
+    return None
+
+
+async def _download_response(ep: DramaEpisode, project: DramaProject, variant: str):
+    filename = _download_filename(ep, variant)
+    local_name = f"ep{ep.id[:8]}_{variant}.mp4"
+    local = Path(settings.DATA_DIR) / "drama" / project.id / "compose" / local_name
+    canonical = drama_archive.object_key(project.id, "compose", local_name)
+    # DB 只存最近一次合成 key：只有文件名对得上本次 variant 才能直接采信
+    known = ep.compose_key if (ep.compose_key or "").endswith("/" + local_name) else None
+    keys = [k for k in dict.fromkeys([known, canonical]) if k]
+    storage = get_storage()
+
+    # 1) 已归档 → 302 直连对象存储预签名 URL：浏览器直连 COS，有进度、可续传，
+    #    后端不再为 18–24MB 成片占用带宽/内存。
+    if getattr(storage, "archives_remotely", False):
+        key = await _archived_compose_key(storage, ep, keys)
+        if key:
+            url = _presign_download_url(storage, key, filename)
+            if url:
+                return RedirectResponse(url=url, status_code=302)
+
+    # 2) 本地文件：本地存储后端 / 未归档 / 预签名为空时回退流式下载
     if local.is_file():
-        return FileResponse(str(local), media_type="video/mp4",
-                            filename=f"ep{ep.idx}_{variant}.mp4")
-    # 本地缺失 → 优先按 DB 归档 key 回源；再试按 variant 推导的规范 key（历史数据）
-    canonical = drama_archive.object_key(
-        project.id, "compose", f"ep{ep.id[:8]}_{variant}.mp4",
-    )
-    candidates = [ep.compose_key] if ep.compose_key and ep.compose_key == canonical else [canonical]
-    if ep.compose_key and ep.compose_key not in candidates:
-        candidates.append(ep.compose_key)
-    for key in [k for k in candidates if k]:
+        return FileResponse(str(local), media_type="video/mp4", filename=filename)
+
+    # 3) 已归档但本地副本被清理：回源到本地缓存再流式（历史行为）
+    for key in keys:
         dest = await drama_archive.fetch_to_cache(key)
         if dest is not None:
-            return FileResponse(str(dest), media_type="video/mp4",
-                                filename=f"ep{ep.idx}_{variant}.mp4")
-    # 兼容历史 media_key（含 S3_PREFIX）的签名直链
-    storage = get_storage()
-    key = media_key(f"drama/{project.id}", "compose", f"ep{ep.id[:8]}_{variant}.mp4")
-    url = storage.url(key, filename=f"ep{ep.idx}_{variant}.mp4", disposition="attachment")
+            return FileResponse(str(dest), media_type="video/mp4", filename=filename)
+
+    # 4) 兼容历史 media_key（含 S3_PREFIX）的签名直链
+    key = media_key(f"drama/{project.id}", "compose", local_name)
+    url = _presign_download_url(storage, key, filename)
     if url:
-        return RedirectResponse(url=url)
+        return RedirectResponse(url=url, status_code=302)
     raise HTTPException(404, "产物不存在，请先生成")
 
 

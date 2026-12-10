@@ -98,3 +98,94 @@ async def test_tampered_ticket_403(_isolate_data_dir, db_session):
     async with _client() as c:
         r = await c.get(f"/api/drama/episodes/ep_ticket1/download?variant=storyboard&ticket={forged}")
         assert r.status_code == 403
+
+
+# ---------------------------------------------------------------------------
+# W95：已归档成片 302 直连对象存储；预签名不可用回退本地流式
+# ---------------------------------------------------------------------------
+
+class _RemoteStorage:
+    """已归档成片的对象存储替身：记录签名参数，可按需模拟签名不可用。"""
+
+    archives_remotely = True
+
+    def __init__(self, *, presign: bool = True, exists: bool = False):
+        self._presign = presign
+        self._exists = exists
+        self.sign_calls: list[dict] = []
+
+    async def exists(self, key: str) -> bool:
+        return self._exists
+
+    def url(self, key, *, filename=None, disposition="inline", expires_in=3600):
+        self.sign_calls.append({"key": key, "filename": filename,
+                                "disposition": disposition, "expires_in": expires_in})
+        if not self._presign:
+            return None
+        from urllib.parse import quote
+        return (f"https://cos.example.com/{key}?sign=1&expires={expires_in}"
+                f"&fn={quote(str(filename))}")
+
+
+@pytest.mark.asyncio
+async def test_archived_compose_redirects_to_cos_302(_isolate_data_dir, db_session,
+                                                     admin_token, monkeypatch):
+    from backend.app.api import drama_routes
+
+    pid = await _seed(db_session)
+    ep_id = "ep_ticket1"
+    key = f"drama/{pid}/compose/ep{ep_id[:8]}_storyboard.mp4"
+    ep = await db_session.get(DramaEpisode, ep_id)
+    ep.compose_key = key
+    await db_session.commit()
+
+    fake = _RemoteStorage()
+    monkeypatch.setattr(drama_routes, "get_storage", lambda: fake)
+    async with _client(admin_token) as c:
+        r = await c.get(f"/api/drama/episodes/{ep_id}/download?variant=storyboard")
+    assert r.status_code == 302, r.text
+    loc = r.headers["location"]
+    assert loc.startswith(f"https://cos.example.com/{key}")
+    assert "sign=1" in loc and "expires=60" in loc
+    # 可读中文文件名（UTF-8 百分号编码），且按附件下载
+    from urllib.parse import quote
+    assert quote("第1集_图文版.mp4") in loc
+    assert fake.sign_calls and fake.sign_calls[0]["disposition"] == "attachment"
+
+
+@pytest.mark.asyncio
+async def test_presign_failure_falls_back_to_local_200(_isolate_data_dir, db_session,
+                                                       admin_token, monkeypatch):
+    from backend.app.api import drama_routes
+
+    pid = await _seed(db_session)
+    ep_id = "ep_ticket1"
+    ep = await db_session.get(DramaEpisode, ep_id)
+    ep.compose_key = f"drama/{pid}/compose/ep{ep_id[:8]}_storyboard.mp4"
+    await db_session.commit()
+
+    fake = _RemoteStorage(presign=False)
+    monkeypatch.setattr(drama_routes, "get_storage", lambda: fake)
+    async with _client(admin_token) as c:
+        r = await c.get(f"/api/drama/episodes/{ep_id}/download?variant=storyboard")
+    assert r.status_code == 200 and r.content == b"FAKE-MP4"
+
+
+@pytest.mark.asyncio
+async def test_compose_key_of_other_variant_not_signed(_isolate_data_dir, db_session,
+                                                       admin_token, monkeypatch):
+    """DB 只存最近一次合成 key：请求 storyboard 时不得拿 full 的 key 去签名。"""
+    from backend.app.api import drama_routes
+
+    pid = await _seed(db_session)
+    ep_id = "ep_ticket1"
+    ep = await db_session.get(DramaEpisode, ep_id)
+    ep.compose_key = f"drama/{pid}/compose/ep{ep_id[:8]}_full.mp4"
+    await db_session.commit()
+
+    fake = _RemoteStorage(exists=False)
+    monkeypatch.setattr(drama_routes, "get_storage", lambda: fake)
+    async with _client(admin_token) as c:
+        r = await c.get(f"/api/drama/episodes/{ep_id}/download?variant=storyboard")
+    assert r.status_code == 200 and r.content == b"FAKE-MP4"
+    assert all("_full.mp4" not in c["key"] for c in fake.sign_calls)

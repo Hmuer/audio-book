@@ -253,6 +253,40 @@ async def _mark_shot_audio_failed(shot_id: int, error: str) -> None:
             await s.commit()
 
 
+async def skip_episode_tts(
+    drama_id: str, owner_user_id: int | None, episode_id: str,
+) -> dict:
+    """TTS 关闭时的占位执行：不合成，待配音镜标 skipped，并放行后续 video/compose 阶段。
+
+    已 ready 的旧音轨不动（老集照常可用）；只把 pending/failed/stale 标成 skipped。
+    """
+    factory = get_session_factory()
+    async with factory() as s:
+        shots = (await s.execute(
+            select(DramaShot).where(DramaShot.episode_id == episode_id).order_by(DramaShot.idx)
+        )).scalars().all()
+        ready = 0
+        skipped = 0
+        for shot in shots:
+            if shot.audio_status == "ready" and shot.audio_path:
+                ready += 1
+                continue
+            shot.audio_status = "skipped"
+            skipped += 1
+        episode = await s.get(DramaEpisode, episode_id)
+        if episode is not None:
+            episode.error = None
+            # 阶段依赖里 video/compose 要求 voiced；配音关闭时视为「无需配音」已就绪
+            episode.status = "voiced"
+        await s.commit()
+        total = len(shots)
+    logger.info(
+        "[drama] TTS 已关闭（DRAMA_TTS_ENABLED=false），跳过配音 ep=%s ready=%d skipped=%d",
+        episode_id[:8], ready, skipped,
+    )
+    return {"ready": ready, "skipped": skipped, "total": total, "tts_disabled": True}
+
+
 async def generate_episode_tts(
     drama_id: str, owner_user_id: int | None, episode_id: str,
     narrator_voice_id: str | None,

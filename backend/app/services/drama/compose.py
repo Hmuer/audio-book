@@ -205,10 +205,11 @@ _DUCK_ENV_VOLUME = 0.35
 
 
 def _compose_audio_mode() -> str:
-    mode = str(getattr(settings, "DRAMA_COMPOSE_AUDIO_MODE", "mix") or "mix").strip().lower()
+    # 默认 video_only：成片只用视频自带对白，不混 TTS、不做 ducking。
+    mode = str(getattr(settings, "DRAMA_COMPOSE_AUDIO_MODE", "video_only") or "").strip().lower()
     if mode not in _AUDIO_MODES:
-        logger.warning("[drama] 未知 DRAMA_COMPOSE_AUDIO_MODE=%r，按 mix 处理", mode)
-        return "mix"
+        logger.warning("[drama] 未知 DRAMA_COMPOSE_AUDIO_MODE=%r，按 video_only 处理", mode)
+        return "video_only"
     return mode
 
 
@@ -359,11 +360,14 @@ async def compose_video_mp4(
 
     seg_files: list[str] = []
     checks: list[dict] = []
+    uses_tts = audio_mode != "video_only"
+    uses_video_audio = audio_mode != "tts_only"
     for i, shot in enumerate(shots):
         seg = seg_dir / f"seg_{i:03d}.mp4"
         dur = max(1, int(shot.duration_sec or 5))
         audio = Path(shot.audio_path) if shot.audio_path else None
-        tts = audio if (audio is not None and audio.is_file()) else None
+        # video_only 下 TTS 文件完全不参与合成，也不读取/校验（省 IO、避免误报）
+        tts = audio if (uses_tts and audio is not None and audio.is_file()) else None
         tts_ms = 0
         if tts is not None:
             try:
@@ -375,35 +379,50 @@ async def compose_video_mp4(
                     "[drama] TTS 长于段长，已截断：shot=%s tts_ms=%d dur=%ds",
                     shot.id, tts_ms, dur,
                 )
-        flags = []
-        if tts_ms > dur * 1000 * 0.9:
-            flags.append("overlong")
-        if tts_ms and tts_ms < dur * 1000 * 0.3:
-            flags.append("short")
-        checks.append({"idx": shot.idx, "tts_ms": tts_ms, "shot_ms": dur * 1000,
-                       "flags": flags})
 
         img = Path(shot.image_path) if shot.image_path else None
         video = Path(shot.video_path) if shot.video_path else None
-        built = False
-
-        if video is not None and video.is_file():
+        if video is not None and not video.is_file():
+            video = None
+        # 先探测一次：既用于选择片段构建方式，也用于音轨存在性检查
+        info: dict | None = None
+        if video is not None:
             try:
                 info = await asyncio.to_thread(_ffprobe_media, video)
-                if not info["has_video"]:
+                if not info.get("has_video"):
                     raise RuntimeError("无视频流")
-                await asyncio.to_thread(
-                    _build_video_segment, seg, video, is_image=False, dur=dur,
-                    has_video_audio=bool(info["has_audio"]), tts=tts,
-                    audio_mode=audio_mode, vf=vf,
-                )
-                built = seg.is_file()
             except Exception as e:  # noqa: BLE001
                 logger.warning(
                     "[drama] 单镜视频损坏/不可用，回退静帧 shot=%s path=%s: %s: %s",
                     shot.id, video, type(e).__name__, e,
                 )
-                built = False
+                info = None
+
+        # 音轨检查口径跟着模式走：video_only 看视频有没有音轨，其它模式看 TTS 时长。
+        video_has_audio = bool(info and info.get("has_audio"))
+        audio_exist = (video_has_audio if uses_video_audio else False) or bool(tts)
+        flags: list[str] = []
+        if not audio_exist:
+            flags.append("no_audio")
+        elif uses_tts and tts_ms:
+            if tts_ms > dur * 1000 * 0.9:
+                flags.append("overlong")
+            if tts_ms < dur * 1000 * 0.3:
+                flags.append("short")
+        checks.append({
+            "idx": shot.idx, "shot_ms": dur * 1000, "tts_ms": tts_ms,
+            "video_has_audio": (video_has_audio if info is not None else None),
+            "audio_exist": audio_exist, "flags": flags,
+        })
+
+        built = False
+        if video is not None and info is not None:
+            await asyncio.to_thread(
+                _build_video_segment, seg, video, is_image=False, dur=dur,
+                has_video_audio=video_has_audio, tts=tts,
+                audio_mode=audio_mode, vf=vf,
+            )
+            built = seg.is_file()
 
         if not built:
             if img is None or not img.is_file():
@@ -442,11 +461,20 @@ async def compose_video_mp4(
         total_s = float(_ffprobe_media(out).get("duration_s") or 0.0)
     except Exception:  # noqa: BLE001
         total_s = 0.0
-    shot_desc = ",".join(
-        f"#{c['idx']}:{c['tts_ms'] / 1000:.1f}/{c['shot_ms'] / 1000:.1f}s"
-        + (f"({'+'.join(c['flags'])})" if c["flags"] else "")
-        for c in checks
-    )
+    if uses_tts:
+        shot_desc = ",".join(
+            f"#{c['idx']}:{c['tts_ms'] / 1000:.1f}/{c['shot_ms'] / 1000:.1f}s"
+            + (f"({'+'.join(c['flags'])})" if c["flags"] else "")
+            for c in checks
+        )
+    else:
+        # video_only：没有 TTS 时长可报，报视频音轨是否存在（no_audio 即静音镜）
+        shot_desc = ",".join(
+            f"#{c['idx']}:audio={'on' if c['audio_exist'] else 'off'}"
+            f"/{c['shot_ms'] / 1000:.1f}s"
+            + (f"({'+'.join(c['flags'])})" if c["flags"] else "")
+            for c in checks
+        )
     if loud:
         logger.info(
             "[drama] 终混合成完成 ep=%s mode=%s segs=%d dur=%.2fs "

@@ -109,11 +109,15 @@ class StorageBackend(ABC):
         return False
 
     @abstractmethod
-    def url(self, key: str, *, filename: str | None = None, disposition: str = "inline") -> str | None:
+    def url(
+        self, key: str, *, filename: str | None = None, disposition: str = "inline",
+        expires_in: int = 3600,
+    ) -> str | None:
         """远端下载直链；local 后端返回 None（调用方回落到媒体 token）。
 
         filename：设置 Content-Disposition 的下载文件名（签名链接里带响应头参数）；
-        disposition：inline（流式播放）或 attachment（下载）。
+        disposition：inline（流式播放）或 attachment（下载）；
+        expires_in：签名有效期（秒），下载直连用短时效，其它场景沿用 1 小时。
         """
 
 
@@ -138,7 +142,10 @@ class LocalStorage(StorageBackend):
     async def delete_prefix(self, prefix: str) -> int:
         return 0
 
-    def url(self, key: str, *, filename: str | None = None, disposition: str = "inline") -> str | None:
+    def url(
+        self, key: str, *, filename: str | None = None, disposition: str = "inline",
+        expires_in: int = 3600,
+    ) -> str | None:
         return None
 
 
@@ -477,6 +484,7 @@ class S3Storage(StorageBackend):
 
     def url(
         self, key: str, *, filename: str | None = None, disposition: str = "inline",
+        expires_in: int = 3600,
     ) -> str | None:
         if not key:
             return None
@@ -491,8 +499,9 @@ class S3Storage(StorageBackend):
                 f"filename*=UTF-8''{quote(filename)}"
             )
         # 默认使用私有桶签名链接，避免依赖公有读 ACL；签名在本地计算，无网络调用。
+        ttl = max(1, int(expires_in or 3600))
         return self._ensure_client().generate_presigned_url(
-            "get_object", Params=params, ExpiresIn=3600,
+            "get_object", Params=params, ExpiresIn=ttl,
         )
 
 

@@ -774,7 +774,8 @@ NOVEL_TTS_HOME="${NOVEL_TTS_HOME:-$HOME/.novel-tts}" \
 - **流程（W66 起 9 步）**：`outline`（项目级四层：故事大纲/人物/场景/道具，一次 LLM）→
   `volumes`（项目级：卷纲 + 卷索引）→ `episode_outline`（项目级：按卷批量生成逐集纲）→
   `script`（每集一次 LLM 产出分场正文 + 逐镜分镜，读「上下文包」）→ `assets`（只出定妆图，不再生成设定）
-  → `shots`（分镜图，一致性三锚定）→ `tts`（逐镜逐句配音）→ `video`（magpie 通道，未配置返回 409）
+  → `shots`（分镜图，一致性三锚定）→ `tts`（逐镜逐句配音；`DRAMA_TTS_ENABLED` 默认关，
+  关闭时待配音镜标 `skipped` 并直接放行，成片用视频自带对白）→ `video`（magpie 通道，未配置返回 409）
   → `compose`（ffmpeg 完整版/图文版 MP4 + SRT 字幕）；依赖链校验，阶段通过
   `POST /api/drama/projects/{id}/stage/{stage}` 入队（`outline/volumes/episode_outline`
   为项目级任务、`episode_id` 可省），独立车道 `drama_queue_items` 串行执行。
@@ -828,10 +829,12 @@ NOVEL_TTS_HOME="${NOVEL_TTS_HOME:-$HOME/.novel-tts}" \
   完整版逐镜优先用 `drama_shots.video_path`；该镜无可用视频、或视频损坏/解码失败时回退该镜
   `image_path` 静帧并记 warning，**不整集失败**。统一规格：按项目 `aspect_ratio` 缩放补边、
   24fps、yuv420p；每段时长以 `shot.duration_sec` 为准——视频短则末帧冻结补齐、长则截断。
-  音轨由 `DRAMA_COMPOSE_AUDIO_MODE` 控制：`mix`（默认）= 环境底基础 0.35，并以 TTS 为侧链经
+  音轨由 `DRAMA_COMPOSE_AUDIO_MODE` 控制：`video_only`（**默认**）= 只用视频自带对白，
+  不混 TTS、不做 ducking；`mix` = 环境底基础 0.35，并以 TTS 为侧链经
   `sidechaincompress` 做 **ducking**（对白出现时环境声自动下压），再与对白 `amix`；
-  `tts_only` = 丢弃视频音轨；`video_only` = 只留视频原音。该镜无 TTS 音频时直接用视频原音轨
-  （不静音）；TTS 短于段长补静音、长于段长截断并 warning 记 shot id。
+  `tts_only` = 丢弃视频音轨只留配音。音轨检查口径跟着模式走：`video_only` 记视频音轨是否
+  存在（`no_audio` 告警），其它模式才比对 TTS 时长（短于段长补静音、长于段长截断并 warning
+  记 shot id）。
   拼接后统一过一遍终混 `loudnorm=I=-16:TP=-1:LRA=11`（视频流 `copy`、音频重编码），
   输出约 **-16 LUFS**、true peak ≤ **-1 dBTP**；每集合成后记一条审计日志
   （各镜音频时长 + 超长/过短标记 + 实测整体响度）。实测真实对白 2 镜：9.08s、-15.95 LUFS、
@@ -905,6 +908,11 @@ NOVEL_TTS_HOME="${NOVEL_TTS_HOME:-$HOME/.novel-tts}" \
   `GET /api/drama/assets/{id}/image`；owner/admin 校验（shot→episode→project→owner），
   本地文件 `FileResponse`，对象存储 key 或视频厂商 URL 走 302 直链，未生成/不存在 404，
   `Content-Disposition` 带可读中文名（如「分镜2.png」「剧名_第2镜.mp4」）。
+- **成片下载（W91/W95）**：`POST /api/drama/episodes/{ep_id}/download-ticket?variant=storyboard|full`
+  换 60 秒票据，`GET /api/drama/episodes/{ep_id}/download?variant=&ticket=` 用 ticket 或 Bearer
+  二选一鉴权。成片已归档时 **302 跳到 COS 预签名直链**（60 秒有效、`attachment` 附件头、
+  可读中文名「第N集_完整版.mp4」），浏览器直连对象存储下载，带进度/可续传；本地存储后端、
+  对象未归档或预签名为空时回退 `FileResponse` 本地流式，本地副本已清理则回源缓存。
 - **镜头语言（W86）**：`DRAMA_SHOT_MODE=scene` 下一场一镜到底。剧本阶段主 LLM 产出短镜
   `shotSize/characterAction/sceneTags/lightingAndAtmosphere/audioEffects` 作导演素材；默认整集
   调一次 LibTV `GVLM 3.1`（`node create -t script --run`）做导演增强，畸形时最多一次

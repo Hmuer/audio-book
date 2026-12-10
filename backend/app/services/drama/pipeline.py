@@ -10,6 +10,7 @@ import json
 import logging
 
 from ...ai.factory import get_llm
+from ...core.config import settings
 from ...db.models import DramaEpisode, DramaGenerationTask, DramaProject
 from ...db.session import get_session_factory
 from . import assets as assets_mod
@@ -120,7 +121,13 @@ async def run_stage(
 
     elif stage == "tts":
         await _progress(task_id, stage, {"step": "tts"})
-        res = await tts_mod.generate_episode_tts(drama_id, owner_user_id, episode_id, narrator_voice_id)
+        if not bool(getattr(settings, "DRAMA_TTS_ENABLED", False)):
+            # 默认关：成片直接用视频自带对白，tts 阶段只做占位标记，不合成不报错
+            res = await tts_mod.skip_episode_tts(drama_id, owner_user_id, episode_id)
+        else:
+            res = await tts_mod.generate_episode_tts(
+                drama_id, owner_user_id, episode_id, narrator_voice_id,
+            )
         await _progress(task_id, stage, res)
 
     elif stage == "video":

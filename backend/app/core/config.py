@@ -500,8 +500,12 @@ class Settings(BaseSettings):
     DRAMA_VIDEO_POLL_INTERVAL_SEC: int = 10  # 首轮轮询间隔（指数退避，封顶 30 秒）
     DRAMA_VIDEO_RESOLUTION: str = "720p"  # 输出分辨率（模型不支持时回退该模型默认值）
     DRAMA_VIDEO_CONCURRENCY: int = 3  # 单集视频并发镜数（1–5，越界夹取）
-    # 完整版成片音轨策略：mix=视频环境声0.2+TTS对白1.0；tts_only=丢弃视频音轨；video_only=仅视频原音
-    DRAMA_COMPOSE_AUDIO_MODE: str = "mix"
+    # 完整版成片音轨策略：video_only=仅视频原音（默认，视频自带对白）；
+    # mix=视频环境声0.2+TTS对白1.0；tts_only=丢弃视频音轨只留 TTS。
+    DRAMA_COMPOSE_AUDIO_MODE: str = "video_only"
+    # TTS 阶段开关：默认关（成片直接用视频自带对白），关闭时 tts 阶段只标 skipped 不合成。
+    # 显式打开后仍按旧逻辑逐镜配音；已生成过 TTS 的旧集不受影响。
+    DRAMA_TTS_ENABLED: bool = False
     # 漫剧图片/视频走哪个 provider：magpie（HTTP，默认）或 libtv（本地 CLI 画布，支持参考图）
     DRAMA_IMAGE_PROVIDER: str = "magpie"
     DRAMA_VIDEO_PROVIDER: str = "magpie"
