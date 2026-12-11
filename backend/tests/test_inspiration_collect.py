@@ -491,3 +491,144 @@ async def test_resolve_entry_url_falls_back_when_no_match(monkeypatch):
     source = {"url": "https://www.zongyimi.com/drama/rankings/native/", "headers_json": "{}"}
     resolved = await collect._resolve_entry_url(_FakeClient(), source, ZONGYIMI_CONFIG, timeout=20.0)
     assert resolved == "https://www.zongyimi.com/drama/rankings/native/"
+
+
+# ---------------------------------------------------------------------------
+# W137：api 源独立超时 / 失败类型透传 / web_search 引用后缀清理
+# ---------------------------------------------------------------------------
+
+def test_source_fetch_timeout_by_source_type(monkeypatch):
+    """api（magpie web_search）走独立 120s；html/rss 仍用基础 20s。"""
+    import backend.app.services.inspiration.collect as collect
+    from backend.app.core import config as cfgmod
+
+    monkeypatch.setattr(cfgmod.settings, "INSPIRATION_FETCH_TIMEOUT_SECONDS", 20)
+    monkeypatch.setattr(cfgmod.settings, "INSPIRATION_API_FETCH_TIMEOUT_SECONDS", 120)
+
+    assert collect.source_fetch_timeout({"source_type": "api"}) == 120.0
+    assert collect.source_fetch_timeout({"source_type": "API"}) == 120.0
+    assert collect.source_fetch_timeout({"source_type": "html"}) == 20.0
+    assert collect.source_fetch_timeout({"source_type": "rss"}) == 20.0
+    assert collect.source_fetch_timeout({}) == 20.0, "缺 source_type 按 rss 处理"
+    # 可配置性：把 api 超时调小也不能低于基础超时
+    assert collect.source_fetch_timeout(
+        {"source_type": "api"}, base_timeout=20, api_timeout=5,
+    ) == 20.0
+    # 调大则生效
+    assert collect.source_fetch_timeout(
+        {"source_type": "api"}, base_timeout=20, api_timeout=180,
+    ) == 180.0
+
+
+@pytest.mark.asyncio
+async def test_collect_sources_assigns_timeout_per_source_type(monkeypatch):
+    """collect_sources 逐源取超时：api=120s，html/rss=20s（不是一刀切）。"""
+    import backend.app.services.inspiration.collect as collect
+    from backend.app.core import config as cfgmod
+
+    monkeypatch.setattr(cfgmod.settings, "INSPIRATION_FETCH_TIMEOUT_SECONDS", 20)
+    monkeypatch.setattr(cfgmod.settings, "INSPIRATION_API_FETCH_TIMEOUT_SECONDS", 120)
+
+    seen: dict[int, float] = {}
+
+    async def _fake_fetch(client, source, *, timeout):
+        seen[source["id"]] = timeout
+        return [], None
+
+    monkeypatch.setattr(collect, "_fetch_one", _fake_fetch)
+    sources = [
+        {"id": 2, "name": "短剧分账题材搜索", "source_type": "api",
+         "url": "https://magpie.example/v1/responses", "enabled": True},
+        {"id": 4, "name": "起点月票榜", "source_type": "html",
+         "url": "https://m.qidian.com/rank/yuepiao/", "enabled": True},
+        {"id": 9, "name": "某个 RSS", "source_type": "rss",
+         "url": "https://example.com/rss", "enabled": True},
+    ]
+    await collect.collect_sources(sources)
+    assert seen == {2: 120.0, 4: 20.0, 9: 20.0}
+
+
+@pytest.mark.asyncio
+async def test_api_failure_keeps_kind_and_retry_after(monkeypatch):
+    """包装「全部查询失败」时必须保留 kind/status/retry_after（否则退避只能记 other）。"""
+    import backend.app.services.inspiration.collect as collect
+
+    monkeypatch.setattr(collect, "_resolve_search_llm",
+                        lambda: {"base_url": "https://magpie.example/v1",
+                                 "api_key": "k", "model": "m"})
+
+    async def _boom(client, search, query, *, timeout):
+        raise collect.SourceFetchError(
+            "magpie web_search HTTP 429", kind="http_429", status=429, retry_after=30,
+        )
+
+    monkeypatch.setattr(collect, "_call_web_search", _boom)
+    with pytest.raises(collect.SourceFetchError) as ei:
+        await collect._fetch_api(_FakeClient(), _api_source(), timeout=120.0)
+    err = ei.value
+    assert err.kind == "http_429"
+    assert err.status == 429
+    assert err.retry_after == 30
+    assert "429" in str(err)
+
+
+@pytest.mark.asyncio
+async def test_fetch_one_reports_timeout_kind_for_api_source(monkeypatch):
+    """端到端：api 源 ReadTimeout → 错误字典 kind='timeout'（退避按 timeout 记账）。"""
+    import backend.app.services.inspiration.collect as collect
+
+    monkeypatch.setattr(collect, "_resolve_search_llm",
+                        lambda: {"base_url": "https://magpie.example/v1",
+                                 "api_key": "k", "model": "m"})
+
+    async def _timeout(client, search, query, *, timeout):
+        raise collect.SourceFetchError(
+            "magpie web_search 请求失败: ReadTimeout", kind="timeout",
+        )
+
+    monkeypatch.setattr(collect, "_call_web_search", _timeout)
+    batch, err = await collect._fetch_one(_FakeClient(), _api_source(), timeout=120.0)
+    assert batch == []
+    assert err is not None
+    assert err["kind"] == "timeout"
+    assert err["retry_after"] is None
+    assert "ReadTimeout" in err["error"]
+
+
+def test_extract_search_urls_strips_citation_fragment():
+    """web_search 结果带 `#1`/`#2` 引用序号：入库前去掉，同一页不同序号应合并。"""
+    import backend.app.services.inspiration.collect as collect
+
+    payload = {"output": [{"type": "web_search_call", "action": {"sources": [
+        {"type": "url", "url": "https://a.com/x.html#1"},
+        {"type": "url", "url": "https://a.com/x.html#3"},
+        {"type": "url", "url": "https://b.com/y#section"},
+        {"type": "url", "url": "https://c.com/z"},
+        {"type": "url", "url": "https://c.com/z#2"},
+    ]}}]}
+    assert collect.extract_search_urls(payload) == [
+        "https://a.com/x.html", "https://b.com/y#section", "https://c.com/z",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_fetch_api_urls_are_citation_clean(monkeypatch):
+    """_fetch_api 产出的信号 URL 不带 `#N` 后缀。"""
+    import backend.app.services.inspiration.collect as collect
+
+    monkeypatch.setattr(collect, "_resolve_search_llm",
+                        lambda: {"base_url": "https://magpie.example/v1",
+                                 "api_key": "k", "model": "m"})
+    payload = {"output": [{"type": "web_search_call", "action": {"sources": [
+        {"type": "url", "url": "https://a.com/1#1"},
+        {"type": "url", "url": "https://b.com/2#7"},
+    ]}}]}
+    client = _FakeClient(post_resp=_FakeResp(status_code=200, payload=payload))
+
+    async def _fake_enrich(client, urls):
+        return [(u, "标题", "摘要") for u in urls]
+
+    monkeypatch.setattr(collect, "_enrich_urls", _fake_enrich)
+    signals, err = await collect._fetch_api(client, _api_source(), timeout=120.0)
+    assert err is None
+    assert [s.url for s in signals] == ["https://a.com/1", "https://b.com/2"]

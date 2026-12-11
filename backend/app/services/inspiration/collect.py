@@ -46,6 +46,40 @@ ENRICH_TOTAL_BUDGET_SECONDS = 60.0  # 单次 api 来源补抓阶段的总时间�
 
 _WS_RE = re.compile(r"\s+")
 _UTM_RE = re.compile(r"utm_\w+=[^&]*&?", re.IGNORECASE)
+#: magpie web_search 结果自带的引用序号 fragment（`...#1` / `...#12`）
+_CITATION_FRAGMENT_RE = re.compile(r"#\d+$")
+
+#: api 源（magpie web_search）默认超时：实测单次 46–53s，20s 必 ReadTimeout
+DEFAULT_API_FETCH_TIMEOUT_SECONDS = 120
+
+
+def _clean_citation_url(url: str) -> str:
+    """去掉 web_search 结果的引用序号 fragment（保留 `#section` 这类真实锚点）。"""
+    return _CITATION_FRAGMENT_RE.sub("", (url or "").strip())
+
+
+def source_fetch_timeout(
+    source: dict[str, Any], *,
+    base_timeout: float | None = None, api_timeout: float | None = None,
+) -> float:
+    """按来源类型取抓取超时：api 走独立超时，html/rss 走基础超时（W137）。
+
+    api 源走 magpie web_search，实测单次 46–53s，与榜单来源共用 20s 会让它每次必
+    ReadTimeout；榜单来源通常几秒返回，放宽它们只会让卡死的站点拖慢整轮采集。
+    返回 `max(api, base)`，防止把 api 超时配得比基础超时还小。
+    """
+    if base_timeout is None:
+        base_timeout = float(settings.INSPIRATION_FETCH_TIMEOUT_SECONDS)
+    if api_timeout is None:
+        api_timeout = float(
+            getattr(settings, "INSPIRATION_API_FETCH_TIMEOUT_SECONDS",
+                    DEFAULT_API_FETCH_TIMEOUT_SECONDS)
+            or DEFAULT_API_FETCH_TIMEOUT_SECONDS
+        )
+    source_type = str(source.get("source_type") or "rss").strip().lower()
+    if source_type == "api":
+        return max(float(api_timeout), float(base_timeout))
+    return float(base_timeout)
 
 
 class SourceFetchError(InspirationError):
@@ -369,7 +403,7 @@ def extract_search_urls(payload: dict[str, Any]) -> list[str]:
         for s in sources:
             if not isinstance(s, dict):
                 continue
-            url = str(s.get("url") or "").strip()
+            url = _clean_citation_url(str(s.get("url") or ""))
             if url and url not in seen:
                 seen.add(url)
                 out.append(url)
@@ -650,12 +684,12 @@ async def _fetch_api(
     # 逐词搜索：单个词失败记日志跳过，继续其它词；合并去重后统一截 max_results
     urls: list[str] = []
     seen: set[str] = set()
-    failures: list[str] = []
+    failures: list[InspirationError] = []
     for q in queries:
         try:
             payload = await _call_web_search(client, search, q, timeout=timeout)
         except InspirationError as e:
-            failures.append(str(e))
+            failures.append(e)
             logger.warning("[inspiration] magpie 搜索失败（词 %r）：%s", q[:40], e)
             continue
         for u in extract_search_urls(payload):
@@ -664,7 +698,15 @@ async def _fetch_api(
                 urls.append(u)
     if not urls:
         if failures:
-            raise InspirationError(f"magpie web_search 全部查询失败: {failures[0]}")
+            first = failures[0]
+            # 保留失败类型（timeout/rate_limit…）与 Retry-After：包成普通
+            # InspirationError 会丢掉它们，退避只能记成 "other"（W137）
+            raise SourceFetchError(
+                f"magpie web_search 全部查询失败: {first}",
+                kind=getattr(first, "kind", "") or _exception_kind(first),
+                status=getattr(first, "status", None),
+                retry_after=getattr(first, "retry_after", None),
+            )
         return [], None
     urls = urls[:max_results]
     enriched = await _enrich_urls(client, urls)
@@ -732,7 +774,7 @@ async def collect_sources(
     """
     window_hours = window_hours if window_hours is not None else int(settings.INSPIRATION_SIGNAL_WINDOW_HOURS)
     max_signals = max_signals if max_signals is not None else int(settings.INSPIRATION_MAX_SIGNALS)
-    timeout = float(settings.INSPIRATION_FETCH_TIMEOUT_SECONDS)
+    base_timeout = float(settings.INSPIRATION_FETCH_TIMEOUT_SECONDS)
     now = now or datetime.now(UTC)
 
     enabled = [s for s in sources if s.get("enabled") and s.get("url")]
@@ -741,7 +783,15 @@ async def collect_sources(
 
     async with httpx.AsyncClient(headers={"User-Agent": USER_AGENT}) as client:
         results = await asyncio.gather(
-            *[_fetch_one(client, src, timeout=timeout) for src in enabled],
+            *[
+                _fetch_one(
+                    client, src,
+                    timeout=source_fetch_timeout(
+                        src, base_timeout=base_timeout,
+                    ),
+                )
+                for src in enabled
+            ],
             return_exceptions=True,
         )
 

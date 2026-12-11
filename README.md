@@ -1086,6 +1086,13 @@ NOVEL_TTS_HOME="${NOVEL_TTS_HOME:-$HOME/.novel-tts}" \
   `config_json` 约定 `{ "query": "...", "max_results": 20 }`，query 为空回退
   `INSPIRATION_SEARCH_QUERIES_JSON` 全部默认词（每条一次搜索，合并去重后截
   `max_results` 条）；
+- **抓取超时按来源类型分开**（W137）：`INSPIRATION_FETCH_TIMEOUT_SECONDS`（默认 20s）
+  只用于 `html`/`rss` 榜单源；`api`（magpie web_search）走独立的
+  `INSPIRATION_API_FETCH_TIMEOUT_SECONDS`（默认 **120s**）。原因：web_search 单次实测
+  稳定 46–53s，与榜单共用 20s 会让 api 源每次都 `ReadTimeout`，进而被「来源退避」
+  按失败次数推进到最长 6 天；两个超时都在「系统设置 → 灵感」可改。
+  web_search 结果自带的 `#1`/`#2` 引用序号后缀会在入库前去掉（`#section` 这类真实
+  锚点保留），存证 URL 更干净；
 - SSRF 防护：仅 http/https、拒绝私有/回环/链路本地 IP、重定向后重新校验、
   响应体 ≤2MB、只取文本不执行脚本（api 来源的搜索请求目标固定为 magpie 网关，
   不做 SSRF 校验；但其返回的每条结果 URL 做标题补抓时同样走 SSRF 校验）。
