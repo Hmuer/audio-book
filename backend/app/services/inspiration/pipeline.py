@@ -456,8 +456,13 @@ async def _load_sources() -> list[dict[str, Any]]:
         ]
 
 
-async def _update_source_status(statuses: dict[int, dict[str, Any]]) -> None:
-    """单来源成功/失败回写 last_fetch_at / last_status / last_error。"""
+async def update_source_status(statuses: dict[int, dict[str, Any]]) -> None:
+    """单来源成功/失败回写 last_fetch_at / last_status / last_error。
+
+    流水线与手动「测试抓取」共用：手测结果必须和自动运行一样落到来源行上，
+    否则来源列表展示与真实抓取结果不一致（W139）。本函数只写这三个字段，
+    不碰退避状态（手测不得放大退避）。
+    """
     if not statuses:
         return
     now = _utcnow()
@@ -547,7 +552,7 @@ async def run_pipeline(
         await progress.set("collect", log=backoff_log)
     statuses: dict[int, dict[str, Any]] = {}
     signals, errors = await collect_mod.collect_sources(sources, statuses=statuses)
-    await _update_source_status(statuses)
+    await update_source_status(statuses)
     try:
         await backoff_mod.record(statuses)
     except Exception as e:  # noqa: BLE001 - 退避状态写失败不能拖垮整轮生成

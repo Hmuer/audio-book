@@ -41,6 +41,11 @@ MAX_PERIODS = 6
 #: Retry-After 的取值下限/上限（秒）
 RETRY_AFTER_MIN = 60
 RETRY_AFTER_MAX = int(PERIOD.total_seconds()) * MAX_PERIODS
+#: 网关侧失败的短重试间隔（秒）：搜索工具没执行 / 无来源 / 上游配额耗尽
+PROVIDER_RETRY_SECONDS = 1800
+#: 判为「网关侧」的失败类型：来源本身没坏（magpie 搜索后端没执行/配额耗尽），
+#: 不累计连续失败次数，否则一次上游故障会把来源推到 6 天退避（W139）
+GATEWAY_SIDE_KINDS = ("no_tool_call", "no_sources", "provider_quota")
 
 _STATUS_RE = re.compile(r"HTTP\s+(\d{3})", re.IGNORECASE)
 
@@ -140,7 +145,9 @@ def _clean_entry(raw: Any) -> dict[str, Any] | None:
         failures = int(raw.get("failures") or 0)
     except (TypeError, ValueError):
         failures = 0
-    if failures <= 0:
+    # failures==0 是合法的「网关侧失败」（不累计次数、短间隔重试），要保留；
+    # 负数/损坏才丢弃，免得把脏数据当成退避期
+    if failures < 0:
         return None
     next_at = _parse_dt(raw.get("next_at"))
     if next_at is None:
@@ -263,12 +270,19 @@ async def record(
                 logger.info("[inspiration] 来源 %s 抓取成功，退避已重置", key)
             continue
         prev = state.get(key) or {}
-        failures = int(prev.get("failures") or 0) + 1
         error_text = str(st.get("error") or "")
         kind = str(st.get("kind") or "") or classify_message(error_text)
         retry_after = st.get("retry_after")
         retry_after = int(retry_after) if isinstance(retry_after, int) else None
-        delay = delay_seconds(failures, retry_after)
+        provider_side = kind in GATEWAY_SIDE_KINDS
+        if provider_side:
+            # 网关/上游工具侧问题：来源地址本身没坏，不累计失败次数，
+            # 只做一次短间隔重试，等上游恢复后自动回到正常节奏
+            failures = int(prev.get("failures") or 0)
+            delay = PROVIDER_RETRY_SECONDS
+        else:
+            failures = int(prev.get("failures") or 0) + 1
+            delay = delay_seconds(failures, retry_after)
         next_at = now + timedelta(seconds=delay)
         state[key] = {
             "failures": failures,
@@ -280,12 +294,19 @@ async def record(
         }
         changed = True
         wait = f"{delay // 3600} 小时" if delay >= 3600 else f"{delay} 秒"
-        logger.warning(
-            "[inspiration] 来源 %s 进入退避：连续失败 %d 次（%s），"
-            "推迟 %s重试（下次可抓 %s）",
-            key, failures, "Retry-After" if retry_after is not None else kind,
-            wait, next_at.isoformat(sep=" ", timespec="seconds"),
-        )
+        if provider_side:
+            logger.warning(
+                "[inspiration] 来源 %s 网关侧失败（%s）：不累计连续失败次数"
+                "（当前 %d 次），%s 后可再试",
+                key, kind, failures, wait,
+            )
+        else:
+            logger.warning(
+                "[inspiration] 来源 %s 进入退避：连续失败 %d 次（%s），"
+                "推迟 %s重试（下次可抓 %s）",
+                key, failures, "Retry-After" if retry_after is not None else kind,
+                wait, next_at.isoformat(sep=" ", timespec="seconds"),
+            )
     if changed:
         await _save_state(state)
     return state

@@ -612,6 +612,19 @@ async def delete_source(source_id: int, user: User = Depends(get_current_user)):
         return {"ok": True}
 
 
+async def _write_test_status(source_id: int, *, ok: bool, error: str) -> None:
+    """手测结果与自动运行**同一套**回写（last_fetch_at / last_status / last_error）。
+
+    只写这三个字段：不碰退避状态，所以反复手测既不会放大退避、也不会误清退避
+    （成功与否的清理由调用方在真正成功时执行）。
+    """
+    try:
+        await pipeline.update_source_status({source_id: {"ok": ok, "error": error}})
+    except Exception as e:  # noqa: BLE001 - 回写失败不影响手测结果
+        logger.warning("[inspiration] 手测状态回写失败 source=%s: %s: %s",
+                       source_id, type(e).__name__, e)
+
+
 @router.post("/sources/{source_id}/test")
 async def test_source(source_id: int, user: User = Depends(get_current_user)):
     factory = get_session_factory()
@@ -625,24 +638,39 @@ async def test_source(source_id: int, user: User = Depends(get_current_user)):
             [source_dict], window_hours=24 * 30, max_signals=50,
         )
     except Exception as e:  # noqa: BLE001
-        return {"ok": False, "count": 0, "samples": [], "elapsed_ms": _elapsed_ms(t0), "error": f"{type(e).__name__}: {e}"}
+        elapsed_ms = _elapsed_ms(t0)
+        kind = str(getattr(e, "kind", "") or "")
+        error_text = f"{type(e).__name__}: {e}"
+        await _write_test_status(source_id, ok=False, error=error_text)
+        return {
+            "ok": False, "count": 0, "samples": [], "elapsed_ms": elapsed_ms,
+            "error": error_text, "last_error_kind": kind or None,
+            "backoff_cleared": False,
+        }
     elapsed_ms = _elapsed_ms(t0)
     error = (errors[0].get("error") or "") if errors else ""
-    if not signals:
-        return {"ok": False, "count": 0, "samples": [], "elapsed_ms": elapsed_ms, "error": error or "未抓取到条目"}
-    # 手动「测试抓取」成功 = 站点已恢复，清掉该来源的退避，让下一轮自动运行重新纳入
-    try:
-        cleared = await backoff_mod.clear_source(source_id)
-    except Exception as e:  # noqa: BLE001 - 清理失败不影响测试结果
-        logger.warning("[inspiration] 来源 %s 测试成功后清退避失败: %s: %s",
-                       source_id, type(e).__name__, e)
-        cleared = False
+    kind = (errors[0].get("kind") or "") if errors else ""
+    ok = bool(signals)
+    if not ok and not error:
+        error = "未抓取到条目"
+    # 真成功/真失败都要落到来源行（来源列表展示与手测结果一致）
+    await _write_test_status(source_id, ok=ok, error="" if ok else error)
+
+    cleared = False
+    if ok:
+        # 只有真抓到条目才算恢复：清掉该来源的退避，让下一轮自动运行重新纳入
+        try:
+            cleared = await backoff_mod.clear_source(source_id)
+        except Exception as e:  # noqa: BLE001 - 清理失败不影响测试结果
+            logger.warning("[inspiration] 来源 %s 测试成功后清退避失败: %s: %s",
+                           source_id, type(e).__name__, e)
     return {
-        "ok": True,
+        "ok": ok,
         "count": len(signals),
         "samples": [s.title for s in signals[:3]],
         "elapsed_ms": elapsed_ms,
-        "error": error,
+        "error": "" if ok else error,
+        "last_error_kind": kind or None,
         "backoff_cleared": cleared,
     }
 

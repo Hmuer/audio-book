@@ -458,3 +458,53 @@ async def test_source_test_success_clears_backoff(
         assert r.json()["ok"] is True
         assert r.json()["backoff_cleared"] is True
     assert await backoff.load_state() == {}, "手动测通后应清掉退避，让下轮自动运行纳入"
+
+
+# ---------------------------------------------------------------------------
+# W139：网关侧失败（搜索工具没执行 / 无来源 / 上游配额）不累计失败次数
+# ---------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_gateway_side_failure_does_not_inflate_backoff(db_session):
+    ids = await _seed_sources(db_session, n=1)
+    # 两次真失败（timeout）→ 2 次、48 小时
+    for _ in range(2):
+        await backoff.record(
+            {ids[0]: {"ok": False, "error": "ReadTimeout", "kind": "timeout"}}, now=NOW,
+        )
+    st = (await backoff.load_state())[str(ids[0])]
+    assert st["failures"] == 2
+    assert st["next_at"] == (NOW + timedelta(hours=48)).isoformat(timespec="seconds")
+
+    # 网关侧失败：不累计次数，只给短间隔重试（避免一次上游故障把来源推到 6 天）
+    for kind in backoff.GATEWAY_SIDE_KINDS:
+        await backoff.record(
+            {ids[0]: {"ok": False, "error": "magpie 未执行 web_search", "kind": kind}},
+            now=NOW,
+        )
+    st2 = (await backoff.load_state())[str(ids[0])]
+    assert st2["failures"] == 2, "网关侧失败不得累计失败次数"
+    assert st2["next_at"] == (NOW + timedelta(
+        seconds=backoff.PROVIDER_RETRY_SECONDS)).isoformat(timespec="seconds")
+    assert st2["kind"] in backoff.GATEWAY_SIDE_KINDS
+
+
+@pytest.mark.asyncio
+async def test_gateway_side_failure_from_zero_keeps_zero(db_session):
+    ids = await _seed_sources(db_session, n=1)
+    state = await backoff.record(
+        {ids[0]: {"ok": False, "error": "配额耗尽", "kind": "provider_quota"}}, now=NOW,
+    )
+    assert state[str(ids[0])]["failures"] == 0, "上游配额问题不应算该来源的连续失败"
+    assert state[str(ids[0])]["delay_seconds"] == backoff.PROVIDER_RETRY_SECONDS
+
+
+@pytest.mark.asyncio
+async def test_real_failure_after_gateway_failure_still_escalates(db_session):
+    """先网关侧失败、再真失败：失败计数从 0 起算，不被网关侧失败加码。"""
+    ids = await _seed_sources(db_session, n=1)
+    await backoff.record({ids[0]: {"ok": False, "error": "x", "kind": "no_tool_call"}}, now=NOW)
+    await backoff.record({ids[0]: {"ok": False, "error": "x", "kind": "timeout"}}, now=NOW)
+    st = (await backoff.load_state())[str(ids[0])]
+    assert st["failures"] == 1
+    assert st["next_at"] == (NOW + timedelta(hours=24)).isoformat(timespec="seconds")

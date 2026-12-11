@@ -1145,6 +1145,31 @@ NOVEL_TTS_HOME="${NOVEL_TTS_HOME:-$HOME/.novel-tts}" \
 校验失败信息也点明「是主题正文，不是顶层一句话」——此前仅写 43/51 字导致的失败即源于
 这个同名歧义。
 
+### api 搜索源的「有证据才算成功」（W139）
+
+magpie 的 web_search 是网关内置工具，**失败时也返回 HTTP 200**（`error=null`），只把
+reasoning + 模型正文返回、不带任何 `web_search_call`。实测到的上游原因形如
+`search failed: deepseek/deepseek-flash: out of its allowance until 05:30 UTC+0`
+（搜索后端额度耗尽，网关不把它当 HTTP 错误）。因此采集层按**结构**判定，不把模型正文当结果：
+
+| 网关返回 | 判定 |
+|---|---|
+| 有 `web_search_call.action.sources` → 有 URL | 成功（经标题补抓后入库） |
+| 有 `web_search_call` 但 `sources` 为空 | 失败 `no_sources`（执行了搜索但没有来源） |
+| 完全没有 `web_search_call` | 失败 `no_tool_call` / `provider_quota`（正文含额度/限流字样时） |
+
+失败信息会附上网关侧正文摘要（≤160 字），运维在来源列表 `last_error` 里能直接看到上游原因。
+`tool_choice` 实测**不被网关采纳**（响应里恒为 `auto`），所以无法强制模型调用工具，只能按上述
+结构判定并在上游恢复后重试。
+
+`no_tool_call` / `no_sources` / `provider_quota` 属**网关侧失败**：不计入来源的连续失败次数，
+只做 30 分钟短间隔重试（`backoff.PROVIDER_RETRY_SECONDS`），避免一次上游故障把来源推到 6 天退避。
+实测（2026-12-11）上游原始错误为 `search failed: deepseek/deepseek-flash: out of its allowance
+until 07:32 UTC+0, not asked`——搜索后端是 gateway 侧的共享额度池，**滚动恢复**（同一天内从
+05:30 变到 07:32），不是固定日切；额度耗尽期间我们无法用改代码修好，只能如实报错等其恢复。
+手动「测试抓取」与自动运行**同一套**状态回写（`last_fetch_at/last_status/last_error`），
+失败只记实况、不累计次数也不清退避；**只有真抓到条目才清退避**。
+
 ### 接口（`/api/inspirations/*`、`/api/drama/*`）
 
 | 接口 | 说明 |

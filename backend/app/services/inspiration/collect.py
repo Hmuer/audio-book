@@ -378,6 +378,45 @@ def _fallback_excerpt(node: Any, title: str) -> str:
     return _truncate(text)
 
 
+#: 网关正文里出现这些词 → 判为上游配额/限流（诊断用，不当权威结论）
+_QUOTA_HINTS = (
+    "allowance", "quota", "out of its", "rate limit", "rate_limit",
+    "额度", "配额", "限流",
+    # 网关把上游计费问题转述成中文时的常见措辞（W139 实测：服务端计费问题 / 后端余额不足）
+    "余额", "计费", "欠费",
+)
+
+
+def _web_search_calls(payload: dict[str, Any]) -> list[dict[str, Any]]:
+    """output 里所有 web_search_call 项（网关真正执行了搜索才会有）。"""
+    output = payload.get("output")
+    if not isinstance(output, list):
+        return []
+    return [
+        item for item in output
+        if isinstance(item, dict) and item.get("type") == "web_search_call"
+    ]
+
+
+def count_web_search_calls(payload: dict[str, Any]) -> int:
+    """本次响应实际执行了几次 web_search（0 = 模型没调工具/网关没执行）。"""
+    return len(_web_search_calls(payload))
+
+
+def assistant_text_excerpt(payload: dict[str, Any], limit: int = 160) -> str:
+    """取助手正文的短摘要，仅作失败诊断（网关会把搜索失败原因写在正文里）。"""
+    parts: list[str] = []
+    output = payload.get("output")
+    for item in output if isinstance(output, list) else []:
+        if not isinstance(item, dict) or item.get("type") != "message":
+            continue
+        for c in (item.get("content") or []):
+            if isinstance(c, dict):
+                parts.append(str(c.get("text") or ""))
+    text = _WS_RE.sub(" ", " ".join(parts)).strip()
+    return text[:limit]
+
+
 def extract_search_urls(payload: dict[str, Any]) -> list[str]:
     """从 magpie /responses 的 output 数组里抽出 web_search 命中 URL。
 
@@ -387,13 +426,8 @@ def extract_search_urls(payload: dict[str, Any]) -> list[str]:
     因此这里只返回 URL 清单，标题/摘要由 _enrich_urls 二次抓取补齐。
     """
     out: list[str] = []
-    output = payload.get("output")
-    if not isinstance(output, list):
-        return out
     seen: set[str] = set()
-    for item in output:
-        if not isinstance(item, dict) or item.get("type") != "web_search_call":
-            continue
+    for item in _web_search_calls(payload):
         action = item.get("action")
         if not isinstance(action, dict):
             continue
@@ -685,6 +719,8 @@ async def _fetch_api(
     urls: list[str] = []
     seen: set[str] = set()
     failures: list[InspirationError] = []
+    calls = 0
+    gateway_hint = ""
     for q in queries:
         try:
             payload = await _call_web_search(client, search, q, timeout=timeout)
@@ -692,6 +728,9 @@ async def _fetch_api(
             failures.append(e)
             logger.warning("[inspiration] magpie 搜索失败（词 %r）：%s", q[:40], e)
             continue
+        calls += count_web_search_calls(payload)
+        if not gateway_hint:
+            gateway_hint = assistant_text_excerpt(payload)
         for u in extract_search_urls(payload):
             if u not in seen:
                 seen.add(u)
@@ -707,7 +746,22 @@ async def _fetch_api(
                 status=getattr(first, "status", None),
                 retry_after=getattr(first, "retry_after", None),
             )
-        return [], None
+        # 网关返回 200 但没有可用来源：绝不把「模型正文」或空响应当成功（W139）。
+        # 结构上分两种：一次 web_search_call 都没有 = 工具没执行；有调用但 sources 空 = 没来源。
+        low = gateway_hint.lower()
+        if calls <= 0:
+            quota = any(h.lower() in low for h in _QUOTA_HINTS)
+            kind = "provider_quota" if quota else "no_tool_call"
+            msg = (
+                "magpie 未执行 web_search（网关 HTTP 200 但无 web_search_call，"
+                "模型正文不能当检索结果）"
+            )
+        else:
+            kind = "no_sources"
+            msg = f"magpie web_search 执行 {calls} 次但没有返回任何来源"
+        if gateway_hint:
+            msg += f"；网关侧提示：{gateway_hint}"
+        raise SourceFetchError(msg, kind=kind)
     urls = urls[:max_results]
     enriched = await _enrich_urls(client, urls)
     out: list[Signal] = []

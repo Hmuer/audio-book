@@ -417,3 +417,63 @@ async def test_drama_routes(_isolate_data_dir, admin_token):
 
         r = await c.get("/api/drama/projects/nope")
         assert r.status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_manual_source_test_writes_status_and_keeps_backoff_honest(
+    _isolate_data_dir, admin_token, db_session, monkeypatch,
+):
+    """W139：手测结果必须与自动运行一致落库；失败不清退避/不累计次数，成功才清。"""
+    from backend.app.api import inspiration_routes
+    from backend.app.db.models import InspirationSource
+    from backend.app.db.session import get_session_factory
+    from backend.app.services.inspiration import backoff as backoff_mod
+    from backend.app.services.inspiration.types import Signal
+
+    async with get_session_factory()() as s:
+        src = InspirationSource(
+            name="源X", source_type="api", url="https://magpie.example/v1/responses",
+            enabled=True, weight=1.0, config_json='{"query": "q"}', headers_json="{}",
+        )
+        s.add(src)
+        await s.commit()
+        await s.refresh(src)
+        sid = src.id
+    await backoff_mod.record({sid: {"ok": False, "error": "HTTP 403", "kind": "http_403"}})
+    fails_before = (await backoff_mod.load_state())[str(sid)]["failures"]
+
+    async def _fail(*a, **kw):
+        return [], [{"source": "源X", "error": "magpie 未执行 web_search（网关无 web_search_call）",
+                     "kind": "no_tool_call", "count": 0}]
+
+    monkeypatch.setattr(inspiration_routes.collect_mod, "collect_sources", _fail)
+    async with _client(admin_token) as c:
+        body = (await c.post(f"/api/inspirations/sources/{sid}/test")).json()
+        assert body["ok"] is False and body["last_error_kind"] == "no_tool_call"
+        assert body["backoff_cleared"] is False
+
+        item = next(x for x in (await c.get("/api/inspirations/sources")).json()["items"]
+                    if x["id"] == sid)
+        assert item["last_status"] == "error"
+        assert "未执行 web_search" in (item["last_error"] or "")
+        assert item["last_fetch_at"], "手测失败也要写 last_fetch_at"
+        assert item["in_backoff"] is True, "手测失败不能顺手清退避"
+        assert item["consecutive_failures"] == fails_before, "手测失败不得累计失败次数"
+
+    async def _ok(*a, **kw):
+        now = datetime.now(UTC)
+        return [Signal(sid="s0", title="真实标题", url="https://a.com/1", excerpt="",
+                       source_id=sid, source_name="源X", source_type="api",
+                       fetched_at=now)], []
+
+    monkeypatch.setattr(inspiration_routes.collect_mod, "collect_sources", _ok)
+    async with _client(admin_token) as c:
+        body = (await c.post(f"/api/inspirations/sources/{sid}/test")).json()
+        assert body["ok"] is True and body["count"] == 1
+        assert body["samples"] == ["真实标题"]
+        assert body["backoff_cleared"] is True, "真抓到条目才清退避"
+
+        item = next(x for x in (await c.get("/api/inspirations/sources")).json()["items"]
+                    if x["id"] == sid)
+        assert item["last_status"] == "ok" and item["last_error"] is None
+        assert item["in_backoff"] is False and item["consecutive_failures"] == 0

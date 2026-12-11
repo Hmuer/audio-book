@@ -228,14 +228,17 @@ async def test_fetch_api_normal_and_truncation(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_fetch_api_empty_result(monkeypatch):
+async def test_fetch_api_empty_result_is_failure_not_skip(monkeypatch):
+    """W139：网关 200 但没有任何 web_search_call → 判失败，不能当「空结果成功」。"""
     import backend.app.services.inspiration.collect as collect
 
     monkeypatch.setattr(collect, "_resolve_search_llm",
                         lambda: {"base_url": "https://magpie.example/v1", "api_key": "k", "model": "m"})
     client = _FakeClient(post_resp=_FakeResp(status_code=200, payload={"output": []}))
-    signals, err = await _fetch_api(client, _api_source(), timeout=20.0)
-    assert signals == [] and err is None
+    with pytest.raises(collect.SourceFetchError) as ei:
+        await _fetch_api(client, _api_source(), timeout=120.0)
+    assert ei.value.kind == "no_tool_call"
+    assert "未执行 web_search" in str(ei.value)
 
 
 @pytest.mark.asyncio
@@ -632,3 +635,102 @@ async def test_fetch_api_urls_are_citation_clean(monkeypatch):
     signals, err = await collect._fetch_api(client, _api_source(), timeout=120.0)
     assert err is None
     assert [s.url for s in signals] == ["https://a.com/1", "https://b.com/2"]
+
+
+# ---------------------------------------------------------------------------
+# W139：区分「未调用工具 / 无来源 / 真抓到了」——不把模型正文当检索结果
+# ---------------------------------------------------------------------------
+
+def _magpie_payload(*, calls: int = 1, sources: int = 0, text: str = "") -> dict:
+    out: list[dict] = [{"type": "reasoning", "id": "r1", "summary": []}]
+    for i in range(calls):
+        out.append({
+            "type": "web_search_call", "id": f"ws{i}", "status": "completed",
+            "action": {
+                "type": "search", "query": "q",
+                "sources": ([{"type": "url", "url": f"https://x.com/{j}"} for j in range(sources)]
+                            if i == 0 else []),
+            },
+        })
+    if text:
+        out.append({"type": "message", "id": "m1", "role": "assistant", "status": "completed",
+                    "content": [{"type": "output_text", "text": text}]})
+    return {"output": out, "usage": {"total_tokens": 1}}
+
+
+def test_count_web_search_calls_and_assistant_excerpt():
+    import backend.app.services.inspiration.collect as collect
+
+    payload = _magpie_payload(calls=2, sources=3, text="搜索工具不可用\n第二行")
+    assert collect.count_web_search_calls(payload) == 2
+    assert collect.extract_search_urls(payload) == [f"https://x.com/{i}" for i in range(3)]
+    excerpt = collect.assistant_text_excerpt(payload)
+    assert "搜索工具不可用" in excerpt and "\n" not in excerpt
+
+
+@pytest.mark.asyncio
+async def test_no_web_search_call_is_failure_with_quota_hint(monkeypatch):
+    """实测形态：HTTP 200 + 仅 reasoning/message，正文里写着上游配额耗尽。"""
+    import backend.app.services.inspiration.collect as collect
+
+    monkeypatch.setattr(collect, "_resolve_search_llm",
+                        lambda: {"base_url": "https://magpie.example/v1", "api_key": "k", "model": "m"})
+    hint = "多次检索均未成功：search failed: deepseek/deepseek-flash: out of its allowance until 05:30 UTC+0"
+    client = _FakeClient(post_resp=_FakeResp(status_code=200,
+                                             payload=_magpie_payload(calls=0, text=hint)))
+    with pytest.raises(collect.SourceFetchError) as ei:
+        await _fetch_api(client, _api_source(), timeout=120.0)
+    err = ei.value
+    assert err.kind == "provider_quota", "配额类失败要单独标出，便于运维判断与退避处理"
+    assert "未执行 web_search" in str(err)
+    assert "out of its allowance" in str(err), "网关侧原因必须带进错误信息（诊断用）"
+
+
+@pytest.mark.asyncio
+async def test_no_tool_call_without_quota_hint(monkeypatch):
+    import backend.app.services.inspiration.collect as collect
+
+    monkeypatch.setattr(collect, "_resolve_search_llm",
+                        lambda: {"base_url": "https://magpie.example/v1", "api_key": "k", "model": "m"})
+    client = _FakeClient(post_resp=_FakeResp(
+        status_code=200, payload=_magpie_payload(calls=0, text="我直接根据已有知识分析。"),
+    ))
+    with pytest.raises(collect.SourceFetchError) as ei:
+        await _fetch_api(client, _api_source(), timeout=120.0)
+    assert ei.value.kind == "no_tool_call"
+    assert "已有知识" in str(ei.value)
+
+
+@pytest.mark.asyncio
+async def test_search_called_but_no_sources_is_failure(monkeypatch):
+    import backend.app.services.inspiration.collect as collect
+
+    monkeypatch.setattr(collect, "_resolve_search_llm",
+                        lambda: {"base_url": "https://magpie.example/v1", "api_key": "k", "model": "m"})
+    client = _FakeClient(post_resp=_FakeResp(
+        status_code=200, payload=_magpie_payload(calls=1, sources=0, text=""),
+    ))
+    with pytest.raises(collect.SourceFetchError) as ei:
+        await _fetch_api(client, _api_source(), timeout=120.0)
+    assert ei.value.kind == "no_sources"
+    assert "执行 1 次" in str(ei.value)
+
+
+@pytest.mark.asyncio
+async def test_search_with_sources_is_success(monkeypatch):
+    import backend.app.services.inspiration.collect as collect
+
+    monkeypatch.setattr(collect, "_resolve_search_llm",
+                        lambda: {"base_url": "https://magpie.example/v1", "api_key": "k", "model": "m"})
+    client = _FakeClient(post_resp=_FakeResp(
+        status_code=200, payload=_magpie_payload(calls=1, sources=2),
+    ))
+
+    async def _fake_enrich(client, urls):
+        return [(u, "标题X", "摘要Y") for u in urls]
+
+    monkeypatch.setattr(collect, "_enrich_urls", _fake_enrich)
+    signals, err = await _fetch_api(client, _api_source(), timeout=120.0)
+    assert err is None
+    assert [s.url for s in signals] == ["https://x.com/0", "https://x.com/1"]
+    assert all(s.title == "标题X" and s.excerpt == "摘要Y" for s in signals)
