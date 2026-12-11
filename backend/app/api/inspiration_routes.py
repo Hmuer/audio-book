@@ -256,11 +256,13 @@ def _source_public(
     """
     entry = (backoff_state or {}).get(str(s.id)) or {}
     next_at = backoff_mod.entry_next_at(entry)
-    # W143：失败类型优先读来源行（手测失败不写退避，只写行）；老数据/尚未回写时
-    # 回退退避 JSON，避免升级后老来源的 last_error_kind 直接变 None
+    # W143/W145：失败类型优先读来源行（手测失败不写退避，只写行）。行上为空时，
+    # 仅当来源当前不是成功态才回退退避 JSON（兼容升级前老数据）；成功态不回退，
+    # 否则会显示上一次自动失败留下的历史类型。
     row_kind = str(getattr(s, "last_error_kind", "") or "").strip()
     backoff_kind = str(entry.get("kind") or "").strip()
-    kind = row_kind or backoff_kind or None
+    row_ok = str(s.last_status or "") == "ok"
+    kind = row_kind or ("" if row_ok else backoff_kind) or None
     return {
         "id": s.id,
         "name": s.name,

@@ -560,3 +560,81 @@ async def test_inspiration_source_kind_column_migration(_isolate_data_dir, db_se
     async with get_session_factory()() as s:
         row = (await s.execute(select(InspirationSource))).scalars().first()
         assert row.last_error_kind == "timeout", "重复迁移不得清掉已有值"
+
+
+@pytest.mark.asyncio
+async def test_manual_failure_without_kind_falls_back_to_other(
+    _isolate_data_dir, admin_token, monkeypatch,
+):
+    """W145：手测失败但异常没有 kind 时，来源行落 'other'，页面不再显示 None/旧类型。"""
+    from backend.app.api import inspiration_routes
+    from backend.app.db.models import InspirationSource
+    from backend.app.db.session import get_session_factory
+
+    async with get_session_factory()() as s:
+        src = InspirationSource(
+            name="无类型源", source_type="api", url="https://magpie.example/v1/responses",
+            enabled=True, weight=1.0, config_json='{"query": "q"}', headers_json="{}",
+        )
+        s.add(src)
+        await s.commit()
+        await s.refresh(src)
+        sid = src.id
+
+    async def _boom(*a, **kw):
+        raise RuntimeError("gateway down")
+
+    monkeypatch.setattr(inspiration_routes.collect_mod, "collect_sources", _boom)
+    async with _client(admin_token) as c:
+        body = (await c.post(f"/api/inspirations/sources/{sid}/test")).json()
+        assert body["ok"] is False
+        assert body["last_error_kind"] is None   # 未分类时不虚构具体类型
+        item = next(x for x in (await c.get("/api/inspirations/sources")).json()["items"]
+                    if x["id"] == sid)
+    assert item["last_status"] == "error"
+    assert item["last_error_kind"] == "other"     # 行上必须有机器可读类型
+
+    async with get_session_factory()() as s:
+        row = await s.get(InspirationSource, sid)
+    assert row.last_error_kind == "other"
+
+
+@pytest.mark.asyncio
+async def test_success_row_hides_stale_backoff_kind(
+    _isolate_data_dir, admin_token,
+):
+    """W145：来源行已成功时不得回退显示退避 JSON 里的历史失败类型；
+    行上为空且状态为 error 的老数据仍保留回退。"""
+    from backend.app.db.models import InspirationSource
+    from backend.app.db.session import get_session_factory
+    from backend.app.services.inspiration import backoff as backoff_mod
+
+    async with get_session_factory()() as s:
+        src = InspirationSource(
+            name="成功源", source_type="api", url="https://magpie.example/v1/responses",
+            enabled=True, weight=1.0, config_json='{"query": "q"}', headers_json="{}",
+            last_status="ok", last_error=None, last_error_kind="",
+        )
+        s.add(src)
+        await s.commit()
+        await s.refresh(src)
+        sid = src.id
+    await backoff_mod.record(
+        {sid: {"ok": False, "error": "HTTP 429", "kind": "http_429"}},
+    )
+
+    async with _client(admin_token) as c:
+        item = next(x for x in (await c.get("/api/inspirations/sources")).json()["items"]
+                    if x["id"] == sid)
+        assert item["last_error_kind"] is None, "成功态不得显示历史退避类型"
+
+        # 老数据（无 kind 列值）且当前是失败态：仍回退退避 JSON
+        async with get_session_factory()() as s:
+            row = await s.get(InspirationSource, sid)
+            row.last_status = "error"
+            row.last_error = "历史失败"
+            row.last_error_kind = None
+            await s.commit()
+        item = next(x for x in (await c.get("/api/inspirations/sources")).json()["items"]
+                    if x["id"] == sid)
+        assert item["last_error_kind"] == "http_429"

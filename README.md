@@ -140,7 +140,7 @@ AI 封面需先在「设置 → 模型厂商」激活图片模型。推荐使用
 
 对象存储启用且 `STORAGE_CLEANUP_LOCAL=true`（默认）时，章节 MP3 上传成功即删除本地临时文件；LRC 直接上传；整书 ZIP 从 COS 逐章回源，并流式上传到对象存储（大文件由 SDK 分片），不在本地生成完整 ZIP。构建结束后，MP3、LRC、ZIP 交付物只保留在 COS，下载使用 COS 签名直链。打包期间本地仅暂存当前章节 MP3；目录里会保留体积较小的时间轴 JSON 和音色试听片段。设置为 `local` 或关闭 `STORAGE_CLEANUP_LOCAL` 时，整书 ZIP 会先生成在本地，再按配置归档。整书 ZIP 可能较大，下载可使用支持断点续传的客户端。
 
-`_seg_cache` 是跨构建复用的 TTS 逐段 MP3 缓存，不是章节成品。本地存储模式会按 `TTS_SEGMENT_CACHE_TTL_DAYS`（默认 30 天）及 `TTS_SEGMENT_CACHE_MAX_SIZE_GB`（默认 20 GB）清理。对象存储省盘模式只保留最多 512 条内存缓存，不再写磁盘缓存；升级启动时会删除已有的 `_seg_cache` 目录。这会释放本地空间，但之后重建相同内容可能再次产生 TTS 费用。
+`_seg_cache` 是跨构建复用的 TTS 逐段 MP3 缓存，不是章节成品。本地存储模式会按 `TTS_SEGMENT_CACHE_TTL_DAYS`（默认 30 天）及 `TTS_SEGMENT_CACHE_MAX_SIZE_GB`（默认 20 GB）清理。W145：GC 只在服务启动与真实合成路径执行，**不再在 `services.build` 导入时触发**；`AUDIO_DIR` 不是绝对路径时一律跳过并告警，避免未加载运行时配置的脚本/测试把 `.seg_cache_gc_ts` 写进仓库工作目录。对象存储省盘模式只保留最多 512 条内存缓存，不再写磁盘缓存；升级启动时会删除已有的 `_seg_cache` 目录。这会释放本地空间，但之后重建相同内容可能再次产生 TTS 费用。
 
 对象存储省盘模式下，章节 MP3、LRC 或 ZIP 上传失败会使构建失败，不会把仅存在本地的文件当作已交付成功；检查服务日志中的 `[storage] 归档失败` / `写入失败` 后点击“重试失败章节或打包”。若所有章节已完成而只在 LRC/ZIP 阶段失败，重试会复用远端章节重新打包，不再调用 TTS。旧构建的本地文件不会自动补传。删除构建或项目时，COS 批量删除请求会附上所需的 `Content-MD5`；若远端删除失败，数据库和本地文件仍保留，可在修复后重新点击删除。
 
@@ -1118,7 +1118,9 @@ NOVEL_TTS_HOME="${NOVEL_TTS_HOME:-$HOME/.novel-tts}" \
   时间，UTC，格式同其它时间字段）、`in_backoff`、`last_error_kind`
   （`http_429`/`http_403`/`http_5xx`/`http_4xx`/`timeout`/`network`/`config`/`other`），
   既有字段不变，前端不改也不会坏；手动「测试抓取」成功会清掉该来源的退避状态
-  （证明站点已恢复，下一轮自动运行重新纳入）。
+  （证明站点已恢复，下一轮自动运行重新纳入）。W145 起：失败但未分类时来源行落
+  `other`（不再留空被旧退避类型覆盖）；来源当前为 `ok` 时不回退显示退避 JSON 的
+  历史失败类型。
 
 ### 尺度字段按内容推断（W79）
 
@@ -1200,7 +1202,7 @@ until 07:32 UTC+0, not asked`——搜索后端是 gateway 侧的共享额度池
 | `inspiration_runs.stage_timings_json` | 各阶段耗时，供运行详情弹窗展示 |
 | `inspiration_runs.llm_model` | 本次运行使用的模型名，供灵感详情「生成信息」展示 |
 | `inspiration_runs.regenerate_from_item_id` | 「重新生成」时指向被替代的旧条目 |
-| `inspiration_sources.last_error_kind` | 最近一次失败的机器可读类型（W143）：`timeout`/`http_429`/`no_tool_call`/`no_sources`/`provider_quota`…；**成功清空为 `''`**。手动「测试抓取」与自动采集两条路径都写它；`GET /api/inspirations/sources` 的 `last_error_kind` **优先读本列**，为空时才回退退避 JSON（兼容升级前的老数据） |
+| `inspiration_sources.last_error_kind` | 最近一次失败的机器可读类型（W143）：`timeout`/`http_429`/`no_tool_call`/`no_sources`/`provider_quota`…；失败但未分类落 `other`，**成功清空为 `''`**。手动「测试抓取」与自动采集两条路径都写它；`GET /api/inspirations/sources` 的 `last_error_kind` **优先读本列**，为空且来源当前非 `ok` 时才回退退避 JSON（兼容升级前的老数据）；列类型 `VARCHAR(32) NULL`，无默认值，旧库启动自动补列、存量行保持 NULL（不按错误文本猜类型） |
 
 ### 已知边界
 

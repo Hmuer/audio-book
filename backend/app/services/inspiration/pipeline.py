@@ -475,10 +475,12 @@ async def update_source_status(statuses: dict[int, dict[str, Any]]) -> None:
             row.last_fetch_at = now
             row.last_status = "ok" if st.get("ok") else "error"
             row.last_error = (st.get("error") or "")[:512] or None
-            # 成功清空为 ''；失败写真实类型（timeout / no_tool_call / provider_quota …）。
-            # 手测与自动采集共用本函数，两条路径的观测口径一致（W143）
+            # 成功清空为 ''；失败写真实类型（timeout / no_tool_call / provider_quota …），
+            # 拿不到类型时落 "other"，否则页面会回退成上一次自动失败的类型（W145）。
+            # 手测与自动采集共用本函数，两条路径的观测口径一致。
             row.last_error_kind = (
-                "" if st.get("ok") else (str(st.get("kind") or "")[:32])
+                "" if st.get("ok")
+                else (str(st.get("kind") or "").strip()[:32] or "other")
             )
         await s.commit()
 

@@ -1024,6 +1024,15 @@ def _seg_cache_gc_ts_path() -> Path:
 
 
 def _run_seg_cache_gc_if_needed(force: bool = False) -> None:
+    # W145：AUDIO_DIR 为相对路径时（未加载运行时配置的脚本/测试、cwd 在仓库内）
+    # 绝不能按 cwd 写时间戳或删缓存，否则会把仓库工作区弄脏、误删仓库内同名目录。
+    audio_dir = Path(settings.AUDIO_DIR)
+    if not audio_dir.is_absolute():
+        logger.warning(
+            "[seg_cache_gc] AUDIO_DIR 不是绝对路径（%s），跳过分段缓存 GC；"
+            "请加载运行时配置或显式设置 AUDIO_DIR", audio_dir,
+        )
+        return
     try:
         if not _seg_cache_disk_enabled():
             cache_dir = Path(settings.AUDIO_DIR) / "_seg_cache"
@@ -3727,7 +3736,11 @@ async def delete_build(project_id: str, build_id: str) -> None:
     )
 
 
-_run_seg_cache_gc_if_needed(force=False)
+# W145：这里曾有模块级 `_run_seg_cache_gc_if_needed(force=False)`。任何 import
+# `services.build` 的进程都会在导入时跑 GC：未加载运行时配置时 AUDIO_DIR 回退成
+# 相对路径 `data/audio`，于是把 `.seg_cache_gc_ts` 写进当前工作目录（仓库内），
+# 造成工作区永久脏。GC 只保留两个入口：服务启动（main.py lifespan）与真实合成
+# 路径（本文件内的显式调用），导入模块不再产生副作用。
 
 
 # =====================================================================

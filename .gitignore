@@ -32,6 +32,8 @@ data/audio/*.mp3
 data/audio/*.wav
 data/audio/*.zip
 data/audio/_seg_cache/
+# W145：分段缓存 GC 时间戳是纯运行时产物；放在被跟踪目录时曾反复弄脏工作区
+**/.seg_cache_gc_ts
 data/uploads/
 data/logs/
 data/app.db
