@@ -113,6 +113,24 @@ def _shot_language(shot) -> dict:
     return data.get("normalized") if isinstance(data, dict) else {}
 
 
+def _dialogue_discipline(lines: list) -> list[str]:
+    """台词表演纪律（W131）：逐字念读；同一拍只一人说话，打断/齐声为例外。
+
+    只对真正有台词的镜生效；纯旁白不要求人物口型，也不强加「一人说话」。
+    """
+    entries = [x for x in lines or [] if isinstance(x, dict)
+               and str(x.get("text") or "").strip()]
+    if not entries:
+        return []
+    out = ["台词必须逐字念读，不得增删改数值、编号或专名"]
+    if any(int(x.get("speaker_asset_id") or 0) != 0 for x in entries):
+        out.insert(0, (
+            "同一拍只安排一人说话，另一人只给身体反应（点头、皱眉、侧目或停顿）；"
+            "打断或齐声仅在台词时间轴明确标注时例外，不得自行添加"
+        ))
+    return out
+
+
 def build_video_prompt(
     shot: DramaShot, *, scene_mode: bool | None = None, assets: dict | None = None,
 ) -> str:
@@ -138,7 +156,10 @@ def build_video_prompt(
     if not isinstance(lines, list):
         lines = []
 
-    from .shot_language import continuity_clause, render_blocking_parts, render_video_parts
+    from .shot_language import (
+        continuity_clause, neutralize_prompt_scene_desc, render_blocking_parts,
+        render_video_parts,
+    )
     from .shots import (
         asset_name_map, focus_character_name, shot_blocking, single_focus_clause,
     )
@@ -161,7 +182,9 @@ def build_video_prompt(
     if scene_mode:
         parts.append("以给定首帧为起点做图生视频，一镜到底的连续画面，全场不切镜、不换机位、不重新构图")
         if shot.scene_desc:
-            parts.append("本场情节：" + shot.scene_desc)
+            # W131：scene_desc 只作画面信息；洗掉引号/冒号，避免间接引语被朗读
+            parts.append("本场情节：" + neutralize_prompt_scene_desc(shot.scene_desc))
+            parts.append("台词只以「台词时间轴」为准，其余描述文字仅为画面信息，禁止朗读")
         _append_blocking()
         if normalized:
             rendered = render_video_parts(normalized, lines, dur, names)
@@ -196,13 +219,21 @@ def build_video_prompt(
                 "每句台词对应一次明确的动作或表情变化，说完再做下一件事，不许一次性念完"
             )
     else:
-        parts.append(f"以给定首帧图为起点做图生视频。画面：{shot.scene_desc or ''}")
+        parts.append(
+            "以给定首帧图为起点做图生视频。画面："
+            + neutralize_prompt_scene_desc(shot.scene_desc or ""))
+        if shot.scene_desc:
+            parts.append("台词只以「台词时间轴」为准，其余描述文字仅为画面信息，禁止朗读")
         _append_blocking()
         size = str(getattr(shot, "shot_size", "") or "").strip()
         if size:
             parts.append(f"景别：{size}")
         if beats:
             parts.append("动作节奏：" + "；".join(f"第{t}秒「{x}」" for t, x in beats))
+    # W131：一拍只安排一人说话（防画面双人同时张嘴）；打断/齐声留剧情例外
+    dialogue_parts = _dialogue_discipline(lines)
+    if dialogue_parts:
+        parts.extend(dialogue_parts)
     if shot.camera_move and shot.camera_move != "static":
         parts.append(f"运镜：{shot.camera_move}")
         if (blocking.get("staging") or {}).get("mode") == "over_shoulder":
@@ -392,14 +423,14 @@ def dialogue_retry_hint(shot) -> str:
             "。台词完整性修正：严格保持首帧的既定视角、镜头接触、站位和运镜不变，"
             "不得重新构图；说话角色面部相对镜头 "
             f"{allowed[0]}–{allowed[1]}°、口部无遮挡，"
-            "逐句完整说出以下台词，不得省略、不得含糊带过：" + spoken
+            "逐句完整说出以下台词，不得省略、不得含糊带过、不得增删改数值：" + spoken
         )
     allowed = eyeline.get("allowedRangeDegrees") or [20, 45]
     return (
         "。台词完整性修正：严格保持首帧的站位、视线、景别和运镜不变，"
         "不得改成正面口播或重新构图。当前说话焦点维持 "
         f"{allowed[0]}–{allowed[1]}° 侧身并看向既定对话对象，"
-        "口部无遮挡，逐句完整说出以下台词，不得省略、不得含糊带过：" + spoken
+        "口部无遮挡，逐句完整说出以下台词，不得省略、不得含糊带过、不得增删改数值：" + spoken
     )
 
 

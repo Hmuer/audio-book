@@ -179,6 +179,27 @@ def _append_warn(warnings: list | None, text: str) -> None:
         warnings.append(text)
 
 
+_NARRATION_QUOTE_CHARS = "“”‘’「」『』\"'＂"
+_NEUTRAL_PUNCT_RE = re.compile(r"[，,]{2,}")
+
+
+def neutralize_prompt_scene_desc(text: str | None) -> str:
+    """把拼进视频 prompt 的 scene_desc **副本**洗成中性叙述（改库不改原文）。
+
+    间接引语（「冷柜里传来一句：'帮帮忙'」）会诱导视频模型把描述文字当台词念。
+    这里去掉中英文引号、把冒号改成逗号；数据库里的原始 scene_desc 保持不变。
+    """
+    raw = str(text or "")
+    if not raw:
+        return ""
+    out = raw
+    for ch in _NARRATION_QUOTE_CHARS:
+        out = out.replace(ch, "")
+    out = out.replace("：", "，").replace(":", "，")
+    out = _NEUTRAL_PUNCT_RE.sub("，", out)
+    return re.sub(r"\s+", " ", out).strip()
+
+
 def _capability_block(capability, meta: dict | None, action_limit: int | None) -> dict:
     """`shot_language_json.capability` 产物元数据（profileId/provider/model/ruleHits）。"""
     from .model_capabilities import CONSERVATIVE_V1, PROFILE_VERSION

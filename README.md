@@ -1015,6 +1015,15 @@ NOVEL_TTS_HOME="${NOVEL_TTS_HOME:-$HOME/.novel-tts}" \
   `composition_max_run`（同场拆段只算一次）、`over_shoulder_ratio`、`camera_contact_ratio` +
   四态 counts、`axis_override_count`、`composition_missing`。沿用整卷/整项目聚合与 n<8 样本不足
   口径，**只观测不设阈值**。
+- **Prompt 轻量规则（W131）**：① 视频 prompt 中 `scene_desc` 只作画面信息——拼接时会先做
+  **中性化副本**（去掉中英文引号 `“”‘’「」『』"'`、把 `：/:` 换成逗号，不修改数据库原文），并追加
+  「台词只以台词时间轴为准，其余描述文字仅为画面信息，禁止朗读」；同时补「同一拍只安排一人说话，
+  另一人只给身体反应；打断/齐声仅在台词时间轴明确标注时例外」，且要求台词逐字念读、不得增删改数值
+  （仅 prompt 约束，**不做 L0 拦截**，场级双人长镜天然多说话人）。② 资产参考图（角色/道具定妆图）
+  在「外观、服装以参考图为准」旁补「只取长相/发型/服装/材质（道具取造型/材质/细节），不复制参考图
+  的站姿、手势、摆放、机位、景别与背景」；**前镜参考图不受此约束**（空间轴线连贯用）。③ 剧本 prompt
+  增加收窄版专名与数值规则：台词避免数字+计量单位、长编号、生僻/方言专名、英文缩写，改用口语量级；
+  但保留人物称呼、剧情序数（如「第七次了」）与关键金额（如「三百八十六块」），不搞一刀切。
 - **LibTV CLI 通道（参考图一致性，W71）**：`DRAMA_IMAGE_PROVIDER=libtv` 时漫剧分镜图/定妆图
   改走本地 `libtv` CLI 画布（`LIBTV_CLI_PATH`，默认 `/root/.libtv/libtv`）：
   `upload` 参考图 → `node create -t image --left ... --run`（同步到终态）→ `download` 取回；

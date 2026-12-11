@@ -218,11 +218,16 @@ def build_image_prompt(
         if asset.kind == "character":
             has_character = True
             if scene_mode:
-                parts.append(f"角色「{asset.name}」{clause}：外观、服装以参考图为准，不得改换")
+                parts.append(
+                    f"角色「{asset.name}」{clause}：外观、服装以参考图为准，不得改换；"
+                    "只取长相、发型、服装与材质，不复制参考图的站姿、手势、机位、"
+                    "景别与背景")
             else:
                 parts.append(f"角色「{asset.name}」外观{clause}：{body}")
         elif asset.kind == "prop":
-            parts.append(f"道具「{asset.name}」{clause}：{body}")
+            parts.append(
+                f"道具「{asset.name}」{clause}：{body}；只取造型、材质与细节，"
+                "不复制参考图的摆放位置、机位、景别与背景")
         elif asset.kind == "scene":
             parts.append(f"场景「{asset.name}」{clause}：{body}")
 
