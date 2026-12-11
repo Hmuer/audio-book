@@ -459,6 +459,8 @@ async def test_manual_source_test_writes_status_and_keeps_backoff_honest(
         assert item["last_fetch_at"], "手测失败也要写 last_fetch_at"
         assert item["in_backoff"] is True, "手测失败不能顺手清退避"
         assert item["consecutive_failures"] == fails_before, "手测失败不得累计失败次数"
+        # W143：失败类型必须落到来源行（退避 JSON 里是 http_403，这里应是手测的 no_tool_call）
+        assert item["last_error_kind"] == "no_tool_call", "接口要优先读来源行的 kind"
 
     async def _ok(*a, **kw):
         now = datetime.now(UTC)
@@ -477,3 +479,84 @@ async def test_manual_source_test_writes_status_and_keeps_backoff_honest(
                     if x["id"] == sid)
         assert item["last_status"] == "ok" and item["last_error"] is None
         assert item["in_backoff"] is False and item["consecutive_failures"] == 0
+        assert item["last_error_kind"] is None, "成功要清空失败类型"
+
+
+@pytest.mark.asyncio
+async def test_sources_api_prefers_row_kind_and_falls_back_for_legacy(
+    _isolate_data_dir, admin_token, db_session,
+):
+    """W143：kind 优先读来源行；行上为空（存量老数据）时回退退避 JSON。"""
+    from backend.app.db.models import InspirationSource
+    from backend.app.db.session import get_session_factory
+    from backend.app.services.inspiration import backoff as backoff_mod
+
+    async with get_session_factory()() as s:
+        fresh = InspirationSource(
+            name="新源", source_type="api", url="https://magpie.example/v1/responses",
+            enabled=True, weight=1.0, config_json='{"query": "q"}', headers_json="{}",
+            last_status="error", last_error="手测失败", last_error_kind="no_tool_call",
+        )
+        legacy = InspirationSource(
+            name="老源", source_type="html", url="https://example.com/rank",
+            enabled=True, weight=1.0, config_json='{"item_selector": "li"}',
+            headers_json="{}", last_status="error", last_error="历史失败",
+            last_error_kind=None,  # 存量行没有该值
+        )
+        s.add_all([fresh, legacy])
+        await s.commit()
+        await s.refresh(fresh)
+        await s.refresh(legacy)
+        fresh_id, legacy_id = fresh.id, legacy.id
+    # 老源只有退避 JSON 里的类型
+    await backoff_mod.record(
+        {legacy_id: {"ok": False, "error": "HTTP 403", "kind": "http_403"}},
+    )
+
+    async with _client(admin_token) as c:
+        items = {x["id"]: x for x in (await c.get("/api/inspirations/sources")).json()["items"]}
+    assert items[fresh_id]["last_error_kind"] == "no_tool_call", "列上有值就优先用列"
+    assert items[legacy_id]["last_error_kind"] == "http_403", "列上为空时回退退避 JSON"
+
+
+@pytest.mark.asyncio
+async def test_inspiration_source_kind_column_migration(_isolate_data_dir, db_session):
+    """W143 迁移：旧库缺列时自动补列（幂等），存量行为空、已有数据不丢。"""
+    from sqlalchemy import select, text
+
+    from backend.app.db.models import InspirationSource
+    from backend.app.db.session import get_session_factory, init_db
+
+    async with get_session_factory()() as s:
+        s.add(InspirationSource(
+            name="存量源", source_type="html", url="https://example.com/rank",
+            enabled=True, weight=1.0, config_json='{"item_selector": "li"}',
+            headers_json="{}",
+        ))
+        await s.commit()
+
+    try:
+        await db_session.execute(text(
+            "ALTER TABLE inspiration_sources DROP COLUMN last_error_kind"
+        ))
+        await db_session.commit()
+    except Exception:  # noqa: BLE001 - 老 sqlite 不支持 DROP COLUMN
+        pytest.skip("sqlite 不支持 DROP COLUMN，跳过旧库补列回归")
+
+    await init_db()   # 补列
+    await init_db()   # 幂等：再跑一次不报错
+    await init_db()
+
+    cols = {r[1] for r in (await db_session.execute(
+        text("PRAGMA table_info(inspiration_sources)")
+    )).fetchall()}
+    assert "last_error_kind" in cols
+    async with get_session_factory()() as s:
+        row = (await s.execute(select(InspirationSource))).scalars().first()
+        assert row is not None and (row.last_error_kind or "") == "", "存量行补列后为空"
+        row.last_error_kind = "timeout"
+        await s.commit()
+    await init_db()
+    async with get_session_factory()() as s:
+        row = (await s.execute(select(InspirationSource))).scalars().first()
+        assert row.last_error_kind == "timeout", "重复迁移不得清掉已有值"

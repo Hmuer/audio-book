@@ -475,6 +475,11 @@ async def update_source_status(statuses: dict[int, dict[str, Any]]) -> None:
             row.last_fetch_at = now
             row.last_status = "ok" if st.get("ok") else "error"
             row.last_error = (st.get("error") or "")[:512] or None
+            # 成功清空为 ''；失败写真实类型（timeout / no_tool_call / provider_quota …）。
+            # 手测与自动采集共用本函数，两条路径的观测口径一致（W143）
+            row.last_error_kind = (
+                "" if st.get("ok") else (str(st.get("kind") or "")[:32])
+            )
         await s.commit()
 
 

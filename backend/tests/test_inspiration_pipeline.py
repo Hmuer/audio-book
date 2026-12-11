@@ -213,7 +213,10 @@ async def test_source_status_written_back(_isolate_data_dir, db_session, monkeyp
     await _seed_sources(db_session, n=2)
     await _seed_run(db_session)
     _use_mock_llm(_isolate_data_dir, monkeypatch)
-    statuses = {1: {"ok": True, "error": "", "count": 3}, 2: {"ok": False, "error": "HTTP 403", "count": 0}}
+    statuses = {
+        1: {"ok": True, "error": "", "count": 3},
+        2: {"ok": False, "error": "HTTP 403", "count": 0, "kind": "http_403"},
+    }
     monkeypatch.setattr(
         pipeline.collect_mod, "collect_sources",
         await _fake_collect(_signals(4), statuses_out=statuses),
@@ -225,6 +228,9 @@ async def test_source_status_written_back(_isolate_data_dir, db_session, monkeyp
         err_row = await s.get(InspirationSource, 2)
         assert ok_row.last_status == "ok" and ok_row.last_error is None and ok_row.last_fetch_at
         assert err_row.last_status == "error" and err_row.last_error == "HTTP 403"
+        # W143：自动采集也把失败类型写进来源行；成功清空为 ''
+        assert err_row.last_error_kind == "http_403"
+        assert (ok_row.last_error_kind or "") == ""
 
 
 @pytest.mark.asyncio

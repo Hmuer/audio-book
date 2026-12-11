@@ -174,6 +174,10 @@ _DRAMA_ASSET_NEW_COLUMNS = {
     "voice_speed": "REAL",
     "voice_pitch": "REAL",
 }
+_INSPIRATION_SOURCE_NEW_COLUMNS = {
+    # W143：失败类型另存一列，页面/接口不必依赖退避 JSON（手测失败不写退避）
+    "last_error_kind": "VARCHAR(32)",
+}
 _DRAMA_SHOT_NEW_COLUMNS = {
     "scene_no": "VARCHAR(16)",
     "image_key": "VARCHAR(512)",
@@ -665,6 +669,7 @@ def _migrate_existing_sync(conn) -> None:
                 conn.execute(text(f"ALTER TABLE drama_projects ADD COLUMN {col} {ddl}"))
 
     for _table, _columns in (
+        ("inspiration_sources", _INSPIRATION_SOURCE_NEW_COLUMNS),
         ("drama_episodes", _DRAMA_EPISODE_NEW_COLUMNS),
         ("drama_assets", _DRAMA_ASSET_NEW_COLUMNS),
         ("drama_shots", _DRAMA_SHOT_NEW_COLUMNS),

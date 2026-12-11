@@ -829,6 +829,9 @@ class InspirationSource(Base):
     last_fetch_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     last_status: Mapped[str | None] = mapped_column(String(16), nullable=True)  # ok | error
     last_error: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    # 最近一次失败的机器可读类型（W143）：timeout / http_429 / no_tool_call /
+    # no_sources / provider_quota …；成功与存量行为空串或 NULL
+    last_error_kind: Mapped[str | None] = mapped_column(String(32), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow, onupdate=_utcnow)
 

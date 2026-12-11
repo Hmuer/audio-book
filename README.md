@@ -1192,13 +1192,15 @@ until 07:32 UTC+0, not asked`——搜索后端是 gateway 侧的共享额度池
 ### 数据表（`backend/app/db/models.py`，旧库启动时自动建表/补索引）
 
 `inspiration_sources`、`inspiration_runs`、`inspiration_items`、`inspiration_item_sources`、
-`drama_projects`。相比 `docs/inspiration-ps.md` §6 的 DDL，实现时额外加了三列（均为可空/带默认，纯增量）：
+`drama_projects`。相比 `docs/inspiration-ps.md` §6 的 DDL，实现时额外加了四列
+（均为可空/带默认，纯增量，旧库启动时自动 `ALTER TABLE` 补列，存量行为空）：
 
 | 表.列 | 用途 |
 |---|---|
 | `inspiration_runs.stage_timings_json` | 各阶段耗时，供运行详情弹窗展示 |
 | `inspiration_runs.llm_model` | 本次运行使用的模型名，供灵感详情「生成信息」展示 |
 | `inspiration_runs.regenerate_from_item_id` | 「重新生成」时指向被替代的旧条目 |
+| `inspiration_sources.last_error_kind` | 最近一次失败的机器可读类型（W143）：`timeout`/`http_429`/`no_tool_call`/`no_sources`/`provider_quota`…；**成功清空为 `''`**。手动「测试抓取」与自动采集两条路径都写它；`GET /api/inspirations/sources` 的 `last_error_kind` **优先读本列**，为空时才回退退避 JSON（兼容升级前的老数据） |
 
 ### 已知边界
 

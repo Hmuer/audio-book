@@ -256,6 +256,11 @@ def _source_public(
     """
     entry = (backoff_state or {}).get(str(s.id)) or {}
     next_at = backoff_mod.entry_next_at(entry)
+    # W143：失败类型优先读来源行（手测失败不写退避，只写行）；老数据/尚未回写时
+    # 回退退避 JSON，避免升级后老来源的 last_error_kind 直接变 None
+    row_kind = str(getattr(s, "last_error_kind", "") or "").strip()
+    backoff_kind = str(entry.get("kind") or "").strip()
+    kind = row_kind or backoff_kind or None
     return {
         "id": s.id,
         "name": s.name,
@@ -272,7 +277,7 @@ def _source_public(
         "consecutive_failures": int(entry.get("failures") or 0),
         "next_fetch_at": _dt(next_at),
         "in_backoff": bool(next_at is not None and next_at > pipeline._utcnow()),
-        "last_error_kind": entry.get("kind") or None,
+        "last_error_kind": kind,
         "created_at": _dt(s.created_at),
         "updated_at": _dt(s.updated_at),
     }
@@ -612,14 +617,19 @@ async def delete_source(source_id: int, user: User = Depends(get_current_user)):
         return {"ok": True}
 
 
-async def _write_test_status(source_id: int, *, ok: bool, error: str) -> None:
-    """手测结果与自动运行**同一套**回写（last_fetch_at / last_status / last_error）。
+async def _write_test_status(
+    source_id: int, *, ok: bool, error: str, kind: str = "",
+) -> None:
+    """手测结果与自动运行**同一套**回写（last_fetch_at / last_status / last_error /
+    last_error_kind）。
 
-    只写这三个字段：不碰退避状态，所以反复手测既不会放大退避、也不会误清退避
-    （成功与否的清理由调用方在真正成功时执行）。
+    退避状态一概不碰：反复手测既不会放大退避、也不会误清退避（是否清退避由调用方
+    在真正抓到条目时执行）。失败类型要落库，页面才能显示是超时/额度/没触发搜索。
     """
     try:
-        await pipeline.update_source_status({source_id: {"ok": ok, "error": error}})
+        await pipeline.update_source_status(
+            {source_id: {"ok": ok, "error": error, "kind": kind}},
+        )
     except Exception as e:  # noqa: BLE001 - 回写失败不影响手测结果
         logger.warning("[inspiration] 手测状态回写失败 source=%s: %s: %s",
                        source_id, type(e).__name__, e)
@@ -641,7 +651,7 @@ async def test_source(source_id: int, user: User = Depends(get_current_user)):
         elapsed_ms = _elapsed_ms(t0)
         kind = str(getattr(e, "kind", "") or "")
         error_text = f"{type(e).__name__}: {e}"
-        await _write_test_status(source_id, ok=False, error=error_text)
+        await _write_test_status(source_id, ok=False, error=error_text, kind=kind)
         return {
             "ok": False, "count": 0, "samples": [], "elapsed_ms": elapsed_ms,
             "error": error_text, "last_error_kind": kind or None,
@@ -653,8 +663,10 @@ async def test_source(source_id: int, user: User = Depends(get_current_user)):
     ok = bool(signals)
     if not ok and not error:
         error = "未抓取到条目"
-    # 真成功/真失败都要落到来源行（来源列表展示与手测结果一致）
-    await _write_test_status(source_id, ok=ok, error="" if ok else error)
+    # 真成功/真失败都要落到来源行（来源列表展示与手测结果一致；成功清空 kind）
+    await _write_test_status(
+        source_id, ok=ok, error="" if ok else error, kind="" if ok else kind,
+    )
 
     cleared = False
     if ok:
