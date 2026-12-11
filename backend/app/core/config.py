@@ -6,6 +6,35 @@ from typing import Any
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+# ============================================================
+# 敏感设置键（W147）：凭据只允许来自 .env / 环境变量
+# ============================================================
+#: 键名后缀（按大写匹配）。用「结尾」判断，避免把 NOVEL_CHAPTER_MAX_TOKENS
+#: 这类以 _TOKENS 结尾的额度参数误判成凭据。
+_SENSITIVE_KEY_SUFFIXES: tuple[str, ...] = (
+    "_KEY", "_TOKEN", "_SECRET", "_SECRET_KEY", "_ACCESS_KEY",
+    "_PASSWORD", "_PASSWD", "_WEBHOOK", "_CREDENTIAL", "_CREDENTIALS",
+)
+
+
+def is_sensitive_setting_key(key: str | None) -> bool:
+    """是否为敏感凭据键：命中即不得明文回显、不得写入 app_settings、不得覆盖 .env。
+
+    规则（与安全审计一致，不引入加密方案，白名单/后缀物理排除）：
+    - 显式名单：JWT_SECRET / SEED_ADMIN_PASS；
+    - 键名含 `_SECRET`（S3_SECRET_KEY、XXX_SECRET_YYY…）；
+    - 键名以 `_KEY` / `_TOKEN` / `_SECRET` / `_PASSWORD` / `_WEBHOOK` / `_CREDENTIAL(S)` 结尾
+      （S3_ACCESS_KEY、LLM_API_KEY、TTS_API_KEY、DAILY_FEED_KEY、INSPIRATION_ALERT_WEBHOOK…）。
+    """
+    name = str(key or "").strip().upper()
+    if not name:
+        return False
+    if name in ("JWT_SECRET", "SEED_ADMIN_PASS", "SEED_ADMIN_PASSWORD"):
+        return True
+    if "_SECRET" in name:
+        return True
+    return name.endswith(_SENSITIVE_KEY_SUFFIXES)
+
 
 # ============================================================
 # 默认厂商模板（前端新建厂商时可参考；settings.PROVIDERS_CONFIG 初值）
@@ -840,13 +869,19 @@ _PERSISTABLE_EDITABLE_KEYS: set[str] = set()  # 在 _init_persistable_keys() 里
 
 def _init_persistable_keys() -> None:
     """扫描 _EDITABLE_SETTINGS（来自 routes 模块），把 int / str / bool / list[str] /
-    json 类的非敏感键加入白名单。运行时配置由 routes._EDITABLE_SETTINGS 集中维护。
+    json 类的**非敏感**键加入白名单。运行时配置由 routes._EDITABLE_SETTINGS 集中维护。
+
+    W147：敏感凭据（API Key / Token / Secret / Webhook…）**一律不入白名单**——
+    它们的唯一来源是 .env / 环境变量，绝不写进 app_settings（避免随库备份扩散，
+    也避免 DB 旧值把 .env 压回去）。
     """
     try:
         from ..api.routes import _EDITABLE_SETTINGS  # type: ignore
     except Exception:
         return
     for key, info in _EDITABLE_SETTINGS.items():
+        if is_sensitive_setting_key(key):
+            continue
         typ = info[0] if isinstance(info, tuple) and info else None
         if typ in ("int", "str", "bool", "list[str]", "json"):
             _PERSISTABLE_EDITABLE_KEYS.add(key)
@@ -882,6 +917,10 @@ async def save_runtime_settings_async(updates: dict[str, Any]) -> dict[str, Any]
         for key, val in updates.items():
             if not isinstance(key, str):
                 skipped.append(f"{key}(非字符串键)")
+                continue
+            if is_sensitive_setting_key(key):
+                # 双保险：即使有人把敏感键加进白名单，这里也绝不落库
+                skipped.append(f"{key}(敏感键不入库，只认 .env/环境变量)")
                 continue
             if key not in _PERSISTABLE_EDITABLE_KEYS:
                 skipped.append(f"{key}(不在白名单)")
@@ -934,8 +973,13 @@ async def load_runtime_settings_async() -> int:
             rows = [(k, v) for k, v in result.all()]
 
         n = 0
+        sensitive_rows: list[str] = []
         for key, raw in rows:
             if not isinstance(key, str) or not hasattr(settings, key):
+                continue
+            if is_sensitive_setting_key(key):
+                # W147：敏感值只认 .env/环境变量；DB 旧值不得覆盖，也不得加载进内存
+                sensitive_rows.append(key)
                 continue
             try:
                 val = _json.loads(raw)
@@ -962,6 +1006,14 @@ async def load_runtime_settings_async() -> int:
                 logger.warning(
                     f"[runtime_settings] 跳过 {key}: {type(e).__name__}: {e}"
                 )
+        if sensitive_rows:
+            # 只报键名，不打印任何值；给运维明确的可执行下一步
+            logger.warning(
+                "[runtime_settings] app_settings 里仍有 %d 个敏感键明文（%s），"
+                "已跳过不加载（.env/环境变量优先）；请用 "
+                "backend/scripts/purge_plaintext_settings.py --apply 清理明文行",
+                len(sensitive_rows), ",".join(sorted(sensitive_rows)),
+            )
         if n:
             logger.info(f"[runtime_settings] 从 app_settings 恢复 {n} 个键")
         return n

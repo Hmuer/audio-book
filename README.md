@@ -116,6 +116,29 @@ cp .env.example "${NOVEL_TTS_HOME:-$HOME/.novel-tts}/.env"
 
 具体厂商卡片配置请在「设置」页按厂商填写 API Key。接口**一律不回显明文**：`GET /api/providers` 返回 `***` + 末 4 位（`api_key_configured` 表示是否已配置），`GET /api/settings` 里的 `PROVIDERS_CONFIG` 也把各厂商 `api_key` / `secret` / `app_id` 换成 `***`；`PUT /api/settings` 收到掩码时视为「不修改」，保留库里原值，收到真实值才覆盖（新增厂商无法还原掩码，按空值处理）。
 
+### 设置项里的凭据（只认 .env，不入库）
+
+W147 起，任何凭据型设置键（`*_KEY`、`*_TOKEN`、`*_SECRET*`、`*_PASSWORD*`、
+`*_WEBHOOK`、`*_CREDENTIAL(S)`，显式含 `JWT_SECRET` / `SEED_ADMIN_PASS`）都遵守三条：
+
+- `GET /api/settings` 回显 `***` + 末 4 位（未配置回空串），`PUT` 收到 `***` 掩码视为
+  「不修改」；
+- **不写入 `app_settings`**：值只能来自 `.env` / 环境变量，避免随库备份扩散，
+  也避免 DB 旧值把新改的 `.env` 静默压回去（`load_runtime_settings_async` 跳过这些键）；
+- `PUT /api/settings` 仍会即时生效到内存（响应 `note` 会写明「不入库，重启后请在 .env 配置」），
+  但重启后需要 `.env` 提供。
+
+已落库的历史明文由一次性脚本清理（默认只删「.env 已提供」的键，避免删完凭据彻底消失；
+`--force` 才强删）：
+
+```bash
+set -a && . /root/.novel-tts/.env && set +a
+/root/.novel-tts/.venv/bin/python backend/scripts/purge_plaintext_settings.py          # 体检
+/root/.novel-tts/.venv/bin/python backend/scripts/purge_plaintext_settings.py --apply  # 执行删除
+```
+删除后验证三步：① `app_settings` 里不再有敏感键；② 重启后 `GET /api/settings` 显示
+`***<末4位>`（空串说明 .env 没配上）；③ 启动日志不再出现「app_settings 里仍有 N 个敏感键明文」。
+
 ### TTS 厂商与音色
 
 在「设置 → 模型厂商」启用豆包或 MiniMax，并在「激活 TTS」选定厂商及模型。MiniMax 可选 `speech-2.8-hd`（音质优先）或 `speech-2.8-turbo`（速度和成本优先），使用 MiniMax API Key；中文语音接口默认使用官方 `https://api.minimax.cn/v1`。豆包使用官方 `seed-tts-2.0` 系统音色。音色库、试听、角色推荐、全局旁白、构建与重试均限定为当前激活厂商的官方音色。MiniMax 音色从官方 `/v1/get_voice` 的 `system` 分类读取**普通话中文系统音色**；接口暂不可用时使用仓库附带的官方普通话音色清单。粤语、四川话等非普通话音色不进入音色库，也不会参与试听、角色推荐或构建；历史数据里已保存的粤语（zh-HK）音色引用会在启动迁移中清理（角色音色置空，构建快照回退到同性别普通话音色）。项目不提供上传或复刻音色。

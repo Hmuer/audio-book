@@ -15,7 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from ..db.session import get_session_factory
 from ..db.models import Build, BuildArtifact, Project, User
 from ..ai.factory import get_tts, get_tts_by_voice_id
-from ..core.config import settings
+from ..core.config import is_sensitive_setting_key, settings
 from ..services.auth import (
     authenticate,
     create_access_token,
@@ -2539,11 +2539,6 @@ _EDITABLE_SETTINGS = {
     "DRAMA_TASK_TIMEOUT_HOURS": ("int", "AI漫剧", "单阶段任务超时（小时，孤儿判定）"),
 }
 
-# 需要脱敏回显的设置键（GET 回「***」+ 末 4 位；PUT 收到「***」占位时保留原值）。
-# 灵感搜索 API Key 已随 Tavily/Bocha 移除（api 来源现复用激活 LLM 的 key，
-# 走 PROVIDERS_CONFIG 的独立脱敏），这里保留机制、暂为空集。
-_SENSITIVE_SETTING_KEYS: set[str] = set()
-
 # 只读字段（展示用，不可通过 API 修改）
 _READONLY_SETTINGS = {
     "ENV": ("str", "系统", "运行环境"),
@@ -2554,6 +2549,15 @@ _READONLY_SETTINGS = {
     "AUDIO_DIR": ("str", "系统", "音频目录"),
     "BIND_HOST": ("str", "系统", "监听地址"),
     "PORT": ("int", "系统", "监听端口"),
+}
+
+# 需要脱敏回显的设置键（GET 回「***」+ 末 4 位；PUT 收到「***」占位时保留原值）。
+# W147：此前这里是空集（注释写着"保留机制"），导致 S3_ACCESS_KEY / S3_SECRET_KEY /
+# LLM_API_KEY 等**明文回显**。现在改为按 config.is_sensitive_setting_key 的规则
+# 从可编辑 + 只读键里推导，后续任何 *_KEY/*_TOKEN/*_SECRET* 键自动纳入。
+_SENSITIVE_SETTING_KEYS: set[str] = {
+    key for key in (*_EDITABLE_SETTINGS, *_READONLY_SETTINGS)
+    if is_sensitive_setting_key(key)
 }
 
 
@@ -2853,6 +2857,8 @@ async def get_settings(
         # 简化：路径转字符串
         if hasattr(val, "__fspath__"):
             val = str(val)
+        if key in _SENSITIVE_SETTING_KEYS:
+            val = _mask_secret(val)
         result.append(SettingsResp(
             key=key, value=val, type=typ, group=group, label=label, readonly=True,
         ))
@@ -2952,6 +2958,16 @@ async def update_settings(
         if persist_res.get("saved"):
             note_extras.append(
                 f"已持久化 {len(persist_res['saved'])} 个键，重启后自动生效"
+            )
+        sensitive_skipped = [
+            s for s in persist_res.get("skipped", [])
+            if s.startswith(tuple(f"{k}(" for k in _SENSITIVE_SETTING_KEYS))
+        ]
+        if sensitive_skipped:
+            # 敏感键只在内存生效、不入库：明确告诉调用方重启后要 .env 提供
+            note_extras.append(
+                "敏感凭据（" + "、".join(s.split("(", 1)[0] for s in sensitive_skipped)
+                + "）不入库：仅对当前进程生效，重启后请在 .env / 环境变量中配置"
             )
         for s in persist_res.get("skipped", []):
             # 不影响 PUT 响应；只在日志记

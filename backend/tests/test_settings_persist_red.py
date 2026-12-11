@@ -3,7 +3,7 @@ P2 #14 持久化回归测试（升级版：runtime_settings → app.db app_setti
 - /api/settings PUT 修改白名单键 → 写到 app.db app_settings 表；
 - 启动 lifespan 会从 app_settings 表回填到 settings.* 字段；
 - 旧 data/runtime_settings.json 会被一次性导入并删除；
-- 敏感键（如 *KEY*）现在允许持久化（app.db chmod 0600）；
+- W147：敏感键（*_KEY/*_TOKEN/*_SECRET/*_WEBHOOK…）**不再持久化**，只认 .env/环境变量；
 - DB 文件权限 0600。
 """
 from __future__ import annotations
@@ -148,45 +148,88 @@ async def test_providers_persistence_roundtrip(admin_token):
 
 
 @pytest.mark.asyncio
-async def test_sensitive_keys_are_now_persisted(admin_token):
-    """P3 升级：敏感键（如 *API_KEY*）现在允许持久化到 DB（用户选择）。"""
+async def test_sensitive_keys_are_skipped_not_persisted(admin_token):
+    """W147：敏感键（*API_KEY*/*_KEY/*_SECRET*）必须被 skip，绝不写入 app_settings。"""
     from backend.app.core import config as cfg
     from backend.app.core.config import (
-        save_runtime_settings_async,
         _init_persistable_keys,
+        is_sensitive_setting_key,
+        save_runtime_settings_async,
     )
     from sqlalchemy import select
     from backend.app.db.session import get_session_factory
     from backend.app.db.models import AppSetting
+    from backend.app.api.routes import _EDITABLE_SETTINGS
 
     _init_persistable_keys()
-
-    # LLM_API_KEY 确实是 _EDITABLE_SETTINGS 白名单里的 str 键（types=str）
-    secret_key = "LLM_API_KEY"
-    from backend.app.api.routes import _EDITABLE_SETTINGS
-    assert secret_key in _EDITABLE_SETTINGS, "前提：LLM_API_KEY 应在白名单里"
-    assert _EDITABLE_SETTINGS[secret_key][0] == "str"
+    for key in ("LLM_API_KEY", "S3_ACCESS_KEY", "S3_SECRET_KEY"):
+        assert key in _EDITABLE_SETTINGS, f"前提：{key} 应在可编辑白名单里"
+        assert is_sensitive_setting_key(key)
+        assert key not in cfg._PERSISTABLE_EDITABLE_KEYS, f"{key} 不得进入持久化白名单"
 
     new_secret = "sk-new-secret-" + uuid.uuid4().hex
-    original = getattr(cfg.settings, secret_key, None)
-
-    res = await save_runtime_settings_async({secret_key: new_secret})
-    assert secret_key in res["saved"], f"敏感字段应被持久化，但被 skip 了: {res}"
+    original = getattr(cfg.settings, "LLM_API_KEY", None)
+    res = await save_runtime_settings_async({
+        "LLM_API_KEY": new_secret,
+        "S3_ACCESS_KEY": "AK-" + uuid.uuid4().hex,
+        "S3_SECRET_KEY": "SK-" + uuid.uuid4().hex,
+    })
+    assert res["saved"] == [], f"敏感键不得入库，实际 saved={res['saved']}"
+    assert any("LLM_API_KEY(敏感键不入库" in x for x in res["skipped"])
 
     factory = get_session_factory()
     async with factory() as s:
-        row = (
-            await s.execute(select(AppSetting).where(AppSetting.key == secret_key))
-        ).scalar_one_or_none()
-    assert row is not None
-    assert json.loads(row.value) == new_secret
+        keys = {
+            k for (k,) in (await s.execute(select(AppSetting.key))).all()
+            if k in ("LLM_API_KEY", "S3_ACCESS_KEY", "S3_SECRET_KEY")
+        }
+    assert keys == set(), f"app_settings 里不得出现敏感键: {keys}"
+    setattr(cfg.settings, "LLM_API_KEY", original)
+
+
+@pytest.mark.asyncio
+async def test_db_sensitive_row_cannot_override_env(admin_token):
+    """W147：DB 里的敏感键旧值不得覆盖环境值（.env 优先），非敏感键仍正常回填。"""
+    from backend.app.core import config as cfg
+    from backend.app.core.config import load_runtime_settings_async
+    from sqlalchemy import select
+    from backend.app.db.session import get_session_factory
+    from backend.app.db.models import AppSetting
+
+    env_secret = "env-secret-" + uuid.uuid4().hex
+    original_secret = getattr(cfg.settings, "S3_ACCESS_KEY", None)
+    setattr(cfg.settings, "S3_ACCESS_KEY", env_secret)  # 等价于 .env 提供
+
+    original_worker = getattr(cfg.settings, "NOVEL_CHAPTER_WORDS", None)
+    factory = get_session_factory()
+    async with factory() as s:
+        async with s.begin():
+            from sqlalchemy.dialects.sqlite import insert as _ins
+            for k, v in (
+                ("S3_ACCESS_KEY", "db-leaked-" + uuid.uuid4().hex),  # 旧明文行
+                ("NOVEL_CHAPTER_WORDS", 7),                              # 非敏感键
+            ):
+                stmt = _ins(AppSetting).values(key=k, value=json.dumps(v))
+                stmt = stmt.on_conflict_do_update(
+                    index_elements=[AppSetting.key],
+                    set_={"value": stmt.excluded.value},
+                )
+                await s.execute(stmt)
+
+    await load_runtime_settings_async()
+
+    assert getattr(cfg.settings, "S3_ACCESS_KEY") == env_secret, "环境值必须优先于 DB 旧值"
+    assert getattr(cfg.settings, "NOVEL_CHAPTER_WORDS") == 7, "非敏感键仍从 DB 回填"
 
     # 还原
-    setattr(cfg.settings, secret_key, original)
+    setattr(cfg.settings, "S3_ACCESS_KEY", original_secret)
+    if original_worker is not None:
+        setattr(cfg.settings, "NOVEL_CHAPTER_WORDS", original_worker)
     async with factory() as s:
         async with s.begin():
             from sqlalchemy import delete
-            await s.execute(delete(AppSetting).where(AppSetting.key == secret_key))
+            await s.execute(delete(AppSetting).where(
+                AppSetting.key.in_(("S3_ACCESS_KEY", "NOVEL_CHAPTER_WORDS"))))
 
 
 @pytest.mark.asyncio
