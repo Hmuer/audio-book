@@ -956,6 +956,17 @@ NOVEL_TTS_HOME="${NOVEL_TTS_HOME:-$HOME/.novel-tts}" \
   汇率 `LIBTV_CREDIT_CNY`（元/积分，默认 **0=未知**）为空时 `cost_cny=0` 且
   `cny_unknown=1`；不能把 0 元当免费。生产旧价格表若缺积分键，代码用内置默认兜底，
   显式写空表 `{}` 可关闭兜底。
+- **积分账本 fail-closed（W172）**：图片积分单价缺失时**拒绝出图**而不是记 NULL 混过去——
+  一次生成多张直接拒绝；单张必须显式 override（估算积分 + 原因），写
+  `drama/{id}/cost_audit.jsonl` 审计（谁/何时/为什么/估算值）。设置项
+  `DRAMA_IMAGE_CREDITS_OVERRIDE_PER_CALL` + `DRAMA_IMAGE_CREDITS_OVERRIDE_REASON` 是该覆盖的
+  应急入口（默认 0=未配置，即拒绝）。估算价（内置兜底 7.2 积分/秒、override）**不计入积分熔断**，
+  只有价格表里的显式单价（`estimated=False`）才累计。
+- **版本 manifest（W172）**：每镜每次出图/出视频追加一条
+  `{shot_id, kind, key_or_url, task_id, attempt, created_at, size_bytes, archived}` 到
+  `drama/{drama_id}/manifest.json`（本地副本 + 异步上传，去重、atomic 写）。
+  与 `progress_json` 相比，它跨阶段/跨重跑保留、与归档产物同生命周期；
+  `manifest_stats()` 可统计废弃版本条数与占用字节，供后续回收期使用。
 - **预算两条线**：`DRAMA_BUDGET_CNY_PER_PROJECT` 继续按 CNY 熔断；
   `DRAMA_BUDGET_CREDITS_PER_PROJECT`（默认 **0=关闭**）按项目累计 `credits` 熔断。
   **LibTV 项目要拦住积分耗尽必须启用后者**——汇率未知时 CNY 线看不到积分消耗。

@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import logging
 import uuid
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 
 from sqlalchemy import select
@@ -43,14 +44,289 @@ def episode_media_status(ep) -> str:
     return "draft"
 
 
-def episode_brief(ep) -> dict:
-    """项目详情/分页列表用的瘦身集视图（不含 script_json/scenes_json/prev_summary）。"""
-    return {
+def episode_brief(ep, ctx: "EpisodeBriefContext | None" = None) -> dict:
+    """项目详情/分页列表用的瘦身集视图（不含 script_json/scenes_json/prev_summary）。
+
+    契约 §4：保留原有六字段，**只做加法**补 `text_state / media_state / current_stage /
+    stalled_at_episode / failure / cursor / comparable_ratio` 与集序号。
+    `ctx` 缺失（老调用点/单测）时这七个字段一律按「取不到」返回 null，绝不猜测。
+    """
+    brief = {
         "id": ep.id, "idx": ep.idx, "title": ep.title,
+        # 集序号（第 N 集）：前端不必从主键/数组位置猜
+        "episode_number": int(getattr(ep, "idx", 0) or 0),
         "status": ep.status,
         "text_status": getattr(ep, "text_status", "draft") or "draft",
         "media_status": episode_media_status(ep),
+        "text_state": _text_state(ep, ctx),
+        "media_state": _media_state(ep, ctx),
+        "current_stage": _current_stage(ep, ctx),
+        "stalled_at_episode": _stalled_at_episode(ctx),
+        "failure": _failure_view(ctx),
+        "cursor": _cursor_view(ctx),
+        "comparable_ratio": _comparable_ratio(ep, ctx),
     }
+    return brief
+
+
+# ---------------------------------------------------------------------------
+# episode_brief 扩展（契约 §4，W175）
+# ---------------------------------------------------------------------------
+SEASON_TEXT_STAGE = "season_text"
+SEASON_PHASES = ("outline", "volume_outline", "episode_outline", "script", "shots")
+# 参与 current_stage 的媒体阶段（compose 也在内：合成中也要能看出在干什么）
+_MEDIA_STAGES = ("assets", "shots", "tts", "video", "compose")
+
+
+@dataclass(slots=True)
+class EpisodeBriefContext:
+    """episode_brief 的派生数据（一次请求按项目聚合，避免逐集查库）。
+
+    - `season_*`：最新一条非 cancelled 的 season_text 任务与其独立游标；
+    - `media_stage`：`{episode_id: stage}`，queued/running 的媒体任务；
+    - `qa_report`：`{episode_id: 当前 compose_key 对应的 qa_report}`；
+    - `volume_seq`：`{volume_id: seq}`，只用于判断卷级游标覆盖哪一集。
+    """
+    season_task_id: str | None = None
+    season_status: str | None = None
+    season_cursor: dict | None = None
+    media_stage: dict[str, str] = field(default_factory=dict)
+    qa_report: dict[str, dict] = field(default_factory=dict)
+    volume_seq: dict[str, int] = field(default_factory=dict)
+    project_status: str | None = None
+
+
+def _volume_index_of(ep, ctx: EpisodeBriefContext | None) -> int | None:
+    if ctx is not None:
+        vol_id = getattr(ep, "volume_id", None)
+        if vol_id and vol_id in ctx.volume_seq:
+            return int(ctx.volume_seq[vol_id])
+    try:
+        return volume_seq_for(int(getattr(ep, "idx", 0) or 1))
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _cursor_covers_episode(ep, ctx: EpisodeBriefContext | None) -> bool:
+    """游标当前单元是否作用于本集（不是从 task.stage 猜，看游标自己的字段）。"""
+    cursor = ctx.season_cursor if ctx is not None else None
+    if not isinstance(cursor, dict):
+        return False
+    phase = str(cursor.get("phase") or "")
+    if phase in ("script", "shots"):
+        return str(cursor.get("episode_id") or "") == ep.id
+    if phase in ("volume_outline", "episode_outline"):
+        vol = cursor.get("volume_index")
+        return vol is not None and _volume_index_of(ep, ctx) == int(vol)
+    return False
+
+
+def _text_state(ep, ctx: EpisodeBriefContext | None) -> str:
+    """契约 §4 `text_state`：由 text_status + season 游标投影；degraded 不得映射 ready。"""
+    ts = str(getattr(ep, "text_status", "draft") or "draft")
+    if ts == "degraded":
+        return "degraded"
+    if ts in TEXT_READY:
+        return "ready"
+    if ctx is None or ctx.season_status is None:
+        return "not_started"
+    status = ctx.season_status
+    failed = (ctx.season_cursor or {}).get("failed") or {}
+    if failed and str(failed.get("episode_id") or "") == ep.id:
+        return "failed"
+    # 预算/需人工确认 → 任务 blocked，页面投影为 paused（契约 §1.4）
+    if status == "blocked":
+        return "paused"
+    if status == "failed":
+        # 上游（全局/卷）失败：本集没有失败，只是被停
+        return "paused"
+    if status == "cancelled":
+        return "not_started"
+    if status in ("queued", "running"):
+        # 只有「任务还在排/在跑」才可能是 queued；success 里的 draft 集是没被纳入（not_started）
+        if status == "running" and _cursor_covers_episode(ep, ctx):
+            return "running"
+        return "queued"
+    return "not_started"
+
+
+_MEDIA_TASK_STATE = {
+    "assets": "assets_running",
+    "shots": "shots_running",
+    "video": "video_running",
+    "tts": "partial",
+}
+
+
+def _media_state(ep, ctx: EpisodeBriefContext | None) -> str:
+    """契约 §4 `media_state`；未知不是 ready。
+
+    映射（本次实现口径，全部来自既有字段，不新增查询）：
+    - 当前报告 overall.blocking / 项目预算 blocked → blocked；
+    - status exported/composed → composed；video_ready → ready；
+    - assets_ready/shots_ready/voiced → partial（有产物但未成片）；
+    - status failed 或 video_status failed/dialogue_failed → failed；
+    - 有 queued/running 媒体任务 → assets_running/shots_running/video_running（tts → partial）；
+    - 其余（文本阶段/草稿）→ not_started。
+    """
+    qa = ctx.qa_report.get(ep.id) if ctx is not None else None
+    if isinstance(qa, dict) and bool((qa.get("overall") or {}).get("blocking")):
+        return "blocked"
+    if ctx is not None and ctx.project_status == "blocked":
+        return "blocked"
+    st = str(getattr(ep, "status", "draft") or "draft")
+    vst = str(getattr(ep, "video_status", "") or "")
+    if st in ("composed", "exported"):
+        return "composed"
+    if st == "failed" or vst in ("failed", "dialogue_failed"):
+        return "failed"
+    stage = (ctx.media_stage.get(ep.id) if ctx is not None else None) or ""
+    if st == "video_ready":
+        return "ready"
+    if st in ("assets_ready", "shots_ready", "voiced"):
+        return "partial"
+    if stage in _MEDIA_TASK_STATE:
+        return _MEDIA_TASK_STATE[stage]
+    return "not_started"
+
+
+def _current_stage(ep, ctx: EpisodeBriefContext | None) -> str | None:
+    """契约 §4 `current_stage`：当前执行单元，无活动为 null（不从 season_text 猜 script）。"""
+    if ctx is not None and ctx.season_status in ("queued", "running", "blocked"):
+        if _cursor_covers_episode(ep, ctx):
+            phase = str((ctx.season_cursor or {}).get("phase") or "")
+            if phase in SEASON_PHASES:
+                return phase
+    if ctx is not None:
+        stage = ctx.media_stage.get(ep.id)
+        if stage in _MEDIA_STAGES:
+            return stage
+    return None
+
+
+def _stalled_at_episode(ctx: EpisodeBriefContext | None) -> str | None:
+    """契约 §4：全局/卷级停点为 null，单集失败为游标 `failed.episode_id`。"""
+    failed = (ctx.season_cursor or {}).get("failed") if ctx is not None else None
+    if isinstance(failed, dict):
+        return str(failed.get("episode_id") or "") or None
+    return None
+
+
+def _failure_view(ctx: EpisodeBriefContext | None) -> dict | None:
+    failed = (ctx.season_cursor or {}).get("failed") if ctx is not None else None
+    if not isinstance(failed, dict):
+        return None
+    return {
+        "phase": failed.get("phase"),
+        "reason": failed.get("reason"),
+        "since": failed.get("since"),
+    }
+
+
+def _cursor_view(ctx: EpisodeBriefContext | None) -> dict | None:
+    """契约 §4：running/paused/partial_failed 必填；not_started/ready 可空。"""
+    if ctx is None or not isinstance(ctx.season_cursor, dict):
+        return None
+    status = ctx.season_status
+    failed = ctx.season_cursor.get("failed")
+    required = (
+        status in ("queued", "running", "blocked")
+        or (status == "failed" and bool(failed))
+    )
+    if not required:
+        return None
+    cursor = ctx.season_cursor
+    return {
+        "phase": cursor.get("phase"),
+        "volume_index": cursor.get("volume_index"),
+        "episode_id": cursor.get("episode_id"),
+        "task_id": ctx.season_task_id,
+        "updated_at": cursor.get("updated_at"),
+    }
+
+
+def _comparable_ratio(ep, ctx: EpisodeBriefContext | None) -> float | None:
+    """契约 §4：只取当前 QA 报告的 `overall.comparable_ratio`；未跑/无分母为 null。"""
+    qa = ctx.qa_report.get(ep.id) if ctx is not None else None
+    if not isinstance(qa, dict):
+        return None
+    ratio = (qa.get("overall") or {}).get("comparable_ratio")
+    try:
+        return None if ratio is None else float(ratio)
+    except (TypeError, ValueError):
+        return None
+
+
+async def load_episode_brief_context(
+    session: AsyncSession, drama_id: str, *, project: DramaProject | None = None,
+) -> EpisodeBriefContext:
+    """按项目聚合 episode_brief 需要的派生数据（season 游标 / 媒体任务 / QA 报告）。"""
+    from ...db.models import DramaGenerationTask
+    from .season_text import cursor_of
+
+    ctx = EpisodeBriefContext()
+    ctx.project_status = str(getattr(project, "status", "") or "") or None
+
+    volumes = (await session.execute(
+        select(DramaVolume).where(DramaVolume.drama_id == drama_id)
+    )).scalars().all()
+    ctx.volume_seq = {v.id: int(v.seq) for v in volumes}
+
+    # 1) season_text 游标：取最新一条非 cancelled 任务（历史多条只认最新）
+    season_task = (await session.execute(
+        select(DramaGenerationTask).where(
+            DramaGenerationTask.drama_id == drama_id,
+            DramaGenerationTask.stage == SEASON_TEXT_STAGE,
+            DramaGenerationTask.status != "cancelled",
+        ).order_by(DramaGenerationTask.created_at.desc()).limit(1)
+    )).scalars().first()
+    if season_task is not None:
+        ctx.season_task_id = season_task.id
+        ctx.season_status = str(season_task.status or "")
+        ctx.season_cursor = cursor_of(season_task)
+
+    # 2) 在跑的媒体任务：running 优先于 queued（先 queued 后 running 覆盖）
+    tasks = (await session.execute(
+        select(DramaGenerationTask).where(
+            DramaGenerationTask.drama_id == drama_id,
+            DramaGenerationTask.status.in_(("queued", "running")),
+            DramaGenerationTask.stage.in_(_MEDIA_STAGES),
+            DramaGenerationTask.episode_id.is_not(None),
+        ).order_by(DramaGenerationTask.created_at)
+    )).scalars().all()
+    for task in tasks:
+        if str(task.status or "") == "queued" and task.episode_id in ctx.media_stage:
+            continue
+        ctx.media_stage[task.episode_id] = str(task.stage or "")
+
+    # 3) 当前 QA 报告：只认 compose_key 与集当前成片一致的报告（旧片不追溯）
+    episodes = (await session.execute(
+        select(DramaEpisode.id, DramaEpisode.compose_key).where(
+            DramaEpisode.drama_id == drama_id
+        )
+    )).all()
+    expected = {str(e.id): str(e.compose_key or "") for e in episodes}
+    if any(expected.values()):
+        compose_tasks = (await session.execute(
+            select(DramaGenerationTask).where(
+                DramaGenerationTask.drama_id == drama_id,
+                DramaGenerationTask.stage == "compose",
+            ).order_by(DramaGenerationTask.created_at.desc()).limit(100)
+        )).scalars().all()
+        for task in compose_tasks:
+            try:
+                progress = json.loads(task.progress_json or "{}")
+            except (TypeError, ValueError):
+                continue
+            report = progress.get("qa_report") if isinstance(progress, dict) else None
+            if not isinstance(report, dict):
+                continue
+            ep_id = str(report.get("episode_id") or "")
+            if not ep_id or ep_id in ctx.qa_report:
+                continue
+            if expected.get(ep_id) and report.get("compose_key") == expected[ep_id]:
+                ctx.qa_report[ep_id] = report
+    return ctx
 
 
 def episode_text_ready(ep) -> bool:

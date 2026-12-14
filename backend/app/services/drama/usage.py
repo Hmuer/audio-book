@@ -13,6 +13,8 @@ from __future__ import annotations
 import json
 import logging
 from dataclasses import dataclass
+from datetime import UTC, datetime
+from pathlib import Path
 
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -47,18 +49,42 @@ _MISSING_CREDIT_WARNED: set[str] = set()
 _FALLBACK_WARNED: set[str] = set()
 
 
+class DramaCostUnknownError(RuntimeError):
+    """媒体生成单价缺失且不允许估算：拒绝生成（fail-closed），不能把未知消耗记成 0/NULL。"""
+
+
+@dataclass(frozen=True)
+class CostOverride:
+    """人工估算覆盖（W172）：单价缺失时唯一允许的记账方式，必须可审计。
+
+    - `credits`：本次每张/每条的估算积分（>0）；
+    - `reason`：为什么用这个估算值（写进审计，必填）；
+    - `actor`：谁给的（settings 表示来自设置项；调用方可传操作人）。
+    """
+
+    credits: float
+    reason: str
+    actor: str = ""
+
+
 @dataclass(frozen=True)
 class MediaCost:
     """一次媒体生成的成本估算结果。
 
     - `credits`：LibTV 积分消耗；None = 单价缺失，未知（绝不写 0 冒充）；
     - `cost_cny`：估算人民币；LibTV 且汇率未知时为 0；
-    - `cny_unknown`：True = 这次生成的 CNY 未知（不要当成免费）。
+    - `cny_unknown`：True = 这次生成的 CNY 未知（不要当成免费）；
+    - `estimated`：True = 价格来自估算（内置兜底价 / override），**不计入积分熔断**；
+      False = 价格来自显式配置的积分价格表（视为已知价）；
+    - `override_used` / `override_reason`：本次是否用了 override、为什么。
     """
 
     cost_cny: float
     credits: float | None = None
     cny_unknown: bool = False
+    estimated: bool = False
+    override_used: bool = False
+    override_reason: str = ""
 
 
 def model_prices() -> dict:
@@ -98,20 +124,45 @@ def _by_model_price(prices: dict, table_key: str, model: str | None) -> float | 
         return None
 
 
-def credit_unit_price(kind: str, key: str | None) -> float | None:
-    """查积分单价（元/秒 或 积分/张）；缺表/缺键/值非法一律返回 None。"""
+def credit_price_source(kind: str, key: str | None) -> tuple[float | None, bool]:
+    """返回 (积分单价, 是否显式配置)。
+
+    显式 = 用户价格表里真的存在该键；内置兜底价（`_DEFAULT_CREDIT_PRICES`）与
+    值非法的条目一律 `explicit=False`（估算，不计入熔断）。
+    """
     table_name = _CREDIT_TABLE_BY_KIND.get(kind)
     if table_name is None or not key:
-        return None
+        return None, False
+    raw_table = model_prices().get(table_name)
+    explicit = isinstance(raw_table, dict) and key in raw_table
     table = prices_with_defaults().get(table_name)
-    if not isinstance(table, dict):
-        return None
-    if key not in table:
-        return None
+    if not isinstance(table, dict) or key not in table:
+        return None, False
     try:
-        return float(table[key])
+        price = float(table[key])
+    except (TypeError, ValueError):
+        return None, False
+    return price, bool(explicit)
+
+
+def credit_unit_price(kind: str, key: str | None) -> float | None:
+    """查积分单价（元/秒 或 积分/张）；缺表/缺键/值非法一律返回 None。"""
+    return credit_price_source(kind, key)[0]
+
+
+def image_cost_override() -> CostOverride | None:
+    """设置项里的图片估算覆盖（未配置返回 None）。
+
+    W172 定案：图片积分价缺失时只允许「单张 + override」，并且必须留审计。
+    """
+    try:
+        per_call = float(getattr(settings, "DRAMA_IMAGE_CREDITS_OVERRIDE_PER_CALL", 0.0) or 0.0)
     except (TypeError, ValueError):
         return None
+    if per_call <= 0:
+        return None
+    reason = str(getattr(settings, "DRAMA_IMAGE_CREDITS_OVERRIDE_REASON", "") or "").strip()
+    return CostOverride(credits=per_call, reason=reason or "(未填写原因)", actor="settings")
 
 
 def credit_cny_rate() -> float:
@@ -188,6 +239,36 @@ def estimate_cost(kind: str, chars: int, calls: int = 1, model: str | None = Non
     return 0.0
 
 
+def image_billing_key(image_provider) -> tuple[str, str]:
+    """从图片 provider 实例解析 (计费模型 key, provider 名)。
+
+    LibTV 的模型名与价格表键一致（`libtv:<modelName>`），三个调用点共用这一处，
+    避免「预检」和「记账」各算一套导致键不一致。
+    """
+    model = str(getattr(image_provider, "model", "") or "") or "image"
+    provider = str(getattr(image_provider, "provider", "") or "")
+    if provider == "libtv":
+        model = f"libtv:{model}"
+    return model, provider
+
+
+def assert_image_cost_known(
+    image_provider,
+    *,
+    calls: int = 1,
+    override: CostOverride | None = None,
+) -> MediaCost:
+    """出图前的成本预检（W172）：单价缺失/多张无法记账时**在生成前**抛出。
+
+    这是 `shots.py` 生成前的唯一挂点；与记账入口共用同一套判定，避免
+    「先花钱出图、再在记账处抛异常」。
+    """
+    model, provider = image_billing_key(image_provider)
+    return estimate_generation_cost(
+        "image", model, provider=provider, calls=calls, override=override,
+    )
+
+
 def estimate_generation_cost(
     kind: str,
     model: str,
@@ -196,11 +277,15 @@ def estimate_generation_cost(
     seconds: int = 0,
     calls: int = 1,
     credit_key: str | None = None,
+    override: CostOverride | None = None,
 ) -> MediaCost:
-    """视频/图片生成的统一计费入口（三个调用点共用，W150）。
+    """视频/图片生成的统一计费入口（三个调用点共用，W150 / W172）。
 
-    - LibTV：按积分单价算 `credits`，汇率已知才折算 CNY；价格缺失 → credits=None；
-    - 其他通道：沿用 CNY 单价表，不回落到任何积分/汇率逻辑。
+    - LibTV：按积分单价算 `credits`，汇率已知才折算 CNY；
+    - 其他通道：沿用 CNY 单价表，不回落到任何积分/汇率逻辑；
+    - **积分单价缺失（W172）**：图片多张直接拒绝（fail-closed），图片单张必须显式
+      `override`（或设置 `DRAMA_IMAGE_CREDITS_OVERRIDE_PER_CALL`），视频仍记 NULL 并标
+      `estimated=True`；估算价不参与积分熔断。
     """
     provider_name = str(provider or "").strip().lower()
     is_libtv = provider_name == "libtv" or str(model or "").startswith("libtv:")
@@ -211,19 +296,75 @@ def estimate_generation_cost(
             cost = estimate_cost("image", chars=0, calls=calls, model=model)
         else:
             cost = estimate_cost(kind, chars=seconds, calls=calls, model=model)
-        return MediaCost(cost_cny=round(float(cost or 0.0), 6))
+        # CNY 口径：价格来自单价表（元/秒、元/张），与积分熔断无关。
+        return MediaCost(cost_cny=round(float(cost or 0.0), 6), estimated=False)
 
     quantity = max(0, int(seconds if kind == "video" else calls))
     key = str(credit_key or model or "")
-    per_unit = credit_unit_price(kind, key)
+    per_unit, explicit = credit_price_source(kind, key)
     if per_unit is None:
-        _warn_missing_credit(kind, key or "(空)")
-        return MediaCost(cost_cny=0.0, credits=None, cny_unknown=True)
+        return _cost_without_price(kind=kind, model=model, key=key, calls=calls,
+                                   quantity=quantity, override=override)
     credits = round(quantity * float(per_unit), 6)
     rate = credit_cny_rate()
-    if rate <= 0:
-        return MediaCost(cost_cny=0.0, credits=credits, cny_unknown=True)
-    return MediaCost(cost_cny=round(credits * rate, 6), credits=credits, cny_unknown=False)
+    # W172：只有显式价格表里的单价才算「已知价」；内置兜底 7.2 仍是估算。
+    return MediaCost(
+        cost_cny=round(credits * rate, 6) if rate > 0 else 0.0,
+        credits=credits,
+        cny_unknown=rate <= 0,
+        estimated=not explicit,
+    )
+
+
+def _cost_without_price(*, kind: str, model: str, key: str, calls: int,
+                        quantity: int, override: CostOverride | None) -> MediaCost:
+    """积分单价缺失时的处置（W172 fail-closed）。
+
+    - 图片：calls>1 直接拒绝；calls==1 必须显式 override（估算值 + 原因），否则拒绝；
+    - 视频：维持「记 NULL + 标未知」，但标 `estimated=True`（不计入熔断）。
+    """
+    _warn_missing_credit(kind, key or "(空)")
+    ov = override or (image_cost_override() if kind == "image" else None)
+    if kind == "image":
+        if calls > 1:
+            raise DramaCostUnknownError(
+                f"图片积分单价缺失（{key}）：本次一次生成 {calls} 张无法记账，已拒绝（fail-closed）。"
+                "请先在价格表 image_credits_per_call_by_model 补单价；多张生成不接受 override 估算。"
+            )
+        if ov is None:
+            raise DramaCostUnknownError(
+                f"图片积分单价缺失（{key}）：单张生成必须显式提供 override（估算值 + 原因）才允许继续，"
+                "否则拒绝——不能把未知消耗记成 0/NULL。"
+                "补价格表 image_credits_per_call_by_model，或设置 "
+                "DRAMA_IMAGE_CREDITS_OVERRIDE_PER_CALL 与 DRAMA_IMAGE_CREDITS_OVERRIDE_REASON。"
+            )
+        credits = round(max(0, calls) * float(ov.credits), 6)
+        rate = credit_cny_rate()
+        return MediaCost(
+            cost_cny=round(credits * rate, 6) if rate > 0 else 0.0,
+            credits=credits,
+            cny_unknown=rate <= 0,
+            estimated=True,
+            override_used=True,
+            override_reason=f"{ov.actor or 'unknown'}: {ov.reason}",
+        )
+    return MediaCost(cost_cny=0.0, credits=None, cny_unknown=True, estimated=True)
+
+
+def _write_cost_audit(record: dict) -> None:
+    """写 override 审计（W172）：结构化 warning 日志 + 项目内 JSONL 落盘。
+
+    「谁、何时、为什么、估算值」四项齐全；落盘失败只 warning，不影响记账主流程。
+    """
+    line = json.dumps(record, ensure_ascii=False, default=str)
+    logger.warning("[drama][cost-audit] %s", line)
+    try:
+        path = Path(settings.DATA_DIR) / "drama" / str(record.get("drama_id") or "") / "cost_audit.jsonl"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("a", encoding="utf-8") as fh:
+            fh.write(line + "\n")
+    except OSError as e:
+        logger.warning("[drama][cost-audit] 审计落盘失败: %s: %s", type(e).__name__, e)
 
 
 async def record_usage(
@@ -241,12 +382,34 @@ async def record_usage(
     cny_unknown: bool = False,
     owner_user_id: int | None = None,
     estimated: bool = True,
+    bill: MediaCost | None = None,
 ) -> None:
     """写一条 drama_usage 明细并同事务累加 drama_projects.spent_cny（调用方负责 commit）。
 
     `credits` 只记 LibTV 积分；`cny_unknown=True` 表示这次生成的 CNY 未知，
     调用方/页面不得把它当免费。
+
+    W172：传 `bill` 时，`cost_cny/credits/cny_unknown/estimated` 一律以 bill 为准
+    （estimated=False 才计入积分熔断）；bill 用了 override 则写审计记录。
     """
+    if bill is not None:
+        cost_cny = bill.cost_cny
+        credits = bill.credits
+        cny_unknown = bill.cny_unknown
+        estimated = bill.estimated
+        if bill.override_used:
+            _write_cost_audit({
+                "at": datetime.now(UTC).isoformat(timespec="seconds"),
+                "drama_id": drama_id,
+                "episode_id": episode_id,
+                "stage": stage,
+                "kind": kind,
+                "model": model,
+                "calls": int(calls),
+                "credits_estimate": credits,
+                "reason": bill.override_reason,
+                "owner_user_id": owner_user_id,
+            })
     session.add(DramaUsage(
         owner_user_id=owner_user_id,
         drama_id=drama_id,
@@ -267,10 +430,18 @@ async def record_usage(
 
 
 async def _spent_credits(session: AsyncSession, drama_id: str) -> float:
-    """项目累计积分（credits 为 NULL 的行不计入；旧行不回填，自然忽略）。"""
+    """项目累计积分（已计入熔断的口径）。
+
+    W172：只统计 `estimated=False`（价格来自显式价格表）的行。
+    - `credits IS NULL`（单价缺失）由 SUM 自然忽略；
+    - 估算价（内置兜底 7.2、override 估算）**不进熔断判断**，否则一个估算数就能
+      提前拦死项目或让预算看起来已用尽；
+    - 历史行（W150 全部 estimated=True）不回填，因此也不计入——这是刻意取舍。
+    """
     total = await session.scalar(
         select(func.coalesce(func.sum(DramaUsage.credits), 0.0)).where(
             DramaUsage.drama_id == drama_id,
+            DramaUsage.estimated.is_(False),
         )
     )
     try:

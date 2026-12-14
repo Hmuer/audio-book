@@ -317,7 +317,16 @@ async def test_project_detail_is_slim(_isolate_data_dir, admin_token):
         r = await c.get(f"/api/drama/projects/{proj['id']}")
         items = r.json()["episodes"]
         assert len(items) == 3
-        assert set(items[0]) == {"id", "idx", "title", "status", "text_status", "media_status"}
+        # W175 契约 §4：原六字段保留，只做加法（派生字段可空但键必须在）
+        old_fields = {"id", "idx", "title", "status", "text_status", "media_status"}
+        new_fields = {
+            "episode_number", "text_state", "media_state", "current_stage",
+            "stalled_at_episode", "failure", "cursor", "comparable_ratio",
+        }
+        assert old_fields <= set(items[0]), items[0]
+        assert new_fields <= set(items[0]), items[0]
+        # 瘦身口径不变：不许把 script_json/scenes_json/prev_summary 带进列表
+        assert set(items[0]) == old_fields | new_fields
         # 完整接口仍返回五层字段
         r = await c.get(f"/api/drama/episodes/{items[0]['id']}")
         body = r.json()

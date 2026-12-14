@@ -13,7 +13,12 @@ from ...db.models import DramaAsset, DramaProject, DramaShot
 from ...db.session import get_session_factory
 from .archive import archive_in_background, set_shot_key
 from .prompts import CAMERA_MAP, EMOTION_MAP, STYLE_BASE
-from .usage import check_budget, estimate_generation_cost, record_usage
+from .usage import (
+    DramaCostUnknownError,
+    assert_image_cost_known,
+    check_budget,
+    record_usage,
+)
 from . import asset_states
 from . import precheck
 from .util import aspect_size, fit_image_to, jdump, jload, sha256_short, stable_hash
@@ -547,6 +552,14 @@ async def generate_shot_image(
     if image_provider is None:
         await _mark_shot_image_failed(shot_id, "未配置图片模型")
         return
+    # W181：成本预检必须在**上游提交之前**——否则会先花钱出图、再在记账处抛错。
+    # 单价缺失且不允许估算时直接抛 DramaCostUnknownError：零上游调用、零 usage、零扣费。
+    # 返回值即本次记账凭据（不要事后再算一遍，避免预检与记账用两套口径）。
+    try:
+        bill = assert_image_cost_known(image_provider, calls=1)
+    except DramaCostUnknownError as e:
+        await _mark_shot_image_failed(shot_id, str(e))
+        raise
     try:
         with media_gen_context(drama_id=drama_id, request_key=f"shot_{shot_id}", kind="shot"):
             data = await image_provider.generate(
@@ -571,12 +584,10 @@ async def generate_shot_image(
         provider = str(getattr(image_provider, "provider", "") or "")
         if provider == "libtv":
             image_model = f"libtv:{image_model}"
-        bill = estimate_generation_cost("image", image_model, provider=provider, calls=1)
+        # W181：bill 来自出图前的预检（同一口径、含 override 审计），此处不再重算
         await record_usage(
             s, drama_id=drama_id, episode_id=shot.episode_id, stage="shots", model=image_model,
-            kind="image", calls=1, chars=1, cost_cny=bill.cost_cny,
-            credits=bill.credits, cny_unknown=bill.cny_unknown,
-            owner_user_id=owner_user_id,
+            kind="image", calls=1, chars=1, owner_user_id=owner_user_id, bill=bill,
         )
         await s.commit()
     # 后台归档，失败不影响出片（本地文件保留）
@@ -610,6 +621,17 @@ async def generate_episode_shots(
         await check_budget(s, drama_id)
 
     todo = [s for s in shots if s.image_status in ("pending", "failed", "stale")]
+    if todo:
+        # W181：整批预检先于任何上游提交。多张 + 单价缺失 → 直接拒绝（override 只放行单张），
+        # 这样批量路径不会「一张张都被允许」而绕过 fail-closed。
+        from ...ai.factory import get_image_provider
+        from ...ai.image_context import media_gen_context
+
+        with media_gen_context(drama_id=drama_id, request_key="episode_shots_preflight",
+                               kind="shot"):
+            provider_obj = get_image_provider()
+        if provider_obj is not None:
+            assert_image_cost_known(provider_obj, calls=len(todo))
     concurrency = max(1, int(settings.DRAMA_IMAGE_CONCURRENCY))
     sem = asyncio.Semaphore(concurrency)
 

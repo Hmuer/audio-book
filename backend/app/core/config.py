@@ -580,6 +580,11 @@ class Settings(BaseSettings):
     # W150：项目积分预算上限（LibTV 用）。0 = 未启用（默认，兼容旧行为）。
     # 启用后按 drama_usage.credits 累计判定；汇率未知时它才是唯一有效的保护线。
     DRAMA_BUDGET_CREDITS_PER_PROJECT: float = 0.0
+    # W172：图片积分单价缺失时的应急估算（仅单张可用，且写审计）。
+    # 0 = 未配置（默认）：LibTV 单张出图会 fail-closed 拒绝，直到补价格表或开这个覆盖。
+    DRAMA_IMAGE_CREDITS_OVERRIDE_PER_CALL: float = 0.0
+    # 为什么用这个估算值（写进 cost_audit.jsonl；为空会记 "(未填写原因)"）
+    DRAMA_IMAGE_CREDITS_OVERRIDE_REASON: str = ""
     # 单价表（元 / 千token、元 / 张、元 / 千字、元 / 秒；LibTV 另有积分表）
     # 图片 / 视频支持按模型覆盖：*_by_model 里按 model id 精确匹配，未命中回退全局值。
     # W150：`opendesign/magi-2` 的 0 元/秒是 7 天畅用期，已于 2026-12-14 07:18 到期，
@@ -608,6 +613,10 @@ class Settings(BaseSettings):
     DRAMA_LLM_TIMEOUT: int = 300  # 单次剧本 / 设定 LLM 调用超时
     DRAMA_PROMPT_VERSION: str = "v1"  # Prompt 版本号（写入账本）
     DRAMA_TASK_TIMEOUT_HOURS: int = 6  # 单阶段任务超时（孤儿判定）
+    # W174：全季文本编排（season_text）的 LLM token 预算（0=不限）。
+    # token 按 drama_usage.chars 的保守近似统计；到点暂停任务（blocked），
+    # 调大后 resume 同一单元继续（contracts.md §1.4）。
+    DRAMA_SEASON_TEXT_TOKEN_BUDGET: int = 0
 
 
     # Build running 超时（小时）：如果 start_build 命中的 running build

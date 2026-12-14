@@ -89,12 +89,41 @@ def archive_in_background(
     task.add_done_callback(_pending.discard)
 
 
+async def _record_manifest_version(drama_id: str, kind: str, local_path: str | Path,
+                                   key: str | None) -> None:
+    """W172：每镜每次出图/出视频都追加一条版本记录（归档失败也记，key_or_url 退化成本地路径）。"""
+    from . import manifest
+
+    if kind not in manifest.MANIFEST_KINDS:
+        return
+    shot_id = manifest.shot_id_from_filename(Path(local_path).name)
+    if shot_id is None:
+        return
+    task_id = None
+    if kind == KIND_VIDEO:
+        factory = get_session_factory()
+        async with factory() as s:
+            shot = await s.get(DramaShot, shot_id)
+            if shot is not None:
+                task_id = shot.video_task_id
+    try:
+        size = Path(local_path).stat().st_size
+    except OSError:
+        size = None
+    await manifest.append_entry(
+        drama_id, shot_id=shot_id, kind=kind,
+        key_or_url=key or str(local_path), task_id=task_id,
+        size_bytes=size, archived=bool(key),
+    )
+
+
 async def _archive_and_record(drama_id: str, kind: str, local_path: str | Path,
                               filename: str | None, on_key: OnKey | None) -> None:
     try:
         key = await archive_file(drama_id, kind, local_path, filename)
         if key and on_key is not None:
             await on_key(key)
+        await _record_manifest_version(drama_id, kind, local_path, key)
     except Exception as e:  # noqa: BLE001  后台任务绝不能让异常冒到事件循环
         logger.warning("[drama] 归档后台任务失败 kind=%s path=%s: %s: %s",
                        kind, local_path, type(e).__name__, e)

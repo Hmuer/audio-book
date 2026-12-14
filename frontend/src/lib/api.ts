@@ -1785,12 +1785,36 @@ export interface DramaVolume {
 export interface DramaEpisodeBrief {
   id: string;
   idx: number;
+  /** 集序号（第 N 集）；后端已交付，缺失时前端回退 idx */
+  episode_number?: number | null;
   title: string;
   status: string;
   text_status?: string;
   media_status?: string;
   logline?: string | null;
   has_script?: boolean;
+  /* ---- 全季总览契约字段（contracts.md §4「episode_brief 扩展契约」）----
+     后端可能尚未返回：字段不存在时前端一律显示 unknown，不得用旧字段臆测。 */
+  /** not_started / queued / running / ready / degraded / failed / paused */
+  text_state?: string | null;
+  /** not_started / assets_running / shots_running / video_running / ready / partial / failed / composed / blocked */
+  media_state?: string | null;
+  /** 当前执行单元；无活动为 null */
+  current_stage?: string | null;
+  /** 全局/卷级停点为 null；单集失败为当前 episode_id */
+  stalled_at_episode?: string | null;
+  /** 没有失败为 null；失败时含 phase / reason / since */
+  failure?: { phase?: string | null; reason?: string | null; since?: string | null } | null;
+  /** running/paused/partial_failed 时必填；not_started/ready 可空 */
+  cursor?: {
+    phase?: string | null;
+    volume_index?: number | null;
+    episode_id?: string | null;
+    task_id?: string | null;
+    updated_at?: string | null;
+  } | null;
+  /** 当前 QA overall.comparable_ratio；未跑/无 eligible cue 为 null */
+  comparable_ratio?: number | null;
 }
 
 export interface DramaEpisode {
@@ -1858,6 +1882,16 @@ export interface DramaShot {
   negative?: string | null;
   /** 现有出图 prompt（DB 已有字段；当前接口未返回时为 undefined） */
   image_prompt?: string | null;
+  /**
+   * 镜头语言（W86 / W123，`_shot_public` 已返回）：
+   *   shot_size  景别，5 档中文枚举（特写/近景/中景/全景/远景）
+   *   staging    站位 JSON 投影 {mode, focusAssetId, participants[], continuity}
+   *   eyeline    视线 JSON 投影 {mode, direction, cameraContact, cameraPerspective, ...}
+   * 老数据可能为 {} 或空串，渲染期按「未知」处理，不编造默认值。
+   */
+  shot_size?: string | null;
+  staging?: Record<string, any> | null;
+  eyeline?: Record<string, any> | null;
   scene_desc: string;
   asset_ids: number[];
   scene_asset_id: number | null;

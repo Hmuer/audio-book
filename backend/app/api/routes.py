@@ -2537,6 +2537,15 @@ _EDITABLE_SETTINGS = {
         "float", "AI漫剧",
         "LibTV 积分→人民币汇率（元/积分；0=未知，credits 照记、CNY 标 cny_unknown）",
     ),
+    "DRAMA_IMAGE_CREDITS_OVERRIDE_PER_CALL": (
+        "float", "AI漫剧",
+        "图片积分单价缺失时的单张估算覆盖（积分/张；0=未配置=拒绝出图，"
+        "仅单张可用且写审计）",
+    ),
+    "DRAMA_IMAGE_CREDITS_OVERRIDE_REASON": (
+        "str", "AI漫剧",
+        "上述估算覆盖的原因（写入 cost_audit.jsonl 审计）",
+    ),
     "DRAMA_MODEL_PRICES": (
         "json", "AI漫剧",
         "漫剧单价表 JSON（元/千token、元/张、元/千字、元/秒；"
@@ -2546,6 +2555,10 @@ _EDITABLE_SETTINGS = {
     "DRAMA_LLM_TIMEOUT": ("int", "AI漫剧", "单次剧本/设定 LLM 超时（秒）"),
     "DRAMA_PROMPT_VERSION": ("str", "AI漫剧", "Prompt 版本号"),
     "DRAMA_TASK_TIMEOUT_HOURS": ("int", "AI漫剧", "单阶段任务超时（小时，孤儿判定）"),
+    "DRAMA_SEASON_TEXT_TOKEN_BUDGET": (
+        "int", "AI漫剧",
+        "全季文本编排 LLM token 预算（0=不限；到点暂停任务，可调大后续跑）",
+    ),
 }
 
 # 只读字段（展示用，不可通过 API 修改）

@@ -188,3 +188,5 @@
 - **L2 确定性纠偏**（`dialogue._refine_speaker`）：群众（引号后"群众名词+呼喊动词"）→ 默认音色；"X，挑战Y"等宣告类 → 裁判/主持（无则默认）；呼语（以 speaker 名开头对人说话）→ 默认；低置信<0.5 → 默认；非语音（纯标点/省略号）→ 丢弃不朗读。兜底 `_infer_speaker_from_context` 收紧为"名字+说道动词"才认人，否则默认音色（不再就近硬配）。
 - **L4 质检**：`assess_chapter_quality` 增加 `empty_dialogue` 原因与 `empty_dialogue_n`；对白覆盖率只统计"可朗读"引号句，避免纯标点误报。
 - **L5 构建**：`chapter` 构建阶段纯标点/省略号（无可朗读文字）不生成 TTS 段。
+
+> **适用范围说明：** 本文只覆盖有声书/小说制作链的成品质量优化（对白分段、情绪、长书健壮性），**不含**漫剧的质检闸门（G1/G2/G3/G5、`qa_report`、下载 409 闸门）；那部分见 [drama-season-text-and-qa.md](drama-season-text-and-qa.md)。

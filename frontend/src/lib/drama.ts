@@ -395,6 +395,7 @@ export type WorkspaceKey = typeof WORKSPACES[number]['key'];
 export const GLOBAL_TABS = [
   { key: 'outline', label: '总纲' },
   { key: 'volumes', label: '分卷大纲' },
+  { key: 'overview', label: '全季总览' },
   { key: 'settings', label: '设定' },
   { key: 'assets', label: '资产' },
 ] as const;
@@ -689,4 +690,254 @@ export function takeCreationResult(projectId: string): CreationSummary | null {
       line: d.line ?? null,
     };
   } catch { return null; }
+}
+
+/* ============================ P0：分镜行镜头语言只读 chip ============================ */
+
+export const UNKNOWN_LABEL = '未知';
+
+/** 景别 5 档（后端已是中文枚举）；order 用于颜色深浅：特写最深 → 远景最浅 */
+export const SHOT_SIZE_ORDER = ['特写', '近景', '中景', '全景', '远景'] as const;
+
+/** 站位模式 → 中文 */
+const STAGING_MODE_LABEL: Record<string, string> = {
+  over_shoulder: '过肩', side_profile: '侧身', single: '单人',
+  action: '动作', narration: '叙述',
+};
+
+/** 视线方向 → 箭头 + 中文（箭头省宽度） */
+const EYELINE_DIRECTION_LABEL: Record<string, { arrow: string; text: string }> = {
+  screen_left: { arrow: '←', text: '画左' },
+  screen_right: { arrow: '→', text: '画右' },
+  offscreen_left: { arrow: '←', text: '画外左' },
+  offscreen_right: { arrow: '→', text: '画外右' },
+  action_target: { arrow: '↗', text: '动作目标' },
+  camera: { arrow: '◎', text: '看镜头' },
+  none: { arrow: '·', text: '无' },
+};
+
+/** 镜头接触：默认 forbidden 不标（标出来才有信息量） */
+const CAMERA_CONTACT_LABEL: Record<string, string> = {
+  intent_pov: 'POV',
+  intent_fourth_wall: '第四墙',
+  hitl_override: '人工保留',
+};
+
+export interface ShotChip {
+  key: 'shot_size' | 'staging' | 'eyeline' | 'contact';
+  /** chip 上的维度名（景别 / 站位 / 视线 / 接触） */
+  dim: string;
+  /** 展示值；缺值时为「未知」 */
+  value: string;
+  /** 视线方向的前置箭头（无则空串） */
+  arrow: string;
+  /** 是否缺值（用于弱化样式） */
+  unknown: boolean;
+  /** 景别序号 0–4（用于颜色深浅）；非景别 chip 为 null */
+  sizeOrder: number | null;
+  /** 接触类 chip 需强调（POV / 第四墙 / 人工保留） */
+  emphasis: boolean;
+}
+
+function pickStr(v: unknown): string {
+  return typeof v === 'string' ? v.trim() : '';
+}
+
+/**
+ * 分镜行 4 个只读 chip：景别｜站位｜视线→方向｜镜头接触。
+ * 严格只读：只做取值与兜底，不产生任何写操作。
+ * 缺值一律「未知」，不编造默认值；镜头接触默认 forbidden 不渲染（只显示 POV / 第四墙 / 人工保留）。
+ */
+export function shotLanguageChips(shot: Record<string, any> | null | undefined): ShotChip[] {
+  const s = shot || {};
+  const staging = (s.staging && typeof s.staging === 'object') ? s.staging : {};
+  const eyeline = (s.eyeline && typeof s.eyeline === 'object') ? s.eyeline : {};
+
+  const size = pickStr(s.shot_size);
+  const sizeOrder = size ? SHOT_SIZE_ORDER.indexOf(size as typeof SHOT_SIZE_ORDER[number]) : -1;
+
+  const mode = pickStr(staging.mode);
+  const dirKey = pickStr(eyeline.direction);
+  const dir = dirKey ? EYELINE_DIRECTION_LABEL[dirKey] : undefined;
+
+  const contact = pickStr(eyeline.cameraContact);
+  const contactLabel = contact ? CAMERA_CONTACT_LABEL[contact] : undefined;
+
+  const chips: ShotChip[] = [
+    {
+      key: 'shot_size', dim: '景别', value: size || UNKNOWN_LABEL, arrow: '',
+      unknown: !size, sizeOrder: sizeOrder >= 0 ? sizeOrder : null, emphasis: false,
+    },
+    {
+      key: 'staging', dim: '站位', value: (mode && STAGING_MODE_LABEL[mode]) || UNKNOWN_LABEL, arrow: '',
+      unknown: !mode || !STAGING_MODE_LABEL[mode], sizeOrder: null, emphasis: false,
+    },
+    {
+      key: 'eyeline', dim: '视线',
+      value: dir ? dir.text : UNKNOWN_LABEL,
+      arrow: dir ? dir.arrow : '',
+      unknown: !dir, sizeOrder: null, emphasis: false,
+    },
+  ];
+
+  // 接触默认不标：forbidden / 缺值都不渲染
+  if (contactLabel) {
+    chips.push({
+      key: 'contact', dim: '接触', value: contactLabel, arrow: '',
+      unknown: false, sizeOrder: null, emphasis: true,
+    });
+  }
+  return chips;
+}
+
+/* ============================ P0：全季总览只读矩阵 ============================ */
+
+/** 契约 §4 `text_state` 枚举 → 文案（degraded / paused / failed 都要能显示） */
+export const TEXT_STATE_LABEL: Record<string, string> = {
+  not_started: '未开始',
+  queued: '排队中',
+  running: '生成中',
+  ready: '已就绪',
+  degraded: '降级',
+  failed: '失败',
+  paused: '已暂停',
+};
+
+/** 契约 §4 `media_state` 枚举 → 文案 */
+export const MEDIA_STATE_LABEL: Record<string, string> = {
+  not_started: '未开始',
+  assets_running: '设定生成中',
+  shots_running: '分镜图生成中',
+  video_running: '视频生成中',
+  ready: '视频就绪',
+  partial: '部分完成',
+  failed: '失败',
+  composed: '已合成',
+  blocked: '被拦截',
+};
+
+/** 契约 §4 `current_stage`：全季 phase（outline/volume_outline/episode_outline/script/shots）+ 媒体 stage */
+export const OVERVIEW_STAGE_LABEL: Record<string, string> = {
+  outline: '总纲',
+  volume_outline: '卷纲',
+  episode_outline: '集纲',
+  script: '剧本',
+  shots: '分镜',
+  assets: '设定',
+  tts: '配音',
+  video: '视频',
+  compose: '合成',
+};
+
+function labelOf(map: Record<string, string>, raw: string): string {
+  if (!raw) return UNKNOWN_LABEL;
+  return map[raw] || raw; // 未知枚举原样显示，不吞掉
+}
+
+export interface OverviewFailure {
+  phase: string;
+  reason: string;
+  since: string;
+}
+
+export interface OverviewCursor {
+  phase: string;
+  volumeIndex: number | null;
+  episodeId: string;
+  taskId: string;
+  updatedAt: string;
+}
+
+export interface OverviewRow {
+  id: string;
+  /** 数组序号（后端 idx） */
+  idx: number;
+  /** 集序号（第 N 集）；缺失时回退 idx */
+  episodeNumber: number;
+  title: string;
+  /** 原始枚举值（组件据此上色）；缺失为空串 */
+  textState: string;
+  mediaState: string;
+  currentStage: string;
+  /** 映射后的文案；缺失为「未知」 */
+  textLabel: string;
+  mediaLabel: string;
+  stageLabel: string;
+  /** 失败详情；无值不渲染 */
+  failure: OverviewFailure | null;
+  /** 停在第几集（episode_id，由组件解析成第 N 集）；无则空串 */
+  stalledAtEpisodeId: string;
+  cursor: OverviewCursor | null;
+  /** 可比率；无则 null */
+  comparableRatio: number | null;
+  /** 契约字段是否仍缺失（老数据 / ctx 缺失时后端返回 null） */
+  pendingContract: boolean;
+}
+
+/**
+ * 总览行投影（契约 §4）。
+ * 字段缺失一律「未知」，不用 status / text_status 臆测 text_state / media_state。
+ * 集序号优先 `episode_number`，缺失回退 `idx`。
+ */
+export function overviewRow(ep: Record<string, any> | null | undefined): OverviewRow {
+  const e = ep || {};
+  const textState = pickStr(e.text_state);
+  const mediaState = pickStr(e.media_state);
+  const currentStage = pickStr(e.current_stage);
+  const f = (e.failure && typeof e.failure === 'object') ? e.failure : null;
+  const c = (e.cursor && typeof e.cursor === 'object') ? e.cursor : null;
+  const ratio = e.comparable_ratio;
+  const num = Number(e.episode_number);
+
+  return {
+    id: String(e.id || ''),
+    idx: Number(e.idx) || 0,
+    episodeNumber: Number.isFinite(num) && num > 0 ? num : (Number(e.idx) || 0),
+    title: pickStr(e.title),
+    textState,
+    mediaState,
+    currentStage,
+    textLabel: labelOf(TEXT_STATE_LABEL, textState),
+    mediaLabel: labelOf(MEDIA_STATE_LABEL, mediaState),
+    stageLabel: labelOf(OVERVIEW_STAGE_LABEL, currentStage),
+    failure: f ? { phase: pickStr(f.phase), reason: pickStr(f.reason), since: pickStr(f.since) } : null,
+    stalledAtEpisodeId: pickStr(e.stalled_at_episode),
+    cursor: c ? {
+      phase: pickStr(c.phase),
+      volumeIndex: (typeof c.volume_index === 'number' && Number.isFinite(c.volume_index)) ? c.volume_index : null,
+      episodeId: pickStr(c.episode_id),
+      taskId: pickStr(c.task_id),
+      updatedAt: pickStr(c.updated_at),
+    } : null,
+    comparableRatio: (typeof ratio === 'number' && Number.isFinite(ratio)) ? ratio : null,
+    pendingContract: !textState || !mediaState,
+  };
+}
+
+/** 「阶段：原因（自 时间）」；缺项自动省略，无 failure 返回空串 */
+export function formatFailure(f: OverviewFailure | null | undefined, fmtTime?: (iso: string) => string): string {
+  if (!f) return '';
+  const head = [f.phase ? labelOf(OVERVIEW_STAGE_LABEL, f.phase) : '', f.reason].filter(Boolean).join('：');
+  const tail = f.since ? `（自 ${fmtTime ? fmtTime(f.since) : f.since}）` : '';
+  return `${head}${tail}`;
+}
+
+/**
+ * 总览顶部的游标条：当前卷 / 集 / 阶段。
+ * 取第一条有游标的行；episodeId 由调用方解析成第 N 集（此处不解析主键）。
+ */
+export function overviewCursor(
+  rows: OverviewRow[],
+  resolveEpisode?: (id: string) => string,
+): { volume: string; episode: string; phase: string } {
+  const hit = rows.find(r => r.cursor);
+  if (!hit || !hit.cursor) {
+    return { volume: UNKNOWN_LABEL, episode: UNKNOWN_LABEL, phase: UNKNOWN_LABEL };
+  }
+  const c = hit.cursor;
+  return {
+    phase: c.phase ? labelOf(OVERVIEW_STAGE_LABEL, c.phase) : UNKNOWN_LABEL,
+    volume: c.volumeIndex ? `第 ${c.volumeIndex} 卷` : UNKNOWN_LABEL,
+    episode: c.episodeId ? (resolveEpisode ? resolveEpisode(c.episodeId) : c.episodeId) : UNKNOWN_LABEL,
+  };
 }

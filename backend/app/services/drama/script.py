@@ -611,8 +611,13 @@ async def generate_script(
     context: dict | None = None,
     episode_id: str | None = None,
     owner_user_id: int | None = None,
+    allow_director: bool = True,
 ) -> ScriptResult:
-    """LLM 生成 ⑤；结构 / 引用完整性校验失败自动重试 2 次（2s/8s）。"""
+    """LLM 生成 ⑤；结构 / 引用完整性校验失败自动重试 2 次（2s/8s）。
+
+    `allow_director=False` 供 season_text 使用：显式跳过 GVLM 导演增强，
+    保证全季纯文本编排不产生任何积分消耗（contracts.md §1）。
+    """
     characters = characters or []
     scenes = scenes or []
     props = props or []
@@ -673,7 +678,7 @@ async def generate_script(
                 str(getattr(settings, "DRAMA_IMAGE_PROVIDER", "magpie")).lower() == "libtv"
                 or str(getattr(settings, "DRAMA_VIDEO_PROVIDER", "magpie")).lower() == "libtv"
             )
-            if (episode_id and libtv_ready
+            if (allow_director and episode_id and libtv_ready
                     and bool(getattr(settings, "DRAMA_SHOT_LANGUAGE_ENABLED", True))):
                 try:
                     from ...ai.image_context import media_gen_context

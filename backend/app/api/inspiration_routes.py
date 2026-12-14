@@ -862,6 +862,29 @@ def _novel_fields_and_errors(payload: dict, overrides: dict) -> tuple[dict, list
     return data, missing
 
 
+async def _ensure_season_text(drama_id: str, owner_user_id: int | None) -> dict | None:
+    """一键创建后自动接上全季文本编排（幂等 resume；不重复建项目/任务）。
+
+    失败只 warning：创建本身不能因为编排提交失败而回滚。
+    """
+    from ..services.drama.season_text import submit_season_text
+
+    try:
+        res = await submit_season_text(drama_id, owner_user_id, mode="resume")
+        logger.info(
+            "[inspiration] 已提交全季文本编排 drama=%s task=%s reused=%s status=%s",
+            drama_id[:8], str(res.get("task_id") or "")[:8],
+            res.get("reused"), res.get("status"),
+        )
+        return res
+    except Exception as e:  # noqa: BLE001
+        logger.warning(
+            "[inspiration] 全季文本编排提交失败（不影响创建）drama=%s: %s: %s",
+            drama_id[:8], type(e).__name__, e,
+        )
+        return None
+
+
 @router.post("/{item_id}/create")
 async def create_project(item_id: int, req: CreateReq, user: User = Depends(get_current_user)):
     factory = get_session_factory()
@@ -951,6 +974,10 @@ async def create_project(item_id: int, req: CreateReq, user: User = Depends(get_
                     "style": existing_project.style,
                     "episodes_target": existing_project.episodes_target,
                 })
+            # 幂等命中：仍然 resume 一次编排；若已完成则只返回既有任务，不重复工作
+            await _ensure_season_text(
+                item.created_project_id, item.owner_user_id or user.id,
+            )
             return body
         # W118：overrides（「补全后创建」弹窗里填的时长/集数/风格）必须并入，
         # 并与灵感推断值一起过同一套产品规则（画幅固定 9:16、时长 clamp 到 30–120）。
@@ -976,6 +1003,8 @@ async def create_project(item_id: int, req: CreateReq, user: User = Depends(get_
         item.created_project_type = "drama"
         item.created_project_id = project.id
         await s.commit()
+        # 接上 current-state.md 指出的断点：创建成功后自动按 resume 幂等提交 season_text
+        await _ensure_season_text(project.id, item.owner_user_id or user.id)
         return {
             "project_type": "drama",
             "project_id": project.id,

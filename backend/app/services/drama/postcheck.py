@@ -428,3 +428,322 @@ async def maybe_postcheck(video: str | Path, *, episode_id: str,
     if result.get("blocked") and postcheck_block_enabled():
         raise RuntimeError(summarize(result))
     return result
+
+# =====================================================================
+# qa_report（W174-B，契约 drama-qa/v1）
+# =====================================================================
+QA_SCHEMA_VERSION = "drama-qa/v1"
+
+
+def _sha256_file(path: Path) -> str | None:
+    import hashlib
+
+    try:
+        digest = hashlib.sha256()
+        with Path(path).open("rb") as fh:
+            for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+                digest.update(chunk)
+        return digest.hexdigest()
+    except OSError:
+        return None
+
+
+def probe_av_spec(path: str | Path) -> dict | None:
+    """ffprobe 出 G3 需要的纯数据；失败返回 None（G3 unknown，按契约 blocking）。"""
+    try:
+        proc = subprocess.run(
+            ["ffprobe", "-v", "error", "-show_entries",
+             "stream=codec_type,codec_name,duration,width,height,bit_rate"
+             ":format=duration,bit_rate", "-of", "json", str(path)],
+            capture_output=True, text=True, timeout=60,
+        )
+        if proc.returncode != 0:
+            return None
+        data = json.loads(proc.stdout or "{}")
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+    streams = data.get("streams") or []
+    fmt = data.get("format") or {}
+    try:
+        fmt_dur = float(fmt.get("duration") or 0.0)
+    except (TypeError, ValueError):
+        fmt_dur = 0.0
+    video = next((s for s in streams if s.get("codec_type") == "video"), None)
+    audio = next((s for s in streams if s.get("codec_type") == "audio"), None)
+    if video is None:
+        return None
+
+    def _dur(stream) -> float:
+        try:
+            value = float((stream or {}).get("duration") or 0.0)
+        except (TypeError, ValueError):
+            value = 0.0
+        return value or fmt_dur
+
+    probe = {
+        "video_seconds": _dur(video),
+        "audio_seconds": _dur(audio) if audio is not None else 0.0,
+        "has_audio": audio is not None,
+        "video_codec": video.get("codec_name"),
+        "audio_codec": (audio or {}).get("codec_name"),
+        "width": video.get("width"),
+        "height": video.get("height"),
+        "bit_rate": video.get("bit_rate") or fmt.get("bit_rate"),
+    }
+    if probe["video_seconds"] <= 0 and probe["audio_seconds"] <= 0:
+        return None
+    return probe
+
+
+def probe_frame_stats(path: str | Path, *, timeout: int = 180) -> dict | None:
+    """G5 输入：视频流帧数/时长/帧率（`-count_frames` 真实解码计数）。
+
+    时长取**视频流** duration（不能用容器时长：含音频补齐，实测会把 0 帧差虚报成 3 帧）。
+    探测失败返回 None → G5 unknown（契约：G5 不阻断）。
+    """
+    try:
+        proc = subprocess.run(
+            ["ffprobe", "-v", "error", "-select_streams", "v:0", "-count_frames",
+             "-show_entries", "stream=nb_read_frames,duration,r_frame_rate",
+             "-of", "json", str(path)],
+            capture_output=True, text=True, timeout=timeout,
+        )
+        if proc.returncode != 0:
+            return None
+        data = json.loads(proc.stdout or "{}")
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+    stream = next(iter(data.get("streams") or []), None) or {}
+    try:
+        nb = int(stream.get("nb_read_frames"))
+        dur = float(stream.get("duration") or 0.0)
+    except (TypeError, ValueError):
+        return None
+    if dur <= 0:
+        return None
+    return {"nb_read_frames": nb, "duration_seconds": dur,
+            "r_frame_rate": stream.get("r_frame_rate")}
+
+
+def _probe_duration(path: str | Path) -> float | None:
+    """轻量取视频流时长（不 count_frames），用于闭合末尾未结束的静帧段。"""
+    try:
+        proc = subprocess.run(
+            ["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
+             "stream=duration", "-of", "json", str(path)],
+            capture_output=True, text=True, timeout=30,
+        )
+        stream = json.loads(proc.stdout or "{}").get("streams") or []
+        return float((stream[0] or {}).get("duration") or 0.0) or None
+    except (OSError, ValueError, IndexError, TypeError, subprocess.SubprocessError):
+        return None
+
+
+def detect_freezes(
+    path: str | Path, *, timeout: int = 180, duration_seconds: float | None = None,
+) -> tuple[list[dict] | None, str | None]:
+    """G5 输入：跑 ffmpeg `freezedetect` 取静帧段；失败返回 (None, 原因)。
+
+    刻意全片单次解码（不抽帧），静帧判定需要连续帧；超时/不可解码 → None → G5 unknown。
+    **末尾未闭合的段**（冻到文件结尾，静帧片/图文版的常见形态）必须用视频流时长补齐，
+    否则 `duration_s=None` 会让 G5 把「整片冻住」误判成 ok（实测踩到）。
+    """
+    try:
+        proc = subprocess.run(
+            ["ffmpeg", "-hide_banner", "-nostats", "-i", str(path),
+             "-an", "-vf", "freezedetect=n=-60dB:d=2", "-f", "null", "-"],
+            capture_output=True, text=True, timeout=timeout,
+        )
+    except (OSError, subprocess.SubprocessError) as e:
+        return None, f"{type(e).__name__}: {e}"
+    if proc.returncode != 0:
+        return None, (proc.stderr or "").strip()[:200] or "freezedetect_failed"
+    from . import qa_gates
+
+    spans = qa_gates.parse_freezedetect(proc.stderr or "")
+    if any(row.get("duration_s") is None for row in spans):
+        total = duration_seconds if duration_seconds is not None else _probe_duration(path)
+        for row in spans:
+            if row.get("duration_s") is not None:
+                continue
+            end = row.get("end_s")
+            if end is None and total is not None:
+                end = float(total)
+                row["end_s"] = round(end, 3)
+            if end is not None:
+                row["duration_s"] = round(max(0.0, float(end) - float(row["start_s"])), 3)
+    return spans, None
+
+
+def build_qa_report(
+    *,
+    video: str | Path,
+    episode_id: str,
+    compose_key: str | None,
+    evidence_path: str = "",
+    cues: list | None = None,
+    shot_segments: dict | None = None,
+    shot_bases: dict | None = None,
+    asr_error: str | None = None,
+    line_texts: list[str] | None = None,
+    scene_descs: list[str] | None = None,
+    g5: bool = False,
+    frame_stats: dict | None = None,
+    freeze_spans: list[dict] | None = None,
+    g5_error: str | None = None,
+) -> dict:
+    """组装 `drama-qa/v1` 报告：G1（字幕对齐）+ G2（误念）+ G3（音画规格）+ G5（帧/静帧）。
+
+    只写实际执行的闸门；G1/G2/G5 的 unknown 永不 block（P0 只 L1 观测），G3 的
+    unknown 由 `overall_from_gates` 按契约写死为 blocking。
+    """
+    from . import qa_gates
+
+    evidence = evidence_path or (
+        (str(Path(compose_key).with_suffix(".qa.json")) if compose_key else
+         str(Path(video).with_suffix(".qa.json")))
+    )
+    gates: list[dict] = []
+    def _keep(gate: dict) -> None:
+        """纳入报告的闸门一律计入 overall，并去掉非契约键 `applicable`。
+
+        契约 §3.2：`gates[]` 是**实际执行**的闸门，unknown 也要在报告里（不得写 pass）；
+        `applicable=False` 只在「确认无口播」时代表本就不该检查 → 才不进报告。
+        """
+        if gate.get("applicable", True) is False:
+            if str(gate.get("error_kind") or "") == qa_gates.ERROR_NO_ELIGIBLE_CUE:
+                return
+            gate = {**gate, "applicable": True}
+        gate = dict(gate)
+        gate.pop("applicable", None)
+        gates.append(gate)
+
+    if cues is not None and shot_segments is not None and shot_bases is not None:
+        _keep(qa_gates.gate_g1_from_segments(
+            cues, shot_segments, shot_bases,
+            evidence_path=evidence, asr_error=asr_error,
+        ))
+    if line_texts is not None or scene_descs is not None:
+        segments = None
+        if asr_error is None and shot_segments:
+            segments = [seg for _sid, rows in shot_segments.items() for seg in (rows or [])]
+        _keep(qa_gates.gate_g2_scene_desc_misread(
+            segments=segments,
+            line_texts=list(line_texts or []),
+            scene_desc=list(scene_descs or []),
+            evidence_path=evidence,
+        ))
+    _keep(qa_gates.gate_g3_av_spec(
+        probe=probe_av_spec(video), evidence_path=evidence,
+    ))
+    if g5:
+        # 静帧探测失败时整条 G5 记 unknown（不拿「帧数正常」冒充已观测）
+        _keep(qa_gates.gate_g5_frames_freeze(
+            probe=None if g5_error else frame_stats,
+            freeze_spans=freeze_spans, evidence_path=evidence,
+        ))
+    overall = qa_gates.overall_from_gates(gates)
+    import uuid
+
+    return {
+        "schema_version": QA_SCHEMA_VERSION,
+        "report_id": f"qa_{uuid.uuid4().hex[:16]}",
+        "episode_id": str(episode_id),
+        "created_at": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "compose_key": compose_key,
+        "media_sha256": _sha256_file(Path(video)),
+        "comparable_ratio": overall.get("comparable_ratio"),
+        "gates": gates,
+        "overall": overall,
+    }
+
+
+def write_qa_report(video: str | Path, report: dict) -> Path:
+    """sidecar：`<compose 输出>.qa.json`，临时文件 + 原子替换。"""
+    import os
+
+    sidecar = Path(video).with_suffix(".qa.json")
+    tmp = sidecar.with_name(sidecar.name + ".tmp")
+    tmp.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(tmp, sidecar)
+    return sidecar
+
+
+async def attach_qa_report(episode_id: str, report: dict) -> str | None:
+    """把报告合并到本次 compose 对应的任务 `progress_json.qa_report`。
+
+    不触碰 `season_text` 游标；找不到任务（直接调用 compose）时只保留 sidecar。
+    """
+    from ...db.models import DramaGenerationTask
+    from ...db.session import get_session_factory
+    from .util import jdump, jload
+    from sqlalchemy import select
+
+    factory = get_session_factory()
+    async with factory() as s:
+        rows = list((await s.execute(
+            select(DramaGenerationTask).where(
+                DramaGenerationTask.episode_id == episode_id,
+                DramaGenerationTask.stage == "compose",
+            ).order_by(DramaGenerationTask.created_at.desc()).limit(10)
+        )).scalars().all())
+        task = next((t for t in rows if t.status == "running"), rows[0] if rows else None)
+        if task is None:
+            return None
+        progress = jload(task.progress_json, {}) if (task.progress_json or "").strip() else {}
+        if not isinstance(progress, dict):
+            progress = {}
+        progress["qa_report"] = report
+        task.progress_json = jdump(progress)
+        task.updated_at = datetime.now(UTC).replace(tzinfo=None)
+        await s.commit()
+        return task.id
+
+
+async def qa_report_state(
+    episode_id: str, *, compose_key: str | None, video: str | Path,
+) -> dict:
+    """本次合成产出的 qa_report 是否**双份一致可用**（契约 §3.3/§3.4）。
+
+    返回 `{"ok": bool, "report_id": str|None, "reason": str|None}`。
+    - sidecar `<video>.qa.json` 必须存在、可解析；
+    - 库中（本次 compose 任务 `progress_json.qa_report`）必须有**同一 report_id**；
+    - 报告的 compose_key 必须等于本次归档 key（预测值）。
+    任一条件不成立即视为「报告写失败」：合成产物保留，但集不得标 composed。
+    """
+    import os
+
+    from ...db.models import DramaGenerationTask
+    from ...db.session import get_session_factory
+    from .util import jload
+    from sqlalchemy import select
+
+    sidecar = Path(video).with_suffix(".qa.json")
+    if not sidecar.is_file():
+        return {"ok": False, "report_id": None, "reason": "sidecar_missing"}
+    try:
+        report = json.loads(sidecar.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as e:
+        return {"ok": False, "report_id": None, "reason": f"sidecar_unreadable:{type(e).__name__}"}
+    if not isinstance(report, dict):
+        return {"ok": False, "report_id": None, "reason": "sidecar_invalid"}
+    report_id = str(report.get("report_id") or "")
+    if not report_id:
+        return {"ok": False, "report_id": None, "reason": "report_id_missing"}
+    if compose_key is not None and report.get("compose_key") != compose_key:
+        return {"ok": False, "report_id": report_id, "reason": "compose_key_mismatch"}
+
+    factory = get_session_factory()
+    async with factory() as s:
+        rows = list((await s.execute(
+            select(DramaGenerationTask).where(
+                DramaGenerationTask.episode_id == episode_id,
+                DramaGenerationTask.stage == "compose",
+            ).order_by(DramaGenerationTask.created_at.desc()).limit(10)
+        )).scalars().all())
+    for task in rows:
+        progress = jload(task.progress_json, {}) if (task.progress_json or "").strip() else {}
+        stored = progress.get("qa_report") if isinstance(progress, dict) else None
+        if isinstance(stored, dict) and str(stored.get("report_id") or "") == report_id:
+            return {"ok": True, "report_id": report_id, "reason": None}
+    return {"ok": False, "report_id": report_id, "reason": "db_report_missing"}

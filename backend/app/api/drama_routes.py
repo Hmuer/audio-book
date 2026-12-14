@@ -332,10 +332,11 @@ async def add_episode(drama_id: str, user: User = Depends(get_current_user)):
         total = int((await s.execute(
             select(func.count()).select_from(DramaEpisode).where(DramaEpisode.drama_id == drama_id)
         )).scalar_one())
+        brief_ctx = await drama_service.load_episode_brief_context(s, drama_id)
     return {
         "created": len(created_ids),
         "total": total,
-        "items": [drama_service.episode_brief(e) for e in rows],
+        "items": [drama_service.episode_brief(e, brief_ctx) for e in rows],
     }
 
 
@@ -420,8 +421,9 @@ async def get_project(drama_id: str, user: User = Depends(get_current_user)):
         )).scalars().all()
         pub = drama_service.drama_public(project)
         pub["outline_json"] = _json_or_none(project.outline_json)
-        # 项目详情瘦身（W66 契约）：只返回 id/idx/title/status/text_status/media_status
-        pub["episodes"] = [drama_service.episode_brief(e) for e in episodes]
+        # 项目详情：原有六字段 + 契约 §4 派生字段（text_state/media_state/cursor/...）
+        brief_ctx = await drama_service.load_episode_brief_context(s, drama_id, project=project)
+        pub["episodes"] = [drama_service.episode_brief(e, brief_ctx) for e in episodes]
         pub["assets"] = [_asset_public(a) for a in assets]
         pub["episodes_done"] = sum(1 for e in episodes if e.status in ("composed", "exported"))
         pub["queue"] = [
@@ -473,8 +475,9 @@ async def list_episodes(
         rows = (await s.execute(
             base.order_by(DramaEpisode.idx).offset(offset).limit(limit)
         )).scalars().all()
+        brief_ctx = await drama_service.load_episode_brief_context(s, drama_id)
     items = [
-        {**drama_service.episode_brief(e),
+        {**drama_service.episode_brief(e, brief_ctx),
          "logline": e.logline or "",
          "has_script": bool((e.script_json or "").strip())}
         for e in rows
@@ -711,6 +714,48 @@ async def submit_stage(
     if notice:
         res = {**res, "notice": notice}
     return res
+
+
+# =====================================================================
+# 7.4.1 全季纯文本编排（season_text，契约 season-text/v1）
+# =====================================================================
+
+class SeasonTextReq(BaseModel):
+    # 契约 §1.1：除 mode / confirm_rewrite 外拒绝其它字段
+    model_config = {"extra": "forbid"}
+
+    mode: str = Field(default="resume", pattern="^(resume|restart)$")
+    confirm_rewrite: bool = False
+
+
+@router.post("/projects/{drama_id}/season-text", status_code=202)
+async def submit_season_text_endpoint(
+    drama_id: str, req: SeasonTextReq | None = None,
+    user: User = Depends(get_current_user),
+):
+    """全季文本编排：一成不变地跑 outline→卷纲→集纲→逐集剧本→shots 校验。
+
+    纯 LLM，不调用 GVLM / 图片 / 视频 / TTS；任务身份固定 stage=season_text。
+    """
+    _drama_enabled()
+    body = req or SeasonTextReq()
+    factory = get_session_factory()
+    async with factory() as s:
+        await _get_checked(s, drama_id, user)
+    from ..services.drama.season_text import (
+        SeasonTextConfirmRequired,
+        submit_season_text,
+    )
+
+    try:
+        return await submit_season_text(
+            drama_id, user.id, mode=body.mode,
+            confirm_rewrite=bool(body.confirm_rewrite),
+        )
+    except SeasonTextConfirmRequired as e:
+        raise HTTPException(409, str(e)) from e
+    except LookupError as e:
+        raise HTTPException(404, str(e)) from e
 
 
 # =====================================================================
@@ -1155,6 +1200,53 @@ def _validate_download_ticket(ticket: str, ep_id: str, variant: str) -> None:
         raise HTTPException(403, "下载票据已过期")
 
 
+async def _current_qa_report(session, ep: DramaEpisode) -> dict | None:
+    """取与**当前** compose_key 一致的最近 qa_report；无报告或旧 key 均返回 None。
+
+    契约 §3.3/§3.4：下载只看当前报告 `overall.blocking`，历史无报告一律放行。
+    """
+    compose_key = (getattr(ep, "compose_key", None) or "").strip()
+    if not compose_key:
+        return None
+    rows = list((await session.execute(
+        select(DramaGenerationTask).where(
+            DramaGenerationTask.episode_id == ep.id,
+            DramaGenerationTask.stage == "compose",
+        ).order_by(DramaGenerationTask.created_at.desc()).limit(20)
+    )).scalars().all())
+    for task in rows:
+        try:
+            progress = json.loads(task.progress_json or "{}")
+        except (TypeError, ValueError):
+            continue
+        report = progress.get("qa_report") if isinstance(progress, dict) else None
+        if isinstance(report, dict) and report.get("compose_key") == compose_key:
+            return report
+    return None
+
+
+def _qa_blocked_detail(report: dict) -> dict:
+    reasons = []
+    for gate in report.get("gates") or []:
+        if isinstance(gate, dict) and gate.get("level") == "block":
+            measured = gate.get("measured") or {}
+            reasons.append(str(measured.get("reasons") or gate.get("error_kind") or gate.get("id")))
+    return {
+        "code": "DRAMA_QA_BLOCKED",
+        "report_id": report.get("report_id"),
+        "compose_key": report.get("compose_key"),
+        "message": "成片质检阻断，禁止下载：" + ("；".join(reasons) or "客观音画缺陷"),
+    }
+
+
+async def _raise_if_qa_blocked(session, ep: DramaEpisode) -> dict | None:
+    """当前报告 overall.blocking=true → 409；无报告/旧报告放行（旧片不追溯）。"""
+    report = await _current_qa_report(session, ep)
+    if report is not None and bool((report.get("overall") or {}).get("blocking")):
+        raise HTTPException(status_code=409, detail=_qa_blocked_detail(report))
+    return report
+
+
 @router.post("/episodes/{ep_id}/download-ticket")
 async def create_download_ticket(
     ep_id: str, variant: str = Query(default="storyboard", pattern="^(storyboard|full)$"),
@@ -1165,6 +1257,7 @@ async def create_download_ticket(
     async with factory() as s:
         ep = await _get_episode_checked(s, ep_id, user)
         await _get_checked(s, ep.drama_id, user)
+        await _raise_if_qa_blocked(s, ep)
     if variant not in _DOWNLOAD_VARIANTS:
         raise HTTPException(422, "variant 不支持")
     ticket = _make_download_ticket(ep_id, variant)
@@ -1277,6 +1370,21 @@ async def _download_response(ep: DramaEpisode, project: DramaProject, variant: s
     raise HTTPException(404, "产物不存在，请先生成")
 
 
+@router.get("/episodes/{ep_id}/qa-report")
+async def get_episode_qa_report(
+    ep_id: str, user: User = Depends(get_current_user),
+):
+    """当前成片的 qa_report（历史无报告返回 status=missing，不是 404）。"""
+    factory = get_session_factory()
+    async with factory() as s:
+        ep = await _get_episode_checked(s, ep_id, user)
+        await _get_checked(s, ep.drama_id, user)
+        report = await _current_qa_report(s, ep)
+    if report is None:
+        return {"status": "missing", "report": None}
+    return {"status": "ok", "report": report}
+
+
 @ticket_router.get("/episodes/{ep_id}/download")
 async def download_episode(
     ep_id: str,
@@ -1300,6 +1408,7 @@ async def download_episode(
             user = await get_current_user(creds=creds, token=token)
             ep = await _get_episode_checked(s, ep_id, user)
             project = await _get_checked(s, ep.drama_id, user)
+        await _raise_if_qa_blocked(s, ep)
     return await _download_response(ep, project, variant)
 
 

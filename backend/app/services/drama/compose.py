@@ -230,10 +230,11 @@ async def _segment_bases(pairs: list[tuple]) -> dict:
     return bases
 
 
-async def _build_episode_cues(pairs: list[tuple], episode_id: str) -> list[dict]:
+async def _build_episode_cues(pairs: list[tuple], episode_id: str,
+                               bases: dict | None = None) -> list[dict]:
     """整集字幕时间轴：ASR 段落优先，逐镜回退；返回 cue 列表（含 narration）。"""
     shots = [shot for shot, _seg in pairs]
-    bases = await _segment_bases(pairs)
+    bases = bases or await _segment_bases(pairs)
     asr_map: dict = {}
     for shot, _seg in pairs:
         video = Path(shot.video_path) if shot.video_path else None
@@ -245,6 +246,100 @@ async def _build_episode_cues(pairs: list[tuple], episode_id: str) -> list[dict]
     cues = compute_cues_from_asr(shots, asr_map, bases)
     _warn_cue_drift(episode_id, shots, asr_map, bases, cues)
     return cues
+
+
+async def _qa_gate_inputs(
+    pairs: list[tuple], meta: list[dict], bases: dict,
+) -> tuple[list[dict], dict, dict, str | None]:
+    """构造 G1 输入：带 shot_id 的整集 cue、每镜 ASR 段、每镜基址。"""
+    order = [shot.id for shot, _seg in pairs]
+    cues: list[dict] = []
+    for cue in meta:
+        start = int(cue.get("start_ms") or 0)
+        shot_id = None
+        for sid in order:
+            info = bases.get(sid) or {}
+            base = int(info.get("base_ms") or 0)
+            dur = int(info.get("duration_ms") or 0)
+            if base <= start < base + dur:
+                shot_id = sid
+                break
+        cues.append({**cue, "shot_id": shot_id})
+    segments: dict = {}
+    asr_error: str | None = None
+    try:
+        for shot, _seg in pairs:
+            video = Path(shot.video_path) if shot.video_path else None
+            if video is not None and video.is_file():
+                segments[shot.id] = dialogue_check.load_cached_segments(video) or []
+            else:
+                segments[shot.id] = []
+    except Exception as e:  # noqa: BLE001  ASR 环境异常 → G1 unknown，不阻断
+        asr_error = f"{type(e).__name__}: {e}"
+    shot_bases = {
+        sid: int((info or {}).get("base_ms") or 0) for sid, info in bases.items()
+    }
+    return cues, segments, shot_bases, asr_error
+
+
+def _qa_line_texts(shots) -> list[str]:
+    """G2 输入：本集所有实际口播台词（引号内文本由 gate 自己提取中性化）。"""
+    out: list[str] = []
+    for shot in shots:
+        for line in (jload(shot.lines_json, []) or []):
+            text = str((line or {}).get("text") or "").strip()
+            if text:
+                out.append(text)
+    return out
+
+
+def _qa_scene_descs(shots) -> list[str]:
+    """G2 输入：本集各镜 scene_desc（中性化后用于判定「把场景描述念出来」）。"""
+    out: list[str] = []
+    for shot in shots:
+        desc = str(getattr(shot, "scene_desc", "") or "").strip()
+        if desc:
+            out.append(desc)
+    return out
+
+
+async def _write_qa_report(
+    *, drama_id: str, episode_id: str, out: Path, pairs: list, meta: list,
+    cue_bases: dict, shots: list,
+) -> dict | None:
+    """W174-B/W175：G1+G2+G3+G5 报告 → sidecar + compose 任务 progress。
+
+    QA 失败绝不影响出片，但报告缺没缺由 `postcheck.qa_report_state` 在 pipeline
+    侧复核；这里只负责尽力写出并留 warning（契约 §3.4：写失败不得标 composed）。
+    """
+    qa_key = f"drama/{drama_id}/compose/{out.name}"
+    try:
+        qa_cues, qa_segments, qa_shot_bases, qa_asr_error = await _qa_gate_inputs(
+            pairs, meta, cue_bases,
+        )
+        frame_stats = await asyncio.to_thread(postcheck.probe_frame_stats, out)
+        freeze_spans, freeze_error = await asyncio.to_thread(
+            postcheck.detect_freezes, out,
+            duration_seconds=(frame_stats or {}).get("duration_seconds"),
+        )
+        if freeze_error:
+            logger.warning("[drama] G5 静帧探测不可用 ep=%s: %s", episode_id[:8], freeze_error)
+        report = postcheck.build_qa_report(
+            video=out, episode_id=episode_id, compose_key=qa_key,
+            evidence_path=f"{qa_key}.qa.json",
+            cues=qa_cues, shot_segments=qa_segments, shot_bases=qa_shot_bases,
+            asr_error=qa_asr_error,
+            line_texts=_qa_line_texts(shots), scene_descs=_qa_scene_descs(shots),
+            g5=True, frame_stats=frame_stats, freeze_spans=freeze_spans,
+            g5_error=freeze_error,
+        )
+        postcheck.write_qa_report(out, report)
+        await postcheck.attach_qa_report(episode_id, report)
+        return report
+    except Exception as e:  # noqa: BLE001  QA 写失败不阻断合成，留 warning
+        logger.warning("[drama] qa_report 生成/写入失败 ep=%s: %s: %s",
+                       episode_id[:8], type(e).__name__, e)
+        return None
 
 
 def _run_ffmpeg(args: list[str], cwd: Path) -> None:
@@ -326,7 +421,8 @@ async def compose_storyboard_mp4(
         raise RuntimeError("合成产物未生成")
 
     # 字幕时间轴：ASR 段落优先（逐镜回退比例法），基址按实际片段时长累加
-    meta = await _build_episode_cues(pairs, episode_id)
+    cue_bases = await _segment_bases(pairs)
+    meta = await _build_episode_cues(pairs, episode_id, cue_bases)
     burned = _burn_subtitles_enabled() and bool(meta)
     if burned:
         keywords = await _episode_keywords(drama_id)
@@ -335,9 +431,19 @@ async def compose_storyboard_mp4(
     planned_s = sum(int(x.duration_sec or 5) for x in shots)
     await postcheck.maybe_postcheck(out, episode_id=episode_id, planned_seconds=planned_s,
                                     cues=meta, width=w, height=h)
+
+    # QA 报告（W174-B / W175，契约 drama-qa/v1）：G1 字幕对齐 + G2 误念 +
+    # G3 音画规格 + G5 帧/静帧（只 L1 观测）。报告写失败不影响出片，但 pipeline
+    # 会用 postcheck.qa_report_state 复核，缺报告时集不得标 composed（§3.4）。
+    await _write_qa_report(
+        drama_id=drama_id, episode_id=episode_id, out=out, pairs=pairs,
+        meta=meta, cue_bases=cue_bases, shots=shots,
+    )
+
     _finalize_compose(out, drama_id, episode_id, variant, aspect_ratio, shots,
                       cues=[(c["start_ms"], c["end_ms"], c["text"]) for c in meta],
-                      extra_files=[out.with_suffix(".ass"), out.with_suffix(".check.json")])
+                      extra_files=[out.with_suffix(".ass"), out.with_suffix(".check.json"),
+                                   out.with_suffix(".qa.json")])
     return str(out)
 
 
@@ -1022,7 +1128,8 @@ async def compose_video_mp4(
         raise RuntimeError("合成产物未生成")
 
     # 字幕烧录（W98/W102/W105）：时间轴用 ASR 真实对齐，基址按实际片段时长累加
-    meta = await _build_episode_cues(pairs, episode_id)
+    cue_bases = await _segment_bases(pairs)
+    meta = await _build_episode_cues(pairs, episode_id, cue_bases)
     burned = _burn_subtitles_enabled() and bool(meta)
     if burned:
         keywords = await _episode_keywords(drama_id)
@@ -1037,9 +1144,19 @@ async def compose_video_mp4(
     planned_s = sum(int(x.duration_sec or 5) for x in shots)
     await postcheck.maybe_postcheck(out, episode_id=episode_id, planned_seconds=planned_s,
                                     cues=meta, width=w, height=h)
+
+    # QA 报告（W174-B / W175，契约 drama-qa/v1）：G1 字幕对齐 + G2 误念 +
+    # G3 音画规格 + G5 帧/静帧（只 L1 观测）。报告写失败不影响出片，但 pipeline
+    # 会用 postcheck.qa_report_state 复核，缺报告时集不得标 composed（§3.4）。
+    await _write_qa_report(
+        drama_id=drama_id, episode_id=episode_id, out=out, pairs=pairs,
+        meta=meta, cue_bases=cue_bases, shots=shots,
+    )
+
     _finalize_compose(out, drama_id, episode_id, variant, aspect_ratio, shots,
                       cues=[(c["start_ms"], c["end_ms"], c["text"]) for c in meta],
-                      extra_files=[out.with_suffix(".ass"), out.with_suffix(".check.json")])
+                      extra_files=[out.with_suffix(".ass"), out.with_suffix(".check.json"),
+                                   out.with_suffix(".qa.json")])
 
     # 每集合成后一条审计日志：各镜音频时长/超长过短 + 终混整体响度
     loud = await asyncio.to_thread(_measure_loudness, out)

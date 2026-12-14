@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import logging
+from pathlib import Path
 
 from ...ai.factory import get_llm
 from ...core.config import settings
@@ -17,6 +18,7 @@ from . import assets as assets_mod
 from . import compose as compose_mod
 from . import facts as facts_mod
 from . import outline as outline_mod
+from . import postcheck
 from . import script as script_mod
 from . import volumes as volumes_mod
 from . import risk as risk_mod
@@ -43,6 +45,29 @@ async def _progress(task_id: str, stage: str, payload: dict) -> None:
             task.stage = stage
             task.progress_json = json.dumps(payload, ensure_ascii=False)
             await s.commit()
+
+
+async def _progress_merge(task_id: str, stage: str, payload: dict) -> None:
+    """合并式进度写入：保留 compose 期间写入的 `qa_report`（W174-B 契约 §3.3）。
+
+    通用 `_progress` 是整体覆写，只能用在不承载 QA 报告的阶段；compose 的最终
+    `output` 摘要必须走这里，否则会把 qa_report 覆盖掉。
+    """
+    factory = get_session_factory()
+    async with factory() as s:
+        task = await s.get(DramaGenerationTask, task_id)
+        if task is None:
+            return
+        try:
+            progress = json.loads(task.progress_json or "{}")
+        except (TypeError, ValueError):
+            progress = {}
+        if not isinstance(progress, dict):
+            progress = {}
+        progress.update(payload)
+        task.stage = stage
+        task.progress_json = json.dumps(progress, ensure_ascii=False)
+        await s.commit()
 
 
 async def run_stage(
@@ -164,9 +189,24 @@ async def run_stage(
             out = await compose_mod.compose_storyboard_mp4(
                 drama_id, episode_id, project_aspect, variant,
             )
+        # 契约 §3.4「当前新合成不得在报告写失败时标 composed」：合成产物照常保留
+        # （已归档、可下载），但状态不推进；任务成功、进度里带 qa_report_missing
+        # 供前端/运维定位，重跑 compose 只重跑 ffmpeg（不产生付费生成）。
+        qa_state = await postcheck.qa_report_state(
+            episode_id, compose_key=f"drama/{drama_id}/compose/{Path(out).name}", video=out,
+        )
         async with factory() as s:
             ep = await s.get(DramaEpisode, episode_id)
             if ep is not None:
-                ep.status = "composed"
+                if qa_state["ok"]:
+                    ep.status = "composed"
+                else:
+                    ep.error = (f"qa_report_missing: {qa_state.get('reason') or 'unknown'}"
+                                f"（合成产物已生成但质检报告未落库，未标记 composed）")[:500]
                 await s.commit()
-        await _progress(task_id, stage, {"output": out})
+        await _progress_merge(task_id, stage, {
+            "step": "ffmpeg", "output": out,
+            "qa_report_missing": not qa_state["ok"],
+            "qa_report_id": qa_state.get("report_id"),
+            "qa_report_reason": qa_state.get("reason"),
+        })

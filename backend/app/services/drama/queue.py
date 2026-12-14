@@ -16,6 +16,7 @@ from ...db.models import (
 )
 from ...db.session import get_session_factory
 from .pipeline import run_stage
+from .season_text import SEASON_TEXT_STAGE, SeasonTextFailure, SeasonTextPaused, run_season_text
 from .usage import DramaBudgetExceeded
 
 logger = logging.getLogger("drama.queue")
@@ -250,12 +251,30 @@ async def _loop() -> None:
                     await _finish(item.id, item.task_id, "failed", "任务不存在")
                     continue
                 timeout_hours = max(1, int(settings.DRAMA_TASK_TIMEOUT_HOURS))
-                await asyncio.wait_for(
-                    run_stage(task.id, task.drama_id, task.episode_id, task.stage,
-                              task.owner_user_id),
-                    timeout=timeout_hours * 3600,
-                )
+                if task.stage == SEASON_TEXT_STAGE:
+                    # season_text 是独立编排：固定身份、独立 runner、独立游标 writer；
+                    # 绝不走 run_stage（后者按九阶段分发并会覆写 task.stage）。
+                    await asyncio.wait_for(
+                        run_season_text(task.id, task.drama_id, task.owner_user_id),
+                        timeout=timeout_hours * 3600,
+                    )
+                else:
+                    await asyncio.wait_for(
+                        run_stage(task.id, task.drama_id, task.episode_id, task.stage,
+                                  task.owner_user_id),
+                        timeout=timeout_hours * 3600,
+                    )
                 await _finish(item.id, task.id, "success")
+            except SeasonTextPaused as e:
+                # 文本编排暂停（预算/需人工确认）：任务 blocked，但不把项目全局标 blocked，
+                # 已排队的媒体任务照常执行。
+                await _finish(item.id, item.task_id, "blocked", str(e))
+                logger.warning("[drama.queue] season_text paused drama=%s: %s",
+                               item.drama_id[:8], e)
+            except SeasonTextFailure as e:
+                await _finish(item.id, item.task_id, "failed", str(e))
+                logger.warning("[drama.queue] season_text failed drama=%s: %s",
+                               item.drama_id[:8], e)
             except DramaBudgetExceeded as e:
                 await _finish(item.id, item.task_id, "blocked", str(e))
                 await _mark_project_blocked(item.drama_id)

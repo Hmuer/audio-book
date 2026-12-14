@@ -6,6 +6,8 @@ import OutlineTab, { AssetGroup } from '@/components/DramaOutlineTab';
 import EpisodeDrawer from '@/components/DramaEpisodeDrawer';
 import DramaVolumesPanel from '@/components/DramaVolumesPanel';
 import DramaPromptPanel, { PromptSummary } from '@/components/DramaPromptPanel';
+import DramaShotChips from '@/components/DramaShotChips';
+import DramaSeasonOverview from '@/components/DramaSeasonOverview';
 import {
   api, errToLog, getToken,
   type DramaAsset, type DramaEpisode, type DramaScene, type DramaVoiceOption, type DramaEpisodeDetail, type DramaProjectDetail,
@@ -865,28 +867,30 @@ export default function DramaWorkbenchPage({ id, vol, ep, stage, globalTab }: {
       )}
       {shots.length > 0 && (
         <div className="glass-panel !p-0 overflow-hidden">
-          <table className="w-full text-[12.5px]">
+          <table className="w-full min-w-[680px] text-[12.5px]">
             <thead>
               <tr className="text-left text-ink-500 border-b border-ink-300/70">
-                <th className="px-3 py-2 font-medium w-12">#</th>
-                <th className="px-3 py-2 font-medium w-16 hidden sm:table-cell">场号</th>
-                <th className="px-3 py-2 font-medium">画面描述</th>
-                <th className="px-3 py-2 font-medium w-16 hidden sm:table-cell">时长</th>
-                <th className="px-3 py-2 font-medium w-20 hidden md:table-cell">情绪</th>
-                <th className="px-3 py-2 font-medium w-20 hidden md:table-cell">运镜</th>
-                <th className="px-3 py-2 font-medium w-16">台词</th>
+                <th className="px-2.5 py-2 font-medium w-10">#</th>
+                <th className="px-2.5 py-2 font-medium w-12 hidden sm:table-cell">场号</th>
+                <th className="px-2.5 py-2 font-medium">画面描述</th>
+                <th className="px-2.5 py-2 font-medium hidden lg:table-cell">镜头语言（只读）</th>
+                <th className="px-2.5 py-2 font-medium w-12 hidden sm:table-cell">时长</th>
+                <th className="px-2.5 py-2 font-medium w-14 hidden md:table-cell">情绪</th>
+                <th className="px-2.5 py-2 font-medium w-14 hidden md:table-cell">运镜</th>
+                <th className="px-2.5 py-2 font-medium w-12">台词</th>
               </tr>
             </thead>
             <tbody>
               {shots.map(s => (
-                <tr key={s.id} className="border-b border-ink-300/40">
-                  <td className="px-3 py-2 text-ink-500 tabular-nums">{s.idx}</td>
-                  <td className="px-3 py-2 text-ink-500 font-mono hidden sm:table-cell">{s.scene_no || '—'}</td>
-                  <td className="px-3 py-2 text-ink-700 max-w-[420px] truncate" title={s.scene_desc}>{s.scene_desc}</td>
-                  <td className="px-3 py-2 text-ink-600 tabular-nums hidden sm:table-cell">{s.duration_sec}s</td>
-                  <td className="px-3 py-2 text-ink-600 hidden md:table-cell">{s.emotion || '—'}</td>
-                  <td className="px-3 py-2 text-ink-600 hidden md:table-cell">{s.camera_move || '—'}</td>
-                  <td className="px-3 py-2 text-ink-600 tabular-nums">{s.lines?.length || 0}</td>
+                <tr key={s.id} className="border-b border-ink-300/40" style={{ height: 47 }}>
+                  <td className="px-2.5 py-2 text-ink-500 tabular-nums">{s.idx}</td>
+                  <td className="px-2.5 py-2 text-ink-500 font-mono hidden sm:table-cell">{s.scene_no || '—'}</td>
+                  <td className="px-2.5 py-2 text-ink-700 max-w-[260px] truncate" title={s.scene_desc}>{s.scene_desc}</td>
+                  <td className="px-2.5 py-2 hidden lg:table-cell"><DramaShotChips shot={s} /></td>
+                  <td className="px-2.5 py-2 text-ink-600 tabular-nums hidden sm:table-cell">{s.duration_sec}s</td>
+                  <td className="px-2.5 py-2 text-ink-600 hidden md:table-cell">{s.emotion || '—'}</td>
+                  <td className="px-2.5 py-2 text-ink-600 hidden md:table-cell">{s.camera_move || '—'}</td>
+                  <td className="px-2.5 py-2 text-ink-600 tabular-nums">{s.lines?.length || 0}</td>
                 </tr>
               ))}
             </tbody>
@@ -1439,8 +1443,9 @@ export default function DramaWorkbenchPage({ id, vol, ep, stage, globalTab }: {
           {workspace === 'global' ? (
             gtab === 'outline' ? tabOutline
               : gtab === 'volumes' ? <DramaVolumesPanel dramaId={id} />
-                : gtab === 'settings' ? tabSettings
-                  : tabAssets
+                : gtab === 'overview' ? <DramaSeasonOverview episodes={project.episodes || []} />
+                  : gtab === 'settings' ? tabSettings
+                    : tabAssets
           ) : epLoading && !epDetail ? (
             <div className="glass-panel p-5 space-y-3">{[1, 2, 3].map(i => <div key={i} className="skeleton h-8 w-full" />)}</div>
           ) : (

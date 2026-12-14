@@ -105,13 +105,16 @@ def test_credit_rate_converts_to_cny(monkeypatch):
     assert bill.cny_unknown is False
 
 
-def test_libtv_image_without_price_is_null_not_zero(monkeypatch, caplog):
+def test_libtv_image_without_price_is_refused_not_recorded_as_zero(monkeypatch, caplog):
+    """W172 改判：图片积分价缺失不再「记 NULL 混过去」，而是 fail-closed 拒绝。"""
+    from backend.app.services.drama.usage import DramaCostUnknownError
+
     _set_prices(monkeypatch, {"image_credits_per_call_by_model": {}})
     with caplog.at_level(logging.WARNING, logger="backend.app.services.drama.usage"):
-        bill = estimate_generation_cost(
-            "image", "libtv:General Image 3", provider="libtv", calls=1,
-        )
-    assert bill.credits is None and bill.cny_unknown is True
+        with pytest.raises(DramaCostUnknownError, match="override"):
+            estimate_generation_cost(
+                "image", "libtv:General Image 3", provider="libtv", calls=1,
+            )
     assert "缺少积分单价" in caplog.text
 
 
@@ -129,14 +132,28 @@ def test_non_libtv_still_uses_cny_table(monkeypatch):
 
 
 def test_three_media_call_sites_share_one_entry():
-    """视频/分镜图/定妆图都必须走 estimate_generation_cost，且不再写死 0。"""
+    """视频/分镜图/定妆图都必须走统一计费入口，且不再写死 0。
+
+    W181 起图片两个调用点改为「提交前预检 assert_image_cost_known（内部仍走
+    estimate_generation_cost）+ 预检结果 bill 直接记账」，所以按能力断言而不是函数名。
+    """
     from backend.app.services.drama import assets, shots, video
 
     for mod in (assets, shots, video):
         src = inspect.getsource(mod)
-        assert "estimate_generation_cost" in src, f"{mod.__name__} 未接入统一计费入口"
+        assert ("estimate_generation_cost" in src or "assert_image_cost_known" in src), \
+            f"{mod.__name__} 未接入统一计费入口"
         assert "cost = 0.0" not in src, f"{mod.__name__} 仍硬编码 cost=0"
         assert "LibTV 消耗站内积分" not in src, f"{mod.__name__} 仍把 LibTV 成本当 0"
+
+    # 图片调用点（W181）：预检必须出现在上游 generate 之前，且账单复用不重算
+    for mod in (assets, shots):
+        src = inspect.getsource(mod)
+        assert "assert_image_cost_known(" in src, f"{mod.__name__} 未挂出图成本预检"
+        assert "bill=bill" in src, f"{mod.__name__} 记账未复用预检账单"
+        assert (src.index("assert_image_cost_known(image_provider, calls=1)")
+                < src.index("image_provider.generate(")), \
+            f"{mod.__name__} 预检排在了上游提交之后"
     # 定妆图也必须识别 libtv（旧实现按 0.57 元/张真记 CNY，口径不一致）
     assert 'image_model = f"libtv:{image_model}"' in inspect.getsource(assets)
     assert 'image_model = f"libtv:{image_model}"' in inspect.getsource(shots)
@@ -330,9 +347,10 @@ async def test_credit_budget_blocks_when_exceeded(
     async with get_session_factory()() as s:
         s.add(DramaProject(id="d_bud", title="t", budget_cny=0.0, spent_cny=0.0))
         await s.commit()
+        # W172：只有显式价格（estimated=False）才计入积分熔断；这里模拟已知价
         await record_usage(
             s, drama_id="d_bud", episode_id="e1", stage="video", model="libtv:HappyWan",
-            kind="video", chars=120, credits=900.0, cny_unknown=True,
+            kind="video", chars=120, credits=900.0, cny_unknown=True, estimated=False,
         )
         await s.commit()
 
@@ -342,7 +360,7 @@ async def test_credit_budget_blocks_when_exceeded(
     async with get_session_factory()() as s:
         await record_usage(
             s, drama_id="d_bud", episode_id="e2", stage="video", model="libtv:HappyWan",
-            kind="video", chars=30, credits=150.0, cny_unknown=True,
+            kind="video", chars=30, credits=150.0, cny_unknown=True, estimated=False,
         )
         await s.commit()
 
@@ -401,7 +419,7 @@ async def test_credit_budget_scoped_per_project(_isolate_data_dir, db_session, m
         await s.commit()
         await record_usage(
             s, drama_id="d_a", episode_id="e1", stage="video", model="libtv:HappyWan",
-            kind="video", chars=60, credits=500.0, cny_unknown=True,
+            kind="video", chars=60, credits=500.0, cny_unknown=True, estimated=False,
         )
         await s.commit()
     async with get_session_factory()() as s:

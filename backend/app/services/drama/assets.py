@@ -21,7 +21,12 @@ from ...core.config import settings
 from ...db.models import DramaAsset, DramaAssetState, DramaEpisode, DramaProject
 from ...db.session import get_session_factory
 from .archive import archive_in_background, set_asset_state_key
-from .usage import check_budget, estimate_generation_cost, record_usage
+from .usage import (
+    DramaCostUnknownError,
+    assert_image_cost_known,
+    check_budget,
+    record_usage,
+)
 from .util import fit_image_to, stable_hash
 from . import asset_states
 from . import voice_casting
@@ -173,6 +178,27 @@ async def recommend_voice(gender: str, exclude: set[str]) -> str:
     return ""
 
 
+async def _mark_asset_image_failed(asset_id: int, state_id: int | None) -> None:
+    """本次出图失败/被成本预检拒绝：资产标 failed，并清掉为本次新开的空版本。
+
+    「本次为已有图的状态新开的空版本」失败就撤掉，让当前版本回落到上一张好图
+    （否则 MAX(version) 会指向一张空图）；原本就有图的版本只标 image_status=failed。
+    """
+    factory = get_session_factory()
+    async with factory() as s:
+        asset = await s.get(DramaAsset, asset_id)
+        if asset is not None:
+            asset.status = "failed"
+        state = await s.get(DramaAssetState, state_id) if state_id else None
+        if state is not None:
+            if (not str(state.image_path or "").strip()
+                    and int(state.version or 1) > 1):
+                await s.delete(state)
+            else:
+                state.image_status = "failed"
+        await s.commit()
+
+
 async def generate_asset_image(
     drama_id: str, owner_user_id: int | None, asset_id: int, project: DramaProject,
     seed_offset: int = 0, *, state_id: int | None = None,
@@ -208,6 +234,13 @@ async def generate_asset_image(
         image_provider = get_image_provider()
     if image_provider is None:
         raise RuntimeError("请先激活图片模型")
+    # W181：出图前的成本预检（在**上游提交之前**）。单价缺失且不允许估算时直接抛，
+    # 本次零上游调用、零 usage、零扣费；失败标记与生成失败走同一套清理逻辑。
+    try:
+        bill = assert_image_cost_known(image_provider, calls=1)
+    except DramaCostUnknownError as e:
+        await _mark_asset_image_failed(asset_id, target_state_id)
+        raise
     try:
         with media_gen_context(drama_id=drama_id, request_key=request_key, kind="asset"):
             data = await image_provider.generate(
@@ -215,20 +248,7 @@ async def generate_asset_image(
             )
         data = fit_image_to(data, *asset_image_size(aspect))
     except Exception as e:  # noqa: BLE001
-        async with factory() as s:
-            asset = await s.get(DramaAsset, asset_id)
-            if asset is not None:
-                asset.status = "failed"
-            state = await s.get(DramaAssetState, target_state_id)
-            if state is not None:
-                # 本次为「已有图的状态」新开的空版本：失败就撤掉，
-                # 让当前版本回落到上一张好图（否则 MAX(version) 会指向一张空图）
-                if (not str(state.image_path or "").strip()
-                        and int(state.version or 1) > 1):
-                    await s.delete(state)
-                else:
-                    state.image_status = "failed"
-            await s.commit()
+        await _mark_asset_image_failed(asset_id, target_state_id)
         raise RuntimeError(f"资产图生成失败：{type(e).__name__}: {e}") from e
 
     async with factory() as s:
@@ -258,12 +278,10 @@ async def generate_asset_image(
         if provider == "libtv":
             # W150：与其他两个调用点统一——LibTV 定妆图也必须记积分，不能按 CNY 0.57/张
             image_model = f"libtv:{image_model}"
-        bill = estimate_generation_cost("image", image_model, provider=provider, calls=1)
+        # W181：bill 来自出图前的预检（同一口径、含 override 审计），此处不再重算
         await record_usage(
             s, drama_id=drama_id, episode_id=None, stage="assets", model=image_model,
-            kind="image", calls=1, chars=1, cost_cny=bill.cost_cny,
-            credits=bill.credits, cny_unknown=bill.cny_unknown,
-            owner_user_id=owner_user_id,
+            kind="image", calls=1, chars=1, owner_user_id=owner_user_id, bill=bill,
         )
         await s.commit()
 
@@ -289,6 +307,17 @@ async def generate_episode_assets(
         await check_budget(s, drama_id)
 
     todo = [a for a in rows if a.kind in _IMAGE_KINDS and not a.image_path]
+    if todo:
+        # W181：整批预检先于任何上游提交（多张 + 单价缺失 → 拒绝，override 只放行单张）。
+        # 放在循环外，失败直接让本阶段任务失败，不会「一张张试探」后花掉部分积分。
+        from ...ai.factory import get_image_provider
+        from ...ai.image_context import media_gen_context
+
+        with media_gen_context(drama_id=drama_id, request_key="episode_assets_preflight",
+                               kind="asset"):
+            provider_obj = get_image_provider()
+        if provider_obj is not None:
+            assert_image_cost_known(provider_obj, calls=len(todo))
     imaged = failed = prop_imaged = 0
     for asset in todo:
         try:
