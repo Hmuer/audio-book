@@ -26,7 +26,7 @@ from ...core.config import settings
 from ...db.models import DramaEpisode, DramaProject, DramaShot
 from ...db.session import get_session_factory
 from .archive import archive_in_background, set_shot_key
-from .usage import check_budget, estimate_cost, record_usage
+from .usage import check_budget, estimate_generation_cost, record_usage
 from . import dialogue_check, precheck
 from .util import jload, sha256_short
 
@@ -906,22 +906,33 @@ async def _fetch_video(provider, task_id: str, video_dir: Path, shot: DramaShot)
 
 async def _record_video_cost(drama_id: str, episode_id: str, owner_user_id: int | None,
                              shot: DramaShot) -> None:
-    """视频成本：先按模型 id 查 DRAMA_MODEL_PRICES.video_per_sec_by_model，未命中回退全局
-    video_per_sec（estimated）。MAGI-2 畅用期单价 0，Seedance 按实测 1.3 元/秒。"""
+    """视频成本：三个媒体调用点共用 `estimate_generation_cost`（W150）。
+
+    - magpie/opendesign：按 `video_per_sec_by_model`/全局 `video_per_sec` 记 CNY；
+    - libtv：按积分单价（key 带分辨率，如 `libtv:HappyWan@480P`）记 credits；
+      汇率未配置时 CNY 记 0 且 `cny_unknown=1`，不冒充免费。
+    """
     seconds = int(shot.duration_sec or 5)
-    model = settings.DRAMA_VIDEO_MODEL or "video"
-    if str(getattr(settings, "DRAMA_VIDEO_PROVIDER", "magpie") or "magpie").lower() == "libtv":
+    provider = str(getattr(settings, "DRAMA_VIDEO_PROVIDER", "magpie") or "magpie").lower()
+    if provider == "libtv":
         model = f"libtv:{getattr(settings, 'LIBTV_VIDEO_MODEL', 'video')}"
-        cost = 0.0  # LibTV 消耗站内积分而非人民币
+        resolution = str(getattr(settings, "LIBTV_VIDEO_RESOLUTION", "") or "480P")
+        bill = estimate_generation_cost(
+            "video", model, provider="libtv", seconds=seconds,
+            credit_key=f"{model}@{resolution.strip().upper()}",
+        )
     else:
-        cost = estimate_cost("video", chars=seconds, calls=1, model=model)
+        model = settings.DRAMA_VIDEO_MODEL or "video"
+        bill = estimate_generation_cost("video", model, provider=provider, seconds=seconds)
     for attempt in range(_DB_RETRIES):
         try:
             async with get_session_factory()() as s:
                 await record_usage(
                     s, drama_id=drama_id, episode_id=episode_id, stage="video",
                     model=model, kind="video",
-                    calls=1, chars=seconds, cost_cny=cost, owner_user_id=owner_user_id,
+                    calls=1, chars=seconds, cost_cny=bill.cost_cny,
+                    credits=bill.credits, cny_unknown=bill.cny_unknown,
+                    owner_user_id=owner_user_id,
                 )
                 await s.commit()
             return

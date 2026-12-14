@@ -203,6 +203,13 @@ _DRAMA_SHOT_NEW_COLUMNS = {
     "asset_state_map_json": "TEXT DEFAULT '{}'",
 }
 
+# 漫剧成本账本扩展（W150）：LibTV 积分记账。
+# credits 可空：单价缺失时写 NULL（未知），历史行不回填；cny_unknown 标记 CNY 未知。
+_DRAMA_USAGE_NEW_COLUMNS = {
+    "credits": "REAL",
+    "cny_unknown": "INTEGER NOT NULL DEFAULT 0",
+}
+
 # 需要在旧库上补建的索引（SQLAlchemy 的 create_all 只对「新建的表」建索引，
 # 已存在的表不会补建 → 必须显式 CREATE INDEX IF NOT EXISTS）。
 # 命名与 models.py 的 Index(...) 保持一致，便于对照。
@@ -673,6 +680,7 @@ def _migrate_existing_sync(conn) -> None:
         ("drama_episodes", _DRAMA_EPISODE_NEW_COLUMNS),
         ("drama_assets", _DRAMA_ASSET_NEW_COLUMNS),
         ("drama_shots", _DRAMA_SHOT_NEW_COLUMNS),
+        ("drama_usage", _DRAMA_USAGE_NEW_COLUMNS),
     ):
         if _table in tables:
             existing_cols = {c["name"] for c in insp.get_columns(_table)}

@@ -21,7 +21,7 @@ from ...core.config import settings
 from ...db.models import DramaAsset, DramaAssetState, DramaEpisode, DramaProject
 from ...db.session import get_session_factory
 from .archive import archive_in_background, set_asset_state_key
-from .usage import check_budget, estimate_cost, record_usage
+from .usage import check_budget, estimate_generation_cost, record_usage
 from .util import fit_image_to, stable_hash
 from . import asset_states
 from . import voice_casting
@@ -254,10 +254,16 @@ async def generate_asset_image(
             asset.image_seed = seed
             asset.status = "imaged"
         image_model = getattr(image_provider, "model", "") or "image"
-        cost = estimate_cost("image", chars=0, calls=1, model=image_model)
+        provider = str(getattr(image_provider, "provider", "") or "")
+        if provider == "libtv":
+            # W150：与其他两个调用点统一——LibTV 定妆图也必须记积分，不能按 CNY 0.57/张
+            image_model = f"libtv:{image_model}"
+        bill = estimate_generation_cost("image", image_model, provider=provider, calls=1)
         await record_usage(
             s, drama_id=drama_id, episode_id=None, stage="assets", model=image_model,
-            kind="image", calls=1, chars=1, cost_cny=cost, owner_user_id=owner_user_id,
+            kind="image", calls=1, chars=1, cost_cny=bill.cost_cny,
+            credits=bill.credits, cny_unknown=bill.cny_unknown,
+            owner_user_id=owner_user_id,
         )
         await s.commit()
 

@@ -572,11 +572,18 @@ class Settings(BaseSettings):
     LIBTV_IMAGE_TIMEOUT_SECONDS: int = 300
     LIBTV_VIDEO_TIMEOUT_SECONDS: int = 4200  # 单个视频 70 分钟上限
     LIBTV_TTS_TIMEOUT_SECONDS: int = 600    # 单句 Seed Audio 合成超时（秒）
+    # W150：LibTV 积分→人民币汇率（元/积分）。0 = 未知（默认）。
+    # 未知时 LibTV 生成仍写 credits，但 cost_cny=0 且 cny_unknown=1，不作"免费"处理。
+    LIBTV_CREDIT_CNY: float = 0.0
     # 画幅不单独配置：网关不接受 ratio（带即 400），由首帧图比例决定
     DRAMA_BUDGET_CNY_PER_PROJECT: float = 8.0  # 单项目成本熔断阈值（元）
-    # 单价表（元 / 千token、元 / 张、元 / 千字、元 / 秒）
+    # W150：项目积分预算上限（LibTV 用）。0 = 未启用（默认，兼容旧行为）。
+    # 启用后按 drama_usage.credits 累计判定；汇率未知时它才是唯一有效的保护线。
+    DRAMA_BUDGET_CREDITS_PER_PROJECT: float = 0.0
+    # 单价表（元 / 千token、元 / 张、元 / 千字、元 / 秒；LibTV 另有积分表）
     # 图片 / 视频支持按模型覆盖：*_by_model 里按 model id 精确匹配，未命中回退全局值。
-    # 注意：MAGI-2 的 0 元/秒只是 7 天畅用期（到 2026-12-14 07:18），到期必须改成实测价。
+    # W150：`opendesign/magi-2` 的 0 元/秒是 7 天畅用期，已于 2026-12-14 07:18 到期，
+    # 因此不再保留 0 元条目（切回该模型会回退全局 1.3 元/秒，偏保守、会提前触发预算）。
     DRAMA_MODEL_PRICES: str = _json.dumps({
         "llm_per_1k_tokens_in": 0.004,
         "llm_per_1k_tokens_out": 0.012,
@@ -587,9 +594,16 @@ class Settings(BaseSettings):
         "tts_per_1k_chars": 2.0,
         "video_per_sec": 1.3,
         "video_per_sec_by_model": {
-            "opendesign/magi-2": 0.0,
             "opendesign/doubao-seedance-2-5-flash-261115": 1.3,
+            "opendesign/wan-2.7": 0.72,
         },
+        # LibTV 走站内积分，按「积分/秒」计价（key 带分辨率；CNY 表不适用）
+        "video_credits_per_sec_by_model": {
+            # W148 口径 480P HappyWan≈7.2 积分/秒；估算值，校准后改设置页即可
+            "libtv:HappyWan@480P": 7.2,
+        },
+        # LibTV 图片积分单价暂未测得：留空 = credits 记 NULL + warning，绝不写 0
+        "image_credits_per_call_by_model": {},
     }, ensure_ascii=False)
     DRAMA_LLM_TIMEOUT: int = 300  # 单次剧本 / 设定 LLM 调用超时
     DRAMA_PROMPT_VERSION: str = "v1"  # Prompt 版本号（写入账本）

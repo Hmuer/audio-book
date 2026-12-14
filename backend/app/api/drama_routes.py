@@ -1063,13 +1063,21 @@ async def project_usage(drama_id: str, user: User = Depends(get_current_user)):
         await _get_checked(s, drama_id, user)
         rows = (await s.execute(
             select(DramaUsage.stage, func.sum(DramaUsage.calls), func.sum(DramaUsage.chars),
-                   func.sum(DramaUsage.cost_cny), DramaUsage.estimated)
+                   func.sum(DramaUsage.cost_cny), func.sum(DramaUsage.credits),
+                   func.max(DramaUsage.cny_unknown), DramaUsage.estimated)
             .where(DramaUsage.drama_id == drama_id).group_by(DramaUsage.stage, DramaUsage.estimated)
         )).all()
     out = []
-    for stage, calls, chars, cost, estimated in rows:
-        out.append({"stage": stage, "calls": int(calls or 0), "chars": int(chars or 0),
-                    "cost_cny": round(float(cost or 0), 6), "estimated": bool(estimated)})
+    for stage, calls, chars, cost, credits, cny_unknown, estimated in rows:
+        # W150：credits 为 NULL（老行/单价缺失）时返回 None，不用 0 冒充；
+        # cny_unknown=True 表示该阶段存在 CNY 未知的生成（不能当免费）。
+        out.append({
+            "stage": stage, "calls": int(calls or 0), "chars": int(chars or 0),
+            "cost_cny": round(float(cost or 0), 6),
+            "credits": None if credits is None else round(float(credits), 6),
+            "cny_unknown": bool(cny_unknown or 0),
+            "estimated": bool(estimated),
+        })
     return {"items": out}
 
 

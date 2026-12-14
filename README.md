@@ -943,16 +943,28 @@ NOVEL_TTS_HOME="${NOVEL_TTS_HOME:-$HOME/.novel-tts}" \
   就会被激活值覆盖**。图片侧没有这个问题：封面、漫剧分镜图/定妆图都只读
   `active.image`（`get_image_provider()` 内部走 `get_active("image")`），不存在第二份配置。
 
-- **单价按模型区分**：`DRAMA_MODEL_PRICES` 保留全局单价，并新增
+- **单价按模型区分（W150 重做口径）**：`DRAMA_MODEL_PRICES` 保留全局 CNY 单价，
   `video_per_sec_by_model` / `image_per_call_by_model` 按 model id **精确匹配**覆盖，
-  未命中才回退全局 `video_per_sec` / `image_per_call`。默认值为实测价：
-  `video_per_sec` 1.3 元/秒、`opendesign/magi-2` 0.0（畅用期）、
-  `opendesign/doubao-seedance-2-5-flash-261115` 1.3 元/秒；`image_per_call` 0.57 元/张、
-  `opendesign/nano-banana-2` 0.57 元/张。记账写 `drama_usage.model` 的实际模型 id 与
-  对应单价（`estimated=1`）。
-  ⚠️ **MAGI-2 的 0 元/秒只到 2026-12-14 07:18（7 天畅用期）**；到期必须把
-  `video_per_sec_by_model["opendesign/magi-2"]` 改成实测价，否则账本会低估实际支出、
-  预算熔断也不会及时触发。
+  未命中才回退全局。默认：`video_per_sec` 1.3 元/秒、Seedance Flash 1.3 元/秒、
+  `opendesign/wan-2.7` 0.72 元/秒；`image_per_call` 0.57 元/张。
+  视频、分镜图、定妆图三个调用点统一走
+  `usage.estimate_generation_cost()`，不再各自硬编码 `cost=0`。
+- **LibTV 走积分账本，不套 CNY 单价**：新增 `video_credits_per_sec_by_model` /
+  `image_credits_per_call_by_model`，视频 key 带分辨率（默认
+  `libtv:HappyWan@480P = 7.2 积分/秒`，**估算值待校准**）。LibTV 每次生成写
+  `drama_usage.credits`；单价缺失时 credits 记 **NULL 并记 warning**，绝不写 0 冒充免费。
+  汇率 `LIBTV_CREDIT_CNY`（元/积分，默认 **0=未知**）为空时 `cost_cny=0` 且
+  `cny_unknown=1`；不能把 0 元当免费。生产旧价格表若缺积分键，代码用内置默认兜底，
+  显式写空表 `{}` 可关闭兜底。
+- **预算两条线**：`DRAMA_BUDGET_CNY_PER_PROJECT` 继续按 CNY 熔断；
+  `DRAMA_BUDGET_CREDITS_PER_PROJECT`（默认 **0=关闭**）按项目累计 `credits` 熔断。
+  **LibTV 项目要拦住积分耗尽必须启用后者**——汇率未知时 CNY 线看不到积分消耗。
+  **校准方式**：拿到积分→人民币汇率后设 `LIBTV_CREDIT_CNY`；拿到实测积分/秒后改
+  `DRAMA_MODEL_PRICES.video_credits_per_sec_by_model`（键名含分辨率，如
+  `libtv:HappyWan@720P`）；两者都在设置页保存即对之后生成的集生效（历史行不回填）。
+- ⚠️ `opendesign/magi-2` 的 0 元/秒是 7 天畅用期，**已于 2026-12-14 07:18 到期**：
+  代码默认价格表已移除该 0 元条目（回退全局 1.3 元/秒，偏保守、会提前触发预算）。
+  生产 `app_settings` 若仍是旧 JSON（含 0 元条目），需在设置页更新价格表。
 - **产物归档与回源**：分镜图 / 配音 / 视频 / 定妆图 / 成片落盘后在后台异步归档到对象存储，
   key 规范 `drama/{drama_id}/{kind}/{filename}`（kind = image/audio/video/compose/asset），
   成功后把 key 写入 `drama_shots.image_key|audio_key|video_key`、`drama_assets.image_key`、
@@ -1054,7 +1066,8 @@ NOVEL_TTS_HOME="${NOVEL_TTS_HOME:-$HOME/.novel-tts}" \
   `#141619` 后上传。每个 drama 项目首次使用时自动 `project create` 画布并把 UUID 回写
   `drama_projects.libtv_project_uuid`（并发加锁 + 只填空字段，幂等）。CLI 参数全部用参数列表
   （不拼 shell），单图 300s、单视频 4200s 超时并 kill 进程组；`download` 按会员态断言
-  `--watermark`；LibTV 消耗站内积分，成本账记 `libtv:<模型名>` 且 CNY 记 0。
+  `--watermark`；LibTV 消耗站内积分：成本账记 `libtv:<模型名>` 并写
+  `drama_usage.credits`，汇率未配置时 CNY 记 0 且 `cny_unknown=1`。
   视频（W72 重构）：`DRAMA_VIDEO_PROVIDER=libtv` 时 `submit` **只建节点不 run**（不产生费用），
   把画布 UUID + 节点名 + 创建时间持久化到 `drama_shots.video_task_id`；随后后台对已建节点执行
   `node <名> --run`（CLI 自身阻塞轮询，提交后立刻把 taskInfo status=1 写回画布）。`poll` 只查

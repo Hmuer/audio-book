@@ -13,7 +13,7 @@ from ...db.models import DramaAsset, DramaProject, DramaShot
 from ...db.session import get_session_factory
 from .archive import archive_in_background, set_shot_key
 from .prompts import CAMERA_MAP, EMOTION_MAP, STYLE_BASE
-from .usage import check_budget, estimate_cost, record_usage
+from .usage import check_budget, estimate_generation_cost, record_usage
 from . import asset_states
 from . import precheck
 from .util import aspect_size, fit_image_to, jdump, jload, sha256_short, stable_hash
@@ -568,14 +568,15 @@ async def generate_shot_image(
         shot.image_status = "ready"
         shot.error = None
         image_model = getattr(image_provider, "model", "") or "image"
-        if getattr(image_provider, "provider", "") == "libtv":
+        provider = str(getattr(image_provider, "provider", "") or "")
+        if provider == "libtv":
             image_model = f"libtv:{image_model}"
-            cost = 0.0  # LibTV 消耗站内积分而非人民币，不按 CNY 单价估算
-        else:
-            cost = estimate_cost("image", chars=0, calls=1, model=image_model)
+        bill = estimate_generation_cost("image", image_model, provider=provider, calls=1)
         await record_usage(
             s, drama_id=drama_id, episode_id=shot.episode_id, stage="shots", model=image_model,
-            kind="image", calls=1, chars=1, cost_cny=cost, owner_user_id=owner_user_id,
+            kind="image", calls=1, chars=1, cost_cny=bill.cost_cny,
+            credits=bill.credits, cny_unknown=bill.cny_unknown,
+            owner_user_id=owner_user_id,
         )
         await s.commit()
     # 后台归档，失败不影响出片（本地文件保留）

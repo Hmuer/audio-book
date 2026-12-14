@@ -1,7 +1,9 @@
 """漫剧单价表按模型区分：video_per_sec_by_model / image_per_call_by_model。
 
-背景：MAGI-2 畅用期 0 元/秒，Seedance 实测 1.3 元/秒；一刀切会把账算错。
-规则：先按 model id 精确匹配 `*_by_model`，未命中回退全局单价。
+背景：不同模型差价很大（Seedance 实测 1.3 元/秒、Wan-2.7 0.72 元/秒）；
+按 model id 精确匹配，未命中回退全局单价。
+W150 起 `opendesign/magi-2` 的 0 元/秒畅用期已到期，不再保留 0 元条目
+（下面用自定义价格表验证「显式写 0 仍按 0」的行为，不代表生产默认值）。
 """
 from __future__ import annotations
 
@@ -80,11 +82,16 @@ def test_default_price_table_has_model_overrides():
     default = Settings.model_fields["DRAMA_MODEL_PRICES"].default
     prices = json.loads(default)
     assert prices["video_per_sec"] == 1.3
-    assert prices["video_per_sec_by_model"]["opendesign/magi-2"] == 0.0
+    # W150：MAGI-2 畅用期已于 2026-12-14 07:18 到期，默认表不得再留 0 元条目
+    assert "opendesign/magi-2" not in prices["video_per_sec_by_model"]
     assert prices["video_per_sec_by_model"][
         "opendesign/doubao-seedance-2-5-flash-261115"] == 1.3
+    assert prices["video_per_sec_by_model"]["opendesign/wan-2.7"] == 0.72
     assert prices["image_per_call"] == 0.57
     assert prices["image_per_call_by_model"]["opendesign/nano-banana-2"] == 0.57
+    # W150：LibTV 积分表（480P HappyWan 估算 7.2 积分/秒；图片单价暂缺）
+    assert prices["video_credits_per_sec_by_model"]["libtv:HappyWan@480P"] == 7.2
+    assert prices["image_credits_per_call_by_model"] == {}
 
 
 @pytest.mark.asyncio

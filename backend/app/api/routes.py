@@ -2529,10 +2529,19 @@ _EDITABLE_SETTINGS = {
         "结构重复风险评分（只告警不阻断；按项目聚合、给分位数与样本量）",
     ),
     "DRAMA_BUDGET_CNY_PER_PROJECT": ("float", "AI漫剧", "单项目成本熔断阈值（元）"),
+    "DRAMA_BUDGET_CREDITS_PER_PROJECT": (
+        "float", "AI漫剧",
+        "单项目积分预算上限（LibTV 用；0=未启用。汇率未知时靠它拦截积分耗尽）",
+    ),
+    "LIBTV_CREDIT_CNY": (
+        "float", "AI漫剧",
+        "LibTV 积分→人民币汇率（元/积分；0=未知，credits 照记、CNY 标 cny_unknown）",
+    ),
     "DRAMA_MODEL_PRICES": (
         "json", "AI漫剧",
         "漫剧单价表 JSON（元/千token、元/张、元/千字、元/秒；"
-        "image_per_call_by_model / video_per_sec_by_model 可按模型 id 覆盖）",
+        "image_per_call_by_model / video_per_sec_by_model 可按模型 id 覆盖；"
+        "video_credits_per_sec_by_model / image_credits_per_call_by_model 为 LibTV 积分价）",
     ),
     "DRAMA_LLM_TIMEOUT": ("int", "AI漫剧", "单次剧本/设定 LLM 超时（秒）"),
     "DRAMA_PROMPT_VERSION": ("str", "AI漫剧", "Prompt 版本号"),

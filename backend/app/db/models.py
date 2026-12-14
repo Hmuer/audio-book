@@ -1300,5 +1300,9 @@ class DramaUsage(Base):
     calls: Mapped[int] = mapped_column(Integer, default=0)
     chars: Mapped[int] = mapped_column(Integer, default=0)
     cost_cny: Mapped[float] = mapped_column(Float, default=0.0)
+    # W150：LibTV 站内积分。NULL = 单价缺失/未知（老行不回填），绝不写 0 冒充免费。
+    credits: Mapped[float | None] = mapped_column(Float, nullable=True)
+    # W150：CNY 未知标记（积分汇率未配置时必须置 1，页面不得把 0 元当免费）。
+    cny_unknown: Mapped[bool] = mapped_column(Boolean, default=False)
     estimated: Mapped[bool] = mapped_column(Boolean, default=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
