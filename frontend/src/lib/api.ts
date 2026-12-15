@@ -289,6 +289,184 @@ async function _inspirationCreate(
   return (await res.json()) as InspirationCreateResp;
 }
 
+/* ---------- 内容可编辑：真实调用位 + 自测用 mock（默认关闭） ---------- */
+
+/** mock 总开关：默认关闭；仅自测时通过 URL `?drama_content_mock=1` 临时打开 */
+export const CONTENT_EDITING_MOCK = false;
+
+function contentMockOn(): boolean {
+  if (typeof window === 'undefined') return CONTENT_EDITING_MOCK;
+  try {
+    return CONTENT_EDITING_MOCK
+      || new URLSearchParams(window.location.search).get('drama_content_mock') === '1';
+  } catch {
+    return CONTENT_EDITING_MOCK;
+  }
+}
+
+function contentMockConflictOn(): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    return new URLSearchParams(window.location.search).get('drama_content_mock_conflict') === '1';
+  } catch { return false; }
+}
+
+/** 内容接口错误：带状态码与完整响应体（409 需要 code/current_version/etag） */
+export class ContentApiError extends Error {
+  status: number;
+  body: any;
+  constructor(message: string, status: number, body: any) {
+    super(message);
+    this.name = 'ContentApiError';
+    this.status = status;
+    this.body = body;
+  }
+}
+
+async function _contentFetch<T>(path: string, init?: RequestInit): Promise<T> {
+  if (contentMockOn()) return _contentMock<T>(path, init);
+  const token = getToken();
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  if (token) headers['Authorization'] = `Bearer ${token}`;
+  const res = await fetch(`${BASE}${path}`, {
+    ...init,
+    headers: { ...headers, ...(init?.headers as Record<string, string>) },
+  });
+  if (res.status === 401) {
+    clearToken();
+    if (_onAuthFail) _onAuthFail();
+    throw new Error('登录已失效，请重新登录');
+  }
+  if (!res.ok) {
+    let body: any = null;
+    try { body = await res.json(); } catch { /* 非 JSON 响应 */ }
+    // 真实后端：{"detail": {"detail": "…", "code": "…"}}；契约文档：平铺。两种都取内层文案。
+    const inner = (body?.detail && typeof body.detail === 'object') ? body.detail : null;
+    const detail = (typeof body?.detail === 'string' ? body.detail : '')
+      || String(inner?.detail || body?.message || '') || `HTTP ${res.status}`;
+    throw new ContentApiError(detail, res.status, body);
+  }
+  return (await res.json()) as T;
+}
+
+/* ---- 自测 mock：严格按契约 §A/§B 的字段形状，仅在开关打开时走到 ---- */
+interface _MockTarget { versions: any[]; invalidations: any[]; }
+const _contentMockStore = new Map<string, _MockTarget>();
+
+function _mockSeed(type: string, id: string): _MockTarget {
+  const key = `${type}:${id}`;
+  let t = _contentMockStore.get(key);
+  if (t) return t;
+  const now = '2026-12-15 18:00:00';
+  const content = type === 'shot_prompts'
+    ? { image_prompt: '金殿内，沈砚着青色襕衫，立于殿中偏左，45° 侧身看向右侧考官。', video_prompt: '固定中景，机位略低于视线；缓慢抬眼，不要转向镜头。' }
+    : type === 'episode_script'
+      ? { script: { title: '除名之日' }, scenes: [{ scene_no: 1, location: '宗门大殿', content: '沈砚被当众除名。' }] }
+      : type === 'episode_outline'
+        ? { title: '除名之日', logline: '沈砚被除名后觉醒系统。', outline: { beats: ['被除名', '觉醒'] } }
+        : type === 'volume_outline'
+          ? { title: '第一卷 宗门弃徒', summary: '从被除名到第一次打脸。' }
+          : type === 'asset_state'
+            ? { label: '常态', locked_prompt: '青色襕衫，束发', overrides: {} }
+            : type === 'asset_profile'
+              ? { name: '沈砚', profile: { role: '主角' }, desc: { locked_prompt: '青色襕衫' }, role_type: 'character', gender: 'male' }
+              : { title: '被宗门除名后我靠养猪成圣', logline: '底层逆袭', synopsis: '沈砚被除名后靠养猪成圣。', selling_points: ['反套路金手指', '打脸节奏快'], protagonist: '沈砚', antagonist_force: '宗门长老', theme: '逆袭', hook: '养猪成圣', genre_taste: '玄幻' };
+  t = {
+    versions: [
+      { version: 1, content_hash: 'sha256:aaaa1111', source: 'ai', base_version: null, task_id: 'task_1', edit_note: '', locked: false, created_at: '2026-12-15 10:00:00', content },
+      { version: 2, content_hash: 'sha256:bbbb2222', source: 'human', base_version: 1, task_id: '', edit_note: '人工修正：禁止角色看镜头', locked: true, created_at: now, content },
+    ],
+    invalidations: [],
+  };
+  _contentMockStore.set(key, t);
+  return t;
+}
+
+function _contentMock<T>(path: string, init?: RequestInit): T {
+  const method = (init?.method || 'GET').toUpperCase();
+  const body = init?.body ? JSON.parse(String(init.body)) : {};
+  const m = path.match(/^\/api\/drama\/content\/([^/]+)\/([^/?]+)(\/versions(?:\/(\d+))?|\/rollback)?/);
+  const im = path.match(/^\/api\/drama\/projects\/([^/]+)\/invalidations/);
+  const rm = path.match(/^\/api\/drama\/content-invalidations\/([^/]+)\/resolve/);
+
+  if (rm && method === 'POST') {
+    return {
+      id: Number(rm[1]), status: body.decision === 'keep_all' ? 'kept_all' : body.decision === 'discard_all' ? 'discarded_all' : 'discarded_selected',
+      kept_episode_ids: [], discarded_episode_ids: body.episode_ids || [], discarded_shot_ids: [],
+      text_tasks_submitted: 0, media_tasks_submitted: 0,
+    } as T;
+  }
+  if (im) {
+    const all: any[] = [];
+    _contentMockStore.forEach(v => { all.push(...v.invalidations); });
+    return { items: all.filter(x => x.status === 'pending'), total: all.length } as T;
+  }
+  if (!m) throw new ContentApiError('mock: 未识别路径', 404, { detail: 'mock: 未识别路径' });
+
+  const type = decodeURIComponent(m[1]);
+  const id = decodeURIComponent(m[2]);
+  const tail = m[3] || '';
+  const t = _mockSeed(type, id);
+  const cur = t.versions[t.versions.length - 1];
+
+  if (method === 'GET' && tail.startsWith('/versions/')) {
+    const v = t.versions.find(x => x.version === Number(m[4]));
+    if (!v) throw new ContentApiError('版本不存在', 404, { detail: '版本不存在' });
+    return { ...v, target_type: type, target_id: id } as T;
+  }
+  if (method === 'GET' && tail === '/versions') {
+    return { items: t.versions.map(({ content, ...rest }) => rest), total: t.versions.length } as T;
+  }
+  if (method === 'GET') {
+    return {
+      target_type: type, target_id: id, version: cur.version,
+      content_hash: cur.content_hash, etag: `"v${cur.version}-${cur.content_hash.slice(-8)}"`,
+      source: cur.source, locked: cur.locked, content: cur.content,
+      updated_at: cur.created_at,
+      // 自测用：让集纲带 stale，便于验证「待重生成」徽标渲染（正式接口由后端给）
+      stale: type === 'episode_outline',
+    } as T;
+  }
+  if (method === 'PATCH' || tail === '/rollback') {
+    const expected = Number(body.expected_version);
+    if (contentMockConflictOn() || expected !== cur.version) {
+      throw new ContentApiError('内容已被其他修改更新，请刷新后重试', 409, {
+        detail: '内容已被其他修改更新，请刷新后重试',
+        code: 'CONTENT_VERSION_CONFLICT',
+        current_version: cur.version + 1,
+        current_content_hash: 'sha256:cccc3333',
+        current_updated_at: '2026-12-15T18:30:00Z',
+        etag: `"v${cur.version + 1}-cccc3333"`,
+      });
+    }
+    const content = tail === '/rollback'
+      ? (t.versions.find(x => x.version === Number(body.to_version)) || cur).content
+      : body.content;
+    const next = {
+      version: cur.version + 1,
+      content_hash: `sha256:${String(cur.version + 1).repeat(8).slice(0, 8)}`,
+      source: tail === '/rollback' ? 'rollback' : 'human',
+      base_version: tail === '/rollback' ? Number(body.to_version) : cur.version,
+      task_id: '', edit_note: String(body.edit_note || ''), locked: body.lock !== false,
+      created_at: '2026-12-15 18:40:00', content,
+    };
+    t.versions.push(next);
+    const inv = {
+      id: 88 + t.invalidations.length, status: 'pending',
+      affected_episode_ids: ['ep_c57a8796740547a7', 'ep_002'],
+      affected_shot_ids: [123, 124],
+      options: ['keep_all', 'discard_all', 'discard_selected'],
+    };
+    t.invalidations.push(inv);
+    return {
+      target_type: type, target_id: id, version: next.version,
+      content_hash: next.content_hash, etag: `"v${next.version}-${next.content_hash.slice(-8)}"`,
+      source: next.source, locked: next.locked, invalidation: inv,
+    } as T;
+  }
+  throw new ContentApiError('mock: 未支持的方法', 405, { detail: 'mock: 未支持的方法' });
+}
+
 export const api = {
   health: () => _fetch<{ status: string }>('/api/health'),
   voices: (opts?: { tts_provider?: string; free_only?: boolean }) => {
@@ -929,6 +1107,34 @@ export const api = {
         gender: v.gender ? String(v.gender) : null,
       }));
   },
+
+  // ---------- 内容可编辑（契约 §A / §B；接口未上线时由 mock 开关兜底） ----------
+  dramaContentGet: (targetType: string, targetId: string) =>
+    _contentFetch<any>(`/api/drama/content/${targetType}/${encodeURIComponent(targetId)}`, { method: 'GET' }),
+  dramaContentPatch: (targetType: string, targetId: string, body: Record<string, unknown>) =>
+    _contentFetch<any>(`/api/drama/content/${targetType}/${encodeURIComponent(targetId)}`, {
+      method: 'PATCH', body: JSON.stringify(body),
+    }),
+  dramaContentVersions: (targetType: string, targetId: string, page = 1, pageSize = 20) =>
+    _contentFetch<any>(
+      `/api/drama/content/${targetType}/${encodeURIComponent(targetId)}/versions?page=${page}&page_size=${pageSize}`,
+      { method: 'GET' },
+    ),
+  dramaContentVersion: (targetType: string, targetId: string, version: number) =>
+    _contentFetch<any>(
+      `/api/drama/content/${targetType}/${encodeURIComponent(targetId)}/versions/${version}`,
+      { method: 'GET' },
+    ),
+  dramaContentRollback: (targetType: string, targetId: string, body: Record<string, unknown>) =>
+    _contentFetch<any>(`/api/drama/content/${targetType}/${encodeURIComponent(targetId)}/rollback`, {
+      method: 'POST', body: JSON.stringify(body),
+    }),
+  dramaInvalidations: (dramaId: string, status = 'pending') =>
+    _contentFetch<any>(`/api/drama/projects/${encodeURIComponent(dramaId)}/invalidations?status=${status}`, { method: 'GET' }),
+  dramaResolveInvalidation: (invalidationId: number | string, body: Record<string, unknown>) =>
+    _contentFetch<any>(`/api/drama/content-invalidations/${invalidationId}/resolve`, {
+      method: 'POST', body: JSON.stringify(body),
+    }),
 
   // ---------- 漫剧媒体（图片/音频/视频：需带鉴权头 → fetch 成 Blob URL） ----------
   // 契约：GET /api/drama/shots/{id}/image|audio|video、GET /api/drama/assets/{id}/image。

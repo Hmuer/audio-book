@@ -418,6 +418,8 @@ class GenerationSettlement:
     credits: float | None
     refunded_credits: float | None
     reason: str | None
+    #: W207：退款证据是否已被上游终态确认（not_applicable / terminal_confirmed / amount_unknown）
+    refund_state: str = "not_applicable"
 
 
 def settle_generation_cost(
@@ -451,6 +453,27 @@ def settle_generation_cost(
     )
 
 
+def _refund_evidence(
+    status: str, bill: MediaCost | None, model: str, terminal: bool,
+) -> tuple[str, float | None]:
+    """W207（契约 §C.4）：把「退款是否已被上游终态确认」显式记下来。
+
+    只对 LibTV 通道成立——平台按任务失败自动退积分，CLI/轮询回执里没有退款字段，
+    所以只能用「任务终态」当依据；`terminal=False`（提交/下载等本地失败，或轮询超时
+    这类我们单方面放弃）不写退款，避免把「估算应退」说成「平台已退」。
+
+    返回 `(refund_state, refunded_credits)`；非上游失败一律 `not_applicable`。
+    """
+    if status != GENERATION_UPSTREAM_FAILED:
+        return "not_applicable", None
+    if not terminal or not str(model or "").lower().startswith("libtv:"):
+        return "not_applicable", None
+    expected = bill.credits if bill is not None else None
+    if expected is None:
+        return "amount_unknown", None
+    return "terminal_confirmed", float(expected)
+
+
 async def record_generation_usage(
     session: AsyncSession,
     *,
@@ -468,20 +491,29 @@ async def record_generation_usage(
     calls: int = 1,
     chars: int = 0,
     reason: str = "",
+    object_type: str | None = None,
+    object_id: str | None = None,
+    terminal: bool = True,
 ) -> GenerationSettlement:
     """一次性完成「判定三态 → 结算积分 → 写账本」，供 media 调用点直接复用。
 
     这是 call site 唯一需要调用的函数：判定口径不会散落回各个阶段代码里。
+
+    W207：补 `object_type/object_id`（按对象追溯 attempt 与对账）与 `terminal`
+    （上游终态是否已确认；只有确认过才写退款证据，见 `_refund_evidence`）。
     """
     status = classify_generation_outcome(
         output_ok=output_ok, upstream_status=upstream_status, quality_ok=quality_ok,
     )
     settlement = settle_generation_cost(status=status, bill=bill, reason=reason)
+    refund_state, refunded = _refund_evidence(status, bill, model, terminal)
     common = dict(
         drama_id=drama_id, episode_id=episode_id, stage=stage, model=model, kind=kind,
         calls=calls, chars=chars, owner_user_id=owner_user_id,
         status=settlement.status, attempt=max(1, int(attempt)),
-        reason=settlement.reason, refunded_credits=settlement.refunded_credits,
+        reason=settlement.reason, refunded_credits=refunded,
+        refund_state=refund_state, object_type=object_type,
+        object_id=(str(object_id) if object_id is not None else None),
     )
     if settlement.status == GENERATION_UPSTREAM_FAILED:
         # 上游失败：确定没有消耗，CNY=0 是已知事实（不是「未知」），credits 记 0。
@@ -491,7 +523,11 @@ async def record_generation_usage(
         )
     else:
         await record_usage(session, bill=bill, **common)
-    return settlement
+    return GenerationSettlement(
+        status=settlement.status, credits=settlement.credits,
+        refunded_credits=refunded, reason=settlement.reason,
+        refund_state=refund_state,
+    )
 
 
 async def record_usage(
@@ -514,6 +550,9 @@ async def record_usage(
     attempt: int = 1,
     reason: str | None = None,
     refunded_credits: float | None = None,
+    refund_state: str = "not_applicable",
+    object_type: str | None = None,
+    object_id: str | None = None,
 ) -> None:
     """写一条 drama_usage 明细并同事务累加 drama_projects.spent_cny（调用方负责 commit）。
 
@@ -561,6 +600,9 @@ async def record_usage(
         attempt=max(1, int(attempt or 1)),
         reason=(str(reason)[:256] if reason else None),
         refunded_credits=(None if refunded_credits is None else float(refunded_credits)),
+        refund_state=str(refund_state or "not_applicable"),
+        object_type=(str(object_type)[:16] if object_type else None),
+        object_id=(str(object_id)[:64] if object_id else None),
     ))
     project = await session.get(DramaProject, drama_id)
     if project is not None:

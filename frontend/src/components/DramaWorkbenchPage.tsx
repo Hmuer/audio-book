@@ -8,6 +8,7 @@ import DramaVolumesPanel from '@/components/DramaVolumesPanel';
 import DramaPromptPanel, { PromptSummary } from '@/components/DramaPromptPanel';
 import DramaShotChips from '@/components/DramaShotChips';
 import DramaSeasonOverview from '@/components/DramaSeasonOverview';
+import DramaContentEditor from '@/components/DramaContentEditor';
 import {
   api, errToLog, getToken,
   type DramaAsset, type DramaEpisode, type DramaScene, type DramaVoiceOption, type DramaEpisodeDetail, type DramaProjectDetail,
@@ -393,6 +394,16 @@ export default function DramaWorkbenchPage({ id, vol, ep, stage, globalTab }: {
   const [promptOpenId, setPromptOpenId] = useState<number | null>(null);
   // 创建结果说明（画幅锁定 / 时长默认）：详情页创建后暂存，跳转过来读一次即清
   const [creation, setCreation] = useState<CreationSummary | null>(null);
+  // 卷列表（内容编辑入口要判断卷是否有主键 id）
+  const [volumeList, setVolumeList] = useState<any | null>(null);
+  useEffect(() => {
+    let on = true;
+    api.dramaVolumes(id).then(r => { if (on) setVolumeList(r); }).catch(() => { if (on) setVolumeList(null); });
+    return () => { on = false; };
+  }, [id]);
+
+  // 内容编辑入口：{ type, id, title, extra }
+  const [contentTarget, setContentTarget] = useState<{ type: string; id: string; title: string; extra?: Record<string, unknown> } | null>(null);
 
   // ---- 分镜 HITL 编辑态 ----
   const [draftShots, setDraftShots] = useState<DramaShotInput[]>([]);
@@ -903,6 +914,96 @@ export default function DramaWorkbenchPage({ id, vol, ep, stage, globalTab }: {
     </div>
   );
 
+  // ---- 内容编辑目标降级 ----
+  // 卷纲：卷列表只返回 seq 没有主键 id；优先用真实 id，缺失时用卷序号当 target_id
+  const volumeRows: any[] = (volumeList as any)?.items || [];
+  const volumeRow = volumeRows.find((v: any) => Number(v?.seq) === Number(volSeq)) || volumeRows[0] || null;
+  const volumeIdMissing = !volumeRow?.id;
+  const volumeTargetId: string | number | undefined = volumeRow?.id ?? volumeRow?.seq ?? volSeq;
+
+  // 角色卡：资产接口没有 states，无法拿 state 主键；缺失时退回资产 id 并标「默认状态」
+  const stateTargetIdOf = (a: any): { id: string | number | undefined; hint: string } => {
+    const st = Array.isArray(a?.states) && a.states.length ? a.states[0] : null;
+    if (st?.id != null) return { id: st.id, hint: `状态：${st.label || '默认状态'}` };
+    if (a?.default_state_id != null) return { id: a.default_state_id, hint: '默认状态' };
+    return { id: a?.id, hint: '默认状态（资产接口未返回 state 主键，暂用资产 id）' };
+  };
+
+  // 内容编辑入口：七类内容（契约 §A.1），点开即进统一编辑器
+  const openContent = (type: string, targetId: string | number, title: string, extra?: Record<string, unknown>) =>
+    setContentTarget({ type, id: String(targetId), title, extra });
+
+  const contentEntry = (
+    label: string, type: string, targetId: string | number | undefined | null, hint: string,
+    extra?: Record<string, unknown>,
+  ) => (
+    <div className="surface !p-3 flex items-center gap-2" style={{ borderRadius: 'var(--radius-sm)' }}>
+      <div className="min-w-0">
+        <div className="flex items-center gap-1.5">
+          <span className="text-[12.5px] text-white">{label}</span>
+          {/* 列表接口没有 stale 字段：只显示未知，不臆测（确定态在编辑器里按 GET 的 stale 显示） */}
+          <span className="chip !py-0 !px-1.5 text-[10.5px] !h-[18px] !leading-[18px] align-middle"
+            style={{ background: toneChipStyle('muted').background, color: toneChipStyle('muted').color }}
+            title="列表接口未返回 stale 字段">待重生成：未知</span>
+        </div>
+        <div className="text-[10.5px] text-ink-500 truncate">{hint}</div>
+      </div>
+      <span className="flex-1" />
+      <button type="button" className="btn-ghost !py-1 !px-2 text-[11px]"
+        disabled={!targetId} onClick={() => openContent(type, targetId!, label, extra)}>
+        {targetId ? '编辑' : '暂无对象'}
+      </button>
+    </div>
+  );
+
+  const tabContentEditing = (
+    <div className="space-y-3">
+      <div className="glass-panel p-4 space-y-3">
+        <div className="flex items-center gap-2 flex-wrap">
+          <div className="text-[12.5px] font-semibold text-white">内容编辑</div>
+          <span className="text-[11px] text-ink-500">七类内容共用一套编辑器：查看 / 编辑 / 保存 / 版本历史 / 回滚</span>
+        </div>
+
+        <div className="space-y-2">
+          <div className="text-[11px] text-ink-500">全局</div>
+          {contentEntry('全局大纲', 'project_outline', id, '保存后卷纲、集纲、剧本、分镜全部失效')}
+          {contentEntry('卷纲', 'volume_outline', volumeTargetId,
+            volumeTargetId ? `保存后本卷及之后卷的集失效${volumeIdMissing ? '（卷列表未返回主键 id，暂用卷序号）' : ''}` : '先选择一卷',
+            volumeTargetId ? { volume_seq: Number(volumeRow?.seq ?? volSeq) } : undefined)}
+        </div>
+
+        <div className="space-y-2">
+          <div className="text-[11px] text-ink-500">本集</div>
+          {contentEntry('集纲', 'episode_outline', currentEp?.id, currentEp ? `第 ${currentEp.idx} 集` : '先选择一集')}
+          {contentEntry('剧本', 'episode_script', currentEp?.id, currentEp ? `第 ${currentEp.idx} 集` : '先选择一集')}
+        </div>
+
+        <div className="space-y-2">
+          <div className="text-[11px] text-ink-500">设定</div>
+          {(assets || []).slice(0, 12).map((a: any) => (
+            <div key={a.id} className="space-y-1">
+              {contentEntry(`${a.name || '未命名'} · 设定`, 'asset_profile', a.id, a.kind || 'asset')}
+              {contentEntry(`${a.name || '未命名'} · 角色卡描述`, 'asset_state',
+                stateTargetIdOf(a).id, stateTargetIdOf(a).hint)}
+            </div>
+          ))}
+          {(assets || []).length === 0 && <div className="text-[11px] text-ink-500">还没有资产</div>}
+        </div>
+
+        <div className="space-y-2">
+          <div className="text-[11px] text-ink-500">分镜提示词（本集）</div>
+          {(shots || []).slice(0, 12).map((s: any) => (
+            <div key={s.id}>
+              {contentEntry(`第 ${s.idx} 镜 · 分镜提示词`, 'shot_prompts', s.id,
+                `${s.shot_size || '未知'} · ${(s.scene_desc || '').slice(0, 18)}`)}
+            </div>
+          ))}
+          {(shots || []).length === 0 && <div className="text-[11px] text-ink-500">本集还没有分镜</div>}
+        </div>
+      </div>
+    </div>
+  );
+
   const tabAssets = (
     <div className="space-y-4">
       <div className="glass-panel p-4 sm:p-5">
@@ -1299,6 +1400,16 @@ export default function DramaWorkbenchPage({ id, vol, ep, stage, globalTab }: {
         </div>
       </div>
 
+      {/* 统一内容编辑器（七类内容，契约 §A/§B） */}
+      {contentTarget && (
+        <DramaContentEditor
+          targetType={contentTarget.type} targetId={contentTarget.id} title={contentTarget.title}
+          extraPatch={contentTarget.extra}
+          onClose={() => setContentTarget(null)}
+          onSaved={() => { void loadAll(); }}
+          push={push} />
+      )}
+
       {/* 创建说明：画幅锁定 9:16 / 单集默认 120 秒（来自创建响应，非灵感推断值） */}
       {creation && (
         <div className="glass-panel px-4 py-3 flex items-start gap-2.5 text-[12.5px] flex-wrap"
@@ -1444,8 +1555,9 @@ export default function DramaWorkbenchPage({ id, vol, ep, stage, globalTab }: {
             gtab === 'outline' ? tabOutline
               : gtab === 'volumes' ? <DramaVolumesPanel dramaId={id} />
                 : gtab === 'overview' ? <DramaSeasonOverview episodes={project.episodes || []} />
-                  : gtab === 'settings' ? tabSettings
-                    : tabAssets
+                  : gtab === 'content' ? tabContentEditing
+                    : gtab === 'settings' ? tabSettings
+                      : tabAssets
           ) : epLoading && !epDetail ? (
             <div className="glass-panel p-5 space-y-3">{[1, 2, 3].map(i => <div key={i} className="skeleton h-8 w-full" />)}</div>
           ) : (

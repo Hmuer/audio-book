@@ -253,8 +253,9 @@ async def test_record_video_cost_libtv_records_credits(
         s.add(DramaProject(id="d_vid", title="t", budget_cny=8.0, spent_cny=0.0))
         await s.commit()
 
-    await video_mod._record_video_cost(
+    await video_mod._record_video_usage(
         "d_vid", "e1", 1, DramaShot(id=1, duration_sec=30),
+        attempt=1, output_ok=True,
     )
 
     async with get_session_factory()() as s:
@@ -264,7 +265,7 @@ async def test_record_video_cost_libtv_records_credits(
         assert row.credits == 216.0
         assert row.cost_cny == 0.0
         assert row.cny_unknown is True
-        assert row.estimated is True
+        assert row.estimated is False, "显式积分单价 → 计入积分熔断（W207 起短视频同口径）"
         proj = await s.get(DramaProject, "d_vid")
         assert proj.spent_cny == 0.0
 
@@ -290,8 +291,9 @@ async def test_record_video_cost_libtv_with_rate_adds_cny(
         s.add(DramaProject(id="d_vid2", title="t", budget_cny=8.0, spent_cny=0.0))
         await s.commit()
 
-    await video_mod._record_video_cost(
+    await video_mod._record_video_usage(
         "d_vid2", "e1", 1, DramaShot(id=2, duration_sec=30),
+        attempt=1, output_ok=True,
     )
 
     async with get_session_factory()() as s:
@@ -319,8 +321,9 @@ async def test_record_video_cost_magpie_keeps_legacy_cny(
         s.add(DramaProject(id="d_vid3", title="t", budget_cny=8.0, spent_cny=0.0))
         await s.commit()
 
-    await video_mod._record_video_cost(
+    await video_mod._record_video_usage(
         "d_vid3", "e1", 1, DramaShot(id=3, duration_sec=5),
+        attempt=1, output_ok=True,
     )
 
     async with get_session_factory()() as s:

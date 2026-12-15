@@ -398,6 +398,7 @@ export const GLOBAL_TABS = [
   { key: 'overview', label: '全季总览' },
   { key: 'settings', label: '设定' },
   { key: 'assets', label: '资产' },
+  { key: 'content', label: '内容编辑' },
 ] as const;
 export type GlobalTabKey = typeof GLOBAL_TABS[number]['key'];
 
@@ -940,4 +941,327 @@ export function overviewCursor(
     volume: c.volumeIndex ? `第 ${c.volumeIndex} 卷` : UNKNOWN_LABEL,
     episode: c.episodeId ? (resolveEpisode ? resolveEpisode(c.episodeId) : c.episodeId) : UNKNOWN_LABEL,
   };
+}
+
+/* ============================ 内容可编辑（契约 §A / §B） ============================ */
+
+export type ContentTargetType =
+  | 'project_outline' | 'asset_profile' | 'asset_state' | 'volume_outline'
+  | 'episode_outline' | 'episode_script' | 'shot_prompts';
+
+export interface ContentFieldDef {
+  key: string;
+  label: string;
+  /** text=单行；longtext=多行；lines=每行一项（string[]）；json=对象/数组 JSON */
+  kind: 'text' | 'longtext' | 'lines' | 'json';
+  required: boolean;
+  hint?: string;
+}
+
+export interface ContentTypeDef {
+  type: ContentTargetType;
+  label: string;
+  /** 契约 A.4 的必需键 */
+  requiredKeys: string[];
+  fields: ContentFieldDef[];
+}
+
+/** 七类内容（契约 A.1 / A.2 / A.4）。分镜图与分镜视频提示词同属 shot_prompts 的两个字段。 */
+export const CONTENT_TYPES: ContentTypeDef[] = [
+  {
+    type: 'project_outline', label: '全局大纲',
+    requiredKeys: ['synopsis', 'selling_points'],
+    fields: [
+      { key: 'title', label: '标题', kind: 'text', required: false },
+      { key: 'logline', label: '一句话卖点', kind: 'text', required: false },
+      { key: 'synopsis', label: '故事简介', kind: 'longtext', required: true },
+      { key: 'selling_points', label: '核心看点', kind: 'lines', required: true, hint: '每行一条' },
+      { key: 'protagonist', label: '主角', kind: 'text', required: false },
+      { key: 'antagonist_force', label: '主要阻力', kind: 'text', required: false },
+      { key: 'theme', label: '主题', kind: 'longtext', required: false },
+      { key: 'hook', label: '钩子', kind: 'longtext', required: false },
+      { key: 'genre_taste', label: '题材与口味', kind: 'text', required: false },
+    ],
+  },
+  {
+    type: 'asset_profile', label: '角色/场景/道具设定',
+    requiredKeys: ['name', 'profile', 'desc'],
+    fields: [
+      { key: 'name', label: '名称', kind: 'text', required: true },
+      { key: 'profile', label: '设定（profile）', kind: 'json', required: true, hint: 'JSON 对象' },
+      { key: 'desc', label: '描述（desc）', kind: 'json', required: true, hint: 'JSON 对象，含 locked_prompt' },
+      { key: 'role_type', label: '类型', kind: 'text', required: false },
+      { key: 'drama_function', label: '戏剧作用', kind: 'longtext', required: false },
+      { key: 'gender', label: '性别', kind: 'text', required: false },
+      { key: 'voice', label: '音色（voice）', kind: 'json', required: false, hint: 'JSON 对象，如 {"voice_id":"…"}' },
+    ],
+  },
+  {
+    type: 'asset_state', label: '角色卡描述',
+    requiredKeys: ['label', 'locked_prompt', 'overrides'],
+    fields: [
+      { key: 'label', label: '状态名', kind: 'text', required: true },
+      { key: 'locked_prompt', label: '外观锚描述', kind: 'longtext', required: true },
+      { key: 'overrides', label: '覆盖项（overrides）', kind: 'json', required: true, hint: 'JSON 对象' },
+    ],
+  },
+  {
+    type: 'volume_outline', label: '卷纲',
+    requiredKeys: ['title', 'summary'],
+    fields: [
+      { key: 'title', label: '卷标题', kind: 'text', required: true },
+      { key: 'summary', label: '卷摘要', kind: 'longtext', required: true },
+    ],
+  },
+  {
+    type: 'episode_outline', label: '集纲',
+    requiredKeys: ['title', 'logline', 'outline'],
+    fields: [
+      { key: 'title', label: '本集标题', kind: 'text', required: true },
+      { key: 'logline', label: '本集一句话', kind: 'longtext', required: true },
+      { key: 'outline', label: '集纲（outline）', kind: 'json', required: true, hint: 'JSON 对象' },
+    ],
+  },
+  {
+    type: 'episode_script', label: '剧本',
+    requiredKeys: ['script', 'scenes'],
+    fields: [
+      { key: 'script', label: '本集元信息（script）', kind: 'json', required: true, hint: 'JSON 对象' },
+      { key: 'scenes', label: '分场正文（scenes）', kind: 'json', required: true, hint: 'JSON 数组，至少 1 项' },
+    ],
+  },
+  {
+    type: 'shot_prompts', label: '分镜提示词',
+    requiredKeys: ['image_prompt', 'video_prompt'],
+    fields: [
+      { key: 'image_prompt', label: '分镜图提示词', kind: 'longtext', required: true, hint: '留空 = 回到 AI 稿' },
+      { key: 'video_prompt', label: '分镜视频提示词', kind: 'longtext', required: true, hint: '留空 = 回到 AI 稿' },
+    ],
+  },
+];
+
+export function contentTypeDef(t: string | null | undefined): ContentTypeDef | null {
+  return CONTENT_TYPES.find(x => x.type === t) || null;
+}
+
+/** 表单值 → content；JSON 解析失败或必填为空时返回错误 */
+export function buildContent(
+  def: ContentTypeDef,
+  values: Record<string, string>,
+): { ok: true; content: Record<string, unknown> } | { ok: false; error: string } {
+  const content: Record<string, unknown> = {};
+  for (const f of def.fields) {
+    const raw = (values[f.key] ?? '').trim();
+    if (f.kind === 'lines') {
+      content[f.key] = raw ? raw.split('\n').map(x => x.trim()).filter(Boolean) : [];
+    } else if (f.kind === 'json') {
+      if (!raw) {
+        if (f.required) return { ok: false, error: `「${f.label}」必填` };
+        content[f.key] = f.key === 'scenes' ? [] : {};
+        continue;
+      }
+      try {
+        content[f.key] = JSON.parse(raw);
+      } catch (e) {
+        return { ok: false, error: `「${f.label}」JSON 解析失败：${String((e as any)?.message || e)}` };
+      }
+    } else {
+      content[f.key] = raw;
+    }
+    if (f.required) {
+      const v = content[f.key];
+      const empty = v == null || v === '' || (Array.isArray(v) && v.length === 0);
+      if (empty) return { ok: false, error: `「${f.label}」必填` };
+    }
+  }
+  return { ok: true, content };
+}
+
+/** content → 表单值（对象/数组转 JSON 文本，string[] 按行） */
+export function toFormValues(
+  def: ContentTypeDef,
+  content: Record<string, any> | null | undefined,
+): Record<string, string> {
+  const c = content || {};
+  const out: Record<string, string> = {};
+  for (const f of def.fields) {
+    const v = c[f.key];
+    if (v == null) out[f.key] = '';
+    else if (f.kind === 'lines') out[f.key] = Array.isArray(v) ? v.join('\n') : String(v);
+    else if (f.kind === 'json') out[f.key] = typeof v === 'string' ? v : JSON.stringify(v, null, 2);
+    else out[f.key] = String(v);
+  }
+  return out;
+}
+
+/* ---------- 冲突（409，契约 B.3） ---------- */
+
+export interface ContentConflict {
+  detail: string;
+  code: string;
+  currentVersion: number | null;
+  currentHash: string;
+  currentUpdatedAt: string;
+  etag: string;
+}
+
+/**
+ * 归一化内容接口错误体。
+ * 真实后端把错误放在 `detail` 对象里（`{"detail": {"detail": "...", "code": "..."}}`），
+ * 契约文档写的是平铺；两种都认，避免上线后弹窗读不到 code。
+ */
+export function normalizeContentError(body: any): { code: string; message: string; payload: any } {
+  if (!body || typeof body !== 'object') return { code: '', message: '', payload: {} };
+  const nested = (body.detail && typeof body.detail === 'object') ? body.detail : null;
+  const payload = nested || body;
+  const code = String(payload.code || body.code || '');
+  const message = String(
+    (typeof body.detail === 'string' ? body.detail : '') || payload.detail || payload.message || '',
+  );
+  return { code, message, payload };
+}
+
+/** 解析 409 响应体；不是内容冲突返回 null */
+export function parseConflict(body: any): ContentConflict | null {
+  const { code, message, payload } = normalizeContentError(body);
+  if (code !== 'CONTENT_VERSION_CONFLICT' && code !== 'CONTENT_LOCKED') return null;
+  const n = Number(payload.current_version);
+  return {
+    detail: message || '内容已被其他修改更新，请刷新后重试',
+    code,
+    currentVersion: Number.isFinite(n) ? n : null,
+    currentHash: String(payload.current_content_hash || ''),
+    currentUpdatedAt: String(payload.current_updated_at || ''),
+    etag: String(payload.etag || ''),
+  };
+}
+
+/** 保存失败后的下一步动作（纯函数，便于单测） */
+export type SaveRetryPlan =
+  | { action: 'conflict'; version: number | null }
+  | { action: 'locked' }
+  | { action: 'need_version' }
+  | { action: 'none'; message: string };
+
+export function planSaveRetry(body: any): SaveRetryPlan {
+  const { code, message, payload } = normalizeContentError(body);
+  if (code === 'CONTENT_LOCKED') return { action: 'locked' };
+  if (code === 'CONTENT_VERSION_CONFLICT') {
+    const n = Number(payload.current_version);
+    return { action: 'conflict', version: Number.isFinite(n) ? n : null };
+  }
+  if (code === 'CONTENT_VERSION_REQUIRED') return { action: 'need_version' };
+  return { action: 'none', message: message || '保存失败' };
+}
+
+/** 待重生成徽标：只有 GET 明确给 stale 才显示确定态，缺失一律「未知」，不臆测 */
+export function staleBadge(v: unknown): { label: string; determinate: boolean } {
+  if (v === true) return { label: '待重生成', determinate: true };
+  if (v === false) return { label: '无需重生成', determinate: true };
+  return { label: UNKNOWN_LABEL, determinate: false };
+}
+
+/* ---------- 下游失效与三选一（契约 A.5） ---------- */
+
+export interface InvalidationView {
+  id: number;
+  status: string;
+  episodeIds: string[];
+  shotIds: string[];
+  options: string[];
+  episodeCount: number;
+  shotCount: number;
+  pending: boolean;
+}
+
+export function parseInvalidation(raw: any): InvalidationView | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const id = Number(raw.id);
+  if (!Number.isFinite(id)) return null;
+  const eps = Array.isArray(raw.affected_episode_ids) ? raw.affected_episode_ids.map(String) : [];
+  const shots = Array.isArray(raw.affected_shot_ids) ? raw.affected_shot_ids.map(String) : [];
+  const status = String(raw.status || 'pending');
+  return {
+    id,
+    status,
+    episodeIds: eps,
+    shotIds: shots,
+    options: Array.isArray(raw.options) ? raw.options.map(String) : ['keep_all', 'discard_all', 'discard_selected'],
+    episodeCount: eps.length,
+    shotCount: shots.length,
+    pending: status === 'pending',
+  };
+}
+
+export type InvalidationDecision = 'keep_all' | 'discard_all' | 'discard_selected';
+
+export const INVALIDATION_DECISIONS: { key: InvalidationDecision; label: string; desc: string }[] = [
+  { key: 'keep_all', label: '全部保留', desc: '保留现有下游产物，只清 stale 标记；不提交任何任务' },
+  { key: 'discard_all', label: '全部作废', desc: '受影响集/镜全部标 stale，由你手动触发生成' },
+  { key: 'discard_selected', label: '只作废所选集', desc: '仅所选集标 stale，其余按保留处理' },
+];
+
+/** 三选一请求体；discard_selected 必须带集号 */
+export function buildResolveBody(
+  decision: InvalidationDecision,
+  episodeIds: string[],
+  note?: string,
+): { ok: true; body: Record<string, unknown> } | { ok: false; error: string } {
+  const body: Record<string, unknown> = { decision };
+  if (decision === 'discard_selected') {
+    if (!episodeIds.length) return { ok: false, error: '请至少选择一集' };
+    body.episode_ids = episodeIds;
+  }
+  if (note && note.trim()) body.note = note.trim().slice(0, 512);
+  return { ok: true, body };
+}
+
+/* ---------- 版本历史（契约 B.1 / B.4） ---------- */
+
+export interface ContentVersionItem {
+  version: number;
+  contentHash: string;
+  source: string; // ai / human / rollback
+  baseVersion: number | null;
+  taskId: string;
+  editNote: string;
+  locked: boolean;
+  createdAt: string;
+}
+
+export function parseVersionItem(raw: any): ContentVersionItem | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const v = Number(raw.version);
+  if (!Number.isFinite(v)) return null;
+  const base = Number(raw.base_version);
+  return {
+    version: v,
+    contentHash: String(raw.content_hash || ''),
+    source: String(raw.source || 'ai'),
+    baseVersion: Number.isFinite(base) ? base : null,
+    taskId: String(raw.task_id || ''),
+    editNote: String(raw.edit_note || ''),
+    locked: !!raw.locked,
+    createdAt: String(raw.created_at || ''),
+  };
+}
+
+export function parseVersionList(raw: any): { items: ContentVersionItem[]; total: number } {
+  const arr = Array.isArray(raw) ? raw : (Array.isArray(raw?.items) ? raw.items : []);
+  const items = (arr as any[]).map(parseVersionItem).filter((x): x is ContentVersionItem => !!x);
+  const total = Number(raw?.total);
+  return { items, total: Number.isFinite(total) ? total : items.length };
+}
+
+/** AI 最后写入时间：版本列表里 source==='ai' 的最新一条 */
+export function lastAiWriteAt(items: ContentVersionItem[]): string {
+  const ai = items.filter(x => x.source === 'ai');
+  if (!ai.length) return '';
+  return ai.reduce((a, b) => (a.createdAt >= b.createdAt ? a : b)).createdAt;
+}
+
+export function sourceLabelOf(source: string): { label: string; tone: Tone } {
+  if (source === 'human') return { label: '人工', tone: 'cold' };
+  if (source === 'rollback') return { label: '回滚', tone: 'warn' };
+  return { label: 'AI', tone: 'muted' };
 }

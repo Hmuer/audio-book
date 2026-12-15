@@ -20,6 +20,8 @@ from .api.daily_routes import router as daily_router, public_router as daily_pub
 from .api.novel_routes import router as novel_router, public_router as novel_public_router
 from .api.inspiration_routes import router as inspiration_router
 from .api.drama_routes import router as drama_router, ticket_router as drama_ticket_router
+from .api.drama_content_routes import router as drama_content_router
+from .api.drama_qa_routes import router as drama_qa_router
 from .services.auth import seed_admin_user
 
 # ---------------------------------------------------------------------------
@@ -163,6 +165,12 @@ async def lifespan(app: FastAPI):
     # 先建库（app_settings 表需要存在）→ 再回填 providers 配置 → 再迁移旧 JSON → 最后加载 app_settings
     await init_db()
     logger.info("DB initialized")
+    try:
+        from .services.drama.content_versions import ensure_content_schema
+        await ensure_content_schema()   # W205：内容版本/失效/override 列（幂等）
+    except Exception as e:  # noqa: BLE001  建表失败不能阻断启动（P0 也会建）
+        logger.warning("[drama] content schema ensure failed: %s: %s",
+                       type(e).__name__, e)
     try:
         from .core.config import (
             load_providers_config_from_disk,
@@ -370,6 +378,8 @@ app.include_router(inspiration_router)
 app.include_router(drama_router)
 # 下载票据路由：浏览器 <a href> 无法带 Authorization，入口自行校验 ticket/Bearer
 app.include_router(drama_ticket_router)
+app.include_router(drama_content_router)
+app.include_router(drama_qa_router)
 app.include_router(api_router)
 
 # /media -> audio files（鉴权 + Range 支持）

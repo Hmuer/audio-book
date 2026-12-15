@@ -1471,6 +1471,21 @@ async def persist_script(
     # W195：落库后跑一遍文本级体检，结果写进集 risk_warn_json 与任务 progress。
     # 体检失败绝不影响剧本落库（只留日志）。
     await lint_after_persist(drama_id, episode_id)
+    # W205：剧本 AI 版本（同事务之外单独补记；hash 幂等，人工锁定会抛 ContentLocked）
+    from .content_versions import ContentLocked, record_ai_content
+    try:
+        async with factory() as s2:
+            await record_ai_content(
+                s2, drama_id=drama_id, target_type="episode_script",
+                target_id=episode_id,
+            )
+            await s2.commit()
+    except ContentLocked as e:
+        logger.warning("[drama] 剧本已人工锁定，AI 版本未写入 ep=%s: %s",
+                       episode_id[:8], e)
+    except Exception as e:  # noqa: BLE001  版本审计不能阻断落库
+        logger.warning("[drama] 剧本版本写入失败 ep=%s: %s: %s",
+                       episode_id[:8], type(e).__name__, e)
     return len(rows)
 
 

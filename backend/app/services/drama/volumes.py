@@ -196,6 +196,12 @@ async def persist_volume_plan(
                 s, drama_id=drama_id, episode_id=None, stage="volumes", model="llm",
                 kind="llm", calls=1, chars=prompt_chars, cost_cny=cost,
             )
+        # W205：卷纲 AI 版本
+        from .content_versions import record_ai_content
+        await record_ai_content(
+            s, drama_id=drama_id, target_type="volume_outline",
+            target_id=await _volume_row_id(s, drama_id, int(result.seq)),
+        )
         await s.commit()
     return {"seq": int(result.seq), "indexed": indexed}
 
@@ -418,6 +424,17 @@ async def generate_episode_outlines(
     raise RuntimeError(f"集纲生成失败：{type(last).__name__}: {last}")
 
 
+async def _volume_row_id(s, drama_id: str, seq: int) -> str:
+    """卷主键是字符串（不是自增 id），按 (drama_id, seq) 取真实 id。"""
+    from sqlalchemy import select as _select
+    row = (await s.execute(
+        _select(DramaVolume.id).where(
+            DramaVolume.drama_id == drama_id, DramaVolume.seq == int(seq),
+        )
+    )).scalar_one_or_none()
+    return str(row or f"vol_missing_{seq}")
+
+
 async def _character_assets(drama_id: str) -> list[DramaAsset]:
     factory = get_session_factory()
     async with factory() as s:
@@ -502,6 +519,17 @@ async def persist_episode_outlines(
                 s, drama_id=drama_id, episode_id=None, stage="episode_outline", model="llm",
                 kind="llm", calls=1, chars=prompt_chars, cost_cny=cost,
             )
+        # W205：本卷每集集纲 AI 版本
+        from .content_versions import record_ai_content
+        for ep in episodes:
+            try:
+                await record_ai_content(
+                    s, drama_id=drama_id, target_type="episode_outline",
+                    target_id=ep.id,
+                )
+            except Exception as exc:  # noqa: BLE001  单集版本失败不拖垮整卷
+                logger.warning("[drama] 集纲版本写入失败 ep=%s: %s: %s",
+                               ep.id[:8], type(exc).__name__, exc)
         await s.commit()
     if degraded:
         logger.warning("[drama] 集纲降级：卷=%s ready=%d degraded=%d", volume.seq, ready, degraded)
@@ -597,6 +625,8 @@ async def volume_progress(drama_id: str) -> list[dict]:
             if str(e.status or "draft") in ("video_ready", "composed", "exported")
         )
         out.append({
+            # W210：补主键（前端卷纲编辑按 id 定位）；seq 保留，旧客户端不受影响
+            "id": v.id,
             "seq": int(v.seq), "title": v.title or f"第 {v.seq} 卷",
             "summary": v.summary or "", "status": v.status,
             "episode_count": total, "text_ready_count": text_ready,

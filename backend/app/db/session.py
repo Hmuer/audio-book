@@ -163,6 +163,9 @@ _DRAMA_EPISODE_NEW_COLUMNS = {
     "text_status": "VARCHAR(32) DEFAULT 'draft'",
     # W107 结构重复风险报告（只告警，见 services/drama/risk.py）
     "risk_warn_json": "TEXT",
+    # W204：下游失效标记（§A.5）与本集自动质量重试计数（§E.1）。旧行默认空/0。
+    "content_stale_json": "TEXT NOT NULL DEFAULT '{}'",
+    "quality_retry_count": "INTEGER NOT NULL DEFAULT 0",
 }
 _DRAMA_ASSET_NEW_COLUMNS = {
     "image_key": "VARCHAR(512)",
@@ -201,6 +204,9 @@ _DRAMA_SHOT_NEW_COLUMNS = {
     "chain_from_shot_id": "INTEGER",
     # W78 资产状态版本：本镜锁定的 {asset_id: drama_asset_states.id}（空 = 回退 default）
     "asset_state_map_json": "TEXT DEFAULT '{}'",
+    # W204：自动质量重试次数 + 最近一次完整 image_qa 结果（§D/§E）。旧行 0 / NULL。
+    "image_attempt": "INTEGER NOT NULL DEFAULT 0",
+    "image_qa_json": "TEXT",
 }
 
 # 漫剧成本账本扩展（W150）：LibTV 积分记账。
@@ -213,6 +219,10 @@ _DRAMA_USAGE_NEW_COLUMNS = {
     "attempt": "INTEGER NOT NULL DEFAULT 1",
     "reason": "VARCHAR(256)",
     "refunded_credits": "REAL",
+    # W204：退款确认态 + 记账对象（旧行默认 not_applicable / NULL，不回填）。
+    "refund_state": "VARCHAR(16) NOT NULL DEFAULT 'not_applicable'",
+    "object_type": "VARCHAR(16)",
+    "object_id": "VARCHAR(64)",
 }
 
 # 需要在旧库上补建的索引（SQLAlchemy 的 create_all 只对「新建的表」建索引，
@@ -365,6 +375,68 @@ _NEW_INDEXES: tuple[tuple[str, str, str], ...] = (
         "drama_asset_states",
         "CREATE INDEX IF NOT EXISTS ix_drama_asset_states_asset_key "
         "ON drama_asset_states (asset_id, state_key)",
+    ),
+    # W204：按对象追溯 attempt / 对账（旧表补列后必须显式补索引，create_all 不管旧表）
+    (
+        "ix_drama_usage_object",
+        "drama_usage",
+        "CREATE INDEX IF NOT EXISTS ix_drama_usage_object "
+        "ON drama_usage (drama_id, object_type, object_id, kind)",
+    ),
+    # W204：三张新表（create_all 只对新建的表建索引；这里幂等兜底「表在、索引缺」）
+    (
+        "ux_drama_content_version",
+        "drama_content_version",
+        "CREATE UNIQUE INDEX IF NOT EXISTS ux_drama_content_version "
+        "ON drama_content_version (drama_id, target_type, target_id, version)",
+    ),
+    (
+        "ix_drama_content_version_target",
+        "drama_content_version",
+        "CREATE INDEX IF NOT EXISTS ix_drama_content_version_target "
+        "ON drama_content_version (drama_id, target_type, target_id, version)",
+    ),
+    (
+        "ix_drama_content_version_drama_id",
+        "drama_content_version",
+        "CREATE INDEX IF NOT EXISTS ix_drama_content_version_drama_id "
+        "ON drama_content_version (drama_id)",
+    ),
+    (
+        "ix_drama_content_invalidation_drama",
+        "drama_content_invalidation",
+        "CREATE INDEX IF NOT EXISTS ix_drama_content_invalidation_drama "
+        "ON drama_content_invalidation (drama_id)",
+    ),
+    (
+        "ux_drama_shot_candidates_attempt",
+        "drama_shot_candidates",
+        "CREATE UNIQUE INDEX IF NOT EXISTS ux_drama_shot_candidates_attempt "
+        "ON drama_shot_candidates (shot_id, kind, attempt)",
+    ),
+    (
+        "ix_drama_shot_candidates_shot_kind_status",
+        "drama_shot_candidates",
+        "CREATE INDEX IF NOT EXISTS ix_drama_shot_candidates_shot_kind_status "
+        "ON drama_shot_candidates (shot_id, kind, status)",
+    ),
+    (
+        "ix_drama_shot_candidates_drama_id",
+        "drama_shot_candidates",
+        "CREATE INDEX IF NOT EXISTS ix_drama_shot_candidates_drama_id "
+        "ON drama_shot_candidates (drama_id)",
+    ),
+    (
+        "ix_drama_shot_candidates_episode_id",
+        "drama_shot_candidates",
+        "CREATE INDEX IF NOT EXISTS ix_drama_shot_candidates_episode_id "
+        "ON drama_shot_candidates (episode_id)",
+    ),
+    (
+        "ix_drama_shot_candidates_shot_id",
+        "drama_shot_candidates",
+        "CREATE INDEX IF NOT EXISTS ix_drama_shot_candidates_shot_id "
+        "ON drama_shot_candidates (shot_id)",
     ),
 )
 

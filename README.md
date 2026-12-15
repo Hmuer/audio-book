@@ -817,8 +817,15 @@ NOVEL_TTS_HOME="${NOVEL_TTS_HOME:-$HOME/.novel-tts}" \
   上一集 `continuity_state_json` → 最近 2 集摘要；生成后抽取事实写 `drama_fact_usage`、
   更新事实当前值、写本集集末状态（抽取失败只 warning，不阻塞剧本）。
 - **分页 API（W66 契约冻结）**：`GET /api/drama/projects/{id}/volumes` 返回卷进度
-  `{items:[{seq,title,summary,status,episode_count,text_ready_count,media_ready_count,media_progress_count}]}`
-  （`media_ready_count` 只算 `composed`；`media_progress_count` 含 `video_ready` 及以后）；
+  `{items:[{id,seq,title,summary,status,episode_count,text_ready_count,media_ready_count,media_progress_count}]}`
+  （`media_ready_count` 只算 `composed`；`media_progress_count` 含 `video_ready` 及以后；
+  W210 起带卷主键 `id`，`seq` 保留）。
+  资产接口（`GET /projects/{id}/assets` 与项目详情 `assets[]`）W210 起额外返回
+  `states:[{id,state_key,label,version,image_path,image_status}]` 与 `default_state_id`；
+  内容编辑接口 `GET /api/drama/content/{target_type}/{target_id}` 新增 `stale`
+  （与 `drama_content_invalidation` 一致：有 pending 记录或下游已标 stale→true，算不出来给
+  `null` 由前端显示「未知」）；`PATCH .../volume_outline/{id}` 另接受可选 `volume_seq`，
+  `{id}` 不是卷主键时按 `(drama_id, seq)` 兜底定位（旧客户端不传该字段行为不变）。
   `GET /api/drama/projects/{id}/episodes?volume_seq=&offset=&limit=` 返回
   `{total,items:[{id,idx,title,status,text_status,media_status,logline,has_script}]}`；
   `GET /api/drama/projects/{id}` 的 `episodes` 已瘦身为 id/idx/title/status/text_status/media_status
@@ -970,6 +977,16 @@ NOVEL_TTS_HOME="${NOVEL_TTS_HOME:-$HOME/.novel-tts}" \
   `usage.classify_generation_outcome()` / `settle_generation_cost()`，旧行迁移默认
   `succeeded`。退款不依赖 LibTV 回执字段（回执里没有退款标记），按「任务失败即视为已退款」
   的降级口径结算。
+- **三态接线（W207）**：三个付费媒体点（分镜图 `shots.py`、定妆图 `assets.py`、视频
+  `video.py`）统一调 `generation_accounting.record_media_generation()`，**成功与失败都落一行**
+  `drama_usage`（提交失败/轮询失败/下载失败/产物 0 字节也记 `upstream_failed`，不再出现
+  「花了钱账本 0 行」）；`object_type/object_id` 记到具体镜/资产状态，`attempt` 由该对象
+  现有最大 attempt+1 得到（同一次生成重入按 `(object, kind, attempt)` 幂等，不重复记）；
+  `refund_state` 区分 `terminal_confirmed`（LibTV 终态失败、单价已知 → 可对账退款）/
+  `amount_unknown`（终态失败但单价缺失）/ `not_applicable`（本地失败或未确认终态，不写退款证据）。
+  记账写库失败只记 warning，**不回滚已出的图/片**。注意：视频成本自 W207 起与图片同口径传
+  `bill`，价格表里的显式积分单价会 `estimated=False` 计入积分熔断（此前视频行恒为 True、
+  从不计入）。
 - **版本 manifest（W172）**：每镜每次出图/出视频追加一条
   `{shot_id, kind, key_or_url, task_id, attempt, created_at, size_bytes, archived}` 到
   `drama/{drama_id}/manifest.json`（本地副本 + 异步上传，去重、atomic 写）。

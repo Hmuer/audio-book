@@ -21,6 +21,7 @@ from sqlalchemy import delete, func, select, update
 from ..core.config import get_active, settings
 from ..db.models import (
     DramaAsset,
+    DramaAssetState,
     DramaEpisode,
     DramaFact,
     DramaFactUsage,
@@ -424,7 +425,10 @@ async def get_project(drama_id: str, user: User = Depends(get_current_user)):
         # 项目详情：原有六字段 + 契约 §4 派生字段（text_state/media_state/cursor/...）
         brief_ctx = await drama_service.load_episode_brief_context(s, drama_id, project=project)
         pub["episodes"] = [drama_service.episode_brief(e, brief_ctx) for e in episodes]
-        pub["assets"] = [_asset_public(a) for a in assets]
+        states_by_asset = await _asset_states_by_asset(s, drama_id)
+        pub["assets"] = [
+            _asset_public(a, states_by_asset.get(int(a.id))) for a in assets
+        ]
         pub["episodes_done"] = sum(1 for e in episodes if e.status in ("composed", "exported"))
         pub["queue"] = [
             {"task_id": t.id, "stage": t.stage, "status": t.status, "episode_id": t.episode_id}
@@ -485,7 +489,40 @@ async def list_episodes(
     return {"total": total, "items": items}
 
 
-def _asset_public(a: DramaAsset) -> dict:
+def _asset_state_public(st: DramaAssetState) -> dict:
+    """角色状态版本的公开字段（W210：前端按 states[].id 定位 asset_state 内容）。"""
+    return {
+        "id": st.id, "state_key": st.state_key, "label": st.label or "",
+        "version": st.version, "image_path": st.image_path,
+        "image_status": st.image_status,
+    }
+
+
+def _asset_current_states(states: list[DramaAssetState]) -> list[DramaAssetState]:
+    """每个 `state_key` 只留当前版本（MAX(version)），状态历史不塞进列表接口。
+
+    行是「不可变图片版本」（`state_key` + `version`），把历史版本也返回会让前端
+    按 `states[0].id` 拿到 v1 去编辑，写进旧快照。
+    """
+    current: dict[str, DramaAssetState] = {}
+    for st in states or []:
+        key = str(getattr(st, "state_key", "") or "")
+        old = current.get(key)
+        if old is None or int(getattr(st, "version", 0) or 0) >= int(
+                getattr(old, "version", 0) or 0):
+            current[key] = st
+    return [current[k] for k in sorted(current)]
+
+
+def _asset_public(a: DramaAsset,
+                  states: list[DramaAssetState] | None = None) -> dict:
+    """资产公开字段；`states/default_state_id` 是加法字段（W210），旧字段一字不改。"""
+    rows = _asset_current_states(list(states or []))
+    default = next(
+        (st for st in rows
+         if str(getattr(st, "state_key", "") or "") == "default"),
+        None,
+    )
     return {
         "id": a.id, "kind": a.kind, "name": a.name, "gender": a.gender,
         "role_type": a.role_type, "drama_function": a.drama_function,
@@ -494,7 +531,24 @@ def _asset_public(a: DramaAsset) -> dict:
         "first_episode": a.first_episode,
         "key_episodes": jload(a.key_episodes_json, []),
         "image_path": a.image_path, "image_seed": a.image_seed, "status": a.status,
+        "default_state_id": default.id if default is not None else None,
+        "states": [_asset_state_public(st) for st in rows],
     }
+
+
+async def _asset_states_by_asset(s, drama_id: str) -> dict[int, list[DramaAssetState]]:
+    """一次查全项目状态版本，按 asset_id 分组（列表接口不逐资产查询）。"""
+    rows = (await s.execute(
+        select(DramaAssetState).join(
+            DramaAsset, DramaAsset.id == DramaAssetState.asset_id,
+        ).where(DramaAsset.drama_id == drama_id).order_by(
+            DramaAssetState.asset_id, DramaAssetState.state_key, DramaAssetState.version,
+        )
+    )).scalars().all()
+    grouped: dict[int, list[DramaAssetState]] = {}
+    for st in rows:
+        grouped.setdefault(int(st.asset_id), []).append(st)
+    return grouped
 
 
 @router.get("/episodes/{ep_id}")
@@ -518,7 +572,10 @@ async def list_assets(drama_id: str, user: User = Depends(get_current_user)):
         rows = (await s.execute(
             select(DramaAsset).where(DramaAsset.drama_id == drama_id).order_by(DramaAsset.id)
         )).scalars().all()
-        return {"items": [_asset_public(a) for a in rows]}
+        states_by_asset = await _asset_states_by_asset(s, drama_id)
+        return {"items": [
+            _asset_public(a, states_by_asset.get(int(a.id))) for a in rows
+        ]}
 
 
 @router.get("/voices")
@@ -609,9 +666,52 @@ async def patch_asset(asset_id: int, req: PatchAssetReq, user: User = Depends(ge
             asset.voice_speed = float(req.voice_speed)
         if req.voice_pitch is not None:
             asset.voice_pitch = float(req.voice_pitch)
+        # W205 契约 A.2 兼容层：旧入口也必须落内容版本（否则「旧入口编辑不落版本」双轨）
+        invalidation = None
+        try:
+            from ..services.drama.content_versions import (
+                ContentError, append_content_version, read_business_content,
+            )
+            from ..services.drama import content_invalidation as _inv_mod
+
+            await s.flush()
+            content = await read_business_content(
+                s, asset.drama_id, "asset_profile", str(asset.id),
+            )
+            version = await append_content_version(
+                s, drama_id=asset.drama_id, target_type="asset_profile",
+                target_id=str(asset.id), content=content, source="human",
+                expected_version=None, actor_user_id=user.id, locked=True,
+                write_business=False,
+            )
+            if version is not None:
+                plan = await _inv_mod.compute_affected(
+                    s, asset.drama_id, "asset_profile", str(asset.id),
+                )
+                invalidation = await _inv_mod.create_invalidation(
+                    s, drama_id=asset.drama_id,
+                    source_version_id=int(version["version"]),
+                    source_target_type="asset_profile", source_target_id=str(asset.id),
+                    plan=plan,
+                )
+        except ContentError as e:  # 版本冲突/锁定：旧入口不能静默丢编辑，直接报错
+            await s.rollback()
+            raise HTTPException(status_code=e.status,
+                                detail={"detail": str(e), "code": e.code}) from e
+        except Exception as e:  # noqa: BLE001  版本表缺失等：不阻断旧编辑入口
+            logger.warning("[drama] 资产编辑版本写入失败 asset=%s: %s: %s",
+                           asset_id, type(e).__name__, e)
         await s.commit()
         await s.refresh(asset)
-        return _asset_public(asset)
+        states = (await s.execute(
+            select(DramaAssetState).where(
+                DramaAssetState.asset_id == int(asset.id),
+            ).order_by(DramaAssetState.state_key, DramaAssetState.version)
+        )).scalars().all()
+        out = _asset_public(asset, list(states))
+        if invalidation is not None:
+            out["invalidation"] = invalidation
+        return out
 
 
 # =====================================================================

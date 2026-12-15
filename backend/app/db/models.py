@@ -1037,6 +1037,12 @@ class DramaEpisode(Base):
     text_status: Mapped[str] = mapped_column(String(32), default="draft")
     # W107：结构重复风险报告（只告警；与 error 分开，避免污染错误语义）
     risk_warn_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # W204：下游失效标记（§A.5）。{"text_stale","script_stale","assets_stale",
+    # "shots_stale","continuity_stale","sources":[...],"marked_at"}；空 {} = 无失效。
+    # 注意：不新增 text_status 的 stale 枚举值，待重生成只由本列与失效记录表达。
+    content_stale_json: Mapped[str] = mapped_column(Text, default="{}")
+    # W204：本集已消耗的自动质量重试次数（§E.1，跨镜累计）。
+    quality_retry_count: Mapped[int] = mapped_column(Integer, default=0)
     error: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow, onupdate=_utcnow)
@@ -1183,6 +1189,10 @@ class DramaShot(Base):
     video_key: Mapped[str | None] = mapped_column(String(512), nullable=True)
     video_status: Mapped[str] = mapped_column(String(16), default="pending")
     video_prompt: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # W204：已消耗的自动质量重试次数（§E.1，只统计 quality_rejected 引起的重试）。
+    image_attempt: Mapped[int] = mapped_column(Integer, default=0)
+    # W204：最近一次完整 image_qa 结果（§D.1 schema，JSON 文本；未质检为 NULL）。
+    image_qa_json: Mapped[str | None] = mapped_column(Text, nullable=True)
     error: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow, onupdate=_utcnow)
@@ -1286,6 +1296,8 @@ class DramaUsage(Base):
     __table_args__ = (
         Index("ix_drama_usage_drama", "drama_id", "created_at"),
         Index("ix_drama_usage_episode", "episode_id"),
+        # W204：按「对象」追溯 attempt / 对账（旧行 object_type/object_id 为 NULL，不回填）。
+        Index("ix_drama_usage_object", "drama_id", "object_type", "object_id", "kind"),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
@@ -1314,4 +1326,124 @@ class DramaUsage(Base):
     reason: Mapped[str | None] = mapped_column(String(256), nullable=True)
     # 上游失败时平台自动退回的积分（NULL = 未发生退款或退款额未知）
     refunded_credits: Mapped[float | None] = mapped_column(Float, nullable=True)
+    # W204：退款确认态 not_applicable / terminal_confirmed / amount_unknown（§C.2）。
+    # refunded_credits 只证明金额；本列证明退款依据是否已被上游终态确认，
+    # 避免把「估算应退」写成「平台已退」。
+    refund_state: Mapped[str] = mapped_column(String(16), default="not_applicable")
+    # W204：记账对象类型 shot / asset_state / episode / project（旧行为 NULL）。
+    object_type: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    # W204：对应对象主键字符串（如 shot_id）；旧行为 NULL。
+    object_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
+
+
+# =====================================================================
+# W204：内容编辑/版本 + 失效 + 出图候选（P0 数据库层）
+# 契约：docs/research/drama-2026-12/contracts-editing-versioning-qa.md §B/§A/§D
+# =====================================================================
+
+class DramaContentVersion(Base):
+    """内容版本快照（追加式，§B.1）。
+
+    当前版本 = 同 (drama_id, target_type, target_id) 的 MAX(version)，不设指针列。
+    唯一约束保证并发双写只能成功一笔（服务端捕获 IntegrityError → 409）。
+    """
+
+    __tablename__ = "drama_content_version"
+    __table_args__ = (
+        UniqueConstraint(
+            "drama_id", "target_type", "target_id", "version",
+            name="ux_drama_content_version",
+        ),
+        Index(
+            "ix_drama_content_version_target",
+            "drama_id", "target_type", "target_id", "version",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    drama_id: Mapped[str] = mapped_column(String(64), index=True)
+    # project_outline | volume_outline | episode_outline | episode_script | shot_prompts
+    # | asset_profile | asset_state（§A.2 枚举）
+    target_type: Mapped[str] = mapped_column(String(32))
+    target_id: Mapped[str] = mapped_column(String(64))
+    # 同对象内 1-based 连续递增；回滚也递增，不回填旧号
+    version: Mapped[int] = mapped_column(Integer)
+    # 完整快照（非 diff）
+    content_json: Mapped[str] = mapped_column(Text)
+    # canonical JSON（键排序/UTF-8/无多余空白）的 sha256；同 hash 幂等不新增版本
+    content_hash: Mapped[str] = mapped_column(String(64))
+    source: Mapped[str] = mapped_column(String(16))  # ai | human | rollback
+    # 人工/回滚基于哪一版；AI 首版为 NULL
+    base_version: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # 触发本次 AI 写入的 drama_generation_task.id；人工为空
+    task_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    edit_note: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    actor_user_id: Mapped[int | None] = mapped_column(
+        Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    # 人工保存默认 1；AI 写入 0（覆盖前需检查 locked）
+    locked: Mapped[bool] = mapped_column(Boolean, default=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
+
+
+class DramaContentInvalidation(Base):
+    """内容保存触发的下游失效记录（§A.5），一次保存一条。"""
+
+    __tablename__ = "drama_content_invalidation"
+    __table_args__ = (
+        Index("ix_drama_content_invalidation_drama", "drama_id"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    drama_id: Mapped[str] = mapped_column(String(64))
+    source_version_id: Mapped[int] = mapped_column(Integer)
+    source_target_type: Mapped[str] = mapped_column(String(32))
+    source_target_id: Mapped[str] = mapped_column(String(64))
+    # 语义受影响集 / 镜（JSON 数组，去重升序）
+    affected_episode_ids_json: Mapped[str] = mapped_column(Text, default="[]")
+    affected_shot_ids_json: Mapped[str] = mapped_column(Text, default="[]")
+    # pending / kept_all / discarded_all / discarded_selected
+    status: Mapped[str] = mapped_column(String(16), default="pending")
+    decision_note: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    decided_by_user_id: Mapped[int | None] = mapped_column(
+        Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
+    decided_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+
+class DramaShotCandidate(Base):
+    """每镜每次出图/出视频的候选（§D.2），保留历史供人工挑选。
+
+    唯一键 (shot_id, kind, attempt) 保证 attempt 不重复；文件按
+    `shots/candidates/shot_{shot_id}_a{attempt}_{hash8}.png` 命名。
+    """
+
+    __tablename__ = "drama_shot_candidates"
+    __table_args__ = (
+        UniqueConstraint("shot_id", "kind", "attempt",
+                         name="ux_drama_shot_candidates_attempt"),
+        Index("ix_drama_shot_candidates_shot_kind_status",
+              "shot_id", "kind", "status"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    drama_id: Mapped[str] = mapped_column(String(64), index=True)
+    episode_id: Mapped[str] = mapped_column(String(64), index=True)
+    shot_id: Mapped[int] = mapped_column(Integer, index=True)
+    kind: Mapped[str] = mapped_column(String(8))  # image | video
+    # 本对象本 kind 的第几次生成（含上游失败后的重试），≥1
+    attempt: Mapped[int] = mapped_column(Integer)
+    path: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    key: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    prompt_hash: Mapped[str] = mapped_column(String(64))
+    model: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    qa_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # generated / qa_passed / qa_failed / qa_unknown / selected / superseded
+    status: Mapped[str] = mapped_column(String(16), default="generated")
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
+    selected_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    selected_by_user_id: Mapped[int | None] = mapped_column(
+        Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )

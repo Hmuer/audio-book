@@ -25,8 +25,8 @@ from .usage import (
     DramaCostUnknownError,
     assert_image_cost_known,
     check_budget,
-    record_usage,
 )
+from .generation_accounting import next_attempt, record_media_generation
 from .util import fit_image_to, stable_hash
 from . import asset_states
 from . import voice_casting
@@ -199,6 +199,29 @@ async def _mark_asset_image_failed(asset_id: int, state_id: int | None) -> None:
         await s.commit()
 
 
+async def _record_asset_image_outcome(
+    drama_id: str, state_id: int, *, model: str, owner_user_id: int | None,
+    attempt: int, output_ok: bool, upstream_status: str | None = None,
+    terminal: bool = False, bill=None, reason: str = "",
+) -> None:
+    """W207：定妆图失败的兜底记账（独立 session，失败只 warning，不影响失败标记）。"""
+    factory = get_session_factory()
+    try:
+        async with factory() as s:
+            await record_media_generation(
+                s, drama_id=drama_id, episode_id=None, stage="assets", model=model,
+                kind="image", bill=bill, output_ok=output_ok,
+                upstream_status=upstream_status, object_type="asset_state",
+                object_id=str(state_id), attempt=attempt,
+                owner_user_id=owner_user_id, calls=1, chars=1,
+                terminal=terminal, reason=reason,
+            )
+            await s.commit()
+    except Exception as e:  # noqa: BLE001 - 账本写失败不能掩盖真实生成结论
+        logger.warning("[drama] 定妆图失败记账异常 state=%s: %s: %s",
+                       state_id, type(e).__name__, e)
+
+
 async def generate_asset_image(
     drama_id: str, owner_user_id: int | None, asset_id: int, project: DramaProject,
     seed_offset: int = 0, *, state_id: int | None = None,
@@ -241,6 +264,17 @@ async def generate_asset_image(
     except DramaCostUnknownError as e:
         await _mark_asset_image_failed(asset_id, target_state_id)
         raise
+    image_model = getattr(image_provider, "model", "") or "image"
+    provider = str(getattr(image_provider, "provider", "") or "")
+    if provider == "libtv":
+        # W150：与其他两个调用点统一——LibTV 定妆图也必须记积分，不能按 CNY 0.57/张
+        image_model = f"libtv:{image_model}"
+    async with factory() as s:
+        # W207：本次是「这版状态图第几次出图」——成功/失败记账必须用同一个 attempt
+        attempt = await next_attempt(
+            s, drama_id=drama_id, object_type="asset_state",
+            object_id=str(target_state_id), kind="image",
+        )
     try:
         with media_gen_context(drama_id=drama_id, request_key=request_key, kind="asset"):
             data = await image_provider.generate(
@@ -248,18 +282,42 @@ async def generate_asset_image(
             )
         data = fit_image_to(data, *asset_image_size(aspect))
     except Exception as e:  # noqa: BLE001
+        error = f"{type(e).__name__}: {e}"
         await _mark_asset_image_failed(asset_id, target_state_id)
-        raise RuntimeError(f"资产图生成失败：{type(e).__name__}: {e}") from e
+        # W207：上游失败也要落账（credits=0、refund 仅供对账），不允许账本 0 行
+        await _record_asset_image_outcome(
+            drama_id, target_state_id, model=image_model, owner_user_id=owner_user_id,
+            attempt=attempt, output_ok=False, upstream_status="failed",
+            terminal=False, bill=None, reason=f"定妆图生成异常：{error}",
+        )
+        raise RuntimeError(f"资产图生成失败：{error}") from e
+    if not data:
+        await _mark_asset_image_failed(asset_id, target_state_id)
+        await _record_asset_image_outcome(
+            drama_id, target_state_id, model=image_model, owner_user_id=owner_user_id,
+            attempt=attempt, output_ok=False, upstream_status="failed",
+            terminal=False, bill=None, reason="定妆图上游返回空产物（0 字节）",
+        )
+        raise RuntimeError("资产图生成失败：上游返回空产物")
 
     async with factory() as s:
         asset = await s.get(DramaAsset, asset_id)
         if asset is None:
             return
         state = await s.get(DramaAssetState, target_state_id)
-        path = await _save_local_image(
-            drama_id, "assets", asset_id, data,
-            state_id=target_state_id, version=target_version,
-        )
+        try:
+            path = await _save_local_image(
+                drama_id, "assets", asset_id, data,
+                state_id=target_state_id, version=target_version,
+            )
+        except Exception as e:  # noqa: BLE001 - 落盘失败：产物已出但不可用
+            await _record_asset_image_outcome(
+                drama_id, target_state_id, model=image_model,
+                owner_user_id=owner_user_id, attempt=attempt, output_ok=False,
+                upstream_status="failed", terminal=False, bill=None,
+                reason=f"定妆图产物落盘失败：{type(e).__name__}: {e}",
+            )
+            raise
         if state is not None:
             state.image_path = path
             state.image_seed = seed
@@ -273,16 +331,17 @@ async def generate_asset_image(
             asset.image_path = path
             asset.image_seed = seed
             asset.status = "imaged"
-        image_model = getattr(image_provider, "model", "") or "image"
-        provider = str(getattr(image_provider, "provider", "") or "")
-        if provider == "libtv":
-            # W150：与其他两个调用点统一——LibTV 定妆图也必须记积分，不能按 CNY 0.57/张
-            image_model = f"libtv:{image_model}"
         # W181：bill 来自出图前的预检（同一口径、含 override 审计），此处不再重算
-        await record_usage(
-            s, drama_id=drama_id, episode_id=None, stage="assets", model=image_model,
-            kind="image", calls=1, chars=1, owner_user_id=owner_user_id, bill=bill,
-        )
+        try:
+            await record_media_generation(
+                s, drama_id=drama_id, episode_id=None, stage="assets",
+                model=image_model, kind="image", bill=bill, output_ok=True,
+                object_type="asset_state", object_id=str(target_state_id),
+                attempt=attempt, owner_user_id=owner_user_id, calls=1, chars=1,
+            )
+        except Exception as e:  # noqa: BLE001 - 记账失败不得吞掉已出的图
+            logger.warning("[drama] 定妆图记账失败 asset=%s: %s: %s",
+                           asset_id, type(e).__name__, e)
         await s.commit()
 
     def _on_key(k: str) -> None:

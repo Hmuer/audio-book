@@ -26,7 +26,8 @@ from ...core.config import settings
 from ...db.models import DramaEpisode, DramaProject, DramaShot
 from ...db.session import get_session_factory
 from .archive import archive_in_background, set_shot_key
-from .usage import check_budget, estimate_generation_cost, record_usage
+from .usage import check_budget, estimate_generation_cost
+from .generation_accounting import next_attempt, record_media_generation
 from . import dialogue_check, precheck
 from .util import jload, sha256_short
 
@@ -789,8 +790,12 @@ def dialogue_retry_hint(shot) -> str:
 async def _retry_video_for_dialogue(
     provider, shot, *, drama_id: str, episode_id: str, video_dir: Path,
     timeout: int, prev_shot=None, assets: dict | None = None, token: str = "",
+    owner_user_id: int | None = None,
 ) -> tuple[str, str] | None:
-    """台词覆盖不足时带纠正提示重生成一次（换幂等键，避免网关返回旧任务）。"""
+    """台词覆盖不足时带纠正提示重生成一次（换幂等键，避免网关返回旧任务）。
+
+    W207：重生成是**第二次真实上游消耗**，成功/失败都必须记一行（attempt 递增）。
+    """
     hint = dialogue_retry_hint(shot)
     if not hint:
         return None
@@ -804,6 +809,12 @@ async def _retry_video_for_dialogue(
     if frame is None:
         logger.warning("[drama] 台词重生成缺首帧，拒绝提交（不以纯文生放行）shot=%s", shot.id)
         return None
+    async with get_session_factory()() as s:
+        attempt = await next_attempt(
+            s, drama_id=drama_id, object_type="shot",
+            object_id=str(shot.id), kind="video",
+        )
+    _, retry_bill = await _video_model_and_bill(shot)
     prompt = build_video_prompt(shot, assets=assets) + hint
     try:
         task_id = await provider.submit(
@@ -816,17 +827,37 @@ async def _retry_video_for_dialogue(
     except Exception as e:  # noqa: BLE001  重生成失败保留原片，最终按未达标处理
         logger.warning("[drama] 台词重生成提交失败 shot=%s: %s: %s",
                        shot.id, type(e).__name__, e)
+        await _record_video_usage(
+            drama_id, episode_id, owner_user_id, shot, attempt=attempt,
+            output_ok=False, upstream_status="failed", terminal=False,
+            bill=retry_bill, reason=f"台词重生成提交失败：{type(e).__name__}: {e}",
+        )
         return None
     await _set_video_status(shot.id, "submitted", task_id=task_id, prompt=prompt)
     result = await _poll_until_done(provider, task_id, timeout)
     if result.get("status") != "ready":
         logger.warning("[drama] 台词重生成未成功 shot=%s status=%s",
                        shot.id, result.get("status"))
+        await _record_video_usage(
+            drama_id, episode_id, owner_user_id, shot, attempt=attempt,
+            output_ok=False, upstream_status=str(result.get("status") or "failed"),
+            terminal=(result.get("source") == "provider"), bill=retry_bill,
+            reason=f"台词重生成失败：{result.get('error') or result.get('status')}",
+        )
         return None
     local = await _fetch_video(provider, task_id, video_dir, shot)
     remote = result.get("url") or ""
     if not local and not remote:
+        await _record_video_usage(
+            drama_id, episode_id, owner_user_id, shot, attempt=attempt,
+            output_ok=False, upstream_status="failed", terminal=False,
+            reason="台词重生成产物取回失败且无远端地址",
+        )
         return None
+    await _record_video_usage(
+        drama_id, episode_id, owner_user_id, shot, attempt=attempt,
+        output_ok=True, bill=retry_bill,
+    )
     return local, remote
 
 
@@ -850,6 +881,30 @@ async def _generate_one_shot(
     # 换一个一次性 token，否则幂等键会命中上一次的旧任务，重跑等于没跑。
     manual_retry = (shot.video_status or "") in ("dialogue_failed", "dialogue_warn")
     retry_token = uuid.uuid4().hex[:12] if manual_retry else ""
+    # W207：每次真正提交上游都对应一个 attempt；成功/失败都用同一个号记账，
+    # `recorded` 保证同一次生成不会被重复写行（续跑/重入）。
+    recorded: set[int] = set()
+    live_attempt: int | None = None
+
+    async def _next_video_attempt() -> int:
+        async with get_session_factory()() as s:
+            return await next_attempt(
+                s, drama_id=drama_id, object_type="shot",
+                object_id=str(shot.id), kind="video",
+            )
+
+    async def _record_attempt(
+        attempt_no: int, *, output_ok: bool, upstream_status: str | None = None,
+        terminal: bool = True, bill=None, reason: str = "",
+    ) -> None:
+        recorded.add(int(attempt_no))
+        await _record_video_usage(
+            drama_id, episode_id, owner_user_id, shot,
+            attempt=int(attempt_no), output_ok=output_ok,
+            upstream_status=upstream_status, terminal=terminal,
+            bill=bill, reason=reason,
+        )
+
     try:
         result: dict | None = None
         task_id = (shot.video_task_id or "").strip()
@@ -859,6 +914,17 @@ async def _generate_one_shot(
             if result.get("status") in ("failed", "gone"):
                 logger.info("[drama] 旧视频任务不可用（%s），重新提交 shot=%s",
                             result.get("status"), shot.id)
+                # W207：旧任务失败也是一次真实上游消耗，必须落账（gone 未确认 → 不写退款证据）
+                _, stale_bill = await _video_model_and_bill(shot)
+                await _record_attempt(
+                    await _next_video_attempt(), output_ok=False,
+                    upstream_status=str(result.get("status") or "failed"),
+                    terminal=(result.get("status") == "failed"
+                              and result.get("source") == "provider"),
+                    bill=stale_bill,
+                    reason=(f"复用旧视频任务失败（{result.get('status')}）："
+                            f"{result.get('error') or '无错误信息'}"),
+                )
                 task_id = ""
                 result = None
 
@@ -909,18 +975,29 @@ async def _generate_one_shot(
             await _set_video_status(
                 shot.id, "pending", error=None, chain_from_shot_id=chain_from,
             )
-            task_id = await provider.submit(
-                prompt, image_path=frame,
-                seconds=int(shot.duration_sec or 5),
-                idem_key=_shot_idempotency_key(
-                    drama_id, episode_id, shot, frame_path_override=frame,
-                    token=retry_token,
-                ),
-            )
+            # W207：真正提交前定下本次 attempt；提交失败/轮询失败/成功都用它记账
+            live_attempt = await _next_video_attempt()
+            _, submit_bill = await _video_model_and_bill(shot)
+            try:
+                task_id = await provider.submit(
+                    prompt, image_path=frame,
+                    seconds=int(shot.duration_sec or 5),
+                    idem_key=_shot_idempotency_key(
+                        drama_id, episode_id, shot, frame_path_override=frame,
+                        token=retry_token,
+                    ),
+                )
+            except Exception as e:  # noqa: BLE001 - 提交失败也要落账
+                await _record_attempt(
+                    live_attempt, output_ok=False, upstream_status="failed",
+                    terminal=False, bill=submit_bill,
+                    reason=f"视频提交失败：{type(e).__name__}: {e}",
+                )
+                raise
             await _set_video_status(shot.id, "submitted", task_id=task_id, prompt=prompt)
             result = await _poll_until_done(provider, task_id, timeout)
             if result.get("status") == "gone":
-                result = {"status": "failed",
+                result = {"status": "failed", "source": result.get("source", "provider"),
                           "error": result.get("error") or "视频任务已失效（未找到）"}
 
         if result.get("status") == "ready":
@@ -930,12 +1007,24 @@ async def _generate_one_shot(
             if not local and not remote:
                 # 既没落地、也没有可用远端地址：绝不能标 ready，
                 # 否则合成阶段读到 video_path 为空会静默丢镜（实测场5 就是这样消失的）。
+                if live_attempt is None:
+                    live_attempt = await _next_video_attempt()
+                if live_attempt not in recorded:
+                    # 上游报成功但产物取不回：按「没拿到产物」记上游失败，不写退款证据
+                    await _record_attempt(
+                        live_attempt, output_ok=False, upstream_status="failed",
+                        terminal=False,
+                        reason="产物取回失败且无远端地址（任务报成功但资源不可下载）",
+                    )
                 await _set_video_status(
                     shot.id, "failed",
                     error="产物取回失败且无远端地址（任务报成功但资源不可下载）",
                 )
                 return "failed"
-            await _record_video_cost(drama_id, episode_id, owner_user_id, shot)
+            if live_attempt is None:
+                # 复用上一轮已提交的任务直接成功：本轮没有新提交，按下一次 attempt 记账
+                live_attempt = await _next_video_attempt()
+            await _record_attempt(live_attempt, output_ok=True)
 
             # 台词覆盖闸门（W97/W110）：视频自带对白是唯一音源，出片后必须机器验证。
             verdict = await _verify_shot_dialogue(shot, local, episode_idx=episode_idx)
@@ -950,12 +1039,12 @@ async def _generate_one_shot(
                 )
                 retried = await _retry_video_for_dialogue(
                     provider, shot, drama_id=drama_id, episode_id=episode_id,
+                    owner_user_id=owner_user_id,
                     video_dir=video_dir, timeout=timeout, prev_shot=prev_shot,
                     assets=assets, token=retry_token,
                 )
                 if retried is not None:
                     local, remote = retried
-                    await _record_video_cost(drama_id, episode_id, owner_user_id, shot)
                     verdict = await _verify_shot_dialogue(
                         shot, local, episode_idx=episode_idx,
                     )
@@ -989,10 +1078,29 @@ async def _generate_one_shot(
                     on_key=lambda k: set_shot_key(shot.id, "video_key", k),
                 )
             return outcome
+        if live_attempt is None:
+            live_attempt = await _next_video_attempt()
+        if live_attempt not in recorded:
+            _, fail_bill = await _video_model_and_bill(shot)
+            await _record_attempt(
+                live_attempt, output_ok=False,
+                upstream_status=str(result.get("status") or "failed"),
+                terminal=(result.get("source") == "provider"),
+                bill=fail_bill,
+                reason=f"视频任务失败：{result.get('error') or '无错误信息'}",
+            )
         await _set_video_status(shot.id, "failed", error=result.get("error"))
         return "failed"
     except Exception as e:  # noqa: BLE001  单镜失败隔离
         logger.warning("[drama] 单镜视频失败 shot=%s: %s: %s", shot.id, type(e).__name__, e)
+        if live_attempt is not None and live_attempt not in recorded:
+            try:
+                await _record_attempt(
+                    live_attempt, output_ok=False, upstream_status="failed",
+                    terminal=False, reason=f"视频流程异常：{type(e).__name__}: {e}",
+                )
+            except Exception as exc:  # noqa: BLE001 - 记账失败不改失败结论
+                logger.warning("[drama] 异常路径记账失败 shot=%s: %s", shot.id, exc)
         await _set_video_status(shot.id, "failed", error=f"{type(e).__name__}: {e}")
         return "failed"
 
@@ -1251,8 +1359,11 @@ def _shot_idempotency_key(
 async def _poll_until_done(provider, task_id: str, timeout: int) -> dict:
     """指数退避轮询：起始 DRAMA_VIDEO_POLL_INTERVAL_SEC（默认 10s），封顶 30s。
 
-    返回 ready / failed；轮询报 4xx / 任务不存在时返回 gone（供续跑逻辑重新提交）。
+    返回 ready / failed / gone；轮询报 4xx / 任务不存在时返回 gone（供续跑逻辑重新提交）。
     单次网络抖动不致命，继续退避重试直到终态或超时。
+
+    W207：结果带 `source`（`provider` = 上游明确终态 / `timeout` = 我们单方面放弃），
+    记账用它区分「平台确认失败（可退积分）」与「超时未确认（不写退款证据）」。
     """
     deadline = time.monotonic() + timeout
     interval = _poll_start_seconds()
@@ -1263,14 +1374,17 @@ async def _poll_until_done(provider, task_id: str, timeout: int) -> dict:
             result = await provider.poll(task_id)
         except Exception as e:  # noqa: BLE001
             if _is_task_gone(e):
-                return {"status": "gone", "error": str(e)[:500]}
+                return {"status": "gone", "error": str(e)[:500], "source": "provider"}
             logger.info("[drama] 视频轮询暂时失败 task=%s: %s: %s",
                         task_id, type(e).__name__, e)
             result = {"status": "rendering"}
         if result.get("status") in ("ready", "failed", "gone"):
+            result = dict(result)
+            result.setdefault("source", "provider")
             return result
         interval = min(_POLL_MAX_SECONDS, interval * 2)
-    return {"status": "failed", "error": f"视频轮询超时（>{timeout}s）"}
+    return {"status": "failed", "source": "timeout",
+            "error": f"视频轮询超时（>{timeout}s）"}
 
 
 async def _fetch_video(provider, task_id: str, video_dir: Path, shot: DramaShot) -> str:
@@ -1295,8 +1409,7 @@ async def _fetch_video(provider, task_id: str, video_dir: Path, shot: DramaShot)
     return ""
 
 
-async def _record_video_cost(drama_id: str, episode_id: str, owner_user_id: int | None,
-                             shot: DramaShot) -> None:
+async def _video_model_and_bill(shot: DramaShot):
     """视频成本：三个媒体调用点共用 `estimate_generation_cost`（W150）。
 
     - magpie/opendesign：按 `video_per_sec_by_model`/全局 `video_per_sec` 记 CNY；
@@ -1315,22 +1428,46 @@ async def _record_video_cost(drama_id: str, episode_id: str, owner_user_id: int 
     else:
         model = settings.DRAMA_VIDEO_MODEL or "video"
         bill = estimate_generation_cost("video", model, provider=provider, seconds=seconds)
-    for attempt in range(_DB_RETRIES):
+    return model, bill
+
+
+async def _record_video_usage(
+    drama_id: str, episode_id: str, owner_user_id: int | None, shot: DramaShot,
+    *, attempt: int, output_ok: bool, upstream_status: str | None = None,
+    terminal: bool = True, quality_ok: bool | None = None, bill=None,
+    reason: str = "",
+) -> None:
+    """W207：视频生成三态记账（成功与失败都写一行）。
+
+    写库失败只 warning——不能因为账本写不进去就吞掉「这一镜已出片/已失败」的结论；
+    SQLite 并发写 `database is locked` 时仍按原策略指数退避重试。
+    """
+    model, default_bill = await _video_model_and_bill(shot)
+    if bill is None and output_ok:
+        bill = default_bill
+    seconds = int(shot.duration_sec or 5)
+    for retry in range(_DB_RETRIES):
         try:
             async with get_session_factory()() as s:
-                await record_usage(
+                await record_media_generation(
                     s, drama_id=drama_id, episode_id=episode_id, stage="video",
-                    model=model, kind="video",
-                    calls=1, chars=seconds, cost_cny=bill.cost_cny,
-                    credits=bill.credits, cny_unknown=bill.cny_unknown,
-                    owner_user_id=owner_user_id,
+                    model=model, kind="video", bill=bill, output_ok=output_ok,
+                    upstream_status=upstream_status, quality_ok=quality_ok,
+                    terminal=terminal, attempt=attempt, object_type="shot",
+                    object_id=str(shot.id), owner_user_id=owner_user_id,
+                    calls=1, chars=seconds, reason=reason,
                 )
                 await s.commit()
             return
         except OperationalError as e:
-            if not _is_db_locked(e) or attempt >= _DB_RETRIES - 1:
-                raise
-            await asyncio.sleep(0.5 * (2 ** attempt))
+            if not _is_db_locked(e) or retry >= _DB_RETRIES - 1:
+                logger.warning("[drama] 视频记账失败 shot=%s: %s", shot.id, e)
+                return
+            await asyncio.sleep(0.5 * (2 ** retry))
+        except Exception as e:  # noqa: BLE001 - 记账异常不得改变生成结论
+            logger.warning("[drama] 视频记账异常 shot=%s: %s: %s",
+                           shot.id, type(e).__name__, e)
+            return
 
 
 def _is_db_locked(exc: OperationalError) -> bool:

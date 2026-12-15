@@ -17,8 +17,8 @@ from .usage import (
     DramaCostUnknownError,
     assert_image_cost_known,
     check_budget,
-    record_usage,
 )
+from .generation_accounting import next_attempt, record_media_generation
 from . import asset_states
 from . import precheck
 from .util import aspect_size, fit_image_to, jdump, jload, sha256_short, stable_hash
@@ -473,6 +473,49 @@ async def _load_assets(drama_id: str) -> dict[int, DramaAsset]:
     return await load_assets(drama_id)
 
 
+# ---------------------------------------------------------------------------
+# W205（契约 §A.3）：分镜提示词的「生成输出 / 人工稿」分离
+#   effective = override.strip() or AI 计算稿
+#   生成路径只写 image_prompt/video_prompt，永不写、永不清空 override
+# ---------------------------------------------------------------------------
+
+async def load_prompt_overrides(s, shot_id: int) -> tuple[str, str]:
+    """读本镜人工 override（列未建/为空都返回空串）。"""
+    from .content_versions import load_prompt_overrides as _load
+
+    return await _load(s, int(shot_id))
+
+
+def effective_prompt(ai_prompt: str, override: str | None) -> str:
+    """生效稿：人工 override 非空即权威稿。"""
+    text = str(override or "").strip()
+    return text or str(ai_prompt or "")
+
+
+async def record_prompt_version(
+    s, *, drama_id: str, shot_id: int, image_prompt: str,
+    video_prompt: str = "", task_id: str | None = None,
+) -> None:
+    """把当前生效稿记入内容版本（source=ai，同 hash 幂等，不写业务表）。
+
+    失败只 warning：版本审计不能拖垮出图。
+    """
+    from .content_versions import ContentError, append_content_version
+
+    try:
+        await append_content_version(
+            s, drama_id=drama_id, target_type="shot_prompts",
+            target_id=str(int(shot_id)),
+            content={"image_prompt": image_prompt, "video_prompt": video_prompt},
+            source="ai", task_id=task_id, locked=False, write_business=False,
+        )
+    except ContentError as e:
+        logger.info("[drama] 提示词版本未写入 shot=%s: %s", shot_id, e)
+    except Exception as e:  # noqa: BLE001
+        logger.warning("[drama] 提示词版本写入异常 shot=%s: %s: %s",
+                       shot_id, type(e).__name__, e)
+
+
 async def generate_shot_image(
     drama_id: str, owner_user_id: int | None, shot_id: int, project: DramaProject,
     seed_offset: int = 0,
@@ -543,10 +586,17 @@ async def generate_shot_image(
             f"{m.get('state_id') or 0}:{m.get('hash') or ''}" for m in manifest
         )
         seed = stable_hash(drama_id, shot.episode_id, shot.idx, ref_digest, seed_offset)
-        shot.image_prompt = prompt
+        shot.image_prompt = prompt          # AI 计算稿（永不写 override）
         shot.image_seed = seed
         shot.ref_manifest_json = jdump(manifest)
         shot.image_status = "pending"
+        # W205：人工 override 优先；AI 稿仍留在 image_prompt，供「回到 AI 稿」
+        img_override, vid_override = await load_prompt_overrides(s, shot.id)
+        prompt = effective_prompt(prompt, img_override)
+        await record_prompt_version(
+            s, drama_id=drama_id, shot_id=int(shot.id), image_prompt=prompt,
+            video_prompt=effective_prompt(shot.video_prompt or "", vid_override),
+        )
         await s.commit()
 
     if image_provider is None:
@@ -560,19 +610,53 @@ async def generate_shot_image(
     except DramaCostUnknownError as e:
         await _mark_shot_image_failed(shot_id, str(e))
         raise
+    image_model = getattr(image_provider, "model", "") or "image"
+    provider = str(getattr(image_provider, "provider", "") or "")
+    if provider == "libtv":
+        image_model = f"libtv:{image_model}"
+    async with factory() as s:
+        # W207：本次是「这镜第几次出图」——成功/失败记账必须用同一个 attempt
+        attempt = await next_attempt(
+            s, drama_id=drama_id, object_type="shot",
+            object_id=str(shot_id), kind="image",
+        )
     try:
         with media_gen_context(drama_id=drama_id, request_key=f"shot_{shot_id}", kind="shot"):
             data = await image_provider.generate(
                 prompt, aspect_ratio=aspect, ref_images=refs or None,
             )
     except Exception as e:  # noqa: BLE001
-        await _mark_shot_image_failed(shot_id, f"{type(e).__name__}: {e}")
+        error = f"{type(e).__name__}: {e}"
+        await _mark_shot_image_failed(shot_id, error)
+        # W207：上游失败也要落账（credits=0、refund 仅供对账），不允许账本 0 行
+        await _record_shot_image_outcome(
+            drama_id, shot_id, model=image_model, owner_user_id=owner_user_id,
+            attempt=attempt, output_ok=False, upstream_status="failed",
+            terminal=False, bill=None, reason=f"出图异常：{error}",
+        )
+        return
+    if not data:
+        await _mark_shot_image_failed(shot_id, "上游返回空产物")
+        await _record_shot_image_outcome(
+            drama_id, shot_id, model=image_model, owner_user_id=owner_user_id,
+            attempt=attempt, output_ok=False, upstream_status="failed",
+            terminal=False, bill=None, reason="上游返回空产物（0 字节）",
+        )
         return
 
     base = Path(settings.DATA_DIR) / "drama" / drama_id / "shots"
     base.mkdir(parents=True, exist_ok=True)
     path = base / f"shot_{shot_id}.png"
-    path.write_bytes(data)
+    try:
+        path.write_bytes(data)
+    except OSError as e:
+        await _mark_shot_image_failed(shot_id, f"产物落盘失败：{e}")
+        await _record_shot_image_outcome(
+            drama_id, shot_id, model=image_model, owner_user_id=owner_user_id,
+            attempt=attempt, output_ok=False, upstream_status="failed",
+            terminal=False, bill=None, reason=f"产物落盘失败：{type(e).__name__}: {e}",
+        )
+        return
     async with factory() as s:
         shot = await s.get(DramaShot, shot_id)
         if shot is None:
@@ -580,21 +664,47 @@ async def generate_shot_image(
         shot.image_path = str(path)
         shot.image_status = "ready"
         shot.error = None
-        image_model = getattr(image_provider, "model", "") or "image"
-        provider = str(getattr(image_provider, "provider", "") or "")
-        if provider == "libtv":
-            image_model = f"libtv:{image_model}"
         # W181：bill 来自出图前的预检（同一口径、含 override 审计），此处不再重算
-        await record_usage(
-            s, drama_id=drama_id, episode_id=shot.episode_id, stage="shots", model=image_model,
-            kind="image", calls=1, chars=1, owner_user_id=owner_user_id, bill=bill,
-        )
+        try:
+            await record_media_generation(
+                s, drama_id=drama_id, episode_id=shot.episode_id, stage="shots",
+                model=image_model, kind="image", bill=bill, output_ok=True,
+                object_type="shot", object_id=str(shot_id), attempt=attempt,
+                owner_user_id=owner_user_id, calls=1, chars=1,
+            )
+        except Exception as e:  # noqa: BLE001 - 记账失败不得吞掉已出的图
+            logger.warning("[drama] 分镜图记账失败 shot=%s: %s: %s",
+                           shot_id, type(e).__name__, e)
         await s.commit()
     # 后台归档，失败不影响出片（本地文件保留）
     archive_in_background(
         drama_id, "image", path, filename=path.name,
         on_key=lambda k: set_shot_key(shot_id, "image_key", k),
     )
+
+
+async def _record_shot_image_outcome(
+    drama_id: str, shot_id: int, *, model: str, owner_user_id: int | None,
+    attempt: int, output_ok: bool, upstream_status: str | None = None,
+    terminal: bool = False, bill=None, reason: str = "",
+) -> None:
+    """W207：分镜图失败的兜底记账（独立 session，失败只 warning，不影响失败标记）。"""
+    factory = get_session_factory()
+    try:
+        async with factory() as s:
+            shot = await s.get(DramaShot, shot_id)
+            await record_media_generation(
+                s, drama_id=drama_id, episode_id=(shot.episode_id if shot else None),
+                stage="shots", model=model, kind="image", bill=bill,
+                output_ok=output_ok, upstream_status=upstream_status,
+                object_type="shot", object_id=str(shot_id), attempt=attempt,
+                owner_user_id=owner_user_id, calls=1, chars=1,
+                terminal=terminal, reason=reason,
+            )
+            await s.commit()
+    except Exception as e:  # noqa: BLE001 - 账本写失败不能掩盖真实生成结论
+        logger.warning("[drama] 分镜图失败记账异常 shot=%s: %s: %s",
+                       shot_id, type(e).__name__, e)
 
 
 async def _mark_shot_image_failed(shot_id: int, error: str) -> None:

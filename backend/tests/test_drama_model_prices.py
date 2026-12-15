@@ -113,11 +113,15 @@ async def test_record_video_cost_uses_model_override(_isolate_data_dir, db_sessi
     shot = DramaShot(duration_sec=5)
 
     monkeypatch.setattr(cfgmod.settings, "DRAMA_VIDEO_MODEL", "opendesign/magi-2")
-    await video_mod._record_video_cost("d_price", "ep1", 1, shot)
+    await video_mod._record_video_usage(
+        "d_price", "ep1", 1, shot, attempt=1, output_ok=True,
+    )
 
     monkeypatch.setattr(cfgmod.settings, "DRAMA_VIDEO_MODEL",
                         "opendesign/doubao-seedance-2-5-flash-261115")
-    await video_mod._record_video_cost("d_price", "ep1", 1, shot)
+    await video_mod._record_video_usage(
+        "d_price", "ep1", 1, shot, attempt=2, output_ok=True,
+    )
 
     async with get_session_factory()() as s:
         rows = (await s.execute(

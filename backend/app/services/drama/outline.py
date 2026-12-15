@@ -383,6 +383,11 @@ async def persist_outline(
                 "_sources": sources,
             })
 
+        # W205：AI 落库同事务写内容版本（同 hash 幂等；人工锁定会抛 ContentLocked）
+        from .content_versions import record_ai_content
+        await record_ai_content(
+            s, drama_id=drama_id, target_type="project_outline", target_id=drama_id,
+        )
         raw = result.model_dump_json()
         cost = estimate_cost("llm", chars=len(raw))
         await record_usage(
