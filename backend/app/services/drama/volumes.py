@@ -21,7 +21,10 @@ from .prompts import (
     VOLUME_PROMPT,
     VOLUME_SYSTEM,
 )
+from pydantic import BaseModel, Field
+
 from .schemas import EpisodeOutlineBatch, VolumePlanResult
+from .llm_budget import chat_structured_for_stage
 from .usage import estimate_cost, record_usage
 from .util import jdump, jload
 
@@ -129,9 +132,12 @@ async def generate_volume_plan(
     last: Exception | None = None
     for attempt in range(len(_RETRY_DELAYS) + 1):
         try:
-            result = await llm.chat_structured(
-                prompt, VolumePlanResult, system_prompt=VOLUME_SYSTEM,
-                temperature=0.6, max_tokens=3000, max_retries=1,
+            # W188：卷纲同样走统一预算（截断升档；3000 会被长思考吃光）
+            result = await chat_structured_for_stage(
+                stage="volume_outline", llm=llm, prompt=prompt,
+                schema=VolumePlanResult, system_prompt=VOLUME_SYSTEM,
+                temperature=0.6, max_retries=1, drama_id=project.id,
+                owner_user_id=getattr(project, "owner_user_id", None),
             )
             if not (result.summary or "").strip():
                 raise ValueError("卷纲为空")
@@ -227,6 +233,125 @@ async def _prev_volume_state(drama_id: str, seq: int) -> str:
     return (last_ep.continuity_state_json or "(上一卷末状态未记录)")[:2000]
 
 
+class EpisodeOutlineRaw(BaseModel):
+    """集纲批的**宽松** schema（W201 P0）。
+
+    先用它接住模型响应，再抢救成 `EpisodeOutlineBatch`：模型偶发把
+    key_events/characters 输出成数字（0/1/2）、或把事件写成对象；直接按严格
+    schema 校验会连挂 3 次、整任务硬失败。抢救失败才带字段级纠偏重试。
+    """
+
+    volume_seq: int = 1
+    episodes: list[dict] = Field(default_factory=list)
+
+
+def _as_event_text(item) -> str | None:
+    """把「事件」项尽量还原成一句中文；数字无法还原（返回 None）。"""
+    if isinstance(item, str):
+        return item.strip() or None
+    if isinstance(item, dict):
+        for key in ("text", "event", "description", "beat", "name", "summary"):
+            value = item.get(key)
+            if isinstance(value, str) and value.strip():
+                return value.strip()
+        return None
+    return None
+
+
+def _map_character(item, names: list[str], prev_chars: list[str],
+                   *, one_based: bool) -> str | None:
+    """角色项：字符串直接用；数字按索引映射到角色名单/上一集角色。"""
+    if isinstance(item, str):
+        return item.strip() or None
+    if isinstance(item, int):
+        idx = item - 1 if one_based else item
+        if 0 <= idx < len(names):
+            return names[idx]
+        if 0 <= item < len(prev_chars):
+            return prev_chars[item]
+    return None
+
+
+def _is_one_based(items: list, names_len: int) -> bool:
+    """判断数字数组成员是 1-based 还是 0-based。
+
+    出现 0 必是 0-based；只有「没有 0 且最大下标超出 0-based 范围」才判 1-based
+    （否则 [1] 这种单元素数组会被误判，把「林晓」映射成「沈默」）。
+    """
+    nums = [x for x in items if isinstance(x, int)]
+    if not nums:
+        return False
+    if 0 in nums:
+        return False
+    return min(nums) >= 1 and max(nums) >= names_len
+
+
+def salvage_episode_outlines(
+    raw: EpisodeOutlineRaw, *, character_names: list[str],
+    prev_characters: list[str] | None = None,
+) -> tuple[EpisodeOutlineBatch | None, dict]:
+    """把集纲批的形状问题做**可逆**修复；返回 (结果, 留痕)。
+
+    留痕 `schema_salvaged` 会写进任务进度与日志：key_events/characters 各自
+    修复了多少项、有多少集无法修复。全部可修复才返回 batch；否则返回 None，
+    由调用方带字段级纠偏重试（而不是直接判死）。
+    """
+    prev_chars = list(prev_characters or [])
+    fixed_events = fixed_chars = 0
+    unfixable: list[str] = []
+    episodes: list[dict] = []
+    for i, item in enumerate(raw.episodes or []):
+        if not isinstance(item, dict):
+            unfixable.append(f"episodes[{i}] 不是对象")
+            continue
+        ep = dict(item)
+        for fld in ("logline", "conflict", "closing_hook"):
+            ep[fld] = ep.get(fld) if isinstance(ep.get(fld), str) else ""
+        raw_events = ep.get("key_events")
+        events: list[str] = []
+        if isinstance(raw_events, list):
+            for ev in raw_events:
+                text = _as_event_text(ev)
+                if text:
+                    events.append(text)
+                    if not isinstance(ev, str):
+                        fixed_events += 1
+        if raw_events and not events:
+            # 全是数字/无法还原的项：这一集无法抢救，交给纠偏重试
+            unfixable.append(f"episodes[{i}].key_events 无法还原（{str(raw_events)[:40]}）")
+        raw_chars = ep.get("characters")
+        chars: list[str] = []
+        if isinstance(raw_chars, list):
+            one_based = _is_one_based(raw_chars, len(character_names))
+            for ch in raw_chars:
+                name = _map_character(ch, character_names, prev_chars,
+                                      one_based=one_based)
+                if name:
+                    chars.append(name)
+                    if not isinstance(ch, str):
+                        fixed_chars += 1
+        ep["key_events"] = events
+        ep["characters"] = chars
+        episodes.append(ep)
+    trace = {
+        "schema_salvaged": True,
+        "fixed_key_events": fixed_events,
+        "fixed_characters": fixed_chars,
+        "unfixable": unfixable[:5],
+        "episodes": len(episodes),
+    }
+    if unfixable:
+        return None, trace
+    try:
+        batch = EpisodeOutlineBatch.model_validate(
+            {"volume_seq": int(raw.volume_seq or 1), "episodes": episodes}
+        )
+    except Exception as e:  # noqa: BLE001  抢救后仍不合法 → 交纠偏
+        trace["unfixable"] = [f"抢救后校验失败：{type(e).__name__}: {str(e)[:160]}"]
+        return None, trace
+    return batch, trace
+
+
 async def generate_episode_outlines(
     llm, project: DramaProject, volume: DramaVolume, episodes: list[DramaEpisode],
 ) -> EpisodeOutlineBatch:
@@ -243,17 +368,46 @@ async def generate_episode_outlines(
         characters_block=await _characters_block(project.id),
         prev_state=await _prev_volume_state(project.id, int(volume.seq)),
     )
+    # W201 P0：角色名单（抢救数字数组时按序号映射回名字）
+    character_names = [a.name for a in await _character_assets(project.id) if a.name]
+    prev_characters: list[str] = []
     last: Exception | None = None
+    correction = ""
     for attempt in range(len(_RETRY_DELAYS) + 1):
         try:
-            result = await llm.chat_structured(
-                prompt, EpisodeOutlineBatch, system_prompt=EPISODE_OUTLINE_SYSTEM,
-                temperature=0.6, max_tokens=8000, max_retries=1,
+            # W188：集纲同样走统一预算（8000 会让多集批被截断）
+            # W201 P0：先用宽松 schema 接住，再抢救形状（数字数组等）
+            raw = await chat_structured_for_stage(
+                stage="episode_outline", llm=llm,
+                prompt=prompt + correction,
+                schema=EpisodeOutlineRaw,
+                system_prompt=EPISODE_OUTLINE_SYSTEM,
+                temperature=0.6, max_retries=1, drama_id=project.id,
+                owner_user_id=getattr(project, "owner_user_id", None),
             )
+            result, trace = salvage_episode_outlines(
+                raw, character_names=character_names,
+                prev_characters=prev_characters,
+            )
+            if result is None:
+                raise ValueError(
+                    "集纲字段无法抢救："
+                    + "；".join(trace.get("unfixable") or [])[:400]
+                )
+            if trace.get("fixed_key_events") or trace.get("fixed_characters"):
+                logger.warning(
+                    "[drama] 集纲 schema_salvaged 卷=%s fixed_events=%d "
+                    "fixed_characters=%d（已可继续，不判死）",
+                    volume.seq, trace.get("fixed_key_events"),
+                    trace.get("fixed_characters"),
+                )
+            if any((ep.characters for ep in result.episodes)):
+                prev_characters = list(result.episodes[-1].characters or [])
             result.volume_seq = int(volume.seq)
             return result
         except Exception as e:  # noqa: BLE001
             last = e
+            correction = _episode_outline_correction(e)
             if attempt >= len(_RETRY_DELAYS):
                 break
             logger.warning("[drama] 集纲生成失败（第 %d 次重试）卷=%s: %s: %s",
@@ -262,6 +416,31 @@ async def generate_episode_outlines(
             await asyncio.sleep(_RETRY_DELAYS[attempt])
     assert last is not None
     raise RuntimeError(f"集纲生成失败：{type(last).__name__}: {last}")
+
+
+async def _character_assets(drama_id: str) -> list[DramaAsset]:
+    factory = get_session_factory()
+    async with factory() as s:
+        rows = (await s.execute(
+            select(DramaAsset).where(
+                DramaAsset.drama_id == drama_id, DramaAsset.kind == "character",
+            ).order_by(DramaAsset.id)
+        )).scalars().all()
+    return list(rows)
+
+
+def _episode_outline_correction(err: Exception) -> str:
+    """集纲字段级纠偏（沿用 outline 的通用解析，补集纲专属硬规则）。"""
+    from .outline import _format_validation_issues
+
+    issues = _format_validation_issues(err) or [f"- {str(err)[:300]}"]
+    return (
+        "\n\n【格式纠正：集纲字段不合法，请逐条修正后重新输出完整 JSON】\n"
+        + "\n".join(issues[:10])
+        + "\n硬规则：key_events 必须是中文字符串数组（禁止 0/1/2 之类的序号/数字），"
+        "characters 必须是角色名单里的名字（禁止 0/1/2 或资产 id），"
+        "每集必须有 logline/conflict/key_events/closing_hook/characters 五个字段。"
+    )
 
 
 def _degraded_outline(ep: DramaEpisode, volume: DramaVolume) -> dict:

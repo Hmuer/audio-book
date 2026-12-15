@@ -20,11 +20,15 @@ from ...core.config import settings
 from ...db.models import DramaAsset, DramaEpisode, DramaProject, DramaShot, DramaVolume
 from ...db.session import get_session_factory
 from . import facts as facts_mod
+from pydantic import BaseModel
+
 from . import precheck
+from . import text_lint
 from . import model_capabilities as cap_mod
 from . import shot_language as lang_mod
 from .prompts import CAMERA_MAP, EMOTION_MAP, SHOT_SIZES, SCRIPT_PROMPT, SCRIPT_SYSTEM
 from .schemas import ScriptResult, script_max_shots, validate_script_result
+from .llm_budget import chat_structured_for_stage
 from .usage import check_budget, estimate_cost, record_usage
 from .util import jdump, jload
 
@@ -212,7 +216,7 @@ def merge_shots_to_scenes(result, *, character_ids: set[int] | None = None,
         })
         offset = 0
         line_offset = 0
-        for part_dur, part_lines in zip(parts, buckets):
+        for part_no, (part_dur, part_lines) in enumerate(zip(parts, buckets), start=1):
             normalized = lang_mod.slice_language(
                 base, offset, offset + part_dur,
                 line_offset=line_offset, part_line_count=len(part_lines),
@@ -222,7 +226,9 @@ def merge_shots_to_scenes(result, *, character_ids: set[int] | None = None,
             line_offset += len(part_lines)
             out.append(MergedShot(
                 scene_no=members[0].scene_no,
-                scene_desc=(desc or "")[:1024],
+                scene_desc=_part_scene_desc(
+                    desc, normalized, part_no, len(parts), offset, part_dur,
+                ),
                 asset_ids=list(assets),
                 scene_asset_id=scene_asset_id,
                 emotion=emotion,
@@ -231,7 +237,81 @@ def merge_shots_to_scenes(result, *, character_ids: set[int] | None = None,
                 lines=part_lines,
                 **_language_columns(normalized, entry),
             ))
+    _enforce_distinct_descs(out)
     return out
+
+
+def _enforce_distinct_descs(shots: list) -> int:
+    """W201 P1：拆段**之后**再查一遍同场相邻镜描述重复（阈值 0.9）。
+
+    生成期的 `_dedupe_shot_descs` 只看得见 LLM 原始 shots，拆段新产生的重复
+    它管不到（20 集试跑 22/82 镜重复就是这么漏的）。这里做确定性兜底：
+    命中就补「本镜独有」标记（机位/时长/镜号），仍不够就再加镜号前缀，
+    保证相邻段文本必然可区分；不花任何 LLM 费用。
+    """
+    from . import text_lint
+
+    fixed = 0
+    for i in range(1, len(shots)):
+        prev, cur = shots[i - 1], shots[i]
+        if not (getattr(cur, "scene_no", None)
+                and cur.scene_no == getattr(prev, "scene_no", None)):
+            continue
+        desc = cur.scene_desc or ""
+        if text_lint.similarity(desc, prev.scene_desc or "") < text_lint.DUP_DESC_RATIO:
+            continue
+        tag = (f"（本镜独有：{cur.scene_no}-{i + 1}｜{cur.camera_move}"
+               f"｜{cur.duration_sec}s）")
+        cur.scene_desc = (desc[:900] + tag)[:1024]
+        if text_lint.similarity(cur.scene_desc, prev.scene_desc or "") >= 0.9:
+            cur.scene_desc = (f"【镜{i + 1}】{desc}"[:900] + tag)[:1024]
+        fixed += 1
+    if fixed:
+        logger.warning("[drama] 拆段描述仍重复，已确定性改写 %d 镜", fixed)
+    return fixed
+
+
+def _part_scene_desc(base: str, normalized: dict, part_no: int, total: int,
+                     offset: int, part_dur: int) -> str:
+    """W195 缺陷1：同场拆段时给每段一个**可区分的** scene_desc 前缀。
+
+    旧实现把整场场景描述原样复制到每一段（13 镜里 4 镜与前一镜一字不差，
+    出图会得到几乎相同的两张图）。这里从切窗后的镜头语言里取「本段景别/
+    机位/动作焦点/时间窗」，保证相邻段文本必然不同；窗口内确实没有新动作时
+    写「延续前段动作」，仍然是可读的真实信息，不编造。
+    """
+    base = (base or "")[:900]
+    if total <= 1:
+        return (base or "")[:1024]
+    # 拆段后不能整段复制同场正文（否则相似度 >0.9，出图两张一样）：
+    # 只保留前 ~60% 作为场景锚点（至少 24 字），其余由本段机位/景别/焦点承担差异。
+    # W201：锚点固定 ≤40 字（20 集实测算 60% 锚点仍有 0.94–0.95 相似度，
+    # 长场景正文占比重太大）；其余由本段机位/景别/焦点承担差异。
+    anchor_len = min(40, max(24, int(len(base) * 0.25)))
+    anchor_text = base[:anchor_len] + ("…" if len(base) > anchor_len else "")
+    route = (normalized.get("shotSizeRoute") or [{}])[0] or {}
+    size = str(route.get("shotSize") or "")
+    purpose = str(route.get("purpose") or "")
+    camera = str((normalized.get("cameraPlan") or {}).get("cameraMove") or "static")
+    actions = "；".join(
+        str(b.get("text") or "") for b in (normalized.get("characterAction") or [])
+    )
+    # 首段与续段用**不同措辞**开头（"本场开场镜" vs "同场续镜"），
+    # 保证即使切窗后景别/机位相同，文本也不是同一句话。
+    if part_no == 1:
+        head = f"【本场开场镜｜0–{part_dur}秒"
+    else:
+        head = f"【同场续镜{part_no}/{total}｜{offset}–{offset + part_dur}秒"
+    if size:
+        head += f"｜{size}"
+    if camera and camera != "static":
+        head += f"｜机位{camera}"
+    if purpose:
+        head += f"｜{purpose}"
+    head += "】"
+    tail = (f"；本段焦点：{actions[:40]}" if actions
+            else "；本段延续前段动作，不重复上一镜构图")
+    return (head + anchor_text + tail)[:1024]
 
 
 def _scene_language_base(entry: dict, members: list, duration: int, lines: list,
@@ -601,6 +681,140 @@ async def load_project_context(drama_id: str) -> dict:
     }
 
 
+#: 句末标点（同人碎片合并的判据）
+_LINE_TERMINAL = ("。", "！", "？", "…", "!", "?", "」", "』", "”", "\"")
+
+
+def repair_line_attribution(result, characters: list[DramaAsset] | None) -> dict:
+    """W195 缺陷2/3 的确定性修复（不花 LLM 钱，能修就修，修不了留给体检纠偏）。
+
+    ① `speaker=0` 且文本以「角色名：」开头的行 → 绑回该角色并去掉名字前缀；
+    ② 同一说话人的相邻行：当前行 <4 字，或上一行没有收尾标点 → 合并成一句。
+    """
+    name_to_id = {
+        str(a.name or "").strip(): int(a.id)
+        for a in (characters or [])
+        if str(a.name or "").strip()
+    }
+    stats = {"bound": 0, "merged": 0}
+    for shot in (getattr(result, "shots", None) or []):
+        lines = list(getattr(shot, "lines", None) or [])
+        # ① 名字前缀绑定
+        for ln in lines:
+            text = str(getattr(ln, "text", "") or "").strip()
+            if int(getattr(ln, "speaker_asset_id", 0) or 0) != 0 or not text:
+                continue
+            for name, aid in sorted(name_to_id.items(), key=lambda kv: -len(kv[0])):
+                for sep in ("：", ":"):
+                    if text.startswith(name + sep):
+                        ln.speaker_asset_id = aid
+                        ln.text = text[len(name) + 1:].strip()
+                        stats["bound"] += 1
+                        break
+                else:
+                    continue
+                break
+        # ② 同人碎片合并
+        merged: list = []
+        for ln in lines:
+            spk = int(getattr(ln, "speaker_asset_id", 0) or 0)
+            text = str(getattr(ln, "text", "") or "").strip()
+            if text and spk and merged:
+                prev = merged[-1]
+                prev_spk = int(getattr(prev, "speaker_asset_id", 0) or 0)
+                prev_text = str(getattr(prev, "text", "") or "").strip()
+                if spk == prev_spk and (
+                    len(text) < 4 or not prev_text.endswith(_LINE_TERMINAL)
+                ):
+                    prev.text = (prev_text + text)[:120]
+                    stats["merged"] += 1
+                    continue
+            merged.append(ln)
+        if merged:
+            shot.lines = merged
+    if stats["bound"] or stats["merged"]:
+        logger.info("[drama] 台词归属确定性修复 bound=%d merged=%d",
+                    stats["bound"], stats["merged"])
+    return stats
+
+
+class _SceneDescRewrite(BaseModel):
+    """W195：给单个分镜重写场景描述（只要一个字段，省 token）。"""
+
+    scene_desc: str = ""
+
+
+async def _dedupe_shot_descs(
+    llm, result, project, *, idx: int, characters: list[DramaAsset] | None = None,
+    episode_id: str | None = None, owner_user_id: int | None = None,
+) -> int:
+    """同场相邻镜 scene_desc 相似度 >0.9 → 让模型换机位/焦点重写该镜（最多 2 次）。
+
+    命中率低（正常生成本来就该不同），但一旦重复会直接导致两张几乎相同的图，
+    所以用纠偏提示单独修，成本只有一次小调用；仍重复只告警不阻断。
+    """
+    from . import text_lint
+
+    shots = list(getattr(result, "shots", None) or [])
+    cast = "、".join(a.name for a in (characters or []) if a.name)[:200]
+    rewrites = 0
+    for i in range(1, len(shots)):
+        prev, cur = shots[i - 1], shots[i]
+        if not (getattr(cur, "scene_no", None)
+                and getattr(cur, "scene_no", None) == getattr(prev, "scene_no", None)):
+            continue
+        if text_lint.similarity(getattr(cur, "scene_desc", ""),
+                                getattr(prev, "scene_desc", "")) < text_lint.DUP_DESC_RATIO:
+            continue
+        for attempt in range(2):
+            prompt = (
+                "你在给一部中文漫剧写分镜场景描述。同一场戏被拆成多个镜头，"
+                f"但第{int(cur.idx or i + 1)}镜与第{int(prev.idx or i)}镜的描述几乎一样，"
+                "出图会得到两张相同的画面。请**只重写当前这一镜**的场景描述：\n"
+                f"- 同场原文：{getattr(cur, 'scene_desc', '')[:600]}\n"
+                f"- 上一镜描述（不可重复）：{getattr(prev, 'scene_desc', '')[:400]}\n"
+                f"- 当前角色：{cast or '（见分镜）'}\n"
+                "要求：换一个机位或景别（近景/特写/过肩/俯拍等），并写明本镜的画面焦点"
+                "（谁在做什么、看向哪里）；60–160 字；只输出 JSON "
+                '{"scene_desc": "..."}；不要复述上一镜的句子。'
+            )
+            if attempt:
+                prompt += (
+                    "\n\n【格式纠正】上一次重写仍然与前镜高度相似，请彻底换机位与焦点，"
+                    "不要保留原句。"
+                )
+            try:
+                out = await chat_structured_for_stage(
+                    stage="script", llm=llm, prompt=prompt,
+                    schema=_SceneDescRewrite,
+                    system_prompt="你是分镜师，只输出 JSON。",
+                    temperature=0.8, max_retries=1,
+                    drama_id=str(getattr(project, "id", "") or ""),
+                    episode_id=episode_id, owner_user_id=owner_user_id,
+                )
+                new_desc = str(getattr(out, "scene_desc", "") or "").strip()
+                if (new_desc and text_lint.similarity(
+                        new_desc, getattr(prev, "scene_desc", "")) < text_lint.DUP_DESC_RATIO):
+                    cur.scene_desc = new_desc[:1024]
+                    stats_ok = True
+                    rewrites += 1
+                    logger.info("[drama] 分镜描述重复已重写 shot=%s（第 %d 次）",
+                                cur.idx, attempt + 1)
+                    break
+            except Exception as e:  # noqa: BLE001  重写失败不阻断剧本
+                logger.warning("[drama] 分镜描述重写失败 shot=%s: %s: %s",
+                               cur.idx, type(e).__name__, e)
+                break
+        else:
+            logger.warning("[drama] 分镜描述去重 2 次仍重复（放行并留痕）shot=%s",
+                           getattr(cur, "idx", "?"))
+    return rewrites
+
+
+#: 文本体检（W195）纠偏重试上限
+_TEXT_LINT_RETRY_LIMIT = 2
+
+
 async def generate_script(
     llm, project: DramaProject, idx: int, prev_summary: str, *,
     outline: dict | None = None,
@@ -613,11 +827,131 @@ async def generate_script(
     owner_user_id: int | None = None,
     allow_director: bool = True,
 ) -> ScriptResult:
-    """LLM 生成 ⑤；结构 / 引用完整性校验失败自动重试 2 次（2s/8s）。
+    """LLM 生成 ⑤（外层）：单轮生成 + **文本体检纠偏**（W195）。
 
     `allow_director=False` 供 season_text 使用：显式跳过 GVLM 导演增强，
     保证全季纯文本编排不产生任何积分消耗（contracts.md §1）。
     """
+    characters = characters or []
+    quality = ""
+    result: ScriptResult | None = None
+    for round_no in range(_TEXT_LINT_RETRY_LIMIT + 1):
+        result = await _generate_script_once(
+            llm, project, idx, prev_summary,
+            outline=outline, characters=characters, scenes=scenes, props=props,
+            prev_hook=prev_hook, context=context, episode_id=episode_id,
+            owner_user_id=owner_user_id, allow_director=allow_director,
+            quality_correction=quality,
+        )
+        issues = text_lint.lint_result(
+            result, list(characters or []) + list(scenes or []) + list(props or []),
+            episode_idx=int(result.idx or idx),
+            target_duration_sec=int(getattr(project, "duration_target_sec", 0) or 0) or None,
+        )
+        blocking = [i for i in issues if i.get("level") == "block"]
+        # W201 P1：台词密度靠 prompt 预算 + lint 观测（不额外重跑整集，
+        # 否则每集多花一次剧本调用；实测 prompt 规则已能把 90s 集拉到 219–364 字）
+        sparse_ep = [
+            i for i in issues
+            if i.get("code") == "dialogue_sparse"
+            and (i.get("detail") or {}).get("scope") == "episode"
+        ]
+        if sparse_ep:
+            logger.warning(
+                "[drama] 台词密度不足（留痕，不重跑）第%d集：%s",
+                int(result.idx or idx), sparse_ep[0]["message"][:180],
+            )
+        if not blocking:
+            break
+        codes = sorted({i["code"] for i in blocking})
+        if round_no >= _TEXT_LINT_RETRY_LIMIT:
+            logger.warning(
+                "[drama] 台词归属体检仍剩 %d 条 block（已重试 %d 次，放行并留痕）"
+                "第%d集 codes=%s",
+                len(blocking), round_no, int(result.idx or idx), codes,
+            )
+            break
+        quality = text_lint.correction_hint(issues, hard=round_no >= 1)
+        if episode_id:
+            await _record_script_retry_usage(
+                project.id, episode_id, owner_user_id,
+                chars=len(quality) + 2000, reason="text_lint",
+            )
+        logger.warning(
+            "[drama] 文本体检 block=%d（第 %d 次纠偏重试，第%d集）codes=%s",
+            len(blocking), round_no + 1, int(result.idx or idx), codes,
+        )
+    return result
+
+
+class _CarryOverRewrite(BaseModel):
+    """W201 P2：只重写 carry_over 一个字段，便宜且不动其它文本。"""
+
+    carry_over: str = ""
+
+
+async def _rewrite_carry_over(
+    llm, result, prev_hook: str, *, project, idx: int,
+    episode_id: str | None = None, owner_user_id: int | None = None,
+) -> int:
+    """跨集承接断裂/复读时，单独重写 carry_over（最多 2 次）。"""
+    from . import text_lint
+
+    if not (prev_hook or "").strip():
+        return 0
+    carry = str(getattr(result, "carry_over", "") or "").strip()
+    hint = text_lint.beat_correction(prev_hook, carry)
+    if not hint:
+        return 0
+    base = (
+        "你在写中文漫剧的分集承接。请只重写本集的开场承接 carry_over。\n"
+        f"- 上一集结尾钩子：{prev_hook[:400]}\n"
+        f"- 本集现有 carry_over（不合格）：{carry[:400]}\n"
+        f"- 本集梗概：{str(getattr(result, 'synopsis', '') or '')[:300]}\n"
+        "要求：承接上一集钩子的同一事件、同一时间、同一地点并推进一小步；"
+        "不要逐字复述；80–200 字；只输出 JSON {\"carry_over\": \"...\"}。"
+    )
+    for attempt in range(2):
+        prompt = base + (hint if attempt == 0 else hint + "\n\n【第 2 次纠正】仍不合格，请彻底换表达。")
+        try:
+            out = await chat_structured_for_stage(
+                stage="script", llm=llm, prompt=prompt, schema=_CarryOverRewrite,
+                system_prompt="你是分集编剧，只输出 JSON。",
+                temperature=0.8, max_retries=1,
+                drama_id=str(getattr(project, "id", "") or ""),
+                episode_id=episode_id, owner_user_id=owner_user_id,
+            )
+        except Exception as e:  # noqa: BLE001  重写失败不阻断
+            logger.warning("[drama] carry_over 重写失败 ep=%s: %s: %s",
+                           (episode_id or "")[:8], type(e).__name__, e)
+            return 0
+        new = str(getattr(out, "carry_over", "") or "").strip()
+        if new and not text_lint.beat_correction(prev_hook, new):
+            result.carry_over = new[:500]
+            logger.info("[drama] carry_over 已重写（第 %d 次）ep=%s", attempt + 1,
+                        (episode_id or "")[:8])
+            return 1
+    logger.warning("[drama] carry_over 两次重写仍不合格（放行并留痕）ep=%s",
+                   (episode_id or "")[:8])
+    return 0
+
+
+async def _generate_script_once(
+    llm, project: DramaProject, idx: int, prev_summary: str, *,
+    outline: dict | None = None,
+    characters: list[DramaAsset] | None = None,
+    scenes: list[DramaAsset] | None = None,
+    props: list[DramaAsset] | None = None,
+    prev_hook: str = "",
+    context: dict | None = None,
+    episode_id: str | None = None,
+    owner_user_id: int | None = None,
+    allow_director: bool = True,
+    quality_correction: str = "",
+) -> ScriptResult:
+    """单轮生成（结构/引用校验失败自动重试 2 次）。外层 `generate_script` 再按
+    文本体检（W195）补纠偏重试。"""
+
     characters = characters or []
     scenes = scenes or []
     props = props or []
@@ -634,17 +968,35 @@ async def generate_script(
     correction = ""
     precheck_retries = 0
     for attempt in range(len(_RETRY_DELAYS) + 1):
-        prompt_now = prompt + correction
+        prompt_now = prompt + quality_correction + correction
         try:
-            result = await llm.chat_structured(
-                prompt_now,
-                ScriptResult,
+            # W188：预算 32768 + 截断升档 65536；剧本 JSON 比大纲更大，
+            # 8000 必然被"先长思考再输出"的网关截断。
+            result = await chat_structured_for_stage(
+                stage="script",
+                llm=llm,
+                prompt=prompt_now,
+                schema=ScriptResult,
                 system_prompt=SCRIPT_SYSTEM,
                 temperature=0.7,
-                max_tokens=8000,
                 max_retries=1,
+                drama_id=str(getattr(project, "id", "") or ""),
+                episode_id=episode_id,
+                owner_user_id=owner_user_id,
             )
             result.idx = int(result.idx or idx)
+            # W195：先做**确定性**修复（廉价、不额外花钱），再交给校验/体检
+            repair_line_attribution(result, characters)
+            # W195 缺陷1：同场相邻镜描述重复 → 带纠偏提示重写（最多 2 次）
+            await _dedupe_shot_descs(
+                llm, result, project, idx=idx, characters=characters,
+                episode_id=episode_id, owner_user_id=owner_user_id,
+            )
+            # W201 P2：跨集承接断裂/复读 → 单独重写 carry_over
+            await _rewrite_carry_over(
+                llm, result, prev_hook, project=project, idx=idx,
+                episode_id=episode_id, owner_user_id=owner_user_id,
+            )
             # 老项目没有项目级资产清单时无法做引用校验（API 层已拦截 script 提交）
             if char_ids or scene_ids or prop_ids:
                 validate_script_result(
@@ -1116,7 +1468,28 @@ async def persist_script(
             owner_user_id=owner_user_id,
         )
         await s.commit()
+    # W195：落库后跑一遍文本级体检，结果写进集 risk_warn_json 与任务 progress。
+    # 体检失败绝不影响剧本落库（只留日志）。
+    await lint_after_persist(drama_id, episode_id)
     return len(rows)
+
+
+async def lint_after_persist(drama_id: str, episode_id: str) -> dict | None:
+    """剧本落库后跑文本体检并落库（W195）；失败只告警。"""
+    try:
+        result = await text_lint.lint_episode_db(drama_id, episode_id)
+        summary = await text_lint.persist_lint(
+            drama_id, episode_id, result.get("issues") or [],
+        )
+        logger.info(
+            "[drama] 文本体检 ep=%s total=%d block=%d warn=%d",
+            episode_id[:8], summary["total"], summary["block"], summary["warn"],
+        )
+        return summary
+    except Exception as e:  # noqa: BLE001  体检只是观测，不能阻断剧本
+        logger.warning("[drama] 文本体检失败（不影响剧本）ep=%s: %s: %s",
+                       episode_id[:8], type(e).__name__, e)
+        return None
 
 
 async def previous_hook(drama_id: str, idx: int) -> str:

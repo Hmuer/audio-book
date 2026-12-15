@@ -2559,6 +2559,10 @@ _EDITABLE_SETTINGS = {
         "int", "AI漫剧",
         "全季文本编排 LLM token 预算（0=不限；到点暂停任务，可调大后续跑）",
     ),
+    "DRAMA_LLM_MAX_TOKENS": (
+        "int", "AI漫剧",
+        "文本阶段单次 LLM max_tokens（默认 32768；截断时自动升档 65536 重试一次）",
+    ),
 }
 
 # 只读字段（展示用，不可通过 API 修改）

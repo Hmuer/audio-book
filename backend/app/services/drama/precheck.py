@@ -44,6 +44,56 @@ def image_bytes_ok(data: bytes | None) -> bool:
     return data.startswith(_PNG) or data.startswith(_JPEG)
 
 
+def image_dimensions(data: bytes | None) -> tuple[int, int] | None:
+    """从 PNG/JPEG 字节头读 (width, height)；读不出返回 None（当作损坏）。"""
+    if not data:
+        return None
+    try:
+        if data.startswith(_PNG):
+            import struct
+            # 8 字节魔数 + 4 字节长度 + "IHDR" + 4+4 宽高（大端）
+            if len(data) < 24 or data[12:16] != b"IHDR":
+                return None
+            width, height = struct.unpack(">II", data[16:24])
+        elif data.startswith(_JPEG):
+            idx = 2
+            while idx + 9 < len(data):
+                if data[idx] != 0xFF:
+                    idx += 1
+                    continue
+                marker = data[idx + 1]
+                if marker in (0xD8, 0xD9):
+                    idx += 2
+                    continue
+                seg_len = int.from_bytes(data[idx + 2:idx + 4], "big")
+                if marker in (0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7,
+                              0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF):
+                    height = int.from_bytes(data[idx + 5:idx + 7], "big")
+                    width = int.from_bytes(data[idx + 7:idx + 9], "big")
+                    break
+                idx += 2 + max(2, seg_len)
+            else:
+                return None
+        else:
+            return None
+    except (IndexError, ValueError):
+        return None
+    if width <= 0 or height <= 0:
+        return None
+    return int(width), int(height)
+
+
+def first_frame_dimensions(path: str | None) -> tuple[int, int] | None:
+    """首帧图的尺寸（读文件头，不依赖 ffprobe；失败返回 None）。"""
+    if not path:
+        return None
+    try:
+        head = Path(path).open("rb").read(64 * 1024)
+    except OSError:
+        return None
+    return image_dimensions(head)
+
+
 def first_frame_state(path: str | None) -> str:
     """首帧文件状态：missing / not_image / ok（读取失败按 missing）。"""
     if not path:
@@ -237,12 +287,18 @@ def check_before_video(
     if state == "missing":
         issues.append(_issue(
             where, "g2_first_frame_missing", "L0",
-            "首帧文件不存在（或不可读），图生视频无法提交",
+            "首帧缺失：缺图不得走纯文生（HappyWan 纯文生质量最差），请先补首帧",
         ))
     elif state == "not_image":
         issues.append(_issue(
             where, "g2_first_frame_not_image", "L0",
             "首帧不是有效 PNG/JPEG（魔数不符），无法解码",
+        ))
+    elif first_frame_dimensions(first_frame_path) is None:
+        # W190：魔数对但尺寸读不出（截断/损坏）同样不能交给上游
+        issues.append(_issue(
+            where, "g2_first_frame_unreadable_size", "L0",
+            "首帧图读不出尺寸（文件可能损坏），图生视频无法提交",
         ))
 
     if not str(video_prompt or "").strip():

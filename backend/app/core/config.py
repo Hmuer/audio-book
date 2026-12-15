@@ -565,6 +565,10 @@ class Settings(BaseSettings):
     DRAMA_IMAGE_PROVIDER: str = "magpie"
     DRAMA_VIDEO_PROVIDER: str = "magpie"
     LIBTV_CLI_PATH: str = "/root/.libtv/libtv"
+    # 文本阶段 LLM 的单次 max_tokens 上限（W188）：magpie group/book → 千帆
+    # deepseek-v4.1-flash 会先产长思考，8000 会让大纲/剧本被截断（finish_reason=length）。
+    # 32768 ≈ 实测需要（5–6k）的 4–6 倍余量；升档逻辑见 services/drama/llm_budget.py。
+    DRAMA_LLM_MAX_TOKENS: int = 32768
     LIBTV_IMAGE_MODEL: str = "General Image 3"   # 必须是 CLI 的 modelName 显示名
     LIBTV_VIDEO_MODEL: str = "HappyWan"
     LIBTV_IMAGE_QUALITY: str = "1K"        # 开发调试期最低画质（省钱）

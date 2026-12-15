@@ -126,26 +126,40 @@ class LibTVVideoProvider(BaseVideoProvider):
     ) -> str:
         if not self.drama_id:
             raise LibTVCliError("LibTV 视频通道需要 drama 项目上下文")
+        # W190 fail-closed：**无有效首帧一律拒绝**，绝不静默降级为纯文生。
+        # LibTV Arena 实测 HappyWan 参考生视频第 1（71.7%）、纯文生倒数第 1（41.2%）。
+        # 这里的检查放在 ensure_project_uuid 之前：不建画布、不建节点、不产生任何上游动作。
+        frame_path = str(image_path or "").strip()
+        if not frame_path:
+            raise LibTVCliError(
+                "HappyWan 无首帧会走纯文生且质量最差（Arena 纯文生榜倒数第一），"
+                "已拒绝提交：本镜缺少首帧图（请先用 ensure_first_frame 补首帧）"
+            )
+        if not Path(frame_path).is_file():
+            raise LibTVCliError(
+                f"HappyWan 无首帧会走纯文生且质量最差，已拒绝提交：首帧文件不存在（{frame_path}）"
+            )
+        width, height = await asyncio.to_thread(_probe_size, frame_path)
+        if int(width) <= 0 or int(height) <= 0:
+            raise LibTVCliError(
+                f"HappyWan 无首帧会走纯文生且质量最差，已拒绝提交：首帧图读不出尺寸（{frame_path}）"
+            )
         project_uuid = await ensure_project_uuid(self.drama_id)
         work = Path(tempfile.mkdtemp(prefix="libtv_vid_"))
         try:
-            ref_name = ""
-            ratio = "9:16"
-            if image_path and Path(image_path).is_file():
-                width, height = await asyncio.to_thread(_probe_size, image_path)
-                ratio = _ratio_for(width, height)
-                w, h = aspect_size(ratio)
-                fitted = await asyncio.to_thread(
-                    fit_image_to, Path(image_path).read_bytes(), w, h,
-                )
-                digest = hashlib.sha256(fitted).hexdigest()[:12]
-                ref_name = f"ab_ref_{digest}_{uuid.uuid4().hex[:6]}"
-                ref_path = work / f"ref_{digest}.png"
-                ref_path.write_bytes(fitted)
-                await run_libtv(
-                    ["upload", ref_name, "-f", str(ref_path), "-p", project_uuid],
-                    timeout=180,
-                )
+            ratio = _ratio_for(width, height)
+            w, h = aspect_size(ratio)
+            fitted = await asyncio.to_thread(
+                fit_image_to, Path(frame_path).read_bytes(), w, h,
+            )
+            digest = hashlib.sha256(fitted).hexdigest()[:12]
+            ref_name = f"ab_ref_{digest}_{uuid.uuid4().hex[:6]}"
+            ref_path = work / f"ref_{digest}.png"
+            ref_path.write_bytes(fitted)
+            await run_libtv(
+                ["upload", ref_name, "-f", str(ref_path), "-p", project_uuid],
+                timeout=180,
+            )
 
             node_name = new_node_name("ab_vid", self.drama_id or "", idem_key or "")
             args = [
@@ -157,9 +171,9 @@ class LibTVVideoProvider(BaseVideoProvider):
                 "-s", f"resolution={settings.LIBTV_VIDEO_RESOLUTION or '480P'}",
                 "--prompt", prompt,
             ]
-            if ref_name:
-                # 带首帧入边必须切「首帧生视频」；happywan 实测模式名 frames2video
-                args += ["-s", "modeType=frames2video", "--left", ref_name]
+            # 带首帧入边必须切「首帧生视频」；happywan 实测模式名 frames2video
+            # （W190 之后走到这里必然有首帧，不存在纯文生分支）
+            args += ["-s", "modeType=frames2video", "--left", ref_name]
             # 关键：只建节点，不带 --run（此时不产生费用）
             await run_libtv(args, timeout=180)
         finally:

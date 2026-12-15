@@ -62,6 +62,7 @@ class MockLLMProvider(BaseLLMProvider):
         max_tokens: int = 8000,
         use_fast_model: bool = False,
         max_retries: int = 3,
+        usage_sink=None,
     ) -> T:
         self.calls.append({"prompt": prompt, "schema": output_schema.__name__})
 
@@ -505,7 +506,7 @@ class MockLLMProvider(BaseLLMProvider):
                 "index": [{"seq": seq + 1, "title": "下一卷"}],
             })
 
-        if schema_name == "EpisodeOutlineBatch":
+        if schema_name in ("EpisodeOutlineBatch", "EpisodeOutlineRaw"):
             import re as _re
             m = _re.search(r"第 (\d+)[–-](\d+) 集", prompt)
             first = int(m.group(1)) if m else 1

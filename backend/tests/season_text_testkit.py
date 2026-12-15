@@ -19,6 +19,7 @@ from backend.app.services.drama.schemas import (
     SceneBlock,
     SceneSpec,
     ScriptResult,
+    ShotLine,
     ShotSpec,
     VolumePlanResult,
 )
@@ -81,20 +82,35 @@ class FakeLLM:
                 summary=f"第 {seq} 卷：主角在规则夹缝中站稳脚跟，并发现考试院背后的更大阴谋。",
                 index=[],
             )
-        if name == "EpisodeOutlineBatch":
+        if name == "_SceneDescRewrite":
+            # W201：拆镜描述去重（返回唯一文本，避免同场重复）
+            n = len(getattr(self, "desc_rewrite_calls", [])) + 1
+            if not hasattr(self, "desc_rewrite_calls"):
+                self.desc_rewrite_calls = []
+            self.desc_rewrite_calls.append(n)
+            return schema(scene_desc=f"改写{n}：特写冷柜玻璃反光，主角指节发白，侧脸半阴影。")
+        if name == "_CarryOverRewrite":
+            return schema(carry_over=("上集门外雷声更近；本集雷声压到走廊尽头，"
+                                     "主角握紧准考证夹贴墙站定。"))
+        if name in ("EpisodeOutlineBatch", "EpisodeOutlineRaw"):
             m = re.search(r"第\s*(\d+)\s*–\s*(\d+)\s*集", prompt or "")
             first = int(m.group(1)) if m else 1
             last = int(m.group(2)) if m else first
             self.episode_outline_calls.append(first)
+            episodes = [{
+                "idx": i, "logline": f"第 {i} 集：冲突升级",
+                "conflict": "主角必须在规则与生存之间做出选择",
+                "key_events": ["事件一", "事件二"],
+                "closing_hook": "门外传来第二次雷声",
+                "characters": ["周游"],
+            } for i in range(first, last + 1)]
+            if name == "EpisodeOutlineRaw":
+                return schema.model_validate(
+                    {"volume_seq": 1, "episodes": episodes}
+                )
             return EpisodeOutlineBatch(
                 volume_seq=1,
-                episodes=[EpisodeOutlineItem(
-                    idx=i, logline=f"第 {i} 集：冲突升级",
-                    conflict="主角必须在规则与生存之间做出选择",
-                    key_events=["事件一", "事件二"],
-                    closing_hook="门外传来第二次雷声",
-                    characters=["周游"],
-                ) for i in range(first, last + 1)],
+                episodes=[EpisodeOutlineItem(**e) for e in episodes],
             )
         if name == "ScriptResult":
             m = re.search(r"第\s*(\d+)\s*集", prompt or "")
@@ -124,7 +140,8 @@ class FakeLLM:
                 genre_taste="黑色幽默 + 现代玄幻",
                 beats=["开场", "冲突", "反转"],
                 atmosphere="冷色调，紧张",
-                carry_over="承接上集雷声" if idx > 1 else "",
+                carry_over=("上集门外雷声更近；本集雷声已压到走廊尽头，主角握紧准考证夹。"
+                            if idx > 1 else ""),
                 hook="门外雷声更近",
                 asset_refs={"character_ids": [char_id], "scene_ids": [scene_id],
                             "prop_ids": []},
@@ -139,7 +156,9 @@ class FakeLLM:
                     scene_desc=f"第 {i} 镜：主角在冷柜前侧身观察",
                     asset_ids=[char_id], scene_asset_id=scene_id,
                     emotion="tense", camera_move="static", duration_sec=5,
-                    lines=[],
+                    # W201：台词密度下限 = 5s×2.5×0.7≈9 字/镜，给足量避免纠偏重试
+                    lines=[ShotLine(speaker_asset_id=char_id,
+                                    text="冷柜里那口气还没散，准考证夹在我手上发烫。")],
                 ) for i in range(1, 7)],
             )
         if name == "FactExtractionResult":

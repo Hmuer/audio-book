@@ -1305,4 +1305,13 @@ class DramaUsage(Base):
     # W150：CNY 未知标记（积分汇率未配置时必须置 1，页面不得把 0 元当免费）。
     cny_unknown: Mapped[bool] = mapped_column(Boolean, default=False)
     estimated: Mapped[bool] = mapped_column(Boolean, default=True)
+    # W193：生成三态（是否真实消耗）——与 estimated（价格准确性）互相独立。
+    # succeeded=正常计费；upstream_failed=上游失败、平台退积分，credits 记 0；
+    # quality_rejected=产物成功但本地质检不合格，照常计费且计入重试次数。
+    status: Mapped[str] = mapped_column(String(16), default="succeeded")
+    # 第几次尝试（同一镜/同一定妆图的重试序号；质检不合格也算一次）
+    attempt: Mapped[int] = mapped_column(Integer, default=1)
+    reason: Mapped[str | None] = mapped_column(String(256), nullable=True)
+    # 上游失败时平台自动退回的积分（NULL = 未发生退款或退款额未知）
+    refunded_credits: Mapped[float | None] = mapped_column(Float, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)

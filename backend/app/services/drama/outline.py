@@ -24,6 +24,7 @@ from .schemas import (
     SceneSpec,
     validate_outline_result,
 )
+from .llm_budget import chat_structured_for_stage
 from .usage import check_budget, estimate_cost, record_usage
 from .util import jdump, jload
 
@@ -68,28 +69,94 @@ def build_outline_prompt(project: DramaProject) -> str:
     )
 
 
+
+def _format_validation_issues(err, result=None) -> list[str]:
+    """把 pydantic ValidationError 拆成「字段路径 + 约束/实际值」的人读条目。
+
+    不针对 memory_hook 写死：任何字段的校验失败都走同一条通道，将来新增约束
+    也能自动带进纠偏提示（W188）。`result` 用于给 characters[i] 补上角色名。
+    """
+    from pydantic import ValidationError
+
+    if not isinstance(err, ValidationError):
+        text = str(err).strip()
+        return [f"- {text[:300]}"] if text else []
+
+    lines: list[str] = []
+    for item in err.errors():
+        loc = list(item.get("loc") or ())
+        path = ""
+        for part in loc:
+            if isinstance(part, int):
+                path += f"[{part}]"
+            else:
+                path = f"{path}.{part}" if path else str(part)
+        msg = str(item.get("msg") or "").replace("Value error, ", "").strip()
+        name = ""
+        try:
+            if len(loc) >= 2 and loc[0] == "characters" and result is not None:
+                char = result.characters[int(loc[1])]
+                name = f"（角色「{getattr(char, 'name', '')}」）"
+        except (AttributeError, IndexError, TypeError, ValueError):
+            name = ""
+        lines.append(f"- {path}{name}：{msg}")
+    return lines
+
+
+def _field_level_correction(err, *, hard: bool, result=None) -> str:
+    """字段级纠偏提示：追加在原 prompt 之后，不改动原 prompt。"""
+    issues = _format_validation_issues(err, result)
+    if not issues:
+        return ""
+    head = ("\n\n【第 2 次格式纠正：上一次仍不达标，请逐条核对下列字段】"
+            if hard else
+            "\n\n【格式纠正：下列字段不符合要求，请逐条修正后重新输出】")
+    tail = (
+        "\n请重新输出**完整** JSON（不要只给改动片段、不要解释、不要 markdown）。"
+        "字数不足的字段请补足具体细节（服饰/动作/随身物/神情/记忆点等），"
+        "不要用标点、重复字或不相关信息凑字数；不要降低其它字段的质量。"
+    )
+    return head + "\n" + "\n".join(issues) + tail
+
+
 async def generate_outline(llm, project: DramaProject) -> OutlineResult:
     """LLM 生成四层设定；校验失败自动重试 2 次（2s/8s）。"""
     prompt = build_outline_prompt(project)
     last: Exception | None = None
+    correction = ""
     for attempt in range(len(_RETRY_DELAYS) + 1):
+        result = None
         try:
-            result = await llm.chat_structured(
-                prompt,
-                OutlineResult,
+            # W188：预算 32768（设置 DRAMA_LLM_MAX_TOKENS）+ 截断升档 65536；
+            # 8000 会让长大纲被截断（实测 outline 3 次 finish_reason=length）。
+            result = await chat_structured_for_stage(
+                stage="outline",
+                llm=llm,
+                prompt=prompt + correction,
+                schema=OutlineResult,
                 system_prompt=OUTLINE_SYSTEM,
                 temperature=0.6,
-                max_tokens=8000,
                 max_retries=1,
+                drama_id=project.id,
+                owner_user_id=getattr(project, "owner_user_id", None),
             )
             validate_outline_result(result, project)
             return result
         except Exception as e:  # noqa: BLE001
             last = e
+            # W188：字段级纠偏——把「哪个字段、要求什么、上次多少」写进下一轮 prompt。
+            # 质量门槛不动，让模型按提示重写；第 2 次重试时提示更硬。
+            correction = _field_level_correction(
+                e, hard=attempt >= 1, result=result,
+            )
             if attempt >= len(_RETRY_DELAYS):
                 break
-            logger.warning("[drama] outline 校验失败（第 %d 次重试）: %s", attempt + 1,
-                           type(e).__name__)
+            logger.warning(
+                "[drama] outline 校验失败（第 %d 次重试，%s）: %s%s",
+                attempt + 1, "字段级纠偏" if correction else "无纠偏信息",
+                type(e).__name__,
+                ("" if correction else f": {str(e)[:200]}"),
+            )
             await asyncio.sleep(_RETRY_DELAYS[attempt])
     assert last is not None
     raise RuntimeError(f"大纲设定生成失败：{type(last).__name__}: {last}")

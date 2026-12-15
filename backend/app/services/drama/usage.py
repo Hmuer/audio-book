@@ -367,6 +367,133 @@ def _write_cost_audit(record: dict) -> None:
         logger.warning("[drama][cost-audit] 审计落盘失败: %s: %s", type(e).__name__, e)
 
 
+# =============================================================================
+# W193：生成三态（是否真实消耗）与退款判定
+#
+# 与 `estimated`（价格准不准）互相独立：estimated 管「单价来源可信度」，
+# status 管「这次生成到底扣没扣积分」。
+#   succeeded        成功出片/出图（产物可下载）→ 按实际积分记账
+#   upstream_failed  LibTV 任务失败/产物为空 → 平台自动退积分，credits 记 0
+#   quality_rejected 产物成功但本地质检不合格 → 照常计费，算作一次重试
+# =============================================================================
+GENERATION_SUCCEEDED = "succeeded"
+GENERATION_UPSTREAM_FAILED = "upstream_failed"
+GENERATION_QUALITY_REJECTED = "quality_rejected"
+GENERATION_STATUSES = (
+    GENERATION_SUCCEEDED, GENERATION_UPSTREAM_FAILED, GENERATION_QUALITY_REJECTED,
+)
+
+#: 任务终态里视作「上游失败」的取值（LibTV CLI/轮询可能出现的写法）。
+_UPSTREAM_FAILED_STATES = frozenset(
+    {"failed", "error", "cancelled", "canceled", "timeout", "timedout", "gone"}
+)
+
+
+def classify_generation_outcome(
+    *,
+    output_ok: bool,
+    upstream_status: str | None = None,
+    quality_ok: bool | None = None,
+) -> str:
+    """唯一判定入口（W193）：把「任务终态 + 产物是否可用 + 本地质检」归一成三态。
+
+    口径（用户已定）：
+    - 以 LibTV 任务终态为准：**有产物且下载成功 = 成功**；任务失败/产物为空 = 上游失败；
+    - `quality_ok is False` 才判质检不合格（`None` = 本次未做质检，不影响判定）。
+    """
+    if not output_ok:
+        return GENERATION_UPSTREAM_FAILED
+    if str(upstream_status or "").strip().lower() in _UPSTREAM_FAILED_STATES:
+        return GENERATION_UPSTREAM_FAILED
+    if quality_ok is False:
+        return GENERATION_QUALITY_REJECTED
+    return GENERATION_SUCCEEDED
+
+
+@dataclass(frozen=True)
+class GenerationSettlement:
+    """三态定案后的记账金额（credits=0 表示不计消耗）。"""
+
+    status: str
+    credits: float | None
+    refunded_credits: float | None
+    reason: str | None
+
+
+def settle_generation_cost(
+    *,
+    status: str,
+    bill: MediaCost | None = None,
+    would_be_credits: float | None = None,
+    reason: str = "",
+) -> GenerationSettlement:
+    """按三态决定写多少积分、是否记退款（纯函数，集中在一处）。
+
+    退款**不依赖 LibTV 回执字段**（CLI/轮询回执里没有退款字段可用）：上游失败时
+    平台按任务失败自动退积分，我们按「本该消耗的积分」记 `refunded_credits` 作为
+    对账证据，`credits` 记 0；退款额未知（单价本身缺失）时 `refunded_credits=None`。
+    """
+    if status not in GENERATION_STATUSES:
+        raise ValueError(f"未知生成状态: {status!r}")
+    expected = bill.credits if bill is not None else would_be_credits
+    if status == GENERATION_UPSTREAM_FAILED:
+        return GenerationSettlement(
+            status=status, credits=0.0, refunded_credits=expected,
+            reason=reason or "上游失败（LibTV 未出结果），平台自动退积分，本次不计消耗",
+        )
+    if status == GENERATION_QUALITY_REJECTED:
+        return GenerationSettlement(
+            status=status, credits=expected, refunded_credits=None,
+            reason=reason or "本地质检不合格：照常计费，计入重试",
+        )
+    return GenerationSettlement(
+        status=status, credits=expected, refunded_credits=None, reason=reason or None,
+    )
+
+
+async def record_generation_usage(
+    session: AsyncSession,
+    *,
+    drama_id: str,
+    episode_id: str | None,
+    stage: str,
+    kind: str,
+    model: str,
+    bill: MediaCost | None,
+    output_ok: bool,
+    upstream_status: str | None = None,
+    quality_ok: bool | None = None,
+    attempt: int = 1,
+    owner_user_id: int | None = None,
+    calls: int = 1,
+    chars: int = 0,
+    reason: str = "",
+) -> GenerationSettlement:
+    """一次性完成「判定三态 → 结算积分 → 写账本」，供 media 调用点直接复用。
+
+    这是 call site 唯一需要调用的函数：判定口径不会散落回各个阶段代码里。
+    """
+    status = classify_generation_outcome(
+        output_ok=output_ok, upstream_status=upstream_status, quality_ok=quality_ok,
+    )
+    settlement = settle_generation_cost(status=status, bill=bill, reason=reason)
+    common = dict(
+        drama_id=drama_id, episode_id=episode_id, stage=stage, model=model, kind=kind,
+        calls=calls, chars=chars, owner_user_id=owner_user_id,
+        status=settlement.status, attempt=max(1, int(attempt)),
+        reason=settlement.reason, refunded_credits=settlement.refunded_credits,
+    )
+    if settlement.status == GENERATION_UPSTREAM_FAILED:
+        # 上游失败：确定没有消耗，CNY=0 是已知事实（不是「未知」），credits 记 0。
+        await record_usage(
+            session, cost_cny=0.0, credits=0.0, cny_unknown=False,
+            estimated=(bill.estimated if bill is not None else True), **common,
+        )
+    else:
+        await record_usage(session, bill=bill, **common)
+    return settlement
+
+
 async def record_usage(
     session: AsyncSession,
     *,
@@ -383,6 +510,10 @@ async def record_usage(
     owner_user_id: int | None = None,
     estimated: bool = True,
     bill: MediaCost | None = None,
+    status: str = GENERATION_SUCCEEDED,
+    attempt: int = 1,
+    reason: str | None = None,
+    refunded_credits: float | None = None,
 ) -> None:
     """写一条 drama_usage 明细并同事务累加 drama_projects.spent_cny（调用方负责 commit）。
 
@@ -391,6 +522,9 @@ async def record_usage(
 
     W172：传 `bill` 时，`cost_cny/credits/cny_unknown/estimated` 一律以 bill 为准
     （estimated=False 才计入积分熔断）；bill 用了 override 则写审计记录。
+
+    W193：`status/attempt/reason/refunded_credits` 记录生成三态；一般调用
+    `record_generation_usage()`（判定 + 结算 + 记账一次完成），不要手算 credits。
     """
     if bill is not None:
         cost_cny = bill.cost_cny
@@ -423,6 +557,10 @@ async def record_usage(
         credits=None if credits is None else float(credits),
         cny_unknown=bool(cny_unknown),
         estimated=bool(estimated),
+        status=str(status or GENERATION_SUCCEEDED),
+        attempt=max(1, int(attempt or 1)),
+        reason=(str(reason)[:256] if reason else None),
+        refunded_credits=(None if refunded_credits is None else float(refunded_credits)),
     ))
     project = await session.get(DramaProject, drama_id)
     if project is not None:
@@ -442,6 +580,7 @@ async def _spent_credits(session: AsyncSession, drama_id: str) -> float:
         select(func.coalesce(func.sum(DramaUsage.credits), 0.0)).where(
             DramaUsage.drama_id == drama_id,
             DramaUsage.estimated.is_(False),
+            DramaUsage.status != GENERATION_UPSTREAM_FAILED,
         )
     )
     try:

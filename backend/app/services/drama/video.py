@@ -278,13 +278,18 @@ def _extract_last_frame(video_path: str, out_path: Path) -> bool:
     return proc.returncode == 0 and out_path.is_file() and out_path.stat().st_size > 0
 
 
-def _first_frame_path(shot, prev, video_dir: Path) -> str | None:
-    """本镜首帧：同场拆段的后段优先用上一段成片的尾帧（画面无缝续上）。
+def _valid_first_frame(path: str | None) -> bool:
+    """首帧是否可用：文件存在 + PNG/JPEG 魔数 + 能读出尺寸（W190 的 L0 判据）。"""
+    if not path:
+        return False
+    if precheck.first_frame_state(path) != "ok":
+        return False
+    return precheck.first_frame_dimensions(path) is not None
 
-    判据：同 episode 内 idx-1、同 scene_no、上一段视频已 ready 且有本地文件。
-    其余情况用本镜分镜图。
-    """
-    same_scene = (
+
+def _same_scene_prev_ready(shot, prev) -> bool:
+    """同场前镜已出片（尾帧可抽取的物理前提）。"""
+    return bool(
         prev is not None
         and shot.scene_no
         and shot.scene_no == prev.scene_no
@@ -292,13 +297,360 @@ def _first_frame_path(shot, prev, video_dir: Path) -> str | None:
         and (prev.video_path or "").strip()
         and Path(prev.video_path).is_file()
     )
-    if same_scene:
-        tail = video_dir / f"tail_shot_{prev.id}.png"
-        if tail.is_file() and tail.stat().st_mtime >= Path(prev.video_path).stat().st_mtime:
-            return str(tail)
-        if _extract_last_frame(prev.video_path, tail):
-            return str(tail)
-    return shot.image_path or None
+
+
+#: 同场但「时间跳跃/跳切」的文本信号（分镜 plotDescription / scene_desc）
+_TIME_JUMP_WORDS = (
+    "次日", "第二天", "翌日", "隔天", "第三天", "数日后", "三日后", "月后", "年后",
+    "片刻后", "稍后", "良久", "半晌", "转眼", "与此同时", "半个时辰", "一个时辰",
+    "入夜", "当夜", "傍晚", "夜深", "事后", "一炷香",
+)
+
+#: 屏幕站位镜像对（判断是否跨轴/反打）
+_MIRROR_POSITIONS = {
+    "left_foreground": "right_foreground", "right_foreground": "left_foreground",
+    "left_middle": "right_middle", "right_middle": "left_middle",
+    "offscreen_left": "offscreen_right", "offscreen_right": "offscreen_left",
+}
+
+
+def _shot_text(shot) -> str:
+    """本镜可用于「时间跳跃」判定的文本：scene_desc + 分镜表 plotDescription。"""
+    parts = [str(getattr(shot, "scene_desc", "") or "")]
+    try:
+        raw = jload(getattr(shot, "shot_language_json", "{}") or "{}", {}) or {}
+        rows = ((raw.get("raw") or {}).get("rows") or [])
+        idx = int(getattr(shot, "idx", 0) or 0)
+        for row in rows:
+            if isinstance(row, dict) and int(row.get("shotNumber") or 0) == idx:
+                parts.append(str(row.get("plotDescription") or ""))
+                break
+    except (TypeError, ValueError, AttributeError):
+        pass
+    return " ".join(p for p in parts if p)
+
+
+def _blocking_evidence(shot, assets) -> dict:
+    """取本镜构图契约：解析后的 staging/eyeline + **落库原值**（POV 意图在解析时可能被
+    规范化掉，原值才是「这条镜头怎么拍的」的直接证据）。"""
+    from .shot_language import resolve_shot_blocking
+
+    out: dict = {"raw_eyeline": {}, "raw_staging": {}}
+    try:
+        out["raw_eyeline"] = jload(getattr(shot, "eyeline", "{}") or "{}", {}) or {}
+        out["raw_staging"] = jload(getattr(shot, "staging", "{}") or "{}", {}) or {}
+    except (TypeError, ValueError):
+        pass
+    try:
+        out.update(resolve_shot_blocking(shot, assets))
+    except Exception as e:  # noqa: BLE001  构图解析失败就按"不连续"处理（安全侧）
+        logger.warning("[drama] 首帧判据：构图解析失败 shot=%s: %s: %s",
+                       getattr(shot, "id", "?"), type(e).__name__, e)
+    return out
+
+
+def _continuity_verdict(shot, prev, assets) -> dict:
+    """按分镜字段自动判定「镜头是否连续」（W190 第 2 层判据，不人肉）。
+
+    用到的字段：`scene_no`（是否同场）、`chain_from_shot_id`（是否显式拆段）、
+    `staging.participants[].screenPosition/bodyFacing` 与 `eyeline.cameraContact/
+    cameraPerspective`（正反打/过肩反切/主观镜头）、`scene_desc` 与分镜表
+    `plotDescription`（时间跳跃/跳切）。返回 `{continuous, reason, fields}`。
+    """
+    ev: dict = {
+        "scene_no": getattr(shot, "scene_no", None),
+        "prev_scene_no": getattr(prev, "scene_no", None) if prev is not None else None,
+        "chain_from_shot_id": getattr(shot, "chain_from_shot_id", None),
+        "prev_idx": getattr(prev, "idx", None) if prev is not None else None,
+    }
+    if prev is None:
+        return {"continuous": False, "reason": "no_prev_shot", "fields": ev}
+    if not (shot.scene_no and shot.scene_no == prev.scene_no):
+        return {"continuous": False, "reason": "cross_scene", "fields": ev}
+
+    # 显式拆段（同场同动作的后段）：直接视为连续，但仍过末帧质量闸门
+    if getattr(shot, "chain_from_shot_id", None) == getattr(prev, "id", None):
+        ev["chained"] = True
+        return {"continuous": True, "reason": "explicit_chain", "fields": ev}
+
+    b_shot = _blocking_evidence(shot, assets)
+    b_prev = _blocking_evidence(prev, assets)
+    ey_shot = b_shot.get("eyeline") or {}
+    ey_prev = b_prev.get("eyeline") or {}
+    ev.update({
+        "cameraContact": ey_shot.get("cameraContact") or ey_prev.get("cameraContact"),
+        "cameraPerspective": (ey_shot.get("cameraPerspective")
+                              or ey_prev.get("cameraPerspective")),
+        "compositionKey": b_shot.get("compositionKey"),
+    })
+    raw_eyes = [b_prev.get("raw_eyeline") or {}, b_shot.get("raw_eyeline") or {}]
+    for ey in (ey_shot, ey_prev, *raw_eyes):
+        contact = str(ey.get("cameraContact") or "forbidden")
+        persp = str(ey.get("cameraPerspective") or "observer")
+        if contact not in ("", "forbidden") or persp in ("character_pov", "audience"):
+            return {"continuous": False, "reason": f"reverse_or_pov({contact}/{persp})",
+                    "fields": ev}
+
+    def _focus(blocking: dict) -> dict:
+        fid = blocking.get("focusAssetId")
+        parts = [p for p in ((blocking.get("staging") or {}).get("participants") or [])
+                 if isinstance(p, dict)]
+        for part in parts:
+            if part.get("assetId") == fid:
+                return part
+        # 焦点字段与 staging 不一致时，用「唯一清晰脸」的人（观众实际看到的那位）
+        for part in parts:
+            if str(part.get("visibility") or "") == "single_clear_face":
+                return part
+        return {}
+
+    p_shot, p_prev = _focus(b_shot), _focus(b_prev)
+    ev.update({
+        "focus": p_shot.get("assetId"),
+        "screenPosition": p_shot.get("screenPosition"),
+        "bodyFacing": p_shot.get("bodyFacing"),
+        "prev_focus": p_prev.get("assetId"),
+        "prev_screenPosition": p_prev.get("screenPosition"),
+        "prev_bodyFacing": p_prev.get("bodyFacing"),
+    })
+    pos_s, pos_p = str(p_shot.get("screenPosition") or ""), str(p_prev.get("screenPosition") or "")
+    face_s, face_p = str(p_shot.get("bodyFacing") or ""), str(p_prev.get("bodyFacing") or "")
+    if pos_s and pos_p and _MIRROR_POSITIONS.get(pos_p) == pos_s:
+        return {"continuous": False, "reason": "reverse_cut(position_mirrored)",
+                "fields": ev}
+    if {face_s, face_p} == {"left", "right"}:
+        return {"continuous": False, "reason": "reverse_cut(facing_swapped)",
+                "fields": ev}
+
+    text = _shot_text(shot)
+    hits = [w for w in _TIME_JUMP_WORDS if w in text]
+    ev["time_words"] = hits
+    if hits:
+        return {"continuous": False, "reason": "time_jump(" + "/".join(hits[:3]) + ")",
+                "fields": ev}
+    return {"continuous": True, "reason": "continuous", "fields": ev}
+
+
+def _tail_frame_quality(path) -> dict:
+    """末帧质量闸门：黑帧 / 运动模糊 / 人物结构（无 cv2，用代理并如实标注）。
+
+    纯 Python + ffmpeg 灰度缩略帧（160x284），不引新依赖：
+    - black：均值过暗或对比度过低；
+    - blur：拉普拉斯方差过低（运动模糊的典型特征）；
+    - person：中心带的边缘占比（**代理**，不是人脸检测；venv 无 cv2/人脸模型，
+      结果里标 `check=proxy_no_face_model`，便于事后复核）。
+    """
+    import subprocess
+
+    gate: dict = {"check": "proxy_no_face_model"}
+    try:
+        proc = subprocess.run(
+            ["ffmpeg", "-v", "error", "-i", str(path),
+             "-vf", "scale=160:284,format=gray", "-frames:v", "1", "-f", "rawvideo", "-"],
+            capture_output=True, timeout=60,
+        )
+        data = proc.stdout or b""
+        if proc.returncode != 0 or len(data) < 160 * 284:
+            return {"ok": False, "reason": "frame_unreadable", **gate}
+    except (OSError, subprocess.SubprocessError) as e:
+        return {"ok": False, "reason": f"ffmpeg_failed({type(e).__name__})", **gate}
+
+    w, h = 160, 284
+    px = data[: w * h]
+    n = float(w * h)
+    mean = sum(px) / n
+    var = sum((v - mean) ** 2 for v in px[::7]) / max(1.0, len(px[::7]))
+    std = var ** 0.5
+    lap_sum = lap_sq = 0.0
+    edge_hits = 0
+    edge_total = 0
+    for y in range(1, h - 1):
+        row = y * w
+        for x in range(1, w - 1):
+            i = row + x
+            lap = 4 * px[i] - px[i - 1] - px[i + 1] - px[i - w] - px[i + w]
+            lap_sum += lap
+            lap_sq += lap * lap
+            if 0.2 * w <= x <= 0.8 * w and 0.15 * h <= y <= 0.85 * h:
+                edge_total += 1
+                if abs(lap) > 25:
+                    edge_hits += 1
+    lap_cnt = float(max(1, (w - 2) * (h - 2)))
+    lap_mean = lap_sum / lap_cnt
+    lap_var = max(0.0, lap_sq / lap_cnt - lap_mean * lap_mean)
+    central_edge = edge_hits / float(max(1, edge_total))
+
+    black_ok = mean >= 8.0 and std >= 5.0
+    blur_ok = lap_var >= 8.0
+    person_ok = central_edge >= 0.002
+    gate.update({
+        "mean": round(mean, 1), "std": round(std, 1),
+        "lap_var": round(lap_var, 1), "central_edge": round(central_edge, 4),
+        "black": black_ok, "blur": blur_ok, "person": person_ok,
+    })
+    reasons = []
+    if not black_ok:
+        reasons.append("black_frame")
+    if not blur_ok:
+        reasons.append("motion_blur")
+    if not person_ok:
+        reasons.append("no_person_proxy")
+    return {"ok": not reasons, "reason": ",".join(reasons) or "ok", **gate}
+
+
+def _asset_reference_image(shot, assets: dict[int, "DramaAsset"] | None) -> str | None:
+    """资产图兜底：本镜角色的定妆图优先，其次场景/其它资产（跨场与反打都用它）。"""
+    if not assets:
+        return None
+    ids: list[int] = []
+    for aid in jload(getattr(shot, "asset_ids_json", "[]") or "[]", []) or []:
+        try:
+            ids.append(int(aid))
+        except (TypeError, ValueError):
+            continue
+    scene_id = getattr(shot, "scene_asset_id", None)
+    if scene_id:
+        try:
+            ids.append(int(scene_id))
+        except (TypeError, ValueError):
+            pass
+    ordered = []
+    for aid in ids:
+        asset = assets.get(aid)
+        if asset is None or asset.kind == "prop":
+            continue
+        ordered.append(asset)
+    ordered.sort(key=lambda a: 0 if a.kind == "character" else 1)
+    for asset in ordered:
+        path = (asset.image_path or "").strip()
+        if _valid_first_frame(path):
+            return path
+    return None
+
+
+async def _retry_shot_image_once(
+    shot, *, drama_id: str, owner_user_id: int | None,
+) -> None:
+    """缺图时重试出图一次（沿用现有 provider/参考图，走统一预检与记账）。"""
+    from . import shots as shots_mod
+
+    factory = get_session_factory()
+    async with factory() as s:
+        project = await s.get(DramaProject, drama_id)
+    if project is None:
+        return
+    try:
+        await shots_mod.generate_shot_image(
+            drama_id, owner_user_id, int(shot.id), project, seed_offset=1,
+        )
+    except Exception as e:  # noqa: BLE001  出图失败只影响首帧补救
+        logger.warning("[drama] 首帧补救：重试出图失败 shot=%s: %s: %s",
+                       shot.id, type(e).__name__, e)
+    # 把最新 image_path/状态同步回内存对象（调用方之后还要判断）
+    async with factory() as s:
+        row = await s.get(DramaShot, int(shot.id))
+        if row is not None:
+            shot.image_path = row.image_path
+            shot.image_status = row.image_status
+
+
+async def ensure_first_frame(
+    shot, *, drama_id: str, episode_id: str, owner_user_id: int | None,
+    video_dir: Path, prev_shot=None, assets: dict | None = None,
+    allow_image_retry: bool = True,
+) -> tuple[str | None, str, dict]:
+    """保证本镜有一张合格首帧（W190 三层补救，返回 `(path, source, detail)`）。
+
+    source 枚举：`generated` / `retry_generated` / `prev_shot_last_frame` /
+    `character_ref` / `none`；detail 带**判定依据（用了哪些分镜字段）**与
+    **末帧质量闸门结果**，写进 first_frame_source 附注，便于事后排查。
+
+    第 2 层不是"同场就抽末帧"，而是 `_continuity_verdict` 自动判定：
+    同场+动作连续+无时间跳跃+非正反打 → 前镜末帧；反打/过肩反切/主观镜头 →
+    定妆图；时间跳跃/跳切 → 资产图；跨场 → 资产图（绝不用上一场末帧）。
+    这里只负责拿图：不走纯文生、不提交视频，拿不到返回 none 由调用方标 blocked。
+    """
+    basis = "分镜图有效（文件+PNG/JPEG 魔数+可读尺寸）"
+    if _valid_first_frame(getattr(shot, "image_path", None)):
+        return str(shot.image_path), "generated", {"basis": basis}
+
+    if allow_image_retry:
+        await _retry_shot_image_once(
+            shot, drama_id=drama_id, owner_user_id=owner_user_id,
+        )
+        if _valid_first_frame(getattr(shot, "image_path", None)):
+            return str(shot.image_path), "retry_generated", {
+                "basis": "缺图 → 重试出图一次成功",
+            }
+
+    verdict = _continuity_verdict(shot, prev_shot, assets)
+    if verdict.get("continuous") and _same_scene_prev_ready(shot, prev_shot):
+        tail = video_dir / f"first_frame_shot_{shot.id}.png"
+        if _extract_last_frame(str(prev_shot.video_path), tail) and _valid_first_frame(str(tail)):
+            gate = _tail_frame_quality(tail)
+            if gate.get("ok"):
+                logger.info("[drama] 首帧补救：前镜尾帧 shot=%s prev=%s",
+                            shot.id, prev_shot.id)
+                return str(tail), "prev_shot_last_frame", {
+                    "basis": verdict, "gate": gate,
+                }
+            logger.warning(
+                "[drama] 前镜末帧未过质量闸门（%s），改用资产图 shot=%s",
+                gate.get("reason"), shot.id,
+            )
+            ref = _asset_reference_image(shot, assets)
+            if ref:
+                return ref, "character_ref", {"basis": verdict, "gate": gate}
+            return None, "none", {"basis": verdict, "gate": gate}
+
+    ref = _asset_reference_image(shot, assets)
+    if ref:
+        logger.info("[drama] 首帧补救：定妆图/资产图 shot=%s（%s）",
+                    shot.id, verdict.get("reason"))
+        return ref, "character_ref", {"basis": verdict}
+    return None, "none", {"basis": verdict}
+
+
+async def _record_first_frame_source(shot_id: int, source: str,
+                                     detail: dict | None = None) -> None:
+    """把首帧来源 + 判定依据 + 闸门结果写进该镜 preflight_warn_json。"""
+    factory = get_session_factory()
+    async with factory() as s:
+        shot = await s.get(DramaShot, shot_id)
+        if shot is None:
+            return
+        msg = f"首帧来源={source}"
+        if detail:
+            basis = detail.get("basis")
+            if isinstance(basis, dict):
+                fields = basis.get("fields") or {}
+                keys = ("scene_no", "prev_scene_no", "chain_from_shot_id",
+                        "cameraContact", "cameraPerspective", "focus",
+                        "screenPosition", "bodyFacing", "prev_screenPosition",
+                        "prev_bodyFacing", "time_words")
+                compact = {k: fields.get(k) for k in keys if fields.get(k) is not None}
+                msg += f"；判据={basis.get('reason')}" + (
+                    f" {json.dumps(compact, ensure_ascii=False)}" if compact else "")
+            elif basis:
+                msg += f"；判据={basis}"
+            gate = detail.get("gate")
+            if isinstance(gate, dict):
+                msg += ("；闸门=" + json.dumps(
+                    {k: gate.get(k) for k in
+                     ("ok", "reason", "mean", "std", "lap_var", "central_edge",
+                      "black", "blur", "person", "check")},
+                    ensure_ascii=False,
+                ))
+        issue = {
+            "where": f"镜{int(shot.idx or 0)}",
+            "rule": "first_frame_source",
+            "kind": "L1",
+            "msg": msg[:800],
+        }
+        shot.preflight_warn_json = precheck.merge_warnings(
+            shot.preflight_warn_json, [issue],
+        )
+        await s.commit()
 
 
 def _is_task_gone(exc: Exception) -> bool:
@@ -442,7 +794,16 @@ async def _retry_video_for_dialogue(
     hint = dialogue_retry_hint(shot)
     if not hint:
         return None
-    frame = _first_frame_path(shot, prev_shot, video_dir)
+    # W190：重生成同样必须有首帧；这里不重复触发付费出图（allow_image_retry=False）
+    frame, source, detail = await ensure_first_frame(
+        shot, drama_id=drama_id, episode_id=episode_id, owner_user_id=None,
+        video_dir=video_dir, prev_shot=prev_shot, assets=assets,
+        allow_image_retry=False,
+    )
+    await _record_first_frame_source(shot.id, source, detail)
+    if frame is None:
+        logger.warning("[drama] 台词重生成缺首帧，拒绝提交（不以纯文生放行）shot=%s", shot.id)
+        return None
     prompt = build_video_prompt(shot, assets=assets) + hint
     try:
         task_id = await provider.submit(
@@ -473,6 +834,8 @@ async def _generate_one_shot(
     provider, shot, *, drama_id: str, episode_id: str, owner_user_id: int | None,
     video_dir: Path, timeout: int, prev_shot=None, assets: dict | None = None,
     episode_idx: int = 0, episode_shot_ids: set[int] | None = None,
+    first_frame_sink: dict | None = None,
+    first_frame_note_sink: dict | None = None,
 ) -> str:
     """单镜出片（复用旧任务 → 提交 → 轮询 → 取回）；返回 ready / failed / skipped。
 
@@ -481,9 +844,8 @@ async def _generate_one_shot(
     - failed / 任务失效（4xx、找不到）：才重新 submit（仍用原幂等键）。
     单镜任何异常都在此捕获并落 failed，不影响其它镜。
     """
-    if not shot.image_path:
-        await _set_video_status(shot.id, "skipped")
-        return "skipped"
+    # W190：不再「没有 image_path 就静默 skipped」——先走三层首帧补救，
+    # 拿不到就 blocked（绝不以纯文生放行）。
     # 已是台词不达标的镜被再次提交（用户点「重新生成视频」/重跑视频阶段）：
     # 换一个一次性 token，否则幂等键会命中上一次的旧任务，重跑等于没跑。
     manual_retry = (shot.video_status or "") in ("dialogue_failed", "dialogue_warn")
@@ -502,12 +864,33 @@ async def _generate_one_shot(
 
         if result is None:
             prompt = build_video_prompt(shot, assets=assets)
-            frame = _first_frame_path(shot, prev_shot, video_dir)
-            chain_from = (
-                prev_shot.id
-                if (frame and prev_shot is not None and frame != (shot.image_path or ""))
-                else None
+            # W190 首帧保障：三层补救（已有图/重试出图/前镜尾帧/定妆图）
+            frame, source, detail = await ensure_first_frame(
+                shot, drama_id=drama_id, episode_id=episode_id,
+                owner_user_id=owner_user_id, video_dir=video_dir,
+                prev_shot=prev_shot, assets=assets,
             )
+            await _record_first_frame_source(shot.id, source, detail)
+            if first_frame_sink is not None:
+                first_frame_sink[str(shot.id)] = source
+            if first_frame_note_sink is not None:
+                first_frame_note_sink[str(shot.id)] = {
+                    "source": source,
+                    "basis": (detail or {}).get("basis"),
+                    "gate": (detail or {}).get("gate"),
+                }
+            if frame is None:
+                reason = (
+                    "首帧保障失败（blocked）：既有分镜图缺失、重试出图一次仍失败、"
+                    "无同场前镜尾帧、也无角色定妆图/资产图；"
+                    "拒绝以纯文生提交（HappyWan 纯文生质量最差），请人工补图后重跑"
+                )
+                logger.warning("[drama] 首帧保障失败 shot=%s：%s", shot.id, reason)
+                await _set_video_status(shot.id, "blocked", error=reason)
+                return "blocked"
+            chain_from = prev_shot.id if (
+                source == "prev_shot_last_frame" and prev_shot is not None
+            ) else None
             # G2 视频前自检（最贵）：时长超模型上限必须拦，绝不能交给上游静默 clamp
             model_name, duration_max = _video_model_caps(provider)
             episode_ids = episode_shot_ids or {
@@ -633,7 +1016,7 @@ async def _reconcile_episode_video(episode_id: str) -> dict:
         ready_now = sum(1 for x in latest if x.video_status in READY_VIDEO_STATUSES)
         skipped_now = sum(
             1 for x in latest
-            if x.video_status in ("skipped", "failed", "dialogue_failed")
+            if x.video_status in ("skipped", "failed", "dialogue_failed", "blocked")
         )
         episode = await s.get(DramaEpisode, episode_id)
         if episode is not None:
@@ -696,7 +1079,9 @@ async def generate_episode_video(
     total = len(shots)
     pending = [s for s in shots if not _shot_done(s)]
     counts = {"done": total - len(pending), "ready": total - len(pending),
-              "failed": 0, "skipped": 0}
+              "failed": 0, "skipped": 0, "blocked": 0}
+    first_frames: dict[str, str] = {}
+    first_frame_notes: dict[str, dict] = {}
     progress_lock = asyncio.Lock()
 
     async def _notify() -> None:
@@ -705,7 +1090,9 @@ async def generate_episode_video(
         async with progress_lock:
             state = {"step": "video", "done": counts["done"], "total": total,
                      "ready": counts["ready"], "failed": counts["failed"],
-                     "skipped": counts["skipped"]}
+                     "skipped": counts["skipped"], "blocked": counts["blocked"],
+                     "first_frames": dict(first_frames),
+                     "first_frame_notes": dict(first_frame_notes)}
         try:
             await progress_cb(state)
         except Exception as e:  # noqa: BLE001  进度写失败不影响出片
@@ -731,12 +1118,16 @@ async def generate_episode_video(
                     prev_shot=by_idx.get(shot.idx - 1), assets=asset_map,
                     episode_idx=episode_idx,
                     episode_shot_ids={sh.id for sh in shots},
+                    first_frame_sink=first_frames,
+                    first_frame_note_sink=first_frame_notes,
                 )
         counts["done"] += 1
         if outcome in ("ready", "dialogue_warn"):
             counts["ready"] += 1
         elif outcome in ("failed", "dialogue_failed"):
             counts["failed"] += 1
+        elif outcome == "blocked":
+            counts["blocked"] += 1
         elif outcome == "skipped":
             counts["skipped"] += 1
         await _notify()

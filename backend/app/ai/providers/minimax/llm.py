@@ -1,3 +1,4 @@
+import contextvars
 import json
 import asyncio
 import logging
@@ -12,13 +13,27 @@ from ...base import (
     BaseLLMProvider,
     LLMQuotaExhaustedError,
     LLMContentRejectedError,
+    LLMImageUnsupportedError,
+    LLMTruncatedError,
     LLMUsage,
     LLMTextResult,
+    image_input_capability,
 )
 
 logger = logging.getLogger(__name__)
 
 T = TypeVar("T", bound=BaseModel)
+
+# W197：当前协程附带的图片 message parts（OpenAI image_url 片段）。
+# 用 contextvar 把图片带进现有 chat_structured 的重试/解析主循环，不修改它的签名。
+_image_parts_ctx: contextvars.ContextVar[tuple[dict, ...] | None] = contextvars.ContextVar(
+    "llm_image_parts", default=None,
+)
+
+#: 网关 400/415 报文里出现这些字样 → 判定为「模型/通道不支持图片」。
+_IMAGE_REJECT_HINTS = (
+    "image", "vision", "multimodal", "image_url", "图片", "图文", "视觉",
+)
 
 
 # 全局并发限流 semaphore：模块级单例，确保所有 LLM 调用（无论从哪发起）
@@ -486,6 +501,15 @@ class MiniMaxLLMProvider(BaseLLMProvider):
             except Exception:
                 pass
         prompt_chars = len(prompt) + len(sys_prompt)
+        # W197：若当前协程带图片（chat_structured_with_images），user 消息改用多模态
+        # content 数组；纯文本调用保持原来的字符串，请求体零变化。
+        image_parts = _image_parts_ctx.get() or ()
+
+        def _user_content(hint: str):
+            text = prompt + hint
+            if not image_parts:
+                return text
+            return [{"type": "text", "text": text}, *image_parts]
 
         total_start = _time.perf_counter()
         # H-19 日志降噪：逐调用 start/ok 降为 DEBUG —— 大书 prepare 期间
@@ -513,7 +537,11 @@ class MiniMaxLLMProvider(BaseLLMProvider):
             token_plan_limited = False
             # 失败诊断用（FAIL 日志需要看到"响应是否被截断/token 用量/原始片段"）
             finish_reason: Optional[str] = None
+            # W188：必须在请求前初始化——HTTP 层失败时 except 分支会读它们记账，
+            # 否则 UnboundLocalError 会把真实错误盖掉。
+            prompt_tokens: Optional[int] = None
             completion_tokens: Optional[int] = None
+            total_tokens: Optional[int] = None
             resp_chars = 0
             fail_preview = ""
             # 检测到 thinking 循环时，重试切换到 M3（可真正关闭 thinking，不会循环）
@@ -527,7 +555,7 @@ class MiniMaxLLMProvider(BaseLLMProvider):
                 "max_tokens": max_tokens,
                 "messages": [
                     {"role": "system", "content": sys_prompt},
-                    {"role": "user", "content": prompt + attempt_hint},
+                    {"role": "user", "content": _user_content(attempt_hint)},
                 ],
             }
             if self.provider_id == "minimax":
@@ -628,6 +656,16 @@ class MiniMaxLLMProvider(BaseLLMProvider):
                             raise LLMContentRejectedError(
                                 f"LLM HTTP 422: {err_msg}"
                             )
+                        # W197：带图请求被 400/415 拒绝且报错提到 image/vision → 明确归类，
+                        # 让调用方拿到错误码而不是当普通网络/参数错误重试。
+                        if image_parts and resp.status_code in (400, 415) and any(
+                            k in str(err_msg).lower() for k in _IMAGE_REJECT_HINTS
+                        ):
+                            raise LLMImageUnsupportedError(
+                                f"模型 {use_model} 不接受图片输入（HTTP {resp.status_code}）："
+                                f"{err_msg}",
+                                model=use_model,
+                            )
                         raise RuntimeError(
                             f"LLM HTTP {resp.status_code}: {err_msg}"
                         )
@@ -650,11 +688,14 @@ class MiniMaxLLMProvider(BaseLLMProvider):
                         # 标记后重试切换到 M3（可真正关闭 thinking）
                         reasoning_present = bool(msg_obj.get("reasoning_content"))
                         if finish_reason == "length" and reasoning_present:
+                            # 空正文 + length + 有 reasoning：同样是截断（思考吃光预算），
+                            # 交给调用方升档，而不是当普通 ValueError 重试。
                             thinking_loop_detected = True
-                            raise ValueError(
-                                f"LLM thinking 陷入循环耗尽 token "
-                                f"(finish_reason={finish_reason} reasoning_chars={len(msg_obj.get('reasoning_content', ''))}): "
-                                f"重试将切换到 {self.model_pro}"
+                            raise LLMTruncatedError(
+                                max_tokens=int(max_tokens), resp_chars=int(resp_chars),
+                                tokens_in=int(prompt_tokens or 0),
+                                tokens_out=int(completion_tokens or 0),
+                                model=use_model,
                             )
                         raise ValueError(f"Empty LLM response: {data}")
 
@@ -707,6 +748,17 @@ class MiniMaxLLMProvider(BaseLLMProvider):
                         stripped = stripped.strip()
 
                     # （_extract_json_blob 已上移为模块级函数，H-24 抢救层复用其扫描）
+
+                    # W188：finish_reason=length = 输出被 max_tokens 截断。即使这一条
+                    # 碰巧还能解析，也按截断处理（截断的 JSON 常"合法但缺尾部字段"，
+                    # 如 OutlineResult 缺 outline）；抛专用异常让调用方升档重试。
+                    if str(finish_reason or "").lower() == "length":
+                        raise LLMTruncatedError(
+                            max_tokens=int(max_tokens), resp_chars=int(resp_chars),
+                            tokens_in=int(prompt_tokens or 0),
+                            tokens_out=int(completion_tokens or 0),
+                            model=use_model,
+                        )
 
                     # 4) 尝试解析 JSON
                     parsed: Any = None
@@ -817,8 +869,28 @@ class MiniMaxLLMProvider(BaseLLMProvider):
                         except Exception:
                             pass
                     return validated
-            except (LLMQuotaExhaustedError, LLMContentRejectedError):
-                # H-22：配额耗尽 / H-24：内容审核拒绝 —— 都直接穿透：不重试
+            except LLMTruncatedError as e:
+                # W188：截断是「上限不够」而非形状错误 → 本层不重试，交给调用方升档。
+                # 但这次调用**已经花了 token**，必须回传给上层记账（失败也要落账）。
+                _ut = int(prompt_tokens or 0)
+                _ct = int(getattr(e, "tokens_out", 0) or completion_tokens or 0)
+                if usage_sink is not None:
+                    try:
+                        usage_sink(LLMUsage(tokens_in=_ut, tokens_out=_ct, model=use_model))
+                    except Exception:
+                        pass
+                logger.error(
+                    "[LLM] TRUNCATED model=%s schema=%s attempt=%d/%d req_id=%s "
+                    "finish_reason=length max_tokens=%d tok_p=%d tok_c=%d resp_chars=%d "
+                    "→ 调用方应升档重试",
+                    use_model, schema_name, attempt, max_retries, req_id,
+                    int(max_tokens), _ut, _ct, int(resp_chars),
+                )
+                raise
+            except (LLMQuotaExhaustedError, LLMContentRejectedError,
+                    LLMImageUnsupportedError):
+                # H-22：配额耗尽 / H-24：内容审核拒绝 / W197：模型不支持图片
+                # —— 都直接穿透：确定性失败，重试无用。
                 # （窗口内必然再 402 / 同一段原文必然再 422）、不退避、不进
                 # FAIL/exhausted 日志（上面对应分支已各记过一行）
                 raise
@@ -829,6 +901,16 @@ class MiniMaxLLMProvider(BaseLLMProvider):
                 lvl = logging.ERROR if is_last else logging.WARNING
                 # H-12 日志降噪：ValidationError 的 str(e) 可达数千行
                 # （app.log 实测 142 errors × 3 行 = 426 行/条），只打前 2 条 + 总数
+                if usage_sink is not None and (prompt_tokens is not None
+                                               or completion_tokens is not None):
+                    try:
+                        usage_sink(LLMUsage(
+                            tokens_in=int(prompt_tokens or 0),
+                            tokens_out=int(completion_tokens or 0),
+                            model=use_model,
+                        ))
+                    except Exception:
+                        pass
                 if isinstance(e, ValidationError):
                     errs = e.errors()
                     head = "; ".join(
@@ -886,6 +968,52 @@ class MiniMaxLLMProvider(BaseLLMProvider):
         )
         assert last_err is not None
         raise last_err
+
+    async def chat_structured_with_images(
+        self,
+        prompt: str,
+        images: list[str],
+        output_schema: Type[T],
+        *,
+        system_prompt: Optional[str] = None,
+        temperature: float = 0.2,
+        max_tokens: int = 4000,
+        max_retries: int = 3,
+        usage_sink: Optional[Callable[[LLMUsage], None]] = None,
+        model: Optional[str] = None,
+    ) -> T:
+        """W197：图片 + 文本 → 结构化结果。
+
+        - 图片走 OpenAI 兼容多模态消息：`content: [{type:"text"...},
+          {type:"image_url", image_url:{url:"data:image/png;base64,..."}}]`；
+        - 图片先压到长边 ≤768 再转 base64（`ai.vision.build_image_parts`），1–2 张；
+        - 超时/重试/结构化解析全部复用 `chat_structured`；
+        - 模型明确不支持图片（配置声明或网关 400 拒绝）→ `LLMImageUnsupportedError`
+          （`code="llm_image_unsupported"`），与网络/解析错误可区分。
+        """
+        from ...vision import build_image_parts
+
+        target_model = model or self.model_pro
+        if image_input_capability(target_model) is False:
+            raise LLMImageUnsupportedError(
+                f"模型 {target_model} 不支持图片输入：请改用多模态模型，"
+                "或在厂商模型条目上把 vision 设为 true",
+                model=target_model,
+            )
+        parts = build_image_parts(images)
+        token = _image_parts_ctx.set(tuple(parts))
+        try:
+            return await self.chat_structured(
+                prompt, output_schema,
+                system_prompt=system_prompt,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                max_retries=max_retries,
+                usage_sink=usage_sink,
+                model=target_model,
+            )
+        finally:
+            _image_parts_ctx.reset(token)
 
     async def chat_text(
         self,

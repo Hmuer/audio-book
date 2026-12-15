@@ -962,6 +962,14 @@ NOVEL_TTS_HOME="${NOVEL_TTS_HOME:-$HOME/.novel-tts}" \
   `DRAMA_IMAGE_CREDITS_OVERRIDE_PER_CALL` + `DRAMA_IMAGE_CREDITS_OVERRIDE_REASON` 是该覆盖的
   应急入口（默认 0=未配置，即拒绝）。估算价（内置兜底 7.2 积分/秒、override）**不计入积分熔断**，
   只有价格表里的显式单价（`estimated=False`）才累计。
+- **生成三态与退款（W193）**：`drama_usage.status` 记 `succeeded` /
+  `upstream_failed` / `quality_rejected`，配套 `attempt`（第几次尝试）、`reason`、
+  `refunded_credits`。上游失败（LibTV 任务失败或产物为空）说明平台自动退积分：
+  `credits=0`、`refunded_credits` 记本该消耗的积分用于对账，**不计入消耗也不触发熔断**；
+  质检不合格照常计费且算一次重试。判定集中在
+  `usage.classify_generation_outcome()` / `settle_generation_cost()`，旧行迁移默认
+  `succeeded`。退款不依赖 LibTV 回执字段（回执里没有退款标记），按「任务失败即视为已退款」
+  的降级口径结算。
 - **版本 manifest（W172）**：每镜每次出图/出视频追加一条
   `{shot_id, kind, key_or_url, task_id, attempt, created_at, size_bytes, archived}` 到
   `drama/{drama_id}/manifest.json`（本地副本 + 异步上传，去重、atomic 写）。

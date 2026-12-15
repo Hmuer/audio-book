@@ -15,6 +15,7 @@ from ...db.models import DramaAsset, DramaEpisode, DramaFact, DramaFactUsage
 from ...db.session import get_session_factory
 from .prompts import FACT_PROMPT, FACT_SYSTEM
 from .schemas import FACT_TYPES, FactExtractionResult
+from .llm_budget import chat_structured_for_stage
 from .usage import estimate_cost, record_usage
 from .util import jload
 
@@ -78,9 +79,12 @@ async def extract_facts(llm, drama_id: str, episode: DramaEpisode, result=None) 
     """LLM 抽取事实；失败返回 None（调用方只 warning）。"""
     prompt = await build_fact_prompt(drama_id, episode, result)
     try:
-        out = await llm.chat_structured(
-            prompt, FactExtractionResult, system_prompt=FACT_SYSTEM,
-            temperature=0.2, max_tokens=4000, max_retries=1,
+        # W188：同样走统一预算（4000 会被长思考吃光 → 连续性总是 unknown）
+        out = await chat_structured_for_stage(
+            stage="facts", llm=llm, prompt=prompt, schema=FactExtractionResult,
+            system_prompt=FACT_SYSTEM, temperature=0.2, max_retries=1,
+            drama_id=drama_id, episode_id=str(getattr(episode, "id", "") or ""),
+            owner_user_id=getattr(episode, "owner_user_id", None),
         )
         return out
     except Exception as e:  # noqa: BLE001

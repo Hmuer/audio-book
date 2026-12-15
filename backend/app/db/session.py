@@ -208,6 +208,11 @@ _DRAMA_SHOT_NEW_COLUMNS = {
 _DRAMA_USAGE_NEW_COLUMNS = {
     "credits": "REAL",
     "cny_unknown": "INTEGER NOT NULL DEFAULT 0",
+    # W193：生成三态记账。旧行按 ALTER 的 DEFAULT 回填 succeeded/1，无需数据迁移。
+    "status": "VARCHAR(16) NOT NULL DEFAULT 'succeeded'",
+    "attempt": "INTEGER NOT NULL DEFAULT 1",
+    "reason": "VARCHAR(256)",
+    "refunded_credits": "REAL",
 }
 
 # 需要在旧库上补建的索引（SQLAlchemy 的 create_all 只对「新建的表」建索引，

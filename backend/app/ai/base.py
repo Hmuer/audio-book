@@ -51,6 +51,80 @@ class LLMContentRejectedError(RuntimeError):
     pass
 
 
+class LLMImageUnsupportedError(RuntimeError):
+    """当前 LLM 模型/通道不支持图片输入（或网关拒绝 image_url 消息）。
+
+    单独成类 + 错误码 `code`，让调用方能把「模型不支持视觉」与网络/解析错误区分开，
+    而不是在业务侧静默返回 unknown。
+    """
+
+    code = "llm_image_unsupported"
+
+    def __init__(self, message: str = "", *, model: str = "") -> None:
+        self.model = str(model or "")
+        super().__init__(message or f"模型 {self.model or '(当前激活)'} 不支持图片输入")
+
+
+class LLMTruncatedError(RuntimeError):
+    """LLM 输出被 max_tokens 截断（`finish_reason == "length"`）。
+
+    单独成类而不是混进 ValueError/JSONDecodeError：调用方据此**升档重试**
+    （同一个截断换模型照样截断），并在最终报错里带阶段与当前上限。
+    `tokens_in/tokens_out` 是这次被截断调用的真实消耗，供失败也记账。
+    """
+
+    def __init__(self, *, max_tokens: int, resp_chars: int = 0,
+                 tokens_in: int = 0, tokens_out: int = 0,
+                 finish_reason: str = "length", model: str = "") -> None:
+        self.max_tokens = int(max_tokens)
+        self.resp_chars = int(resp_chars)
+        self.tokens_in = int(tokens_in)
+        self.tokens_out = int(tokens_out)
+        self.finish_reason = str(finish_reason)
+        self.model = str(model)
+        super().__init__(
+            f"LLM 输出被截断（finish_reason={finish_reason}，max_tokens={self.max_tokens}，"
+            f"resp_chars={self.resp_chars}，tok_c={self.tokens_out}）"
+        )
+
+
+#: 已知支持图片输入的多模态模型家族（模型 id 子串）。只做「正向提示」，
+#: 命中不保证网关真的支持；未命中返回 unknown，由真实请求的 400 兜底判定。
+_VISION_MODEL_HINTS = (
+    "gpt-4o", "gpt-4.1", "gpt-5", "claude-3", "claude-4", "gemini",
+    "qwen-vl", "qwen2-vl", "-vl-", "vision", "multimodal", "glm-4v",
+    "step-1v", "kimi-vl", "doubao-1.5-vision",
+)
+
+
+def image_input_capability(model: Optional[str] = None) -> Optional[bool]:
+    """当前 LLM 是否支持图片输入：True / False / None（未知）。
+
+    判定顺序：
+    1) 激活厂商的模型条目上显式 `vision: true/false`（用户在设置里的声明）优先；
+    2) 模型 id 命中多模态家族 → True；
+    3) 其余 → None：允许尝试一次真实调用；网关若拒绝图片消息，provider 会抛
+       `LLMImageUnsupportedError`（明确错误码），不会静默返回 unknown。
+    """
+    mid = str(model or "").strip()
+    try:
+        from ..core.config import get_active
+
+        _pid, active_mid, prov = get_active("llm")
+        mid = mid or str(active_mid or "")
+        entry = next(
+            (m for m in ((prov or {}).get("models") or []) if m.get("id") == mid), None,
+        )
+        if isinstance(entry, dict) and isinstance(entry.get("vision"), bool):
+            return bool(entry["vision"])
+    except Exception:  # noqa: BLE001  配置读取失败不影响判定，退回启发式
+        pass
+    lowered = mid.lower()
+    if lowered and any(h in lowered for h in _VISION_MODEL_HINTS):
+        return True
+    return None
+
+
 class BaseLLMProvider(ABC):
     name: str = "base"
 
@@ -74,6 +148,30 @@ class BaseLLMProvider(ABC):
         usage_sink：可选回调，成功时回传一次调用用量（tokens/model），供成本核算。
         """
         ...
+
+    async def chat_structured_with_images(
+        self,
+        prompt: str,
+        images: list[str],
+        output_schema: Type[T],
+        *,
+        system_prompt: Optional[str] = None,
+        temperature: float = 0.2,
+        max_tokens: int = 4000,
+        max_retries: int = 3,
+        usage_sink: Optional[Callable[["LLMUsage"], None]] = None,
+        model: Optional[str] = None,
+    ) -> T:
+        """多模态结构化调用（W197）：图片 + 文本 → Pydantic 结构化结果。
+
+        `images`：1–2 张图片，本地路径或 `data:image/...;base64,...`（见 `ai.vision`）；
+        不支持图片的 provider / 模型必须抛 `LLMImageUnsupportedError`，不能静默降级。
+
+        默认实现抛 NotImplementedError，保证既有只实现 `chat_structured` 的 Mock 仍可实例化。
+        """
+        raise NotImplementedError(
+            f"{type(self).__name__} 未实现 chat_structured_with_images()"
+        )
 
     async def chat_text(
         self,
