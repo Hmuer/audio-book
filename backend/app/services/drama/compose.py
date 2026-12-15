@@ -13,7 +13,7 @@ from ...core.config import settings
 from ...db.models import DramaShot
 from ...db.session import get_session_factory
 from ...core.mp3_util import mp3_duration_ms
-from . import dialogue_check, postcheck
+from . import dialogue_check, postcheck, qa_gates
 from .archive import archive_in_background, set_episode_key
 from .util import jload
 
@@ -42,91 +42,19 @@ def render_srt(cues: list[tuple[int, int, str]]) -> str:
     return "\n".join(blocks)
 
 
-def compute_cues_meta(shots: list[DramaShot]) -> list[dict]:
-    """按镜音频时长 + 镜内台词比例分配时间戳，并带上说话人（字幕分档用）。
+#: 字幕时间轴的对齐标记（W184）：写进 cue / compose 任务进度 / 成片侧车
+ALIGN_ASR = "asr_aligned"
+ALIGN_PARTIAL = "partial_fallback"
+ALIGN_PLANNED = "planned_fallback"
 
-    返回 `{start_ms, end_ms, text, narration}`；`narration=True` 表示旁白/场景交代
-    （`speaker_asset_id` 为 0/空/未知），字幕走淡灰而不是纯白。
-    """
-    meta: list[dict] = []
-    cursor_ms = 0
-    for shot in shots:
-        lines = jload(shot.lines_json, []) or []
-        dur_ms = int(shot.duration_sec or 5) * 1000
-        if shot.audio_path:
-            try:
-                p = Path(shot.audio_path)
-                if p.is_file():
-                    dur_ms = mp3_duration_ms(p.read_bytes()) or dur_ms
-            except OSError:
-                pass
-        speaking = [ln for ln in lines if (ln.get("text") or "").strip()]
-        if speaking:
-            # 按台词字数比例分配镜内时间（等分会把短句拖长、长句挤短，和实际语速对不上）
-            weights = [max(1, len(str(ln.get("text") or "").strip())) for ln in speaking]
-            total_w = sum(weights)
-            for ln, w in zip(speaking, weights):
-                span = int(dur_ms * w / total_w)
-                text = str(ln.get("text") or "").strip()
-                speaker = ln.get("speaker_asset_id")
-                meta.append({
-                    "start_ms": cursor_ms,
-                    "end_ms": cursor_ms + max(1, span),
-                    "text": text,
-                    # 0/None/解析不出都按旁白处理（场景交代、无说话人）
-                    "narration": not bool(int(speaker or 0)),
-                })
-                cursor_ms += max(1, span)
-        else:
-            cursor_ms += dur_ms
-    return meta
-
-
-def compute_cues(shots: list[DramaShot]) -> list[tuple[int, int, str]]:
-    """SRT 用的三元组视图（与 compute_cues_meta 同一套时间轴，行为不变）。"""
-    return [(c["start_ms"], c["end_ms"], c["text"]) for c in compute_cues_meta(shots)]
-
-
-#: 台词对齐到 ASR 段落的最低覆盖率（低于它整镜回退比例法）
-_ASR_ALIGN_MIN_COVERAGE = 0.45
+#: 一句字幕最短展示时长（毫秒）；不与下一句重叠、不越镜窗
+_CUE_MIN_DISPLAY_MS = 700
+#: 对齐起点贴近镜窗尾部到这个程度以上，视为「这句不在本镜」→ 整镜回退
+_CUE_MIN_WINDOW_MS = 200
+#: 允许 ASR 段起点略微出窗（VAD 边界抖动）再钳制
+_CUE_WINDOW_TOLERANCE_MS = 250
 #: ASR 时间轴与比例法差异告警阈值（秒）
 _CUE_DRIFT_WARN_SECONDS = 1.5
-
-
-def _align_lines_to_segments(texts: list[str], segments: list[dict]) -> list[dict] | None:
-    """把一镜台词按顺序贪心对齐到 ASR 段落；任一句对不上返回 None（整镜回退）。
-
-    单句可能被 VAD 切成 2–3 个 segment（句中停顿），所以按 1..3 段窗口找覆盖率最高的组合；
-    同分优先取更少段数，避免把后一句一起吞进来。
-    """
-    if not texts or not segments:
-        return None
-    cues: list[dict] = []
-    idx = 0
-    total = len(segments)
-    for text in texts:
-        if idx >= total:
-            return None
-        best: tuple[float, int, list[dict]] | None = None
-        for take in (1, 2, 3):
-            if idx + take > total:
-                break
-            span = segments[idx:idx + take]
-            joined = "".join(str(x.get("text") or "") for x in span)
-            score = dialogue_check.coverage_ratio(text, joined)
-            if (best is None or score > best[0] + 0.05
-                    or (abs(score - best[0]) <= 0.05 and take < best[1])):
-                best = (score, take, span)
-        if best is None or best[0] < _ASR_ALIGN_MIN_COVERAGE:
-            return None
-        span = best[2]
-        cues.append({
-            "start_ms": int(span[0]["start_ms"]),
-            "end_ms": int(span[-1]["end_ms"]),
-            "text": text,
-        })
-        idx += best[1]
-    return cues
 
 
 def _shot_lines_meta(shot) -> list[dict]:
@@ -141,12 +69,90 @@ def _shot_lines_meta(shot) -> list[dict]:
     return out
 
 
+def _proportional_shot_cues(lines: list[dict], dur_ms: int) -> list[dict]:
+    """镜内按字数比例铺时间（旧行为，保留为 fallback）；返回**镜内相对**时间。"""
+    out: list[dict] = []
+    if not lines:
+        return out
+    weights = [max(1, len(x["text"])) for x in lines]
+    total_w = sum(weights)
+    local = 0
+    for line, weight in zip(lines, weights):
+        span = int(dur_ms * weight / total_w)
+        out.append({"start_ms": local, "end_ms": local + max(1, span),
+                    "text": line["text"], "narration": line["narration"]})
+        local += max(1, span)
+    return out
+
+
+def _shot_cues_aligned(shot, segments: list[dict] | None,
+                       dur_ms: int) -> list[dict] | None:
+    """镜级单调对齐（W184 核心）：返回**镜内相对** cue；对齐不可信返回 None。
+
+    - 只用本镜的 ASR 段落，禁止跨镜贪心（跨镜会把重复短语错配）；
+    - 任一句覆盖率 < 0.45 / 起点已出镜窗 → 整镜判不可信（调用方回退比例法）；
+    - 对齐后做「不越镜窗 + 镜内不重叠 + 最短展示时长」规范化，字幕不会消失或错位。
+    """
+    lines = _shot_lines_meta(shot)
+    if not lines:
+        return []
+    usable = [
+        {"start_ms": int(x.get("start_ms") or 0), "end_ms": int(x.get("end_ms") or 0),
+         "text": str(x.get("text") or "").strip()}
+        for x in (segments or [])
+        if str(x.get("text") or "").strip()
+        and int(x.get("end_ms") or 0) > int(x.get("start_ms") or 0)
+    ]
+    if not usable:
+        return None
+    results = qa_gates.align_shot_monotonic_v1(
+        [x["text"] for x in lines], usable, stop_on_fail=True,
+    )
+    if any(not r.get("matched") for r in results):
+        return None
+
+    spans: list[dict] = []
+    for line, res in zip(lines, results):
+        rel_start = res.get("seg_start_ms")
+        rel_end = res.get("seg_end_ms")
+        if rel_start is None or rel_end is None:
+            return None
+        rel_start, rel_end = int(rel_start), int(rel_end)
+        # 单句被切到镜外：起点已在窗外（含容差）或贴到窗尾 → 该镜对齐不可信
+        if rel_start < -_CUE_WINDOW_TOLERANCE_MS or rel_start >= dur_ms:
+            return None
+        if dur_ms - min(max(0, rel_start), dur_ms) < _CUE_MIN_WINDOW_MS:
+            return None
+        rel_start = min(max(0, rel_start), dur_ms)
+        rel_end = min(max(rel_start + 1, rel_end), dur_ms)
+        spans.append({"start_ms": rel_start, "end_ms": rel_end,
+                      "text": line["text"], "narration": line["narration"]})
+
+    # 镜内单调不重叠（ASR 段理论上已单调，这里显式兜脏数据）
+    prev_end = 0
+    for span in spans:
+        if span["start_ms"] < prev_end:
+            span["start_ms"] = prev_end
+        if span["end_ms"] <= span["start_ms"]:
+            span["end_ms"] = span["start_ms"] + 1
+        prev_end = span["end_ms"]
+    # 最短展示时长：能延长就延长，但不压下一句起点、不越镜窗
+    for i, span in enumerate(spans):
+        limit = spans[i + 1]["start_ms"] if i + 1 < len(spans) else dur_ms
+        want = min(span["start_ms"] + _CUE_MIN_DISPLAY_MS, limit, dur_ms)
+        span["end_ms"] = max(span["end_ms"], want)
+    return spans
+
+
 def compute_cues_from_asr(shots: list[DramaShot], asr_map: dict | None = None,
                           bases: dict | None = None) -> list[dict]:
-    """用 ASR 段落时间轴生成 cue；对齐不上/覆盖率低/无 ASR 时**逐镜**回退比例法。
+    """整集字幕时间轴：**逐镜**单调对齐真实语音，对齐不上才回退比例法。
 
-    bases: `{shot.id: {"base_ms", "duration_ms"}}`，基址用实际合成片段时长累加
-    （而不是 shot.duration_sec 规划值），避免舍入累计漂移。缺省时按规划时长自累加。
+    `asr_map` 必须是「观众实际听到的那条音轨」的段落：视频原生对白片用镜视频，
+    TTS 片用 `shot.audio_path`（选择逻辑见 `_alignment_media`）。
+    `bases` 用实际合成片段时长累加，避免舍入漂移。每条 cue 带：
+    `{start_ms, end_ms, text, narration, source, alignment}`，
+    其中 `alignment` 为 `asr_aligned` / `planned_fallback`（W184 要求的显式标记）。
     """
     asr_map = asr_map or {}
     bases = bases or {}
@@ -157,37 +163,145 @@ def compute_cues_from_asr(shots: list[DramaShot], asr_map: dict | None = None,
         dur_ms = int(info.get("duration_ms") or 0) or int(shot.duration_sec or 5) * 1000
         base_ms = int(info.get("base_ms", cursor_ms))
         lines = _shot_lines_meta(shot)
-        segments = [x for x in (asr_map.get(shot.id) or []) if x.get("text")]
-        aligned = _align_lines_to_segments([x["text"] for x in lines], segments) if segments else None
-        if aligned is not None:
-            for line, cue in zip(lines, aligned):
+        local = _shot_cues_aligned(shot, asr_map.get(shot.id), dur_ms)
+        if local is not None:
+            for cue in local:
+                out.append({
+                    "start_ms": base_ms + cue["start_ms"],
+                    "end_ms": base_ms + min(cue["end_ms"], dur_ms),
+                    "text": cue["text"],
+                    "narration": cue["narration"],
+                    "source": "asr",
+                    "alignment": ALIGN_ASR,
+                    "shot_id": shot.id,
+                })
+        else:
+            for cue in _proportional_shot_cues(lines, dur_ms):
                 out.append({
                     "start_ms": base_ms + cue["start_ms"],
                     "end_ms": base_ms + cue["end_ms"],
-                    "text": line["text"],
-                    "narration": line["narration"],
-                    "source": "asr",
-                })
-            cursor_ms = base_ms + dur_ms
-            continue
-
-        # 比例法回退：镜内按字数均分（与旧行为一致），基址仍用实际片段时长
-        if lines:
-            weights = [max(1, len(x["text"])) for x in lines]
-            total_w = sum(weights)
-            local = 0
-            for line, weight in zip(lines, weights):
-                span = int(dur_ms * weight / total_w)
-                out.append({
-                    "start_ms": base_ms + local,
-                    "end_ms": base_ms + local + max(1, span),
-                    "text": line["text"],
-                    "narration": line["narration"],
+                    "text": cue["text"],
+                    "narration": cue["narration"],
                     "source": "proportional",
+                    "alignment": ALIGN_PLANNED,
+                    "shot_id": shot.id,
                 })
-                local += max(1, span)
         cursor_ms = base_ms + dur_ms
     return out
+
+
+def _planned_cue_bases(shots: list[DramaShot]) -> dict:
+    """无实测片段时长时的基址：优先 TTS mp3 真实时长，否则规划时长（旧行为）。"""
+    bases: dict = {}
+    cursor = 0
+    for shot in shots:
+        dur_ms = int(shot.duration_sec or 5) * 1000
+        if getattr(shot, "audio_path", None):
+            try:
+                p = Path(shot.audio_path)
+                if p.is_file():
+                    dur_ms = mp3_duration_ms(p.read_bytes()) or dur_ms
+            except OSError:
+                pass
+        bases[shot.id] = {"base_ms": cursor, "duration_ms": dur_ms}
+        cursor += dur_ms
+    return bases
+
+
+def compute_cues_meta(shots: list[DramaShot], *,
+                      segments: dict | None = None,
+                      bases: dict | None = None,
+                      audio_mode: str | None = None,
+                      allow_transcribe: bool = False) -> list[dict]:
+    """整集字幕 cue（含说话人分档）；**跟真实语音对齐**，旧的比例法只做回退。
+
+    - `segments` 给了就直用（调用方已按音源模式取好）；否则按音源读 ASR 缓存；
+    - `allow_transcribe=True` 才在缓存缺失时本地转写（CPU、零费用，compose 用）；
+    - 无音源/无 ASR/对不齐 → 逐镜回退比例法，并写 `alignment=planned_fallback`。
+    """
+    if segments is None:
+        segments = {}
+        mode = audio_mode or _compose_audio_mode()
+        for shot in shots:
+            media = _alignment_media(shot, mode)
+            if media is None:
+                continue
+            segs = _load_shot_segments(media, allow_transcribe=allow_transcribe)
+            if segs:
+                segments[shot.id] = segs
+    bases = bases or _planned_cue_bases(shots)
+    cues = compute_cues_from_asr(shots, segments, bases)
+    return [
+        {k: c[k] for k in ("start_ms", "end_ms", "text", "narration", "source", "alignment")}
+        for c in cues
+    ]
+
+
+def compute_cues(shots: list[DramaShot], **kwargs) -> list[tuple[int, int, str]]:
+    """SRT 用的三元组视图（与 compute_cues_meta 同一条时间轴，W184 起走真实对齐）。"""
+    return [(c["start_ms"], c["end_ms"], c["text"]) for c in compute_cues_meta(shots, **kwargs)]
+
+
+def _alignment_media(shot, audio_mode: str) -> Path | None:
+    """选「观众实际听到的对白音轨」对应文件。
+
+    - `video_only`：成片只用视频自带对白 → 镜视频；
+    - `tts_only` / `mix`：对白来自 TTS → `audio_path` 的 mp3（缺失才退回视频音轨，
+      因为那种情况下合成实际用的就是视频音轨）。
+    """
+    if audio_mode != "video_only":
+        tts = Path(shot.audio_path) if getattr(shot, "audio_path", None) else None
+        if tts is not None and tts.is_file():
+            return tts
+    video = Path(shot.video_path) if getattr(shot, "video_path", None) else None
+    return video if video is not None and video.is_file() else None
+
+
+def _load_shot_segments(media: Path, *, allow_transcribe: bool) -> list[dict] | None:
+    """读 ASR 缓存；`allow_transcribe` 时本地转写（faster-whisper CPU，零费用）。"""
+    cached = dialogue_check.load_cached_segments(media)
+    if cached is not None:
+        return cached
+    if not allow_transcribe:
+        return None
+    try:
+        return dialogue_check.transcribe_segments(media) or None
+    except Exception as e:  # noqa: BLE001  模型缺失/解码失败 → 该镜回退比例法
+        logger.warning("[drama] 字幕对齐转写失败 file=%s: %s: %s",
+                       media.name, type(e).__name__, e)
+        return None
+
+
+async def _load_alignment_segments(shots: list) -> tuple[dict, dict]:
+    """按音源模式取整集 ASR 段落（缓存优先，缺失则本地转写）；返回 (segments, 摘要)。"""
+    mode = _compose_audio_mode()
+    segments: dict = {}
+    transcribed: list[str] = []
+    missing: list[str] = []
+    for shot in shots:
+        media = _alignment_media(shot, mode)
+        if media is None:
+            missing.append(str(getattr(shot, "id", "")))
+            continue
+        cached = dialogue_check.load_cached_segments(media)
+        segs = cached
+        if segs is None:
+            segs = await asyncio.to_thread(
+                _load_shot_segments, media, allow_transcribe=True,
+            )
+            if segs:
+                transcribed.append(media.name)
+        if segs:
+            segments[shot.id] = segs
+    info = {
+        "audio_mode": mode,
+        "shots": len(shots),
+        "aligned_sources": len(segments),
+        "transcribed": transcribed[:20],
+        "missing_media": missing[:20],
+    }
+    return segments, info
+
 
 
 def _warn_cue_drift(episode_id: str, shots: list[DramaShot], asr_map: dict,
@@ -231,49 +345,78 @@ async def _segment_bases(pairs: list[tuple]) -> dict:
 
 
 async def _build_episode_cues(pairs: list[tuple], episode_id: str,
-                               bases: dict | None = None) -> list[dict]:
-    """整集字幕时间轴：ASR 段落优先，逐镜回退；返回 cue 列表（含 narration）。"""
+                               bases: dict | None = None) -> tuple[list[dict], dict]:
+    """整集字幕时间轴：对齐**观众实际听到的那条音轨**，逐镜回退比例法。
+
+    返回 `(cues, alignment_summary)`；对齐摘要写进 compose 任务进度与成片侧车，
+    用于事后核对「这一集是真实对齐还是回退」。
+    """
     shots = [shot for shot, _seg in pairs]
     bases = bases or await _segment_bases(pairs)
-    asr_map: dict = {}
-    for shot, _seg in pairs:
-        video = Path(shot.video_path) if shot.video_path else None
-        if video is None or not video.is_file():
-            continue
-        cached = dialogue_check.load_cached_segments(video)
-        if cached:
-            asr_map[shot.id] = cached
-    cues = compute_cues_from_asr(shots, asr_map, bases)
-    _warn_cue_drift(episode_id, shots, asr_map, bases, cues)
-    return cues
+    segments, info = await _load_alignment_segments(shots)
+    cues = compute_cues_from_asr(shots, segments, bases)
+    _warn_cue_drift(episode_id, shots, segments, bases, cues)
+    aligned = sorted({c["shot_id"] for c in cues
+                      if c.get("alignment") == ALIGN_ASR})
+    fallback = sorted({c["shot_id"] for c in cues
+                       if c.get("alignment") == ALIGN_PLANNED})
+    if cues and not fallback:
+        marker = ALIGN_ASR
+    elif aligned:
+        marker = ALIGN_PARTIAL
+    else:
+        marker = ALIGN_PLANNED
+    info = {
+        **info,
+        "segments": segments,
+        "alignment": marker,
+        "cue_count": len(cues),
+        "aligned_shots": len(aligned),
+        "fallback_shots": len(fallback),
+    }
+    if marker != ALIGN_ASR:
+        logger.warning(
+            "[drama] 字幕对齐回退 ep=%s alignment=%s aligned=%d fallback=%d "
+            "（音源=%s，转写缺失=%d）",
+            episode_id[:8], marker, len(aligned), len(fallback),
+            info.get("audio_mode"), len(info.get("missing_media") or []),
+        )
+    return cues, info
 
 
 async def _qa_gate_inputs(
     pairs: list[tuple], meta: list[dict], bases: dict,
+    shot_segments: dict | None = None,
 ) -> tuple[list[dict], dict, dict, str | None]:
     """构造 G1 输入：带 shot_id 的整集 cue、每镜 ASR 段、每镜基址。"""
     order = [shot.id for shot, _seg in pairs]
     cues: list[dict] = []
     for cue in meta:
-        start = int(cue.get("start_ms") or 0)
-        shot_id = None
-        for sid in order:
-            info = bases.get(sid) or {}
-            base = int(info.get("base_ms") or 0)
-            dur = int(info.get("duration_ms") or 0)
-            if base <= start < base + dur:
-                shot_id = sid
-                break
+        shot_id = cue.get("shot_id")
+        if shot_id is None:
+            start = int(cue.get("start_ms") or 0)
+            for sid in order:
+                info = bases.get(sid) or {}
+                base = int(info.get("base_ms") or 0)
+                dur = int(info.get("duration_ms") or 0)
+                if base <= start < base + dur:
+                    shot_id = sid
+                    break
         cues.append({**cue, "shot_id": shot_id})
     segments: dict = {}
     asr_error: str | None = None
     try:
-        for shot, _seg in pairs:
-            video = Path(shot.video_path) if shot.video_path else None
-            if video is not None and video.is_file():
-                segments[shot.id] = dialogue_check.load_cached_segments(video) or []
-            else:
-                segments[shot.id] = []
+        if shot_segments is not None:
+            # W184：G1/G2 与字幕对齐必须用同一条音轨，否则偏差口径失真
+            segments = {shot.id: list(shot_segments.get(shot.id) or [])
+                        for shot, _seg in pairs}
+        else:
+            for shot, _seg in pairs:
+                video = Path(shot.video_path) if shot.video_path else None
+                if video is not None and video.is_file():
+                    segments[shot.id] = dialogue_check.load_cached_segments(video) or []
+                else:
+                    segments[shot.id] = []
     except Exception as e:  # noqa: BLE001  ASR 环境异常 → G1 unknown，不阻断
         asr_error = f"{type(e).__name__}: {e}"
     shot_bases = {
@@ -305,7 +448,8 @@ def _qa_scene_descs(shots) -> list[str]:
 
 async def _write_qa_report(
     *, drama_id: str, episode_id: str, out: Path, pairs: list, meta: list,
-    cue_bases: dict, shots: list,
+    cue_bases: dict, shots: list, shot_segments: dict | None = None,
+    alignment: dict | None = None,
 ) -> dict | None:
     """W174-B/W175：G1+G2+G3+G5 报告 → sidecar + compose 任务 progress。
 
@@ -315,7 +459,7 @@ async def _write_qa_report(
     qa_key = f"drama/{drama_id}/compose/{out.name}"
     try:
         qa_cues, qa_segments, qa_shot_bases, qa_asr_error = await _qa_gate_inputs(
-            pairs, meta, cue_bases,
+            pairs, meta, cue_bases, shot_segments=shot_segments,
         )
         frame_stats = await asyncio.to_thread(postcheck.probe_frame_stats, out)
         freeze_spans, freeze_error = await asyncio.to_thread(
@@ -334,7 +478,11 @@ async def _write_qa_report(
             g5_error=freeze_error,
         )
         postcheck.write_qa_report(out, report)
-        await postcheck.attach_qa_report(episode_id, report)
+        # W184：对齐摘要与 qa_report 同一事务写进 compose 任务进度（合并式，不覆盖）
+        await postcheck.attach_qa_report(
+            episode_id, report,
+            extra_progress={"alignment": alignment} if alignment else None,
+        )
         return report
     except Exception as e:  # noqa: BLE001  QA 写失败不阻断合成，留 warning
         logger.warning("[drama] qa_report 生成/写入失败 ep=%s: %s: %s",
@@ -422,7 +570,7 @@ async def compose_storyboard_mp4(
 
     # 字幕时间轴：ASR 段落优先（逐镜回退比例法），基址按实际片段时长累加
     cue_bases = await _segment_bases(pairs)
-    meta = await _build_episode_cues(pairs, episode_id, cue_bases)
+    meta, align_info = await _build_episode_cues(pairs, episode_id, cue_bases)
     burned = _burn_subtitles_enabled() and bool(meta)
     if burned:
         keywords = await _episode_keywords(drama_id)
@@ -438,12 +586,14 @@ async def compose_storyboard_mp4(
     await _write_qa_report(
         drama_id=drama_id, episode_id=episode_id, out=out, pairs=pairs,
         meta=meta, cue_bases=cue_bases, shots=shots,
+        shot_segments=align_info.get("segments"), alignment=align_info,
     )
 
     _finalize_compose(out, drama_id, episode_id, variant, aspect_ratio, shots,
                       cues=[(c["start_ms"], c["end_ms"], c["text"]) for c in meta],
                       extra_files=[out.with_suffix(".ass"), out.with_suffix(".check.json"),
-                                   out.with_suffix(".qa.json")])
+                                   out.with_suffix(".qa.json")],
+                      alignment=_alignment_public(align_info))
     return str(out)
 
 
@@ -826,11 +976,17 @@ async def _episode_keywords(drama_id: str) -> list[str]:
     return sorted(seen, key=len, reverse=True)
 
 
+def _alignment_public(info: dict) -> dict:
+    """侧车/接口用的对齐摘要（不含整段 ASR 原文）。"""
+    return {k: v for k, v in (info or {}).items() if k != "segments"}
+
+
 def _finalize_compose(
     out: Path, drama_id: str, episode_id: str, variant: str,
     aspect_ratio: str, shots: list[DramaShot],
     cues: list[tuple[int, int, str]] | None = None,
     extra_files: list[Path] | None = None,
+    alignment: dict | None = None,
 ) -> None:
     """SRT + sidecar + 后台归档（图文版 / 完整版共用）。
 
@@ -849,6 +1005,8 @@ def _finalize_compose(
         "total_planned_s": round(sum(int(x.duration_sec or 5) for x in shots), 2),
         "scenes": scene_map(shots),
         "prompt_version": settings.DRAMA_PROMPT_VERSION,
+        # W184：这一集的字幕时间轴是真实对齐还是按字数回退（事后可核对）
+        "alignment": alignment or {"alignment": ALIGN_PLANNED},
     }, ensure_ascii=False, indent=2), encoding="utf-8")
     # 成片后台归档；失败不影响合成结果（本地文件保留）
     archive_in_background(
@@ -1129,7 +1287,7 @@ async def compose_video_mp4(
 
     # 字幕烧录（W98/W102/W105）：时间轴用 ASR 真实对齐，基址按实际片段时长累加
     cue_bases = await _segment_bases(pairs)
-    meta = await _build_episode_cues(pairs, episode_id, cue_bases)
+    meta, align_info = await _build_episode_cues(pairs, episode_id, cue_bases)
     burned = _burn_subtitles_enabled() and bool(meta)
     if burned:
         keywords = await _episode_keywords(drama_id)
@@ -1151,12 +1309,14 @@ async def compose_video_mp4(
     await _write_qa_report(
         drama_id=drama_id, episode_id=episode_id, out=out, pairs=pairs,
         meta=meta, cue_bases=cue_bases, shots=shots,
+        shot_segments=align_info.get("segments"), alignment=align_info,
     )
 
     _finalize_compose(out, drama_id, episode_id, variant, aspect_ratio, shots,
                       cues=[(c["start_ms"], c["end_ms"], c["text"]) for c in meta],
                       extra_files=[out.with_suffix(".ass"), out.with_suffix(".check.json"),
-                                   out.with_suffix(".qa.json")])
+                                   out.with_suffix(".qa.json")],
+                      alignment=_alignment_public(align_info))
 
     # 每集合成后一条审计日志：各镜音频时长/超长过短 + 终混整体响度
     loud = await asyncio.to_thread(_measure_loudness, out)

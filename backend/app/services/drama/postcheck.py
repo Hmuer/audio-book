@@ -669,9 +669,12 @@ def write_qa_report(video: str | Path, report: dict) -> Path:
     return sidecar
 
 
-async def attach_qa_report(episode_id: str, report: dict) -> str | None:
+async def attach_qa_report(
+    episode_id: str, report: dict, *, extra_progress: dict | None = None,
+) -> str | None:
     """把报告合并到本次 compose 对应的任务 `progress_json.qa_report`。
 
+    `extra_progress` 额外写入同层键（W184 用它带 alignment 摘要），不覆盖 qa_report。
     不触碰 `season_text` 游标；找不到任务（直接调用 compose）时只保留 sidecar。
     """
     from ...db.models import DramaGenerationTask
@@ -694,6 +697,8 @@ async def attach_qa_report(episode_id: str, report: dict) -> str | None:
         if not isinstance(progress, dict):
             progress = {}
         progress["qa_report"] = report
+        for key, val in (extra_progress or {}).items():
+            progress[key] = val
         task.progress_json = jdump(progress)
         task.updated_at = datetime.now(UTC).replace(tzinfo=None)
         await s.commit()
