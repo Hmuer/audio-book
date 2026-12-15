@@ -306,7 +306,11 @@ def build_image_prompt(
     parts.append("情绪：" + EMOTION_MAP.get(shot.emotion or "calm", "平静"))
     parts.append("镜头：" + CAMERA_MAP.get(shot.camera_move or "static", "固定机位"))
     if scene_mode:
-        parts.append("构图：同一空间内连续布景，不拼接、不叠多视图、不加文字与标注")
+        parts.append(
+            "构图：同一空间内连续布景，不拼接、不叠多视图；"
+            "允许场景中本就存在的招牌、门牌、价目表、标语等真实文字元素，"
+            "但不要出现清晰可读、内容错误的伪造文字；"
+            "不要水印、logo、字幕、UI 浮层")
     # W123：定妆图只锁身份，不继承正面站姿（assets.py 的 looking forward 只作身份参考）
     if has_character:
         parts.append(
@@ -700,7 +704,10 @@ async def generate_shot_image(
             )
         # W181：成本预检必须在**上游提交之前**——否则会先花钱出图、再在记账处抛错。
         try:
-            bill = assert_image_cost_known(image_provider, calls=1)
+            # W221：按**本次实际发出的参考图张数**计价（base + per_ref_image × len(refs)），
+            # 不能用 _MAX_REF_IMAGES 上限估算——少送一张就少一分，估算会多记。
+            bill = assert_image_cost_known(
+                image_provider, calls=1, ref_images=len(refs or []))
         except DramaCostUnknownError as e:
             await _mark_shot_image_failed(shot_id, str(e))
             raise

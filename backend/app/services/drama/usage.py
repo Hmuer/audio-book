@@ -124,25 +124,49 @@ def _by_model_price(prices: dict, table_key: str, model: str | None) -> float | 
         return None
 
 
-def credit_price_source(kind: str, key: str | None) -> tuple[float | None, bool]:
-    """返回 (积分单价, 是否显式配置)。
+def credit_price_components(
+    kind: str, key: str | None,
+) -> tuple[float | None, float, bool]:
+    """返回 `(基础积分, 每张参考图加价积分, 是否显式配置)`（W221）。
+
+    图片价格表同一键支持两种写法（向后兼容）：
+
+    - **旧格式（数字）**：每张固定 N 积分，忽略参考图张数；
+    - **新格式（对象）**：`{"base": 6, "per_ref_image": 1}` →
+      每张积分 = base + per_ref_image × 本次实际参考图张数。
 
     显式 = 用户价格表里真的存在该键；内置兜底价（`_DEFAULT_CREDIT_PRICES`）与
-    值非法的条目一律 `explicit=False`（估算，不计入熔断）。
+    值非法的条目一律 `explicit=False`（估算，不计入熔断）。视频只用基础价。
     """
     table_name = _CREDIT_TABLE_BY_KIND.get(kind)
     if table_name is None or not key:
-        return None, False
+        return None, 0.0, False
     raw_table = model_prices().get(table_name)
     explicit = isinstance(raw_table, dict) and key in raw_table
     table = prices_with_defaults().get(table_name)
     if not isinstance(table, dict) or key not in table:
-        return None, False
+        return None, 0.0, False
+    raw = table[key]
+    if isinstance(raw, dict):
+        try:
+            base = float(raw.get("base"))
+        except (TypeError, ValueError):
+            return None, 0.0, False
+        try:
+            per_ref = float(raw.get("per_ref_image", 0) or 0)
+        except (TypeError, ValueError):
+            per_ref = 0.0
+        return base, max(0.0, per_ref), bool(explicit)
     try:
-        price = float(table[key])
+        return float(raw), 0.0, bool(explicit)
     except (TypeError, ValueError):
-        return None, False
-    return price, bool(explicit)
+        return None, 0.0, False
+
+
+def credit_price_source(kind: str, key: str | None) -> tuple[float | None, bool]:
+    """兼容旧调用：返回 (基础积分单价, 是否显式配置)。"""
+    base, _per_ref, explicit = credit_price_components(kind, key)
+    return base, explicit
 
 
 def credit_unit_price(kind: str, key: str | None) -> float | None:
@@ -256,6 +280,7 @@ def assert_image_cost_known(
     image_provider,
     *,
     calls: int = 1,
+    ref_images: int = 0,
     override: CostOverride | None = None,
 ) -> MediaCost:
     """出图前的成本预检（W172）：单价缺失/多张无法记账时**在生成前**抛出。
@@ -265,7 +290,8 @@ def assert_image_cost_known(
     """
     model, provider = image_billing_key(image_provider)
     return estimate_generation_cost(
-        "image", model, provider=provider, calls=calls, override=override,
+        "image", model, provider=provider, calls=calls,
+        ref_images=ref_images, override=override,
     )
 
 
@@ -276,6 +302,7 @@ def estimate_generation_cost(
     provider: str = "",
     seconds: int = 0,
     calls: int = 1,
+    ref_images: int = 0,
     credit_key: str | None = None,
     override: CostOverride | None = None,
 ) -> MediaCost:
@@ -301,11 +328,14 @@ def estimate_generation_cost(
 
     quantity = max(0, int(seconds if kind == "video" else calls))
     key = str(credit_key or model or "")
-    per_unit, explicit = credit_price_source(kind, key)
-    if per_unit is None:
+    base, per_ref, explicit = credit_price_components(kind, key)
+    if base is None:
         return _cost_without_price(kind=kind, model=model, key=key, calls=calls,
                                    quantity=quantity, override=override)
-    credits = round(quantity * float(per_unit), 6)
+    # W221：图片 = 基础价 + 每张参考图加价 × **本次实际发出的张数**（视频不受影响）
+    ref_count = max(0, int(ref_images or 0)) if kind == "image" else 0
+    per_unit = float(base) + float(per_ref) * ref_count
+    credits = round(quantity * per_unit, 6)
     rate = credit_cny_rate()
     # W172：只有显式价格表里的单价才算「已知价」；内置兜底 7.2 仍是估算。
     return MediaCost(

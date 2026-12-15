@@ -963,6 +963,13 @@ NOVEL_TTS_HOME="${NOVEL_TTS_HOME:-$HOME/.novel-tts}" \
   汇率 `LIBTV_CREDIT_CNY`（元/积分，默认 **0=未知**）为空时 `cost_cny=0` 且
   `cny_unknown=1`；不能把 0 元当免费。生产旧价格表若缺积分键，代码用内置默认兜底，
   显式写空表 `{}` 可关闭兜底。
+- **图片积分 = 基础价 + 每张参考图加价（W221）**：`image_credits_per_call_by_model` 的同一个键
+  支持两种写法——**旧格式数字**（每张固定 N 积分，忽略参考图张数，历史配置继续可用）或
+  **新格式对象** `{"base": 6, "per_ref_image": 1}`（每张 = `base + per_ref_image × 本次实际
+  发出的参考图张数`）。漫剧每镜实际送 0–4 张参考图，记账按 `refs` 的真实长度计价
+  （`assert_image_cost_known(..., ref_images=len(refs))`），不按上限估算；视频仍按秒计价、
+  不受影响；未配置单价维持原有 NULL/fail-closed 行为。生产 `app_settings` 里已存的固定价需
+  部署后由人手工改成新格式（代码不覆盖生产配置）。
 - **积分账本 fail-closed（W172）**：图片积分单价缺失时**拒绝出图**而不是记 NULL 混过去——
   一次生成多张直接拒绝；单张必须显式 override（估算积分 + 原因），写
   `drama/{id}/cost_audit.jsonl` 审计（谁/何时/为什么/估算值）。设置项
@@ -1119,6 +1126,10 @@ NOVEL_TTS_HOME="${NOVEL_TTS_HOME:-$HOME/.novel-tts}" \
   的站姿、手势、摆放、机位、景别与背景」；**前镜参考图不受此约束**（空间轴线连贯用）。③ 剧本 prompt
   增加收窄版专名与数值规则：台词避免数字+计量单位、长编号、生僻/方言专名、英文缩写，改用口语量级；
   但保留人物称呼、剧情序数（如「第七次了」）与关键金额（如「三百八十六块」），不搞一刀切。
+- **场景文字约束（W221）**：分镜 `image_prompt` 的构图段不再要求「不加文字与标注」，改为
+  「允许场景中本就存在的招牌、门牌、价目表、标语等真实文字元素，但不要出现清晰可读、内容错误的
+  伪造文字；不要水印、logo、字幕、UI 浮层」。街景/店铺/牌匾场景强禁文字会让模型把招牌糊成色块，
+  反而制造「假文字」缺陷；其它约束（单焦点、防角色复制、参考图分工）不变。
 - **LibTV CLI 通道（参考图一致性，W71）**：`DRAMA_IMAGE_PROVIDER=libtv` 时漫剧分镜图/定妆图
   改走本地 `libtv` CLI 画布（`LIBTV_CLI_PATH`，默认 `/root/.libtv/libtv`）：
   `upload` 参考图 → `node create -t image --left ... --run`（同步到终态）→ `download` 取回；

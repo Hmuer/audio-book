@@ -151,9 +151,11 @@ def test_three_media_call_sites_share_one_entry():
         src = inspect.getsource(mod)
         assert "assert_image_cost_known(" in src, f"{mod.__name__} 未挂出图成本预检"
         assert "bill=bill" in src, f"{mod.__name__} 记账未复用预检账单"
-        assert (src.index("assert_image_cost_known(image_provider, calls=1)")
+        assert (src.index("assert_image_cost_known(")
                 < src.index("image_provider.generate(")), \
             f"{mod.__name__} 预检排在了上游提交之后"
+    # W221：分镜图记账必须按**本次实际发出的参考图张数**（不是 _MAX_REF_IMAGES 上限）
+    assert "ref_images=len(refs or [])" in inspect.getsource(shots)
     # 定妆图也必须识别 libtv（旧实现按 0.57 元/张真记 CNY，口径不一致）
     assert 'image_model = f"libtv:{image_model}"' in inspect.getsource(assets)
     assert 'image_model = f"libtv:{image_model}"' in inspect.getsource(shots)
