@@ -13,7 +13,7 @@ from ...core.config import settings
 from ...db.models import DramaShot
 from ...db.session import get_session_factory
 from ...core.mp3_util import mp3_duration_ms
-from . import dialogue_check, postcheck, qa_gates
+from . import dialogue_check, image_qa, postcheck, qa_gates
 from .archive import archive_in_background, set_episode_key
 from .util import jload
 
@@ -525,6 +525,15 @@ async def compose_storyboard_mp4(
         )).scalars().all()
 
     _raise_if_dialogue_failed(shots)
+
+    # W213：IQ1 规格不合格/质检 blocked 的镜头不许静默丢镜，直接拦下合成
+    media_issues = await image_qa.compose_media_issues(shots, allow_video=False)
+    if media_issues:
+        raise image_qa.ComposeMediaInvalid(
+            "分镜图不可用，已阻止合成：" + "；".join(
+                f"第{i.get('idx')}镜：{i.get('reason')}" for i in media_issues[:5]
+            )
+        )
 
     w, h = _aspect_size(aspect_ratio)
     vf = f"scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2"
@@ -1182,6 +1191,15 @@ async def compose_video_mp4(
         )).scalars().all()
 
     _raise_if_dialogue_failed(shots)
+
+    # W213：合成前闸门（blocked / 既无可用视频也无可用静帧 → 拒绝出片）
+    media_issues = await image_qa.compose_media_issues(shots, allow_video=True)
+    if media_issues:
+        raise image_qa.ComposeMediaInvalid(
+            "画面不可用，已阻止合成：" + "；".join(
+                f"第{i.get('idx')}镜：{i.get('reason')}" for i in media_issues[:5]
+            )
+        )
 
     w, h = _aspect_size(aspect_ratio)
     vf = f"scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2"

@@ -23,6 +23,12 @@ def _install_ffmpeg(monkeypatch, calls, *, probe=None):
     monkeypatch.setattr(compose_mod, "_run_ffmpeg", fake_run)
     if probe is not None:
         monkeypatch.setattr(compose_mod, "_ffprobe_media", probe)
+
+    # W213 合成闸门需要真实可解码图片；本文件只测 ffmpeg 命令行，闸门另有专测
+    async def _no_media_issues(shots, **kw):
+        return []
+
+    monkeypatch.setattr(compose_mod.image_qa, "compose_media_issues", _no_media_issues)
     return compose_mod
 
 

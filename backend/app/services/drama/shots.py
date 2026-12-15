@@ -4,12 +4,13 @@ from __future__ import annotations
 import asyncio
 import logging
 import subprocess
+from datetime import UTC, datetime
 from pathlib import Path
 
 from sqlalchemy import select
 
 from ...core.config import settings
-from ...db.models import DramaAsset, DramaProject, DramaShot
+from ...db.models import DramaAsset, DramaEpisode, DramaProject, DramaShot
 from ...db.session import get_session_factory
 from .archive import archive_in_background, set_shot_key
 from .prompts import CAMERA_MAP, EMOTION_MAP, STYLE_BASE
@@ -20,6 +21,7 @@ from .usage import (
 )
 from .generation_accounting import next_attempt, record_media_generation
 from . import asset_states
+from . import image_qa
 from . import precheck
 from .util import aspect_size, fit_image_to, jdump, jload, sha256_short, stable_hash
 
@@ -518,13 +520,15 @@ async def record_prompt_version(
 
 async def generate_shot_image(
     drama_id: str, owner_user_id: int | None, shot_id: int, project: DramaProject,
-    seed_offset: int = 0,
+    seed_offset: int = 0, *, manual: bool = False,
 ) -> None:
-    """生成单镜（一场一镜时为一场）分镜图。失败标 failed，不抛。
+    """生成单镜（一场一镜时为一场）分镜图；质检不合格按契约 §E 重试或 blocked。
 
-    参考图清单与 seed 在本函数内**一次性**确定：
-    - seed 纳入全部参考图内容 hash → 上游重出图/换参考图后 seed 必变，不复用旧构图；
-    - 清单落 `ref_manifest_json`，L1 契约可断言齐全性与 status 合法性。
+    - IQ1 规格（坏文件/无法解码/分辨率/宽高比）→ 直接 `blocked`，**不自动重试**；
+    - IQ5 同图复用 → 带原因自动重试（新 seed + 反重复提示），超单镜/整集上限 blocked；
+    - IQ2/IQ3/文字字面覆盖率 → 只写 `image_qa_json`（warn），不阻断不重试；
+    - `manual=True`（人工重跑）只出一张：不增自动重试计数，但照常记账；
+    - 每次成功产出都写 `drama_shot_candidates`（按 attempt 唯一），blocked 也保留候选。
     """
     from ...ai.factory import get_image_provider
     from ...ai.image_context import media_gen_context
@@ -555,10 +559,10 @@ async def generate_shot_image(
                                     capability=capability)
         refs: list[bytes] = []
         manifest: list[dict] = []
-        candidates = 0
+        ref_candidates = 0
         if image_provider is not None and image_provider.supports_ref_images():
-            candidates = len(_ref_order(shot, assets, prev, shot_states,
-                                        capability=capability))
+            ref_candidates = len(_ref_order(shot, assets, prev, shot_states,
+                                            capability=capability))
             refs, manifest = await asyncio.to_thread(
                 ref_images_and_manifest, shot, assets,
                 drama_id=drama_id, aspect=aspect, prev_shot=prev, states=shot_states,
@@ -568,7 +572,7 @@ async def generate_shot_image(
         from .script import shot_mode
         issues = precheck.check_before_image(
             scene_mode=shot_mode() == "scene", ref_images=refs,
-            truncated=candidates > len(refs),
+            truncated=ref_candidates > len(refs),
         ) if image_provider is not None else []
         shot.preflight_warn_json = precheck.merge_warnings(
             shot.preflight_warn_json, issues,
@@ -585,100 +589,216 @@ async def generate_shot_image(
         ref_digest = "|".join(
             f"{m.get('state_id') or 0}:{m.get('hash') or ''}" for m in manifest
         )
-        seed = stable_hash(drama_id, shot.episode_id, shot.idx, ref_digest, seed_offset)
         shot.image_prompt = prompt          # AI 计算稿（永不写 override）
-        shot.image_seed = seed
         shot.ref_manifest_json = jdump(manifest)
         shot.image_status = "pending"
         # W205：人工 override 优先；AI 稿仍留在 image_prompt，供「回到 AI 稿」
         img_override, vid_override = await load_prompt_overrides(s, shot.id)
-        prompt = effective_prompt(prompt, img_override)
+        base_prompt = effective_prompt(prompt, img_override)
         await record_prompt_version(
-            s, drama_id=drama_id, shot_id=int(shot.id), image_prompt=prompt,
+            s, drama_id=drama_id, shot_id=int(shot.id), image_prompt=base_prompt,
             video_prompt=effective_prompt(shot.video_prompt or "", vid_override),
         )
+        episode_id = str(shot.episode_id)
+        shot_idx = int(shot.idx or 0)
+        shot_asset_ids = jload(shot.asset_ids_json, []) or []
         await s.commit()
 
     if image_provider is None:
         await _mark_shot_image_failed(shot_id, "未配置图片模型")
         return
-    # W181：成本预检必须在**上游提交之前**——否则会先花钱出图、再在记账处抛错。
-    # 单价缺失且不允许估算时直接抛 DramaCostUnknownError：零上游调用、零 usage、零扣费。
-    # 返回值即本次记账凭据（不要事后再算一遍，避免预检与记账用两套口径）。
-    try:
-        bill = assert_image_cost_known(image_provider, calls=1)
-    except DramaCostUnknownError as e:
-        await _mark_shot_image_failed(shot_id, str(e))
-        raise
     image_model = getattr(image_provider, "model", "") or "image"
-    provider = str(getattr(image_provider, "provider", "") or "")
-    if provider == "libtv":
+    provider_name = str(getattr(image_provider, "provider", "") or "")
+    if provider_name == "libtv":
         image_model = f"libtv:{image_model}"
-    async with factory() as s:
-        # W207：本次是「这镜第几次出图」——成功/失败记账必须用同一个 attempt
-        attempt = await next_attempt(
-            s, drama_id=drama_id, object_type="shot",
-            object_id=str(shot_id), kind="image",
-        )
-    try:
-        with media_gen_context(drama_id=drama_id, request_key=f"shot_{shot_id}", kind="shot"):
-            data = await image_provider.generate(
-                prompt, aspect_ratio=aspect, ref_images=refs or None,
-            )
-    except Exception as e:  # noqa: BLE001
-        error = f"{type(e).__name__}: {e}"
-        await _mark_shot_image_failed(shot_id, error)
-        # W207：上游失败也要落账（credits=0、refund 仅供对账），不允许账本 0 行
-        await _record_shot_image_outcome(
-            drama_id, shot_id, model=image_model, owner_user_id=owner_user_id,
-            attempt=attempt, output_ok=False, upstream_status="failed",
-            terminal=False, bill=None, reason=f"出图异常：{error}",
-        )
-        return
-    if not data:
-        await _mark_shot_image_failed(shot_id, "上游返回空产物")
-        await _record_shot_image_outcome(
-            drama_id, shot_id, model=image_model, owner_user_id=owner_user_id,
-            attempt=attempt, output_ok=False, upstream_status="failed",
-            terminal=False, bill=None, reason="上游返回空产物（0 字节）",
-        )
-        return
 
-    base = Path(settings.DATA_DIR) / "drama" / drama_id / "shots"
-    base.mkdir(parents=True, exist_ok=True)
-    path = base / f"shot_{shot_id}.png"
-    try:
-        path.write_bytes(data)
-    except OSError as e:
-        await _mark_shot_image_failed(shot_id, f"产物落盘失败：{e}")
-        await _record_shot_image_outcome(
-            drama_id, shot_id, model=image_model, owner_user_id=owner_user_id,
-            attempt=attempt, output_ok=False, upstream_status="failed",
-            terminal=False, bill=None, reason=f"产物落盘失败：{type(e).__name__}: {e}",
-        )
-        return
+    # 质检上下文（一次取够）：角色 id 决定「多人同框」上限，其它镜签名供 IQ5 比对
     async with factory() as s:
-        shot = await s.get(DramaShot, shot_id)
-        if shot is None:
-            return
-        shot.image_path = str(path)
-        shot.image_status = "ready"
-        shot.error = None
-        # W181：bill 来自出图前的预检（同一口径、含 override 审计），此处不再重算
-        try:
-            await record_media_generation(
-                s, drama_id=drama_id, episode_id=shot.episode_id, stage="shots",
-                model=image_model, kind="image", bill=bill, output_ok=True,
-                object_type="shot", object_id=str(shot_id), attempt=attempt,
-                owner_user_id=owner_user_id, calls=1, chars=1,
+        character_ids = await image_qa.shot_character_ids(s, drama_id)
+        refs_sig = await image_qa.references_for_shot(s, drama_id, shot_id)
+    limits = image_qa.limits_for(shot_asset_ids, character_ids)
+
+    base_path = Path(settings.DATA_DIR) / "drama" / drama_id / "shots"
+    base_path.mkdir(parents=True, exist_ok=True)
+    fixed_path = base_path / f"shot_{shot_id}.png"
+
+    retry_round = 0
+    retry_hint = ""
+    while True:
+        async with factory() as s:
+            # W207：本次是「这镜第几次出图」——成功/失败记账必须用同一个 attempt
+            attempt = await next_attempt(
+                s, drama_id=drama_id, object_type="shot",
+                object_id=str(shot_id), kind="image",
             )
-        except Exception as e:  # noqa: BLE001 - 记账失败不得吞掉已出的图
-            logger.warning("[drama] 分镜图记账失败 shot=%s: %s: %s",
-                           shot_id, type(e).__name__, e)
-        await s.commit()
+        # W181：成本预检必须在**上游提交之前**——否则会先花钱出图、再在记账处抛错。
+        try:
+            bill = assert_image_cost_known(image_provider, calls=1)
+        except DramaCostUnknownError as e:
+            await _mark_shot_image_failed(shot_id, str(e))
+            raise
+        prompt_used = base_prompt + retry_hint
+        seed = stable_hash(drama_id, episode_id, shot_idx, ref_digest,
+                           seed_offset + retry_round)
+        try:
+            with media_gen_context(
+                drama_id=drama_id, request_key=f"shot_{shot_id}", kind="shot",
+            ):
+                data = await image_provider.generate(
+                    prompt_used, aspect_ratio=aspect, ref_images=refs or None,
+                )
+        except Exception as e:  # noqa: BLE001
+            error = f"{type(e).__name__}: {e}"
+            await _mark_shot_image_failed(shot_id, error)
+            # W207：上游失败也要落账（credits=0、refund 仅供对账）
+            await _record_shot_image_outcome(
+                drama_id, shot_id, model=image_model, owner_user_id=owner_user_id,
+                attempt=attempt, output_ok=False, upstream_status="failed",
+                terminal=False, bill=None, reason=f"出图异常：{error}",
+            )
+            return
+        if not data:
+            await _mark_shot_image_failed(shot_id, "上游返回空产物")
+            await _record_shot_image_outcome(
+                drama_id, shot_id, model=image_model, owner_user_id=owner_user_id,
+                attempt=attempt, output_ok=False, upstream_status="failed",
+                terminal=False, bill=None, reason="上游返回空产物（0 字节）",
+            )
+            return
+
+        # 落盘：候选文件按 attempt 保留历史，固定路径只作当前指针
+        try:
+            cand_path = image_qa.candidate_path(drama_id, shot_id, attempt, data)
+            cand_path.write_bytes(data)
+            fixed_path.write_bytes(data)
+        except OSError as e:
+            await _mark_shot_image_failed(shot_id, f"产物落盘失败：{e}")
+            await _record_shot_image_outcome(
+                drama_id, shot_id, model=image_model, owner_user_id=owner_user_id,
+                attempt=attempt, output_ok=False, upstream_status="failed",
+                terminal=False, bill=None, reason=f"产物落盘失败：{type(e).__name__}: {e}",
+            )
+            return
+
+        # W213：确定性质检（IQ1/IQ5 判 fail，IQ2/IQ3/文字只 warn）
+        qa = await asyncio.to_thread(
+            image_qa.evaluate_image, str(cand_path),
+            prompt=prompt_used, references=refs_sig,
+        )
+        prompt_hash = "sha256:" + sha256_short((prompt_used + "|" + ref_digest).encode())
+        qa_payload = qa.as_dict(
+            prompt_hash=prompt_hash,
+            ref_manifest_hash=("sha256:" + sha256_short(ref_digest.encode())
+                               if ref_digest else ""),
+            model=image_model,
+            created_at=datetime.now(UTC).isoformat(timespec="seconds"),
+        )
+
+        retry_allowed = False
+        retry_reason = ""
+        async with factory() as s:
+            shot = await s.get(DramaShot, shot_id)
+            if shot is None:
+                return
+            shot.image_qa_json = jdump(qa_payload)
+            if qa.status == "fail":
+                shot.image_path = str(cand_path)
+                shot.image_seed = seed
+                codes = ",".join(qa.codes) or "unknown"
+                episode = await s.get(DramaEpisode, episode_id)
+                shot_before = int(shot.image_attempt or 0)
+                ep_before = int(episode.quality_retry_count or 0) if episode else 0
+                retry_allowed = bool(
+                    not manual and qa.retryable
+                    and shot_before < int(limits["per_shot"])
+                    and ep_before < int(limits["per_episode"])
+                )
+                # 本次产出照常计费（quality_rejected，契约 §D.1）
+                try:
+                    await record_media_generation(
+                        s, drama_id=drama_id, episode_id=episode_id, stage="shots",
+                        model=image_model, kind="image", bill=bill, output_ok=True,
+                        quality_ok=False, object_type="shot", object_id=str(shot_id),
+                        attempt=attempt, owner_user_id=owner_user_id,
+                        calls=1, chars=1, reason=f"图像质检不合格：{codes}",
+                    )
+                except Exception as e:  # noqa: BLE001 - 记账失败不改变质检结论
+                    logger.warning("[drama] 质检失败记账异常 shot=%s: %s: %s",
+                                   shot_id, type(e).__name__, e)
+                await image_qa.record_candidate(
+                    s, drama_id=drama_id, episode_id=episode_id, shot_id=shot_id,
+                    attempt=attempt, path=str(cand_path), key=None,
+                    prompt_hash=prompt_hash, model=image_model, qa=qa_payload,
+                    status="qa_failed",
+                )
+                if retry_allowed:
+                    await image_qa.bump_retry_counters(
+                        s, shot_id=shot_id, episode_id=episode_id,
+                    )
+                    shot.image_status = "pending"
+                    shot.error = None
+                    retry_reason = ("；上一张与其它镜头画面重复（同图复用），"
+                                    "本次必须更换机位/景别/人物姿态与背景构图，"
+                                    "不得复用同一张画面。")
+                else:
+                    # 最后一次也计数（契约 §E.2）；人工重跑不计
+                    if not manual:
+                        await image_qa.bump_retry_counters(
+                            s, shot_id=shot_id, episode_id=episode_id,
+                        )
+                    if not qa.retryable:
+                        code = "image_qa_spec_failed"
+                    elif manual:
+                        code = "qa_failed_manual"
+                    elif shot_before >= int(limits["per_shot"]):
+                        code = "qa_retry_exhausted"
+                    else:
+                        code = "episode_retry_exhausted"
+                    shot.image_status = "blocked"
+                    shot.error = f"{code}: {codes}"
+                await s.commit()
+                if retry_allowed:
+                    retry_round += 1
+                    retry_hint = retry_reason
+                    logger.warning(
+                        "[drama] 图像质检不合格，自动重试 shot=%s attempt=%s codes=%s",
+                        shot_id, attempt, codes,
+                    )
+                    continue
+                logger.warning(
+                    "[drama] 图像质检不合格，已 blocked shot=%s attempt=%s codes=%s: %s",
+                    shot_id, attempt, codes, shot.error,
+                )
+                return
+
+            # pass / warn / unknown / skipped
+            quality_ok = None if qa.status in ("unknown", "skipped") else True
+            try:
+                await record_media_generation(
+                    s, drama_id=drama_id, episode_id=episode_id, stage="shots",
+                    model=image_model, kind="image", bill=bill, output_ok=True,
+                    quality_ok=quality_ok, object_type="shot", object_id=str(shot_id),
+                    attempt=attempt, owner_user_id=owner_user_id, calls=1, chars=1,
+                )
+            except Exception as e:  # noqa: BLE001 - 记账失败不得吞掉已出的图
+                logger.warning("[drama] 分镜图记账失败 shot=%s: %s: %s",
+                               shot_id, type(e).__name__, e)
+            await image_qa.record_candidate(
+                s, drama_id=drama_id, episode_id=episode_id, shot_id=shot_id,
+                attempt=attempt, path=str(cand_path), key=None,
+                prompt_hash=prompt_hash, model=image_model, qa=qa_payload,
+                status=("qa_passed" if qa.status == "pass" else "generated"),
+            )
+            shot.image_path = str(fixed_path)
+            shot.image_seed = seed
+            shot.image_status = "ready"
+            shot.error = None
+            await s.commit()
+        break
+
     # 后台归档，失败不影响出片（本地文件保留）
     archive_in_background(
-        drama_id, "image", path, filename=path.name,
+        drama_id, "image", fixed_path, filename=fixed_path.name,
         on_key=lambda k: set_shot_key(shot_id, "image_key", k),
     )
 
@@ -758,10 +878,12 @@ async def generate_episode_shots(
         episode = await s.get(DramaEpisode, episode_id)
         ready = sum(1 for x in latest if x.image_status == "ready")
         failed = sum(1 for x in latest if x.image_status == "failed")
+        blocked = sum(1 for x in latest if x.image_status == "blocked")
         total = len(latest)
-        if total and ready / total >= 0.9 and failed == 0 and episode is not None:
+        if (total and ready / total >= 0.9 and failed == 0 and blocked == 0
+                and episode is not None):
             episode.status = "shots_ready"
         if episode is not None:
             episode.error = None
         await s.commit()
-    return {"done": ready, "failed": failed, "total": total}
+    return {"done": ready, "failed": failed, "blocked": blocked, "total": total}

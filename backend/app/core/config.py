@@ -589,6 +589,16 @@ class Settings(BaseSettings):
     DRAMA_IMAGE_CREDITS_OVERRIDE_PER_CALL: float = 0.0
     # 为什么用这个估算值（写进 cost_audit.jsonl；为空会记 "(未填写原因)"）
     DRAMA_IMAGE_CREDITS_OVERRIDE_REASON: str = ""
+    # W213：确定性图像质检（W195/W211 评测后只接 IQ1/IQ5 阻断，其余只 warn）。
+    # 关闭时全部 skipped，不计任何重试次数。
+    DRAMA_IMAGE_QA_ENABLED: bool = True
+    # 单镜自动质量重试上限（多人同框用 MULTI）；只统计 quality_rejected 引起的重试。
+    DRAMA_IMAGE_QA_MAX_RETRIES_PER_SHOT: int = 3
+    DRAMA_IMAGE_QA_MAX_RETRIES_PER_SHOT_MULTI: int = 4
+    # 每集自动质量重试总数上限（所有镜累计；人工重跑不计）。
+    DRAMA_IMAGE_QA_MAX_RETRIES_PER_EPISODE: int = 12
+    # 连续上游失败止损（W213 本轮未接自动重试，仅保留配置位，见交付报告）。
+    DRAMA_IMAGE_QA_MAX_UPSTREAM_FAILURES: int = 3
     # 单价表（元 / 千token、元 / 张、元 / 千字、元 / 秒；LibTV 另有积分表）
     # 图片 / 视频支持按模型覆盖：*_by_model 里按 model id 精确匹配，未命中回退全局值。
     # W150：`opendesign/magi-2` 的 0 元/秒是 7 天畅用期，已于 2026-12-14 07:18 到期，

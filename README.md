@@ -987,6 +987,18 @@ NOVEL_TTS_HOME="${NOVEL_TTS_HOME:-$HOME/.novel-tts}" \
   记账写库失败只记 warning，**不回滚已出的图/片**。注意：视频成本自 W207 起与图片同口径传
   `bill`，价格表里的显式积分单价会 `estimated=False` 计入积分熔断（此前视频行恒为 True、
   从不计入）。
+- **确定性图像质检（W213）**：分镜图出图后跑 `services/drama/image_qa.py`（基于 W209 规则与
+  W211 OCR 评测，只接确定可用的那条窄面）：**IQ1 规格**（坏文件/无法解码/分辨率/宽高比）
+  不合格 → 该镜 `blocked`，不自动重试；**IQ5 同图复用**（`dHash+MAE`，评测精确率 1.00）→ 带
+  原因自动重出（新 seed + 反重复提示），超限 `blocked`；**IQ2 黑帧/过曝、IQ3 模糊、文字字面
+  覆盖率**只写 `drama_shots.image_qa_json`（warn），不阻断不重试；OCR 不可用降级为 warn。
+  计数：`drama_shots.image_attempt`（单镜，多人同框上限 4、其余 3）、
+  `drama_episodes.quality_retry_count`（整集，默认 12），配置见
+  `DRAMA_IMAGE_QA_*`；**人工重跑不增计数**但照常记账。每次成功出图写 `drama_shot_candidates`
+  （按 attempt 唯一，blocked 也保留），人工入口 `GET /shots/{id}/candidates`、
+  `POST .../candidates/{cid}/select`、`POST .../unblock`。合成前闸门：`blocked` 或既无可用视频
+  也无可用静帧的镜头直接拒绝合成，不静默丢镜。**未接**：IQ4 颜色（精确率 0.09）、IQ6 文字区
+  （AUC 0.505）、视觉模型元素/位置/角色匹配（需标定）、上游失败自动重试（花费放大）。
 - **版本 manifest（W172）**：每镜每次出图/出视频追加一条
   `{shot_id, kind, key_or_url, task_id, attempt, created_at, size_bytes, archived}` 到
   `drama/{drama_id}/manifest.json`（本地副本 + 异步上传，去重、atomic 写）。

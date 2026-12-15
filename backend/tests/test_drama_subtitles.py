@@ -237,6 +237,12 @@ async def test_storyboard_compose_without_cues_does_not_burn(
 
     monkeypatch.setattr(cm, "_run_ffmpeg", _fake)
     monkeypatch.setattr(cm, "archive_in_background", lambda *a, **k: None)
+
+    # W213 合成闸门需要真实可解码图片；本用例只验字幕参数，闸门另有专测
+    async def _no_media_issues(shots, **kw):
+        return []
+
+    monkeypatch.setattr(cm.image_qa, "compose_media_issues", _no_media_issues)
     await cm.compose_storyboard_mp4("d_sb", "ep_ep12345", "9:16", "storyboard")
     assert not any("ass=" in a for args in calls for a in args)
 

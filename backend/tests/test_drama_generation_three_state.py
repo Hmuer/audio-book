@@ -37,7 +37,7 @@ def _now():
     return datetime.now(UTC).replace(tzinfo=None)
 
 
-def _png(w: int = 64, h: int = 96) -> bytes:
+def _png(w: int = 256, h: int = 456) -> bytes:
     raw = b"".join(b"\x00" + bytes((30, 60, 120)) * w for _ in range(h))
 
     def chunk(t, d):

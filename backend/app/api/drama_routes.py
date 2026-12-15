@@ -1082,7 +1082,12 @@ def _visual_changed(old: DramaShot, spec: ShotPatch) -> bool:
 # =====================================================================
 
 @router.post("/shots/{shot_id}/regenerate-image", status_code=202)
-async def regen_shot_image(shot_id: int, user: User = Depends(get_current_user)):
+async def regen_shot_image(shot_id: int, trigger: str = Query("manual"),
+                           user: User = Depends(get_current_user)):
+    """人工重跑一镜（契约 §E.4）：`trigger=manual` 只出一张、不增质量重试计数。
+
+    管理员/脚本可用 `?trigger=auto` 走自动质检重试链（仍计预算）。
+    """
     factory = get_session_factory()
     async with factory() as s:
         shot = await _get_shot_checked(s, shot_id, user)
@@ -1093,10 +1098,12 @@ async def regen_shot_image(shot_id: int, user: User = Depends(get_current_user))
 
     from ..services.drama import shots as shots_mod
 
+    manual = str(trigger or "").strip().lower() != "auto"
     asyncio.create_task(shots_mod.generate_shot_image(
         shot.drama_id, shot.owner_user_id, shot_id, project, seed_offset=1,
+        manual=manual,
     ))
-    return {"shot_id": shot_id, "status": "queued"}
+    return {"shot_id": shot_id, "status": "queued", "trigger": "manual" if manual else "auto"}
 
 
 @router.post("/shots/{shot_id}/regenerate-audio", status_code=202)

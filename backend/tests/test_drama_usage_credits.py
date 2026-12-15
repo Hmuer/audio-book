@@ -535,7 +535,7 @@ async def test_usage_endpoint_exposes_credits_and_unknown_flag(
 # 真实出图路径（分镜图 / 定妆图）也必须记积分
 # ---------------------------------------------------------------------------
 
-def _png(w: int = 8, h: int = 8) -> bytes:
+def _png(w: int = 256, h: int = 456) -> bytes:
     import struct
     import zlib
 

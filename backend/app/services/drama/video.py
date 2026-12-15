@@ -543,6 +543,7 @@ async def _retry_shot_image_once(
     try:
         await shots_mod.generate_shot_image(
             drama_id, owner_user_id, int(shot.id), project, seed_offset=1,
+            manual=True,  # 首帧补救只补一张，不触发 QA 自动重试链（避免额外花费）
         )
     except Exception as e:  # noqa: BLE001  出图失败只影响首帧补救
         logger.warning("[drama] 首帧补救：重试出图失败 shot=%s: %s: %s",
@@ -572,14 +573,21 @@ async def ensure_first_frame(
     这里只负责拿图：不走纯文生、不提交视频，拿不到返回 none 由调用方标 blocked。
     """
     basis = "分镜图有效（文件+PNG/JPEG 魔数+可读尺寸）"
-    if _valid_first_frame(getattr(shot, "image_path", None)):
+
+    def _shot_image_usable() -> bool:
+        # W213：质检 blocked/stale/failed 的图不得当首帧（blocked 是待人工，不是可用产物）
+        status = str(getattr(shot, "image_status", "") or "")
+        return status in ("ready",) and _valid_first_frame(
+            getattr(shot, "image_path", None))
+
+    if _shot_image_usable():
         return str(shot.image_path), "generated", {"basis": basis}
 
     if allow_image_retry:
         await _retry_shot_image_once(
             shot, drama_id=drama_id, owner_user_id=owner_user_id,
         )
-        if _valid_first_frame(getattr(shot, "image_path", None)):
+        if _shot_image_usable():
             return str(shot.image_path), "retry_generated", {
                 "basis": "缺图 → 重试出图一次成功",
             }
