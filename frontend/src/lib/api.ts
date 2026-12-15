@@ -467,6 +467,92 @@ function _contentMock<T>(path: string, init?: RequestInit): T {
   throw new ContentApiError('mock: 未支持的方法', 405, { detail: 'mock: 未支持的方法' });
 }
 
+/* ---------- 出图候选：真实调用位 + 自测 mock（默认关闭） ---------- */
+
+export const DRAMA_QA_MOCK = false;
+
+function qaMockOn(): boolean {
+  if (typeof window === 'undefined') return DRAMA_QA_MOCK;
+  try {
+    return DRAMA_QA_MOCK || new URLSearchParams(window.location.search).get('drama_qa_mock') === '1';
+  } catch { return DRAMA_QA_MOCK; }
+}
+
+async function _qaFetch<T>(path: string, init?: RequestInit): Promise<T> {
+  if (qaMockOn()) return _qaMock<T>(path, init);
+  const token = getToken();
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  if (token) headers['Authorization'] = `Bearer ${token}`;
+  const res = await fetch(`${BASE}${path}`, {
+    ...init,
+    headers: { ...headers, ...(init?.headers as Record<string, string>) },
+  });
+  if (res.status === 401) {
+    clearToken();
+    if (_onAuthFail) _onAuthFail();
+    throw new Error('登录已失效，请重新登录');
+  }
+  if (!res.ok) {
+    let body: any = null;
+    try { body = await res.json(); } catch { /* 非 JSON */ }
+    const inner = (body?.detail && typeof body.detail === 'object') ? body.detail : null;
+    const msg = (typeof body?.detail === 'string' ? body.detail : '')
+      || String(inner?.detail || '') || `HTTP ${res.status}`;
+    const err = new Error(msg) as Error & { status?: number; detail?: string };
+    err.status = res.status;
+    err.detail = msg;
+    throw err;
+  }
+  return (await res.json()) as T;
+}
+
+/* 自测 mock：按生产接口字段形状造数据（blocked + 多候选），仅开关打开时走到 */
+const _qaMockStore = new Map<number, any>();
+
+function _qaMock<T>(path: string, init?: RequestInit): T {
+  const method = (init?.method || 'GET').toUpperCase();
+  const m = path.match(/^\/api\/drama\/shots\/(\d+)\/candidates(?:\/(\d+)\/select)?$/);
+  const u = path.match(/^\/api\/drama\/shots\/(\d+)\/unblock$/);
+  if (path === '/api/drama/qa/health') return { router: 'drama_qa', status: 'ready', qa_enabled: true } as T;
+  if (u && method === 'POST') {
+    const id = Number(u[1]);
+    const st = _qaMockStore.get(id);
+    if (st) { st.image_status = 'pending'; st.error = ''; st.actions = []; }
+    return { shot_id: id, image_status: 'pending', image_attempt: st?.image_attempt ?? 3,
+             note: '已置 pending，不重置计数；可手动重新生成或等待阶段重跑' } as T;
+  }
+  if (!m) throw new Error('mock: 未识别路径');
+  const shotId = Number(m[1]);
+  if (!_qaMockStore.has(shotId)) {
+    _qaMockStore.set(shotId, {
+      shot_id: shotId, image_status: 'blocked', image_attempt: 3,
+      episode_quality_retry_count: 5,
+      limits: { per_shot: 3, per_episode: 12, multi_character: false },
+      error: 'qa_retry_exhausted: IQ5 同图复用；IQ2 文字缺失',
+      actions: ['select_candidate', 'manual_regenerate', 'unblock'],
+      candidates: [
+        { id: 9001, attempt: 1, kind: 'image', status: 'superseded', path: '/tmp/a1.png', key: 'k1',
+          qa_status: 'fail', qa_issues: ['同图复用'], created_at: '2026-12-15 21:00:00', selected_at: null },
+        { id: 9002, attempt: 2, kind: 'image', status: 'superseded', path: '/tmp/a2.png', key: 'k2',
+          qa_status: 'fail', qa_issues: ['文字缺失'], created_at: '2026-12-15 21:05:00', selected_at: null },
+        { id: 9003, attempt: 3, kind: 'image', status: 'superseded', path: '/tmp/a3.png', key: 'k3',
+          qa_status: 'pass', qa_issues: [], created_at: '2026-12-15 21:10:00', selected_at: null },
+      ],
+    });
+  }
+  const st = _qaMockStore.get(shotId);
+  if (m[2] && method === 'POST') {
+    const cid = Number(m[2]);
+    for (const c of st.candidates) {
+      c.status = c.id === cid ? 'selected' : 'superseded';
+      c.selected_at = c.id === cid ? '2026-12-15 22:00:00' : c.selected_at;
+    }
+    st.image_status = 'ready'; st.error = ''; st.actions = [];
+    return { shot_id: shotId, candidate_id: cid, image_status: 'ready', image_path: '/tmp/sel.png' } as T;
+  }
+  return JSON.parse(JSON.stringify(st)) as T;
+}
+
 export const api = {
   health: () => _fetch<{ status: string }>('/api/health'),
   voices: (opts?: { tts_provider?: string; free_only?: boolean }) => {
@@ -1107,6 +1193,17 @@ export const api = {
         gender: v.gender ? String(v.gender) : null,
       }));
   },
+
+  // ---------- 出图候选与 blocked 放行（生产接口；mock 仅自测时开） ----------
+  dramaShotCandidates: (shotId: number) =>
+    _qaFetch<any>(`/api/drama/shots/${shotId}/candidates`, { method: 'GET' }),
+  dramaSelectCandidate: (shotId: number, candidateId: number) =>
+    _qaFetch<any>(`/api/drama/shots/${shotId}/candidates/${candidateId}/select`, { method: 'POST' }),
+  dramaUnblockShot: (shotId: number, reason = '') =>
+    _qaFetch<any>(`/api/drama/shots/${shotId}/unblock`, {
+      method: 'POST', body: JSON.stringify({ reason }),
+    }),
+  dramaQaHealth: () => _qaFetch<any>('/api/drama/qa/health', { method: 'GET' }),
 
   // ---------- 内容可编辑（契约 §A / §B；接口未上线时由 mock 开关兜底） ----------
   dramaContentGet: (targetType: string, targetId: string) =>

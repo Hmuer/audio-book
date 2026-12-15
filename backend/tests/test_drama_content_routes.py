@@ -154,3 +154,44 @@ async def test_shot_prompts_patch_writes_override(world):
             shot = await s.get(DramaShot, 701)
             assert shot.image_prompt == "AI"       # AI 稿未被覆盖
             assert shot.image_status == "stale" and shot.video_status == "stale"
+
+
+@pytest.mark.asyncio
+async def test_human_patch_and_rollback_record_base_version(world):
+    """W218：人工保存/回滚都必须记录「基于哪一版」。"""
+    token = world
+    async with _client(token) as c:
+        # 首次保存 v0 → v1，base_version 应为 0（不是 NULL）
+        r = await c.patch("/api/drama/content/volume_outline/vol_r",
+                          json={"expected_version": 0,
+                                "content": {"title": "卷一", "summary": "v1"}})
+        assert r.status_code == 200, r.text
+        assert r.json()["version"] == 1
+
+        r = await c.get("/api/drama/content/volume_outline/vol_r/versions")
+        rows = {x["version"]: x for x in r.json()["items"]}
+        assert rows[1]["base_version"] == 0, "人工保存 v1 基于 v0"
+
+        # 旧版本号冲突后，用 current_version 重试 → v2 base=1
+        r = await c.patch("/api/drama/content/volume_outline/vol_r",
+                          json={"expected_version": 0,
+                                "content": {"title": "卷一", "summary": "stale"}})
+        assert r.status_code == 409
+        current = r.json()["detail"]["current_version"]
+        r = await c.patch("/api/drama/content/volume_outline/vol_r",
+                          json={"expected_version": current,
+                                "content": {"title": "卷一", "summary": "v2"}})
+        assert r.status_code == 200 and r.json()["version"] == 2
+
+        # 回滚到 v1 → v3 source=rollback，base=1（被回滚的目标版本）
+        r = await c.post("/api/drama/content/volume_outline/vol_r/rollback",
+                         json={"to_version": 1, "expected_version": 2})
+        assert r.status_code == 200, r.text
+        body = r.json()
+        assert body["version"] == 3 and body["source"] == "rollback"
+        assert body["base_version"] == 1
+
+        r = await c.get("/api/drama/content/volume_outline/vol_r/versions")
+        rows = {x["version"]: x for x in r.json()["items"]}
+        assert rows[2]["base_version"] == 1, "冲突重试后 base=1"
+        assert rows[3]["base_version"] == 1, "回滚 base=目标版本"

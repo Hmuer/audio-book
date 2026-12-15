@@ -279,18 +279,15 @@ async def patch_content(target_type: str, target_id: str, req: ContentPatchReq,
                 s, drama_id=drama, target_type=target_type,
                 target_id=tid, content=req.content,
                 source="human", expected_version=expected,
+                # W218：人工保存记录「基于哪一版」（v0 首次保存 base=0 也是合法值）
+                base_version=int(expected),
                 edit_note=req.edit_note, actor_user_id=user.id,
                 locked=True if req.lock is None else bool(req.lock),
             )
             result = _require_version(result)
-            plan = await invalidation_mod.compute_affected(
-                s, drama, target_type, tid,
-            )
-            invalidation = await invalidation_mod.create_invalidation(
-                s, drama_id=drama,
-                source_version_id=int(result["version"] or 0),
-                source_target_type=target_type, source_target_id=tid,
-                plan=plan,
+            invalidation = await invalidation_mod.on_content_saved(
+                s, drama_id=drama, target_type=target_type, target_id=tid,
+                version_id=int(result["version"] or 0),
             )
             await s.commit()
         except ContentError as e:
@@ -360,14 +357,9 @@ async def rollback_content(target_type: str, target_id: str, req: RollbackReq,
                 edit_note=req.edit_note,
             )
             result = _require_version(result)
-            plan = await invalidation_mod.compute_affected(
-                s, drama, target_type, tid,
-            )
-            invalidation = await invalidation_mod.create_invalidation(
-                s, drama_id=drama,
-                source_version_id=int(result["version"] or 0),
-                source_target_type=target_type, source_target_id=tid,
-                plan=plan,
+            invalidation = await invalidation_mod.on_content_saved(
+                s, drama_id=drama, target_type=target_type, target_id=tid,
+                version_id=int(result["version"] or 0),
             )
             await s.commit()
         except ContentError as e:
@@ -377,7 +369,7 @@ async def rollback_content(target_type: str, target_id: str, req: RollbackReq,
             await s.rollback()
             raise
         return {
-            "target_type": target_type, "target_id": str(target_id),
+            "target_type": target_type, "target_id": tid,
             "version": result["version"], "content_hash": result["content_hash"],
             "etag": result["etag"], "source": "rollback",
             "base_version": req.to_version,

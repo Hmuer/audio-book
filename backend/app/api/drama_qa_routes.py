@@ -22,6 +22,9 @@ from sqlalchemy import select
 from ..db.models import DramaEpisode, DramaProject, DramaShot, DramaShotCandidate, User
 from ..db.session import get_session_factory
 from ..services.drama import image_qa
+from ..services.drama.shots import (
+    QA_BLOCKED_REASONS, clear_shot_blocked, shot_blocked_fields,
+)
 from ..services.drama.archive import archive_in_background, set_shot_key
 from ..services.ownership import is_admin_user
 from .routes import get_current_user
@@ -58,6 +61,9 @@ def _candidate_public(row: DramaShotCandidate) -> dict:
     return {
         "id": int(row.id), "attempt": int(row.attempt), "kind": row.kind,
         "status": row.status, "path": row.path, "key": row.key,
+        # W219：前端直接用这个 URL（需带登录态 fetch；不暴露绝对路径/存储 key）
+        "preview_url": (f"/api/drama/shots/{int(row.shot_id)}/candidates/"
+                        f"{int(row.id)}/image"),
         "model": row.model, "prompt_hash": row.prompt_hash,
         "qa_status": qa.get("status"),
         "qa_issues": qa.get("issues") or [],
@@ -92,6 +98,7 @@ async def list_shot_candidates(shot_id: int, user: User = Depends(get_current_us
         return {
             "shot_id": int(shot.id),
             "image_status": shot.image_status,
+            **shot_blocked_fields(shot),
             "image_attempt": int(shot.image_attempt or 0),
             "episode_quality_retry_count": int(
                 (episode.quality_retry_count if episode is not None else 0) or 0),
@@ -158,8 +165,7 @@ async def unblock_shot(shot_id: int, req: UnblockReq,
         shot = await _get_shot_checked(s, shot_id, user)
         if str(shot.image_status or "") != "blocked":
             raise HTTPException(409, "只有 blocked 的镜头可以解锁")
-        shot.image_status = "pending"
-        shot.error = None
+        clear_shot_blocked(shot, reason=req.reason, user_id=int(user.id))
         await s.commit()
         logger.info("[drama.qa] 人工解锁 shot=%s user=%s reason=%s",
                     shot_id, user.id, (req.reason or "")[:200])
@@ -167,4 +173,55 @@ async def unblock_shot(shot_id: int, req: UnblockReq,
             "shot_id": int(shot.id), "image_status": shot.image_status,
             "image_attempt": int(shot.image_attempt or 0),
             "note": "已置 pending，不重置计数；可手动重新生成或等待阶段重跑",
+        }
+
+@router.post("/qa/episodes/{episode_id}/unblock")
+async def unblock_episode_qa(episode_id: str, req: UnblockReq,
+                             user: User = Depends(get_current_user)):
+    """W219：整集放行**质检 blocked** 的镜头（不碰预算 blocked）。
+
+    - 只处理 `blocked_reason ∈ QA_BLOCKED_REASONS` 的镜，置 pending；
+    - **不重置** `image_attempt` / `quality_retry_count`；
+    - 放行动作记账到镜头的 `preflight_warn_json.unblocked`
+      （谁/何时/原因/原 blocked 值），不产生 `drama_usage`（没有实际花费）；
+    - 二次确认由前端负责，后端只执行。
+    """
+    factory = get_session_factory()
+    async with factory() as s:
+        episode = await s.get(DramaEpisode, episode_id)
+        if episode is None:
+            raise HTTPException(404, "集不存在")
+        project = await s.get(DramaProject, episode.drama_id)
+        owner = project.owner_user_id if project is not None else None
+        if not is_admin_user(user) and owner != user.id:
+            raise HTTPException(403, "无权访问该集")
+        rows = list((await s.execute(
+            select(DramaShot).where(
+                DramaShot.episode_id == episode_id,
+                DramaShot.image_status == "blocked",
+            ).order_by(DramaShot.idx)
+        )).scalars().all())
+        qa_reasons = set(QA_BLOCKED_REASONS)
+        unblocked: list[dict] = []
+        skipped: list[dict] = []
+        for shot in rows:
+            fields = shot_blocked_fields(shot)
+            reason = str(fields.get("blocked_reason") or "")
+            item = {"shot_id": int(shot.id), "idx": int(shot.idx or 0),
+                    "blocked_reason": reason or "unknown"}
+            if reason in qa_reasons:
+                clear_shot_blocked(shot, reason=req.reason, user_id=int(user.id))
+                unblocked.append(item)
+            else:
+                skipped.append(item)
+        await s.commit()
+        logger.info("[drama.qa] 整集放行 ep=%s user=%s unblocked=%d skipped=%d",
+                    episode_id, user.id, len(unblocked), len(skipped))
+        return {
+            "episode_id": episode_id,
+            "unblocked": unblocked,
+            "skipped": skipped,
+            "reason": req.reason,
+            "counts_reset": False,
+            "note": "仅放行质检 blocked；预算 blocked 需单独处理；质量重试计数不重置",
         }

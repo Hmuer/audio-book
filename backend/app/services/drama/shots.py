@@ -15,6 +15,7 @@ from ...db.session import get_session_factory
 from .archive import archive_in_background, set_shot_key
 from .prompts import CAMERA_MAP, EMOTION_MAP, STYLE_BASE
 from .usage import (
+    DramaBudgetExceeded,
     DramaCostUnknownError,
     assert_image_cost_known,
     check_budget,
@@ -26,6 +27,65 @@ from . import precheck
 from .util import aspect_size, fit_image_to, jdump, jload, sha256_short, stable_hash
 
 logger = logging.getLogger(__name__)
+
+#: W219：结构化 blocked 原因枚举（前端只认这些值；`error` 文本仍保留兼容旧前端）
+BLOCKED_REASONS = (
+    "qa_retry_exhausted",
+    "episode_retry_exhausted",
+    "image_qa_spec_failed",
+    "qa_failed_manual",
+    "budget_blocked",
+)
+#: 属于「质检」的 blocked 原因（整集 QA 放行只处理这些，不碰预算 blocked）
+QA_BLOCKED_REASONS = BLOCKED_REASONS[:4]
+
+
+def shot_blocked_fields(shot: DramaShot) -> dict:
+    """读结构化 blocked 字段（新行写 `preflight_warn_json.blocked`；旧行回退解析 error）。"""
+    data = jload(getattr(shot, "preflight_warn_json", "{}") or "{}", {})
+    blocked = data.get("blocked") if isinstance(data, dict) else None
+    reason = str((blocked or {}).get("reason") or "")
+    detail = str((blocked or {}).get("detail") or "")
+    if not reason and str(getattr(shot, "image_status", "") or "") == "blocked":
+        raw = str(getattr(shot, "error", "") or "")
+        head, sep, tail = raw.partition(":")
+        if head.strip() in BLOCKED_REASONS:
+            reason, detail = head.strip(), tail.strip()
+        else:
+            detail = raw
+    return {"blocked_reason": reason or None, "blocked_detail": detail or None}
+
+
+def set_shot_blocked(shot: DramaShot, reason: str, detail: str = "") -> None:
+    """写结构化 blocked 原因 + 兼容旧前端的 `error` 文本（唯一写入点）。"""
+    if reason not in BLOCKED_REASONS:
+        raise ValueError(f"未知 blocked_reason: {reason!r}")
+    data = jload(getattr(shot, "preflight_warn_json", "{}") or "{}", {})
+    if not isinstance(data, dict):
+        data = {}
+    data["blocked"] = {
+        "reason": reason, "detail": (detail or "")[:500],
+        "at": datetime.now(UTC).isoformat(timespec="seconds"),
+    }
+    shot.preflight_warn_json = jdump(data)
+    shot.image_status = "blocked"
+    shot.error = ((f"{reason}: {detail}" if detail else reason))[:500]
+
+
+def clear_shot_blocked(shot: DramaShot, *, reason: str = "", user_id: int | None = None) -> None:
+    """人工放行：置 pending、清 blocked 标记，保留审计（谁/何时/原因），不重置任何计数。"""
+    data = jload(getattr(shot, "preflight_warn_json", "{}") or "{}", {})
+    if not isinstance(data, dict):
+        data = {}
+    data["unblocked"] = {
+        "at": datetime.now(UTC).isoformat(timespec="seconds"),
+        "by_user_id": user_id, "reason": (reason or "")[:500],
+        "previous": data.get("blocked"),
+    }
+    data.pop("blocked", None)
+    shot.preflight_warn_json = jdump(data)
+    shot.image_status = "pending"
+    shot.error = None
 
 
 _SCENE_TYPE_HINT = {
@@ -551,7 +611,14 @@ async def generate_shot_image(
                 DramaShot.episode_id == shot.episode_id, DramaShot.idx == shot.idx - 1,
             )
         )).scalar_one_or_none()
-        await check_budget(s, drama_id)
+        try:
+            await check_budget(s, drama_id)
+        except DramaBudgetExceeded as e:
+            # W219：预算耗尽也走结构化 blocked（前端不再解析 error 文本）
+            set_shot_blocked(shot, "budget_blocked", str(e))
+            await s.commit()
+            logger.warning("[drama] 预算耗尽，本镜 blocked shot=%s: %s", shot_id, e)
+            return
         from . import model_capabilities
 
         capability = model_capabilities.resolve_video_profile()
@@ -754,8 +821,7 @@ async def generate_shot_image(
                         code = "qa_retry_exhausted"
                     else:
                         code = "episode_retry_exhausted"
-                    shot.image_status = "blocked"
-                    shot.error = f"{code}: {codes}"
+                    set_shot_blocked(shot, code, codes)
                 await s.commit()
                 if retry_allowed:
                     retry_round += 1
@@ -848,7 +914,19 @@ async def generate_episode_shots(
         shots = (await s.execute(
             select(DramaShot).where(DramaShot.episode_id == episode_id).order_by(DramaShot.idx)
         )).scalars().all()
-        await check_budget(s, drama_id)
+        try:
+            await check_budget(s, drama_id)
+        except DramaBudgetExceeded as e:
+            blocked_n = 0
+            for shot in shots:
+                if shot.image_status in ("pending", "failed", "stale"):
+                    set_shot_blocked(shot, "budget_blocked", str(e))
+                    blocked_n += 1
+            await s.commit()
+            logger.warning("[drama] 预算耗尽，整集分镜 blocked ep=%s n=%s: %s",
+                           episode_id, blocked_n, e)
+            return {"done": 0, "failed": 0, "blocked": blocked_n,
+                    "total": len(shots), "budget_blocked": True}
 
     todo = [s for s in shots if s.image_status in ("pending", "failed", "stale")]
     if todo:

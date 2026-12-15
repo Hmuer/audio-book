@@ -1260,6 +1260,129 @@ export function lastAiWriteAt(items: ContentVersionItem[]): string {
   return ai.reduce((a, b) => (a.createdAt >= b.createdAt ? a : b)).createdAt;
 }
 
+/* ============================ 出图候选与 blocked 放行（P5 前端） ============================ */
+
+/** blocked 原因码（后端 shots.py 写 `error = "{code}: {detail}"`） */
+export const BLOCKED_REASON_LABEL: Record<string, string> = {
+  qa_retry_exhausted: '单镜重试次数用尽',
+  episode_retry_exhausted: '整集重试次数用尽',
+  image_qa_spec_failed: '图像规格自检未通过',
+  qa_failed_manual: '质检判定需人工处理',
+};
+
+export interface BlockedReason {
+  code: string;
+  label: string;
+  detail: string;
+}
+
+/** 解析 `shot.error` 的 blocked 原因；不是 blocked 原因返回 null */
+export function parseBlockedReason(error: unknown): BlockedReason | null {
+  const raw = typeof error === 'string' ? error.trim() : '';
+  if (!raw) return null;
+  const idx = raw.indexOf(':');
+  const code = idx > 0 ? raw.slice(0, idx).trim() : '';
+  if (!code || !BLOCKED_REASON_LABEL[code]) return null;
+  return {
+    code,
+    label: BLOCKED_REASON_LABEL[code],
+    detail: raw.slice(idx + 1).trim(),
+  };
+}
+
+export function isBlockedShot(shot: Record<string, any> | null | undefined): boolean {
+  return String((shot || {}).image_status || '') === 'blocked';
+}
+
+export interface ShotCandidate {
+  id: number;
+  attempt: number;
+  status: string;       // selected / superseded / …
+  qaStatus: string;
+  issues: string[];
+  createdAt: string;
+  selectedAt: string;
+  /** 候选图预览地址；后端未提供按候选取图的端点时为空串，界面显示占位 */
+  previewUrl: string;
+  /** 是否有可用文件（后端 select 会 422「该候选没有可用文件」） */
+  hasFile: boolean;
+}
+
+export interface ShotCandidatesView {
+  shotId: number;
+  imageStatus: string;
+  imageAttempt: number;
+  episodeRetryCount: number;
+  perShotLimit: number;
+  perEpisodeLimit: number;
+  multiCharacter: boolean;
+  error: string;
+  actions: string[];
+  items: ShotCandidate[];
+}
+
+function toNum(v: unknown, d = 0): number {
+  const n = Number(v);
+  return Number.isFinite(n) ? n : d;
+}
+
+/** 解析 GET /api/drama/shots/{id}/candidates 响应 */
+export function parseCandidates(raw: any): ShotCandidatesView {
+  const r = raw || {};
+  const limits = (r.limits && typeof r.limits === 'object') ? r.limits : {};
+  const arr = Array.isArray(r.candidates) ? r.candidates : [];
+  const items: ShotCandidate[] = arr.map((c: any) => {
+    const id = toNum(c?.id, -1);
+    if (id < 0) return null;
+    const issues = Array.isArray(c?.qa_issues)
+      ? c.qa_issues.map((x: any) => (typeof x === 'string' ? x : String(x?.msg || x?.code || ''))).filter(Boolean)
+      : [];
+    return {
+      id,
+      attempt: toNum(c?.attempt, 0),
+      status: String(c?.status || ''),
+      qaStatus: String(c?.qa_status || ''),
+      issues,
+      createdAt: String(c?.created_at || ''),
+      selectedAt: String(c?.selected_at || ''),
+      // 只认后端明确给的预览地址；path/key 是服务端本地路径/归档键，不能直接当 URL
+      previewUrl: typeof c?.preview_url === 'string' ? c.preview_url : '',
+      hasFile: !!(c?.path && String(c.path).trim()),
+    } as ShotCandidate;
+  }).filter((x: ShotCandidate | null): x is ShotCandidate => !!x)
+    .sort((a: ShotCandidate, b: ShotCandidate) => a.attempt - b.attempt);
+
+  return {
+    shotId: toNum(r.shot_id, -1),
+    imageStatus: String(r.image_status || ''),
+    imageAttempt: toNum(r.image_attempt, 0),
+    episodeRetryCount: toNum(r.episode_quality_retry_count, 0),
+    perShotLimit: toNum(limits.per_shot, 0),
+    perEpisodeLimit: toNum(limits.per_episode, 0),
+    multiCharacter: !!limits.multi_character,
+    error: String(r.error || ''),
+    actions: Array.isArray(r.actions) ? r.actions.map(String) : [],
+    items,
+  };
+}
+
+/** 重试进度：已用/上限；缺上限时只显示已用 */
+export function retryProgress(used: unknown, limit: unknown): { text: string; over: boolean; known: boolean } {
+  const u = toNum(used, 0);
+  const l = toNum(limit, 0);
+  if (l <= 0) return { text: `${u}`, over: false, known: false };
+  return { text: `${u}/${l}`, over: u >= l, known: true };
+}
+
+/** 默认选中的候选：最新一次成功版（qa_status=pass 或 status=selected），否则最新一版 */
+export function defaultCandidateId(items: ShotCandidate[]): number | null {
+  if (!items.length) return null;
+  const selected = items.find(c => c.status === 'selected');
+  if (selected) return selected.id;
+  const ok = [...items].reverse().find(c => c.qaStatus === 'pass' || c.qaStatus === 'ok');
+  return (ok || items[items.length - 1]).id;
+}
+
 export function sourceLabelOf(source: string): { label: string; tone: Tone } {
   if (source === 'human') return { label: '人工', tone: 'cold' };
   if (source === 'rollback') return { label: '回滚', tone: 'warn' };

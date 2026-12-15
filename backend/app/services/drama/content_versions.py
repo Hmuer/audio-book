@@ -734,8 +734,31 @@ async def record_ai_content(
         content = await read_business_content(s, drama_id, target_type, str(target_id))
     except ContentNotFound:
         return None
-    return await append_content_version(
+    result = await append_content_version(
         s, drama_id=drama_id, target_type=target_type, target_id=str(target_id),
         content=content, source="ai", task_id=task_id,
         locked=False, write_business=False,
     )
+    # W218：AI 落库与人工保存走**同一条**失效收敛通道（content_invalidation.on_content_saved）。
+    # 只对「内容确实变化」的写入建失效；同 hash 幂等（created=False）不重复记。
+    # 首次生成（本对象无历史版本且受影响集尚无已完成下游）不建 pending，
+    # 否则整季刚由 AI 写完时页面会把全部内容标成「待重生成」；重写则一定建失效。
+    if result and result.get("created"):
+        try:
+            from . import content_invalidation as invalidation_mod
+
+            has_prior = int(result.get("version") or 1) > 1
+            if has_prior or await invalidation_mod.downstream_has_products(
+                s, drama_id, target_type, str(target_id)
+            ):
+                await invalidation_mod.on_content_saved(
+                    s, drama_id=drama_id, target_type=target_type,
+                    target_id=str(target_id),
+                    version_id=int(result.get("version") or 0),
+                )
+        except Exception as e:  # noqa: BLE001 - 失效登记失败不能拖垮 AI 落库
+            logger.warning(
+                "[drama.content] AI 落库后失效登记失败 %s/%s: %s: %s",
+                target_type, target_id, type(e).__name__, e,
+            )
+    return result

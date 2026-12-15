@@ -29,6 +29,7 @@ from ..db.models import (
     DramaProject,
     DramaQueueItem,
     DramaShot,
+    DramaShotCandidate,
     DramaUsage,
     DramaVolume,
     User,
@@ -38,6 +39,7 @@ from ..services import drama as drama_service
 from ..services.drama import archive as drama_archive
 from ..services.drama import queue as drama_queue
 from ..services.drama import volumes as volumes_service
+from ..services.drama.shots import shot_blocked_fields
 from ..services.drama.util import jdump, jload
 from ..services.ownership import is_admin_user
 from ..services.storage import get_storage, media_key
@@ -172,6 +174,8 @@ def _shot_public(s: DramaShot) -> dict:
         "speaker_warnings": jload(s.speaker_warn_json, []),
         "video_path": s.video_path, "video_status": s.video_status, "video_task_id": s.video_task_id,
         "error": s.error,
+        # W219：结构化 blocked 原因（新前端只认这两个字段；error 保留兼容）
+        **shot_blocked_fields(s),
     }
 
 
@@ -685,14 +689,11 @@ async def patch_asset(asset_id: int, req: PatchAssetReq, user: User = Depends(ge
                 write_business=False,
             )
             if version is not None:
-                plan = await _inv_mod.compute_affected(
-                    s, asset.drama_id, "asset_profile", str(asset.id),
-                )
-                invalidation = await _inv_mod.create_invalidation(
-                    s, drama_id=asset.drama_id,
-                    source_version_id=int(version["version"]),
-                    source_target_type="asset_profile", source_target_id=str(asset.id),
-                    plan=plan,
+                # W218：与内容编辑接口共用同一条失效收敛通道
+                invalidation = await _inv_mod.on_content_saved(
+                    s, drama_id=asset.drama_id, target_type="asset_profile",
+                    target_id=str(asset.id),
+                    version_id=int(version["version"]),
                 )
         except ContentError as e:  # 版本冲突/锁定：旧入口不能静默丢编辑，直接报错
             await s.rollback()
@@ -1718,6 +1719,23 @@ async def get_shot_image(shot_id: int, user: User = Depends(get_current_user)):
         return await _media_response(
             shot.image_path, download_name=name, not_found="分镜图尚未生成",
             storage_key=shot.image_key,
+        )
+
+
+@router.get("/shots/{shot_id}/candidates/{candidate_id}/image")
+async def get_shot_candidate_image(shot_id: int, candidate_id: int,
+                                   user: User = Depends(get_current_user)):
+    """W219：候选图预览（登录态 + 归属校验；本地缺失时按归档 key 回源）。"""
+    factory = get_session_factory()
+    async with factory() as s:
+        shot, _project = await _shot_with_project(s, shot_id, user)
+        cand = await s.get(DramaShotCandidate, int(candidate_id))
+        if cand is None or int(cand.shot_id) != int(shot.id) or cand.kind != "image":
+            raise HTTPException(404, "候选图不存在")
+        name = _safe_media_name(f"候选图{cand.attempt}.png", "候选图.png")
+        return await _media_response(
+            cand.path, download_name=name, not_found="候选图不存在",
+            storage_key=cand.key,
         )
 
 

@@ -9,6 +9,7 @@ import DramaPromptPanel, { PromptSummary } from '@/components/DramaPromptPanel';
 import DramaShotChips from '@/components/DramaShotChips';
 import DramaSeasonOverview from '@/components/DramaSeasonOverview';
 import DramaContentEditor from '@/components/DramaContentEditor';
+import DramaShotCandidates from '@/components/DramaShotCandidates';
 import {
   api, errToLog, getToken,
   type DramaAsset, type DramaEpisode, type DramaScene, type DramaVoiceOption, type DramaEpisodeDetail, type DramaProjectDetail,
@@ -19,7 +20,7 @@ import { formatDateTime, relativeTime } from '@/lib/time';
 import {
   STEPS, canRunStage, dramaErrInfo, episodeStatusMeta, explainConflict, fmtMoney,
   isBudgetExhausted, isShotDialogueFailed, isShotVideoReady, projectProgressPct, projectStatusMeta, shotStatusMeta,
-  shotsReadyRatio, stageLabel, stageReachedIndex, taskStatusMeta, toneChipStyle, videoStatusMeta,
+  parseBlockedReason, shotsReadyRatio, stageLabel, stageReachedIndex, taskStatusMeta, toneChipStyle, videoStatusMeta,
   isProjectStage, assetKindLabel, roleTypeLabel, sourceLabel, isFieldLocked, stageActionLabel,
   GLOBAL_TABS, EPISODE_TABS, WORKSPACES, buildWorkbenchHash, resolvePromptView,
   takeCreationResult, type CreationSummary,
@@ -392,6 +393,8 @@ export default function DramaWorkbenchPage({ id, vol, ep, stage, globalTab }: {
   const [mobileActionOpen, setMobileActionOpen] = useState(false);
   const [lightboxShot, setLightboxShot] = useState<DramaShot | null>(null);
   const [promptOpenId, setPromptOpenId] = useState<number | null>(null);
+  // 出图候选 / blocked 放行面板：当前打开的镜
+  const [candidateShot, setCandidateShot] = useState<DramaShot | null>(null);
   // 创建结果说明（画幅锁定 / 时长默认）：详情页创建后暂存，跳转过来读一次即清
   const [creation, setCreation] = useState<CreationSummary | null>(null);
   // 卷列表（内容编辑入口要判断卷是否有主键 id）
@@ -1139,6 +1142,18 @@ export default function DramaWorkbenchPage({ id, vol, ep, stage, globalTab }: {
                     <span className="text-[10.5px] text-ink-500 tabular-nums">#{s.idx}</span>
                     <Chip {...shotStatusMeta(s.image_status)} />
                   </div>
+                  {/* blocked 原因（qa_retry_exhausted 等），缺原因不臆测 */}
+                  {(() => {
+                    const br = parseBlockedReason(s.error);
+                    if (!br) return null;
+                    return (
+                      <div className="text-[10.5px] leading-4 truncate"
+                        style={{ color: 'rgb(var(--status-error-fg))' }}
+                        title={`${br.label}${br.detail ? `：${br.detail}` : ''}`}>
+                        {br.label}
+                      </div>
+                    );
+                  })()}
                   {/* 卡面摘要：最多 2 行，不平铺全文 */}
                   <PromptSummary text={resolvePromptView(s).sections.find(x => x.key === 'content')?.text ?? null} />
                   <div className="flex items-center gap-1">
@@ -1148,6 +1163,10 @@ export default function DramaWorkbenchPage({ id, vol, ep, stage, globalTab }: {
                       aria-expanded={promptOpenId === s.id}
                       onClick={() => setPromptOpenId(prev => prev === s.id ? null : s.id)}>
                       {promptOpenId === s.id ? '收起' : 'Prompt'}
+                    </button>
+                    <button type="button" className="btn-ghost !py-0.5 !px-1.5 text-[10.5px]"
+                      onClick={() => setCandidateShot(s)}>
+                      {s.image_status === 'blocked' ? '候选/放行' : '候选'}
                     </button>
                   </div>
                 </div>
@@ -1399,6 +1418,17 @@ export default function DramaWorkbenchPage({ id, vol, ep, stage, globalTab }: {
           {' · '}花费 {fmtMoney(project.spent_cny)} / {fmtMoney(project.budget_cny)}
         </div>
       </div>
+
+      {/* 出图候选挑选 + blocked 人工放行 */}
+      {candidateShot && (
+        <DramaShotCandidates
+          shotId={candidateShot.id}
+          shotIdx={candidateShot.idx}
+          episodeBlockedShotIds={shots.filter((x: any) => x.image_status === 'blocked').map((x: any) => x.id)}
+          onClose={() => setCandidateShot(null)}
+          onChanged={() => { if (epDetail) void loadEpisode(epDetail.id); }}
+          push={push} />
+      )}
 
       {/* 统一内容编辑器（七类内容，契约 §A/§B） */}
       {contentTarget && (

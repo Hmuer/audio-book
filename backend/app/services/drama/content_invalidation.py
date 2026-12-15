@@ -197,6 +197,55 @@ def _volume_size() -> int:
     return max(1, int(settings.DRAMA_VOLUME_SIZE or 20))
 
 
+async def on_content_saved(
+    s, *, drama_id: str, target_type: str, target_id: str, version_id: int,
+    plan: dict | None = None,
+) -> dict:
+    """W218：人工与 AI 的**唯一**收敛通道——一次内容保存产生一条 pending 失效。
+
+    路由（PATCH/rollback/旧资产入口）与 `content_versions.record_ai_content` 都必须走这里，
+    禁止再在别处手写 `compute_affected + create_invalidation` 两套逻辑。
+    """
+    plan = plan if plan is not None else await compute_affected(
+        s, drama_id, target_type, str(target_id))
+    return await create_invalidation(
+        s, drama_id=drama_id, source_version_id=int(version_id),
+        source_target_type=target_type, source_target_id=str(target_id), plan=plan,
+    )
+
+
+_READY_TEXT = ("scripted", "confirmed")
+_READY_EP = ("video_ready", "composed", "exported")
+
+
+async def downstream_has_products(
+    s, drama_id: str, target_type: str, target_id: str, plan: dict | None = None,
+) -> bool:
+    """受影响范围里是否已有**已完成下游**（文本已写/媒体已就绪）。
+
+    W218 用它避免「首次生成」也造失效：整季刚由 AI 写完、下游尚不存在时，
+    若每个 AI 落库都挂一条 pending，页面会把刚生成的内容全标成「待重生成」。
+    重写（同对象已有历史版本）不受此限，由调用方另行判断。
+    """
+    from ...db.models import DramaEpisode
+
+    plan = plan if plan is not None else await compute_affected(
+        s, drama_id, target_type, str(target_id))
+    ep_ids = {str(x) for x in plan.get("episode_ids") or []}
+    if target_type in ("episode_outline", "episode_script"):
+        ep_ids.discard(str(target_id))  # 本集是「上游」，不算下游产物
+    if not ep_ids:
+        return False
+    rows = (await s.execute(
+        select(DramaEpisode.text_status, DramaEpisode.status).where(
+            DramaEpisode.id.in_(list(ep_ids)))
+    )).all()
+    return any(
+        str(text_status or "") in _READY_TEXT or str(status or "") in _READY_EP
+        for text_status, status in rows
+    )
+
+
 async def create_invalidation(s, *, drama_id: str, source_version_id: int,
                               source_target_type: str, source_target_id: str,
                               plan: dict) -> dict:
