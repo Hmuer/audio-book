@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import { api, type DramaVolume } from '@/lib/api';
 import { toneChipStyle } from '@/lib/drama';
+import DramaInlineContent from '@/components/DramaInlineContent';
 
 /* ============================================================
    分卷大纲面板（全局工作区 · 阶段 1）
@@ -18,7 +19,11 @@ function Bar({ percent }: { percent: number }) {
   );
 }
 
-export default function DramaVolumesPanel({ dramaId }: { dramaId: string }) {
+export default function DramaVolumesPanel({ dramaId, push, onContentSaved }: {
+  dramaId: string;
+  push?: (kind: 'success' | 'error' | 'info', title: string, detail?: string) => void;
+  onContentSaved?: (resp: any) => void;
+}) {
   const [items, setItems] = useState<DramaVolume[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
@@ -89,8 +94,16 @@ export default function DramaVolumesPanel({ dramaId }: { dramaId: string }) {
               <span className="text-[11px] text-ink-500 tabular-nums ml-auto shrink-0">{total} 集</span>
             </div>
 
-            {v.summary && (
-              <div className="text-[12px] text-ink-600 leading-6 whitespace-pre-wrap">{v.summary}</div>
+            {push && (
+              <div className="pt-1">
+                {/* 卷列表没有主键 id：优先用 id，缺失时用卷序号当 target_id，并带 volume_seq */}
+                <DramaInlineContent
+                  targetType="volume_outline"
+                  targetId={(v as any).id ?? v.seq}
+                  label={`第 ${v.seq} 卷 · 卷纲`}
+                  extraPatch={{ volume_seq: Number(v.seq) }}
+                  push={push} onSaved={onContentSaved} />
+              </div>
             )}
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">

@@ -398,7 +398,6 @@ export const GLOBAL_TABS = [
   { key: 'overview', label: '全季总览' },
   { key: 'settings', label: '设定' },
   { key: 'assets', label: '资产' },
-  { key: 'content', label: '内容编辑' },
 ] as const;
 export type GlobalTabKey = typeof GLOBAL_TABS[number]['key'];
 
@@ -1381,6 +1380,97 @@ export function defaultCandidateId(items: ShotCandidate[]): number | null {
   if (selected) return selected.id;
   const ok = [...items].reverse().find(c => c.qaStatus === 'pass' || c.qaStatus === 'ok');
   return (ok || items[items.length - 1]).id;
+}
+
+/* ---------- 原位编辑（DramaInlineContent）纯函数 ---------- */
+
+/** 字数统计（按字符，去掉首尾空白） */
+export function countChars(text: unknown): number {
+  return typeof text === 'string' ? text.trim().length : 0;
+}
+
+/** textarea 行数估算：按内容行数 + 换行折行，最少 min 行，最多 max 行 */
+export function estimateRows(text: unknown, min = 3, max = 24, charsPerLine = 42): number {
+  const t = typeof text === 'string' ? text : '';
+  if (!t) return min;
+  const lines = t.split('\n').reduce((n, line) => n + Math.max(1, Math.ceil(line.length / charsPerLine)), 0);
+  return Math.max(min, Math.min(max, lines));
+}
+
+/** 长正文判定：超过 lines 行视为长文，默认折叠 */
+export function isLongContent(text: unknown, lines = 12, charsPerLine = 42): boolean {
+  const t = typeof text === 'string' ? text : '';
+  if (!t) return false;
+  return t.split('\n').reduce((n, line) => n + Math.max(1, Math.ceil(line.length / charsPerLine)), 0) > lines;
+}
+
+/** 折叠态的展开文案 */
+export function collapseLabel(text: unknown): string {
+  return `展开全文（共 ${countChars(text)} 字）`;
+}
+
+/** 脏检查：返回发生变化的字段 key（空数组 = 无改动） */
+export function changedFields(
+  def: ContentTypeDef,
+  values: Record<string, string>,
+  original: Record<string, string>,
+): string[] {
+  return def.fields
+    .filter(f => (values[f.key] ?? '') !== (original[f.key] ?? ''))
+    .map(f => f.key);
+}
+
+export interface InlineState {
+  version: number | null;
+  etag: string;
+  source: string;
+  locked: boolean;
+  updatedAt: string;
+}
+
+/** 保存成功后的原地状态更新（不重载整页） */
+export function nextInlineState(prev: InlineState, resp: any): InlineState {
+  const n = Number(resp?.version);
+  return {
+    version: Number.isFinite(n) ? n : prev.version,
+    etag: String(resp?.etag || prev.etag || ''),
+    source: String(resp?.source || 'human'),
+    locked: resp?.locked != null ? !!resp.locked : prev.locked,
+    updatedAt: String(resp?.created_at || resp?.updated_at || prev.updatedAt || ''),
+  };
+}
+
+/** 409 冲突条文案与可覆盖性 */
+export function conflictBar(c: ContentConflict | null): { text: string; canOverwrite: boolean } {
+  if (!c) return { text: '', canOverwrite: false };
+  if (c.code === 'CONTENT_LOCKED') {
+    return { text: 'AI 已锁定该内容，需人工解锁后才能保存', canOverwrite: false };
+  }
+  const v = c.currentVersion;
+  return {
+    text: v != null ? `服务器上的内容已被改过（现有 v${v}）` : '服务器上的内容已被改过',
+    canOverwrite: v != null,
+  };
+}
+
+/** 失效三选一面板模型 */
+export function invalidationPanel(inv: InvalidationView | null): {
+  visible: boolean;
+  title: string;
+  episodeIds: string[];
+  shotCount: number;
+  options: { key: InvalidationDecision; label: string; desc: string }[];
+} {
+  if (!inv || !inv.pending) {
+    return { visible: false, title: '', episodeIds: [], shotCount: 0, options: [] };
+  }
+  return {
+    visible: true,
+    title: `内容已更新，下游怎么处理？（受影响 ${inv.episodeCount} 集 · ${inv.shotCount} 个分镜产物）`,
+    episodeIds: inv.episodeIds,
+    shotCount: inv.shotCount,
+    options: INVALIDATION_DECISIONS,
+  };
 }
 
 export function sourceLabelOf(source: string): { label: string; tone: Tone } {

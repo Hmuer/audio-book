@@ -1,5 +1,6 @@
 'use client';
 
+import DramaInlineContent from '@/components/DramaInlineContent';
 import { useState, type ReactNode } from 'react';
 import type { DramaAsset } from '@/lib/api';
 import {
@@ -221,7 +222,7 @@ function AssetProfileCard({ asset, fields, onSave }: {
 }
 
 /** 大纲设定主面板 */
-export default function OutlineTab({ outline, assets, running, enabled, busy, onGenerate, onSaveAsset, view = 'all' }: {
+export default function OutlineTab({ outline, assets, running, enabled, busy, onGenerate, onSaveAsset, dramaId, push, onContentSaved, view = 'all' }: {
   outline: Record<string, any> | null;
   assets: DramaAsset[];
   running: boolean;
@@ -232,6 +233,10 @@ export default function OutlineTab({ outline, assets, running, enabled, busy, on
   onSaveAsset: (assetId: number, patch: Record<string, unknown>) => Promise<boolean>;
   /** 渲染范围：all=全部；outline=仅①故事大纲；assets=仅②③④设定（总纲/设定两个 Tab 拆分用） */
   view?: 'all' | 'outline' | 'assets';
+  /** 全局大纲原位编辑用（内容编辑接口）；缺省则不渲染原位块 */
+  dramaId?: string;
+  push?: (kind: 'success' | 'error' | 'info', title: string, detail?: string) => void;
+  onContentSaved?: (resp: any) => void;
 }) {
   const showOutline = view === 'all' || view === 'outline';
   const showAssets = view === 'all' || view === 'assets';
@@ -305,6 +310,13 @@ export default function OutlineTab({ outline, assets, running, enabled, busy, on
       {showOutline && (
       <div className="glass-panel p-4 sm:p-5">
         <div className="text-[12.5px] font-semibold text-white mb-2">① 故事大纲</div>
+        {dramaId && push && (
+          <div className="mb-3 pb-3" style={{ borderBottom: '1px solid rgb(var(--ink-300))' }}>
+            <DramaInlineContent
+              targetType="project_outline" targetId={dramaId} label="全局大纲"
+              push={push} onSaved={onContentSaved} />
+          </div>
+        )}
         <div className="space-y-2">
           {OUTLINE_FIELDS.map(f => {
             const v = outline[f.key];
