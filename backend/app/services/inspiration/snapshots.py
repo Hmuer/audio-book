@@ -13,13 +13,17 @@
 from __future__ import annotations
 
 import asyncio
+import gzip
 import hashlib
+import html as html_lib
 import json
+import os
 import re
 import time
 from dataclasses import dataclass, field
-from datetime import UTC, date, datetime
-from typing import Any, Awaitable, Callable
+from datetime import UTC, date, datetime, timedelta
+from pathlib import Path
+from typing import Any, Awaitable, Callable, Sequence
 from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
 
 import httpx
@@ -180,6 +184,16 @@ class SourceResult:
     url: str = ""
     # 补采/空源也必须有明确日期，不能回退「今天」造成历史错位。
     snapshot_date: date | None = None
+    # sitemap 差分源专用：本次全集（仅 --apply 成功时落状态文件，不进库）
+    state_ids: list[str] | None = None
+    # sitemap 差分源专用：运行元信息（总 ID 数/集合哈希/新增数/截断/分片状态）
+    meta: dict[str, Any] | None = None
+    # 入库源名覆盖（行与 run 都用它）；空则沿用 source_key
+    record_key: str | None = None
+
+    @property
+    def db_key(self) -> str:
+        return self.record_key or self.source_key
 
     @property
     def item_count(self) -> int:
@@ -199,15 +213,23 @@ class Board:
     url: str
 
 
+#: 采集执行器签名：默认是单页/多子榜的 `fetch_source`；需要多请求+状态的源
+#: （如红果 sitemap 日差分）在注册表里换成自己的 runner，采集循环不用改分支。
+SourceRunner = Callable[..., Awaitable["SourceResult"]]
+
+
 @dataclass(slots=True)
 class SourceSpec:
     key: str
     url: str
     platform: str
     headers: dict[str, str]
-    parser: Callable[..., list[SnapshotRow]]
+    parser: Callable[..., list[SnapshotRow]] | None = None
     discover: Callable[[bytes | str, str], list[Board]] | None = None
     filter_by_board: bool = False
+    runner: SourceRunner | None = None
+    # 入库用的 source_key 覆盖：采集单元（--source/注册表）与库里的源可以不叫同一个名字。
+    record_key: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -217,15 +239,18 @@ class SourceBlueprint:
     url_template: str
     platform: str
     headers: dict[str, str]
-    parser: Callable[..., list[SnapshotRow]]
+    parser: Callable[..., list[SnapshotRow]] | None = None
     discover: Callable[[bytes | str, str], list[Board]] | None = None
     filter_by_board: bool = False
+    runner: SourceRunner | None = None
+    record_key: str | None = None
 
     def build(self, day: date) -> SourceSpec:
         return SourceSpec(
             key=self.key, url=self.url_template.format(ym=day.strftime("%Y%m")),
             platform=self.platform, headers=self.headers, parser=self.parser,
             discover=self.discover, filter_by_board=self.filter_by_board,
+            runner=self.runner, record_key=self.record_key,
         )
 
 
@@ -253,7 +278,8 @@ def _row(
 ) -> SnapshotRow:
     key = key or item_key(spec.platform, url)
     return SnapshotRow(
-        source_key=spec.key, snapshot_date=day, item_key=key, platform=spec.platform,
+        source_key=spec.record_key or spec.key, snapshot_date=day, item_key=key,
+        platform=spec.platform,
         rank_pos=rank, list_size=list_size, fields=fields, raw_hash=raw_hash,
         http_status=http_status, fetched_at=fetched_at, latency_ms=latency_ms,
     )
@@ -586,6 +612,430 @@ def parse_iqiyi_snapshot(
     return list(rows_by_key.values())
 
 
+# ---------------------------------------------------------------------------
+# W267：红果 sitemap 日差分
+#
+# 口径（写死，别改口）：这是「sitemap 新出现条目数（疑似上新）」，不是上新量。
+#   ① 「新出现」可能是回填/重新上架/反爬抖动，不等于新发布；
+#   ② 详情页被字节跳动 acrawler JS 墙拦，本源不含题材（genre 恒 null）；
+#   ③ 与平台自称在架量无法对齐（分类页可见面仅 800×85，sitemap 有 68 万 ID）。
+# 合规：只拉 robots 允许的 /sitemap/ 与 /detail?series_id=；
+#   /player/*/*、/series/、/query/ 与 ?topic=/?sort_type=/?time=/?gender= 一律不碰。
+# 成本：33 个分片（约 18MB gzip）、串行 ≥1.2s；详情页每 run 最多探 3 个，撞墙即熔断。
+# ---------------------------------------------------------------------------
+_HONGGUO_SITEMAP_INDEX = "https://hongguoduanju.com/sitemap/hongguoduanju/index.xml"
+_HONGGUO_DETAIL_TMPL = "https://hongguoduanju.com/detail?series_id={sid}"
+SITEMAP_STATE_SUBDIR = "hongguo_sitemap"
+SITEMAP_STATE_RETENTION_DAYS = 3
+SITEMAP_NEW_LIMIT = 200
+SITEMAP_DETAIL_PROBES = 3
+SITEMAP_DETAIL_INTERVAL = 1.5
+# 分片 XML 解压后约 5.2MB，不能套用 HTML 页的 2MB 上限；这是 XML，不含正文。
+SITEMAP_MAX_BYTES = 8 * 1024 * 1024
+_LOC_RE = re.compile(r"<loc>(.*?)</loc>", re.S)
+_DETAIL_ID_RE = re.compile(r"/detail(?:\.html)?\?series_id=([0-9A-Za-z_.-]+)")
+_PLAYER_PATH_RE = re.compile(r"/player/")
+# robots 明确 Disallow 的 query 参数（红果站方只禁 query 式筛选，不禁路径式）
+_ROBOTS_DISALLOW_QUERY = {"background", "setting", "topic", "sort_type", "time", "gender"}
+_ROBOTS_DISALLOW_PATH_PREFIX = ("/player/", "/series/", "/query/")
+# 字节跳动 acrawler 挑战页特征（不执行 JS 必然命中）
+_ACRAWLER_MARKERS = ("byted_acrawler", "__ac_signature", "__ac_nonce", "_$jsvmprt")
+_SITEMAP_ROOT = "https://hongguoduanju.com"
+
+
+def assert_robots_allowed(url: str) -> None:
+    """robots 合规闸门：命中 Disallow 的路径/query 参数直接拒绝请求。"""
+    parts = urlsplit(url)
+    path = parts.path or "/"
+    for prefix in _ROBOTS_DISALLOW_PATH_PREFIX:
+        if path.startswith(prefix):
+            raise ValueError(f"robots 禁止: {prefix}* -> {path}")
+    params = {k.lower() for k, _ in parse_qsl(parts.query, keep_blank_values=True)}
+    blocked = params & _ROBOTS_DISALLOW_QUERY
+    if blocked:
+        raise ValueError(f"robots 禁止的 query 参数: {', '.join(sorted(blocked))}")
+
+
+def parse_sitemap_locs(content: bytes | str) -> list[str]:
+    """取出 XML 里的全部 <loc>（分片索引与分片正文通用）。"""
+    text = content.decode("utf-8", "replace") if isinstance(content, bytes) else content
+    return [html_lib.unescape(m.strip()) for m in _LOC_RE.findall(text) if m.strip()]
+
+
+def parse_sitemap_detail_ids(content: bytes | str) -> tuple[list[str], int]:
+    """分片正文 → (detail 页 series_id 列表, player URL 数)。
+
+    红果的 detail 与 player 是成对 URL；只取 detail，player 一个都不碰
+    （robots `Disallow: /player/*/*`）。
+    """
+    locs = parse_sitemap_locs(content)
+    ids: set[str] = set()
+    players = 0
+    for loc in locs:
+        if _PLAYER_PATH_RE.search(loc):
+            players += 1
+            continue
+        m = _DETAIL_ID_RE.search(loc)
+        if m:
+            ids.add(m.group(1))
+    return _sorted_ids(ids), players
+
+
+def _sorted_ids(values: Sequence[str] | set[str] | Sequence[int]) -> list[str]:
+    """ID 升序：纯数字按数值排（红果 series_id 是长整数串），其余按字符串。"""
+    ordered = sorted({str(v) for v in values}, key=_id_sort_key)
+    return ordered
+
+
+def _id_sort_key(value: str) -> tuple[int, int, str]:
+    return (0, int(value), "") if value.isdigit() else (1, 0, value)
+
+
+def ids_sha256(ids: Sequence[str]) -> str:
+    """集合指纹：对「升序 ID 以 \\n 连接」取 sha256，便于跨 run 比对。"""
+    return hashlib.sha256("\n".join(ids).encode("utf-8")).hexdigest()
+
+
+def new_ids_since(current: Sequence[str] | set[str],
+                  previous: Sequence[str] | set[str] | None) -> list[str]:
+    """当前全集 - 上一日全集，升序返回；没有上一日时返回空（绝不猜）。"""
+    if previous is None:
+        return []
+    return _sorted_ids(set(current) - set(previous))
+
+
+def classify_hongguo_detail(content: bytes | str) -> str:
+    """详情页判定：`challenge`（JS 墙/空壳）或 `ok`。"""
+    text = content.decode("utf-8", "replace") if isinstance(content, bytes) else content
+    lowered = text[:4000]
+    if any(marker in lowered for marker in _ACRAWLER_MARKERS):
+        return "challenge"
+    if len(text) < 2000 or "<body></body>" in lowered:
+        return "challenge"
+    return "ok"
+
+
+_LD_GENRE_RE = re.compile(r'"genre"\s*:\s*"([^"]{1,40})"')
+_OG_GENRE_RE = re.compile(
+    r'<meta[^>]+(?:property|name)="(?:og:novel:category|novel:category)"[^>]+content="([^"]{1,40})"',
+    re.I,
+)
+
+
+def extract_hongguo_detail_genre(content: bytes | str) -> str | None:
+    """从详情页取题材；只认 JSON-LD `genre` 与 `og:novel:category`。
+
+    红果详情页当前被 JS 墙拦，实测拿不到题材；这里只做「墙如果解除」的窄接口，
+    取不到就 None，绝不从标题/正文猜。
+    """
+    text = content.decode("utf-8", "replace") if isinstance(content, bytes) else content
+    for pattern in (_LD_GENRE_RE, _OG_GENRE_RE):
+        m = pattern.search(text)
+        if m:
+            value = _truncate(html_lib.unescape(m.group(1)), 40)
+            if value:
+                return value
+    return None
+
+
+def sitemap_state_dir(state_dir: str | Path | None = None) -> Path:
+    """状态目录：默认 `$DATA_DIR/snapshots/hongguo_sitemap`（不进 git 仓库）。"""
+    if state_dir:
+        return Path(state_dir)
+    return Path(settings.DATA_DIR) / "snapshots" / SITEMAP_STATE_SUBDIR
+
+
+def sitemap_state_path(state_dir: str | Path, day: date) -> Path:
+    return sitemap_state_dir(state_dir) / f"ids-{day.isoformat()}.json.gz"
+
+
+def sitemap_meta_path(state_dir: str | Path, day: date) -> Path:
+    return sitemap_state_dir(state_dir) / f"runs-{day.isoformat()}.json"
+
+
+def _atomic_write_bytes(path: Path, payload: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f"{path.name}.tmp-{os.getpid()}")
+    tmp.write_bytes(payload)
+    os.replace(tmp, path)
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    _atomic_write_bytes(path, text.encode("utf-8"))
+
+
+def save_sitemap_state(
+    state_dir: str | Path, day: date, ids: Sequence[str], meta: dict[str, Any],
+) -> Path:
+    """落「当日全集 + 运行元信息」；只保留最近 3 天（只为次日差分）。"""
+    ordered = _sorted_ids(ids)
+    payload = {
+        "date": day.isoformat(),
+        "count": len(ordered),
+        "sha256": ids_sha256(ordered),
+        "ids": ordered,
+    }
+    body = gzip.compress(json.dumps(payload, ensure_ascii=False).encode("utf-8"), 6)
+    path = sitemap_state_path(state_dir, day)
+    _atomic_write_bytes(path, body)
+    _atomic_write_text(
+        sitemap_meta_path(state_dir, day),
+        json.dumps({"date": day.isoformat(), **meta}, ensure_ascii=False, indent=1),
+    )
+    prune_sitemap_state(state_dir)
+    return path
+
+
+def load_sitemap_state(path: str | Path) -> list[str] | None:
+    """读当日全集；文件缺失、损坏、哈希不符都返回 None（下游判「无上一日」）。"""
+    p = Path(path)
+    if not p.is_file():
+        return None
+    try:
+        raw = gzip.decompress(p.read_bytes())
+        data = json.loads(raw)
+        ids = data.get("ids")
+        if not isinstance(ids, list) or not ids:
+            return None
+        ordered = _sorted_ids([str(x) for x in ids])
+        if data.get("sha256") and data["sha256"] != ids_sha256(ordered):
+            return None
+        if data.get("count") is not None and int(data["count"]) != len(ordered):
+            return None
+        return ordered
+    except (OSError, ValueError, EOFError, TypeError):
+        return None
+
+
+def find_previous_sitemap_state(
+    state_dir: str | Path, day: date, *, max_back: int = SITEMAP_STATE_RETENTION_DAYS,
+) -> tuple[date | None, list[str] | None, bool]:
+    """找上一份可用全集：返回 (日期, ID 列表, 是否有损坏/缺失痕迹)。
+
+    只往前找 `max_back` 天（保留期就是为差分用的）；一天都没有 → 判「无上一日」。
+    绝不自动重建历史：没有就是没有，宁可这天 0 行，也不误报上新。
+    """
+    corrupt = False
+    for back in range(1, max_back + 1):
+        prev_day = day - timedelta(days=back)
+        path = sitemap_state_path(state_dir, prev_day)
+        if not path.is_file():
+            continue
+        ids = load_sitemap_state(path)
+        if ids is None:
+            corrupt = True
+            continue
+        return prev_day, ids, corrupt
+    return None, None, corrupt
+
+
+def prune_sitemap_state(state_dir: str | Path,
+                        keep: int = SITEMAP_STATE_RETENTION_DAYS) -> list[Path]:
+    """按日期只留最近 `keep` 份全集与元信息（幂等，删的是自己写的文件）。"""
+    directory = sitemap_state_dir(state_dir)
+    if not directory.is_dir():
+        return []
+    dates: dict[str, list[Path]] = {}
+    for pattern, prefix, suffix in (
+        ("ids-*.json.gz", "ids-", ".json.gz"),
+        ("runs-*.json", "runs-", ".json"),
+    ):
+        for path in sorted(directory.glob(pattern)):
+            name = path.name
+            if not (name.startswith(prefix) and name.endswith(suffix)):
+                continue
+            raw = name[len(prefix):len(name) - len(suffix)]
+            try:
+                date.fromisoformat(raw)
+            except ValueError:
+                continue
+            dates.setdefault(raw, []).append(path)
+    removed: list[Path] = []
+    for raw in sorted(dates)[:-keep] if keep > 0 else sorted(dates):
+        for path in dates[raw]:
+            try:
+                path.unlink()
+                removed.append(path)
+            except OSError:
+                continue
+    return removed
+
+
+def _enforce_sitemap_size(resp: httpx.Response, limit: int = SITEMAP_MAX_BYTES) -> bytes:
+    content = resp.content
+    if len(content) > limit:
+        raise ValueError(f"sitemap 响应体超过 {limit // (1024 * 1024)}MB"
+                         f"（{len(content)} 字节），已拒绝")
+    return content
+
+
+async def fetch_hongguo_sitemap(
+    client: httpx.AsyncClient, spec: SourceSpec, *, day: date, timeout: float,
+    state_dir: str | Path | None = None,
+) -> SourceResult:
+    """红果 sitemap 日差分 runner：拉 33 分片 → 与上一日全集求差 → 疑似上新。
+
+    失败语义：任一分片非 2xx 即整源 failed，**不落半批、不写状态**——否则
+    残缺全集会让次日差分把存量误判成「新出现」。
+    """
+    started = time.monotonic()
+    fetched_at = _fetched_at_now()
+    shard_meta: list[dict[str, Any]] = []
+    http_status: int | None = None
+    total_bytes = 0
+    ids_all: set[str] = set()
+    current = "index"
+    meta: dict[str, Any] = {"kind": "sitemap_diff", "index_url": spec.url}
+    try:
+        assert_robots_allowed(spec.url)
+        resp = await _safe_get(client, spec.url, headers=spec.headers, timeout=timeout)
+        http_status = resp.status_code
+        if resp.status_code >= 400:
+            raise _http_failure(resp, label=f"{spec.key} index HTTP")
+        body = _enforce_sitemap_size(resp)
+        total_bytes += len(body)
+        shards = parse_sitemap_locs(body)
+        for shard in shards:
+            assert_robots_allowed(shard)
+        if not shards:
+            raise ValueError("sitemap index 未解析到任何分片")
+        ok_shards = 0
+        for idx, shard in enumerate(shards):
+            current = f"shard{idx + 1}"
+            if idx:
+                await asyncio.sleep(MIN_SOURCE_INTERVAL)
+            began = time.monotonic()
+            r = await _safe_get(client, shard, headers=spec.headers, timeout=timeout)
+            if r.status_code >= 400:
+                raise _http_failure(r, label=f"{spec.key} {current} HTTP")
+            body = _enforce_sitemap_size(r)
+            total_bytes += len(body)
+            det_ids, players = parse_sitemap_detail_ids(body)
+            ids_all.update(det_ids)
+            ok_shards += 1
+            shard_meta.append({
+                "n": idx + 1, "url": shard, "status": r.status_code,
+                "bytes": len(body), "detail_ids": len(det_ids),
+                "player_urls": players, "ms": int((time.monotonic() - began) * 1000),
+            })
+
+        previous_day, previous_ids, corrupt = find_previous_sitemap_state(sitemap_state_dir(state_dir), day)
+        gap_days = (day - previous_day).days if previous_day else None
+        new_ids = new_ids_since(ids_all, previous_ids)
+        truncated = len(new_ids) > SITEMAP_NEW_LIMIT
+        selected = new_ids[:SITEMAP_NEW_LIMIT]
+
+        detail_probes: list[dict[str, Any]] = []
+        detail_blocked = False
+        genres: dict[str, str | None] = {}
+        verdicts: dict[str, str] = {}
+        for idx, sid in enumerate(selected[:SITEMAP_DETAIL_PROBES]):
+            if idx:
+                await asyncio.sleep(SITEMAP_DETAIL_INTERVAL)
+            detail_url = _HONGGUO_DETAIL_TMPL.format(sid=sid)
+            assert_robots_allowed(detail_url)
+            began = time.monotonic()
+            try:
+                d = await _safe_get(client, detail_url, headers=spec.headers, timeout=timeout)
+                verdict = classify_hongguo_detail(d.content) if d.status_code < 400 else "http_error"
+                verdicts[sid] = verdict
+                detail_probes.append({
+                    "id": sid, "status": d.status_code, "verdict": verdict,
+                    "bytes": len(d.content), "ms": int((time.monotonic() - began) * 1000),
+                })
+                if verdict == "challenge" or d.status_code >= 400:
+                    # 撞墙即熔断：不硬打满 200 次，也不为凑字段重试。
+                    detail_blocked = True
+                    if verdict == "challenge":
+                        break
+                else:
+                    genres[sid] = extract_hongguo_detail_genre(d.content)
+            except Exception as e:  # noqa: BLE001 - 详情页失败不该拖垮整源
+                verdicts[sid] = "error"
+                detail_probes.append({
+                    "id": sid, "status": None, "verdict": f"error:{type(e).__name__}",
+                    "ms": int((time.monotonic() - began) * 1000),
+                })
+                detail_blocked = True
+                break
+
+        rows: list[SnapshotRow] = []
+        for idx, sid in enumerate(selected):
+            detail_url = _HONGGUO_DETAIL_TMPL.format(sid=sid)
+            genre = genres.get(sid)
+            fields = {
+                "detail_url": detail_url,
+                "id": sid,
+                "series_id": sid,
+                "genre": genre,
+                # probed=取过题材；撞墙后没探的记 challenge（同一次 run 同一堵墙）；
+                # 其余记 not_probed。都是事实记账，不猜题材。
+                "detail_status": verdicts.get(sid) or (
+                    "challenge" if detail_blocked else "not_probed"
+                ),
+            }
+            rows.append(_row(
+                spec=spec, day=day, url=detail_url, rank=idx + 1,
+                list_size=len(selected), fields=fields, raw_hash=None,
+                http_status=http_status, fetched_at=fetched_at,
+                latency_ms=int((time.monotonic() - started) * 1000),
+            ))
+
+        latency = int((time.monotonic() - started) * 1000)
+        ordered_ids = _sorted_ids(ids_all)
+        meta.update({
+            "shard_count": len(shards), "ok_shards": ok_shards,
+            "failed_shards": 0, "total_bytes": total_bytes,
+            "total_ids": len(ordered_ids), "set_sha256": ids_sha256(ordered_ids),
+            "new_ids": len(new_ids), "truncated": truncated,
+            "selected": len(selected),
+            "previous_date": previous_day.isoformat() if previous_day else None,
+            "gap_days": gap_days, "state_missing": previous_ids is None,
+            "state_corrupt": corrupt,
+            "detail_probes": detail_probes, "detail_blocked": detail_blocked,
+            "elapsed_ms": latency, "shards": shard_meta,
+        })
+        return SourceResult(
+            source_key=spec.key, status="ok" if rows else "empty", rows=rows,
+            http_status=http_status, latency_ms=latency, fetched_at=fetched_at,
+            url=spec.url, snapshot_date=day, state_ids=ordered_ids, meta=meta,
+            record_key=spec.record_key,
+        )
+    except Exception as e:  # noqa: BLE001 - 单源失败不影响其它源
+        latency = int((time.monotonic() - started) * 1000)
+        status = getattr(e, "status", None) or http_status
+        kind = getattr(e, "kind", "") or type(e).__name__
+        meta.update({
+            "shard_count": len(shard_meta) or None, "ok_shards": len(shard_meta),
+            "failed_shards": 1, "total_bytes": total_bytes,
+            "total_ids": len(ids_all), "elapsed_ms": latency,
+            "failed_at": current, "shards": shard_meta,
+        })
+        return SourceResult(
+            source_key=spec.key, status="failed", rows=[], http_status=status,
+            error=f"[{current}] {kind}: {str(e)}"[:500], latency_ms=latency,
+            fetched_at=fetched_at, url=spec.url, snapshot_date=day, meta=meta,
+            record_key=spec.record_key,
+        )
+
+
+def save_sitemap_sidecars(results: Sequence[SourceResult],
+                          *, state_dir: str | Path | None = None) -> list[Path]:
+    """**只在 --apply 成功后**落状态文件；dry-run/失败绝不写。"""
+    written: list[Path] = []
+    for result in results:
+        if result.snapshot_date is None or result.state_ids is None:
+            continue
+        if result.status == "failed":
+            continue
+        written.append(save_sitemap_state(
+            sitemap_state_dir(state_dir), result.snapshot_date,
+            result.state_ids, dict(result.meta or {}),
+        ))
+    return written
+
+
+
 def _source_blueprints() -> tuple[SourceBlueprint, ...]:
     """注册表：新增 HTML 源只加一条 SourceBlueprint，采集与 CLI 无需改分支。"""
     return (
@@ -600,6 +1050,12 @@ def _source_blueprints() -> tuple[SourceBlueprint, ...]:
         SourceBlueprint("iqiyi_short", _IQIYI_SHORT_URL, "iqiyi",
                         {"User-Agent": _DESKTOP_UA}, parse_iqiyi_snapshot,
                         discover=parse_iqiyi_subboards, filter_by_board=True),
+        # 第 8 源：红果 sitemap 日差分（疑似上新）。parser=None，逻辑全在 runner 里，
+        # 因为它是「多请求 + 跨天状态」而不是单页榜单。
+        SourceBlueprint("hongguo_sitemap", _HONGGUO_SITEMAP_INDEX, "hongguo",
+                        {"User-Agent": _DESKTOP_UA}, None,
+                        runner=fetch_hongguo_sitemap,
+                        record_key="hongguo_sitemap_new"),
     )
 
 
@@ -711,8 +1167,13 @@ async def collect_all(
     interval: float = MIN_SOURCE_INTERVAL,
     client: httpx.AsyncClient | None = None,
     fetcher: Callable[..., Awaitable[SourceResult]] = fetch_source,
+    state_dir: str | Path | None = None,
 ) -> list[SourceResult]:
-    """串行采集全部源；源间至少 `interval` 秒，单源失败不阻塞其它源。"""
+    """串行采集全部源；源间至少 `interval` 秒，单源失败不阻塞其它源。
+
+    注册表里带 `runner` 的源（红果 sitemap 日差分）走自己的多请求执行器，
+    其余源仍走注入的 `fetcher`（保持测试可替换）。
+    """
     specs = build_sources(day, keys=keys)
     own_client = client is None
     client = client or httpx.AsyncClient(follow_redirects=False)
@@ -722,7 +1183,12 @@ async def collect_all(
             if idx and interval > 0:
                 await asyncio.sleep(interval)
             try:
-                result = await fetcher(client, spec, day=day, timeout=timeout)
+                if spec.runner is not None:
+                    result = await spec.runner(
+                        client, spec, day=day, timeout=timeout, state_dir=state_dir,
+                    )
+                else:
+                    result = await fetcher(client, spec, day=day, timeout=timeout)
             except Exception as e:  # noqa: BLE001 - 采集器兜底：单源异常不阻塞其它源
                 result = SourceResult(
                     source_key=spec.key, status="failed", http_status=None,
@@ -776,7 +1242,7 @@ async def upsert_results(session: AsyncSession, results: list[SourceResult]) -> 
             await session.execute(stmt)
 
         run = sqlite_insert(InspirationSnapshotRun).values(
-            source_key=result.source_key,
+            source_key=result.db_key,
             snapshot_date=result.snapshot_date,
             status=result.status,
             item_count=result.item_count,
@@ -834,6 +1300,7 @@ def summary_dict(results: list[SourceResult], *, dry_run: bool) -> dict[str, Any
                 "latency_ms": r.latency_ms,
                 "error": r.error,
                 "url": r.url,
+                "meta": r.meta,
             }
             for r in results
         ],

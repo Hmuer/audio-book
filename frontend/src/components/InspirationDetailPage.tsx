@@ -10,9 +10,11 @@ import {
 } from '@/lib/inspiration';
 import { NOVEL_GENRES, subsOf } from '@/lib/novelGenres';
 import {
-  createGate, describeCreation, duplicateLabel, formatElements, formatQueries,
-  originalityChipClass, originalityMeta, parseOriginalityDetail, parseOriginalityError,
-  stashCreationResult,
+  FORCE_REASON_MAX, REVIEW_CONFIRM_DESC, REVIEW_CONFIRM_TITLE, REVIEW_REASON_PLACEHOLDER,
+  createGate, describeCreation, duplicateLabel, forceReasonCheck, forceReasonErrorText,
+  formatElements, formatQueries, gateSyncNotice, originalityChipClass, originalityMeta,
+  parseOriginalityDetail, parseOriginalityError, reasonHintState, shouldSyncAfterGate,
+  showsReviewConfirm, stashCreationResult,
 } from '@/lib/drama';
 import CreateNovelDialog from '@/components/CreateNovelDialog';
 
@@ -228,7 +230,12 @@ export default function InspirationDetailPage({ id }: { id: string }) {
   const [createBusy, setCreateBusy] = useState<'novel' | 'drama' | null>(null);
   // 原创风险：详情抽屉 + 创建被拒时的就地红条
   const [riskOpen, setRiskOpen] = useState(false);
-  const [gateError, setGateError] = useState<{ code: string; reason: string; status: string } | null>(null);
+  const [gateError, setGateError] = useState<{ code: string; reason: string; status: string; note?: string } | null>(null);
+  // review 人工确认（原位确认区，不弹窗；理由不持久化）
+  const [forceTarget, setForceTarget] = useState<'novel' | 'drama' | null>(null);
+  const [forceReason, setForceReason] = useState('');
+  // R5：用户「碰过」理由（点过一次提交 / 失焦且为空）之后，空理由才由灰色提示转红
+  const [reasonTouched, setReasonTouched] = useState(false);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   // 一键创建 422 + missing_fields → 「补全后创建」弹窗（复用 CreateNovelDialog）
   const [prefill, setPrefill] = useState<null | { missingFields: string[]; message: string }>(null);
@@ -251,14 +258,50 @@ export default function InspirationDetailPage({ id }: { id: string }) {
 
   useEffect(() => { load(); }, [load]);
 
+  /* -------- R5：409 之后按后端落库的真实状态同步界面 --------
+     后端闸门跑完会把 originality_status 写库并 commit（`_persist_check`），409 错误体里也带着这个状态。
+     不刷新的话界面会「红条说不行、按钮还亮着」。
+     - 先用错误体里的状态立刻收口（不等详情回来）；
+     - 再重新拉一次详情，用返回的真实状态刷新徽标、门禁与风险证据；
+     - 仍是 review → 确认区保持/展开，可补更完整的理由重试；
+     - blocked / unknown → 收起确认区、清掉理由，不留任何放行入口；
+     - 拉取失败 → 不静默，红条里明说「状态可能已变化，请刷新页面」。 */
+  const syncAfterGate = useCallback(async (target: 'novel' | 'drama', bodyStatus: string) => {
+    const applyStatus = (st: string) => {
+      if (showsReviewConfirm(st)) {
+        setForceTarget(prev => prev ?? target);
+      } else {
+        setForceTarget(null); setForceReason(''); setReasonTouched(false);
+      }
+    };
+    if (bodyStatus) {
+      setD(prev => (prev ? { ...prev, originality_status: bodyStatus } : prev));
+      applyStatus(bodyStatus);
+    }
+    try {
+      const item = await api.inspirationGet(id);
+      setD(item);
+      const st = String((item as any)?.originality_status || '');
+      applyStatus(st);
+      notifyInspirationRefreshed();
+      return { ok: true, status: st };
+    } catch {
+      return { ok: false, status: bodyStatus };
+    }
+  }, [id]);
+
   /* -------- 一键创建（§5.4）：小说 / 漫剧两个独立入口 -------- */
-  const doCreate = useCallback(async (target: 'novel' | 'drama') => {
+  const doCreate = useCallback(async (target: 'novel' | 'drama', forceReason?: string) => {
     setMobileMenuOpen(false);
     if (createBusy) return;
     setGateError(null);
     setCreateBusy(target);
     try {
-      const r = await api.inspirationCreate(id, { target_type: target });
+      const r = await api.inspirationCreate(id, forceReason
+        ? { target_type: target, force: true, force_reason: forceReason }
+        : { target_type: target });
+      // 创建成功：确认区收起，理由清空（不留在界面上）
+      setForceTarget(null); setForceReason(''); setReasonTouched(false);
       // 漫剧：画幅/时长/说明一律以创建响应为准（后端锁定 9:16、默认 120 秒），
       // 不读灵感卡 drama_payload 的推断值；老后端缺字段时安全回退
       if (target === 'drama') {
@@ -274,6 +317,13 @@ export default function InspirationDetailPage({ id }: { id: string }) {
       load();
     } catch (e) {
       if (e instanceof InspirationCreateValidationError) {
+        const fr = forceReasonErrorText((e as any).body);
+        if (fr.hit) {
+          // 后端 422 兜底：理由为空 / 超长（确认区保持打开，理由提示转红）
+          setGateError({ code: fr.code, reason: fr.text, status: 'review' });
+          setReasonTouched(true);
+          return;
+        }
         if (target === 'novel') {
           // 灵感层校验失败 → 弹「补全后创建」，预填已有字段，确认后带 overrides 重调同一接口
           setPrefill({ missingFields: e.missingFields, message: e.message });
@@ -284,8 +334,13 @@ export default function InspirationDetailPage({ id }: { id: string }) {
         // 原创闸门 409：就地红条显示 code 与原因（不只弹 toast）
         const parsed = parseOriginalityError((e as any)?.body);
         if (parsed.blocked) {
-          setGateError({ code: parsed.code, reason: parsed.reason, status: parsed.status });
+          setGateError({ code: parsed.code, reason: parsed.reason, status: parsed.status, note: '' });
           push('error', '创建被原创闸门拒绝', parsed.reason || parsed.code);
+          if (shouldSyncAfterGate(parsed.code)) {
+            // R5：闸门已把真实状态落库 → 重新拉详情刷新徽标与门禁（每个 409 只同步一次）
+            const synced = await syncAfterGate(target, parsed.status);
+            setGateError(prev => (prev ? { ...prev, note: gateSyncNotice(synced.ok, synced.status) } : prev));
+          }
           return;
         }
         // 409：一条灵感只能创建一个项目，另一种类型再创建会被后端拒绝 → 给出可读提示
@@ -298,7 +353,7 @@ export default function InspirationDetailPage({ id }: { id: string }) {
         }
       }
     } finally { setCreateBusy(null); }
-  }, [id, createBusy, push, load]);
+  }, [id, createBusy, push, load, syncAfterGate]);
 
   /* -------- 淘汰（§5.2 状态流转） -------- */
   const doReject = useCallback(async () => {
@@ -382,12 +437,104 @@ export default function InspirationDetailPage({ id }: { id: string }) {
   const dupLabel = duplicateLabel(d as any);
 
   /* 一键创建：桌面右栏（纵向全宽）与移动吸底（紧凑横排）共用同一状态 */
+  const reasonCheck = forceReasonCheck(forceReason);
+  const usedPct = (forceReason.trim().length / FORCE_REASON_MAX) * 100;
+  // R5：初始只有灰色提示；点过一次提交 / 失焦且为空之后才转红；理由合格则不显示
+  const reasonHint = reasonHintState(reasonCheck.ok, reasonTouched);
+
+  // 409 红条：渲染在操作栏顶部（反馈离操作最近，不藏在页面顶部）
+  const gateErrorBar = gateError ? (
+    <div className="rounded-lg px-3 py-2.5 flex items-start gap-2"
+      style={{ background: 'rgba(var(--status-error-bg),0.10)', border: '1px solid rgba(var(--status-error-bg),0.4)' }}
+      role="alert">
+      <span className="badge-dot shrink-0 mt-1" style={{ background: 'rgb(var(--status-error-fg))' }} />
+      <div className="min-w-0 text-[12px]" style={{ color: 'rgb(var(--status-error-fg))' }}>
+        <div>创建被原创闸门拒绝{gateError.code ? `（${gateError.code}）` : ''}</div>
+        <div className="text-[11px] mt-0.5 break-words">{gateError.reason || '未提供原因'}</div>
+        {/* R5：同步结果——刷新失败要明说；仍是 review 则给下一步 */}
+        {gateError.note && (
+          <div className="text-[11px] mt-1 pt-1 break-words"
+            style={{ borderTop: '1px solid rgba(var(--status-error-bg),0.25)' }}>{gateError.note}</div>
+        )}
+      </div>
+    </div>
+  ) : null;
+
+  // review 原位确认区：渲染在操作按钮下方（展开即见，不弹窗）
+  const reviewConfirmArea = (showsReviewConfirm(originalityStatus) && forceTarget) ? (
+    <div className="rounded-lg p-3 space-y-2"
+      style={{ background: 'rgba(var(--status-warn-bg),0.08)', border: '1px solid rgba(var(--status-warn-bg),0.35)' }}>
+      <div className="text-[12px] font-semibold text-white">{REVIEW_CONFIRM_TITLE}</div>
+      <div className="text-[11px] text-ink-600 leading-5">{REVIEW_CONFIRM_DESC}</div>
+      <div className="space-y-1">
+        <textarea className="input text-[12px] w-full" rows={3}
+          autoFocus
+          data-force-reason="1"
+          maxLength={FORCE_REASON_MAX}
+          placeholder={REVIEW_REASON_PLACEHOLDER}
+          value={forceReason}
+          onChange={e => setForceReason(e.target.value)}
+          onBlur={e => {
+            // 移动端同时有「页面内」与「吸底」两处确认区：后挂载那处的 autoFocus 抢焦不算「用户离开输入框」
+            const next = e.relatedTarget as HTMLElement | null;
+            if (next?.dataset?.forceReason === '1') return;
+            if (!reasonCheck.ok) setReasonTouched(true);
+          }} />
+        {/* 只留一个口径：剩余字数；用掉 ≥90% 变警示色 */}
+        <div className="text-[11px]"
+          style={usedPct >= 90 ? { color: 'rgb(var(--status-warn-fg))' } : { color: 'rgb(var(--ink-500))' }}>
+          剩余 {reasonCheck.remaining} 字
+        </div>
+        {/* 同一句文案：未触碰时灰色提示，触碰后（点过提交 / 失焦且为空）才转红 */}
+        {reasonHint !== 'none' && (
+          <div className="text-[11px]"
+            style={reasonHint === 'error' ? { color: 'rgb(var(--status-error-fg))' } : { color: 'rgb(var(--ink-500))' }}
+            role={reasonHint === 'error' ? 'alert' : undefined}>{reasonCheck.error}</div>
+        )}
+      </div>
+      {/* 两列等宽：用 grid 而不是 flex-1 —— 百分比 flex-basis 遇到子元素 width:100% 时会被浏览器算歪（实测 132/158） */}
+      <div className="grid grid-cols-2 gap-2">
+        <span className="relative min-w-0">
+          <button type="button" className="btn-primary !py-1.5 !px-3 text-[12px] w-full"
+            disabled={!reasonCheck.ok || !!createBusy}
+            title={reasonCheck.ok ? undefined : reasonCheck.error}
+            onClick={() => { if (forceTarget && reasonCheck.ok) void doCreate(forceTarget, reasonCheck.reason); }}>
+            {createBusy ? '创建中…' : '确认并创建'}
+          </button>
+          {/* 禁用按钮的点击不会触发 onClick：盖一层透明捕获，把「点过一次提交」记为已触碰 → 提示转红。
+              按钮本身仍是 disabled（不会提交），这里只负责把用户的尝试变成反馈。 */}
+          {!reasonCheck.ok && (
+            <span className="absolute inset-0 cursor-not-allowed" title={reasonCheck.error}
+              onClick={() => setReasonTouched(true)} />
+          )}
+        </span>
+        <button type="button" className="btn-ghost !py-1.5 !px-3 text-[12px] flex-1"
+          disabled={!!createBusy}
+          onClick={() => { setForceTarget(null); setForceReason(''); setReasonTouched(false); }}>
+          取消
+        </button>
+      </div>
+    </div>
+  ) : null;
+
+  const onCreateClick = (target: 'novel' | 'drama') => {
+    if (showsReviewConfirm(originalityStatus)) {
+      // review：先展开原位确认区，不直接创建
+      setGateError(null);
+      // 重新展开时回到初始态（灰色提示，不带上次留下的红字）
+      if (forceTarget == null) setReasonTouched(false);
+      setForceTarget(target);
+      return;
+    }
+    void doCreate(target);
+  };
+
   const createActions = (
     <CreateActions
       createdType={createdType}
       createdRedirect={createdRedirect}
       createBusy={createBusy}
-      onCreate={doCreate}
+      onCreate={onCreateClick}
       blocked={createBlocked}
       blockTip={gate.tip}
       infoTip={gate.disabled ? undefined : gate.tip}
@@ -399,7 +546,7 @@ export default function InspirationDetailPage({ id }: { id: string }) {
       createdRedirect={createdRedirect}
       createBusy={createBusy}
       compact
-      onCreate={doCreate}
+      onCreate={onCreateClick}
       blocked={createBlocked}
       blockTip={gate.tip}
       infoTip={gate.disabled ? undefined : gate.tip}
@@ -409,19 +556,6 @@ export default function InspirationDetailPage({ id }: { id: string }) {
   return (
     <div className="space-y-5 pb-16 lg:pb-0">
       {view}
-
-      {/* 原创闸门 409：就地红条（code + 原因） */}
-      {gateError && (
-        <div className="glass-panel px-4 py-3 flex items-start gap-2.5"
-          style={{ background: 'rgba(var(--status-error-bg),0.10)', borderColor: 'rgba(var(--status-error-bg),0.4)' }}
-          role="alert">
-          <span className="badge-dot shrink-0 mt-1" style={{ background: 'rgb(var(--status-error-fg))' }} />
-          <div className="min-w-0 text-[12.5px]" style={{ color: 'rgb(var(--status-error-fg))' }}>
-            <div>创建被原创闸门拒绝{gateError.code ? `（${gateError.code}）` : ''}</div>
-            <div className="text-[11.5px] mt-0.5 break-words">{gateError.reason || '未提供原因'}</div>
-          </div>
-        </div>
-      )}
 
       {/* 原创风险徽标（点击展开详情）+ 重复标记 */}
       <div className="flex items-center gap-2 flex-wrap">
@@ -627,7 +761,9 @@ export default function InspirationDetailPage({ id }: { id: string }) {
           {/* 操作区（桌面，置顶） */}
           <div className="glass-panel p-4 sm:p-5 space-y-2.5 animate-fade-in">
             <div className="text-[12.5px] font-semibold text-white mb-1">操作</div>
+            {gateErrorBar}
             {createActions}
+            {reviewConfirmArea}
             <button className="btn-ghost w-full" onClick={() => setEditing(true)}>编辑</button>
             <button className="btn-ghost w-full" disabled={!canRegenerate}
               title={canRegenerate ? undefined : '仅「待评估 / 已采用」状态可重新生成'}
@@ -691,7 +827,9 @@ export default function InspirationDetailPage({ id }: { id: string }) {
       {/* 移动端：操作按钮吸底 */}
       <div className="fixed bottom-0 inset-x-0 z-40 lg:hidden"
         style={{ background: 'rgb(var(--ink-50))', borderTop: '1px solid rgb(var(--ink-300))' }}>
-        <div className="px-4 py-2.5 flex items-center gap-2 max-w-[1280px] mx-auto">
+        <div className="px-4 py-2.5 max-w-[1280px] mx-auto space-y-2">
+          {gateErrorBar}
+          <div className="flex items-center gap-2">
           {createActionsCompact}
           <button className="btn-ghost shrink-0 !px-3" onClick={() => setEditing(true)}>编辑</button>
           <div className="relative shrink-0">
@@ -722,6 +860,8 @@ export default function InspirationDetailPage({ id }: { id: string }) {
               </>
             )}
           </div>
+          </div>
+          {reviewConfirmArea}
         </div>
       </div>
 

@@ -1826,10 +1826,90 @@ export function createGate(status: unknown): { disabled: boolean; tip: string } 
   if (key === 'blocked') return { disabled: true, tip: '项目已因原创风险阻止创建' };
   if (key === 'unknown') return { disabled: true, tip: '原创检查未能完成，请先重跑检查' };
   if (key === 'review') {
-    return { disabled: true, tip: '需人工确认原创风险，确认入口待后端上线' };
+    // W266：force 已上线，review 可点，但必须走原位确认区（必填理由）
+    return { disabled: false, tip: '该条目被判为需人工确认原创风险' };
   }
   // 其它未知取值：fail-closed
   return { disabled: true, tip: '项目已因原创风险阻止创建' };
+}
+
+/* ---------- W266：review 人工确认（原位确认区 + 必填理由） ---------- */
+
+export const FORCE_REASON_MAX = 200;
+
+/** 原位确认区标题与说明 */
+export const REVIEW_CONFIRM_TITLE = '该条目被判为需人工确认原创风险';
+export const REVIEW_CONFIRM_DESC = '系统检索到相似要素，但不能确定是否构成抄袭。请写明你判断可以继续的理由，确认后才会创建项目。';
+export const REVIEW_REASON_PLACEHOLDER = '例如：已人工核对，仅共享母题，人物与冲突不同';
+
+/** 理由校验：空/全空白不可提交；超长不可提交；返回剩余字数 */
+export function forceReasonCheck(raw: unknown): {
+  ok: boolean; reason: string; remaining: number; error: string;
+} {
+  const reason = String(raw ?? '').trim();
+  const remaining = FORCE_REASON_MAX - reason.length;
+  if (!reason) {
+    return { ok: false, reason, remaining: FORCE_REASON_MAX, error: '请填写理由：为什么判断可以继续' };
+  }
+  if (reason.length > FORCE_REASON_MAX) {
+    return { ok: false, reason, remaining, error: `理由超长 ${reason.length - FORCE_REASON_MAX} 字（上限 ${FORCE_REASON_MAX}）` };
+  }
+  return { ok: true, reason, remaining, error: '' };
+}
+
+/** 后端 422 的 force 理由错误 → 中文 */
+export function forceReasonErrorText(body: any): { hit: boolean; code: string; text: string } {
+  const nested = (body?.detail && typeof body.detail === 'object') ? body.detail : null;
+  const code = String(nested?.code || body?.code || '');
+  if (code === 'ORIGINALITY_FORCE_REASON_REQUIRED') {
+    return { hit: true, code, text: '必须填写人工确认理由' };
+  }
+  if (code === 'ORIGINALITY_FORCE_REASON_TOO_LONG') {
+    return { hit: true, code, text: `理由超过 ${FORCE_REASON_MAX} 字上限` };
+  }
+  return { hit: false, code, text: '' };
+}
+
+/** blocked / unknown 绝不出现确认区（写测试用，组件也用它判断） */
+export function showsReviewConfirm(status: unknown): boolean {
+  return String(status ?? '').trim() === 'review';
+}
+
+/* ---------- W270 R5：理由提示不先骂人 + 409 之后同步后端落库的真实状态 ---------- */
+
+/**
+ * 理由提示三态：
+ * - none  理由合格：不显示任何提示；
+ * - hint  初始/未触碰：同一句文案用灰色（不是错误）；
+ * - error 用户点过一次「确认并创建」或输入框失焦且为空之后：才转红。
+ */
+export type ReasonHintState = 'none' | 'hint' | 'error';
+export function reasonHintState(ok: boolean, touched: boolean): ReasonHintState {
+  if (ok) return 'none';
+  return touched ? 'error' : 'hint';
+}
+
+/**
+ * 这些 409 code 说明后端闸门刚跑完并把 originality_status 落库了（`_persist_check` 会写并 commit），
+ * 界面必须重新拉详情刷新徽标与门禁，否则会「红条说不行、按钮还亮着」。
+ * ITEM_DUPLICATE 不在此列：它在跑检查之前就抛错，不改库里的状态。
+ */
+export const GATE_SYNC_CODES: readonly string[] = [
+  'ITEM_ORIGINALITY_HIGH', 'ITEM_ORIGINALITY_REVIEW', 'ORIGINALITY_UNKNOWN',
+];
+export function shouldSyncAfterGate(code: unknown): boolean {
+  return GATE_SYNC_CODES.includes(String(code ?? '').trim());
+}
+
+/** 重新拉详情失败：不静默，明说状态可能已变化 */
+export const GATE_SYNC_STALE_TIP = '状态可能已变化，请刷新页面';
+/** 同步后仍是 review：确认区保持，可补更完整的理由重试 */
+export const GATE_SYNC_REVIEW_TIP = '当前仍为「需人工确认」，可补充更完整的理由后重试';
+
+/** 同步结果提示：失败必说；仍是 review 给下一步；其余（blocked / unknown）由徽标与禁用按钮自己说明 */
+export function gateSyncNotice(synced: boolean, status: unknown): string {
+  if (!synced) return GATE_SYNC_STALE_TIP;
+  return showsReviewConfirm(status) ? GATE_SYNC_REVIEW_TIP : '';
 }
 
 /** 徽标类名：必须不换行（文字溢出胶囊是硬缺陷） */

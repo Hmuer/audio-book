@@ -9,26 +9,46 @@ from pathlib import Path
 import pytest
 from sqlalchemy import select
 
+import httpx
+from datetime import timedelta
+
 from backend.app.db.models import InspirationSnapshot, InspirationSnapshotRun
+from backend.app.services.inspiration import snapshots as snapshots_mod
 from backend.app.services.inspiration.profile import LLM_SIGNAL_KEYS
 from backend.app.services.inspiration.snapshots import (
     PARSE_VERSION,
+    SITEMAP_DETAIL_PROBES,
+    SITEMAP_NEW_LIMIT,
+    SITEMAP_STATE_RETENTION_DAYS,
     SOURCE_BLUEPRINTS,
     Board,
     SourceResult,
     SourceSpec,
+    assert_robots_allowed,
     available_source_keys,
     build_sources,
+    classify_hongguo_detail,
     collect_all,
     collect_and_persist,
+    extract_hongguo_detail_genre,
+    fetch_hongguo_sitemap,
     fetch_source,
+    find_previous_sitemap_state,
+    ids_sha256,
     item_key,
+    load_sitemap_state,
+    new_ids_since,
     normalize_url,
     parse_baidu_hot_snapshot,
     parse_hongguo_snapshot,
     parse_iqiyi_snapshot,
     parse_iqiyi_subboards,
     parse_qidian_snapshot,
+    parse_sitemap_detail_ids,
+    parse_sitemap_locs,
+    save_sitemap_sidecars,
+    save_sitemap_state,
+    sitemap_state_path,
 )
 
 DAY = date(2026, 12, 17)
@@ -306,9 +326,15 @@ def test_source_registry_is_the_only_source_list():
     assert available_source_keys() == [
         "qidian_yuepiao", "qidian_newbook", "qidian_category:catid21",
         "hongguo_hot_ai", "baidu_hot", "iqiyi_anime", "iqiyi_short",
+        "hongguo_sitemap",
     ]
-    assert len(SOURCE_BLUEPRINTS) == 7
+    assert len(SOURCE_BLUEPRINTS) == 8
     assert all(b.key for b in SOURCE_BLUEPRINTS)
+    # sitemap 差分源是多请求+跨天状态，逻辑在 runner 里，不走单页 parser。
+    sitemap = next(b for b in SOURCE_BLUEPRINTS if b.key == "hongguo_sitemap")
+    assert sitemap.runner is fetch_hongguo_sitemap and sitemap.parser is None
+    # 采集单元叫 hongguo_sitemap，入库源叫 hongguo_sitemap_new（行与 run 同名）
+    assert sitemap.record_key == "hongguo_sitemap_new"
 
 
 IQIYI_SUB_HTML = """
@@ -469,3 +495,338 @@ def test_snapshot_payload_fields_are_not_llm_whitelist():
     for key in ("title", "summary", "excerpt", "url", "author"):
         assert key not in LLM_SIGNAL_KEYS
     assert {"rank_pos", "list_size", "category_path", "word_count"} <= set(LLM_SIGNAL_KEYS)
+
+
+# ---------------------------------------------------------------------------
+# W267：红果 sitemap 日差分（口径：sitemap 新出现条目数「疑似上新」）
+# ---------------------------------------------------------------------------
+
+def _shard_xml(ids: list[int], *, with_players: bool = True) -> bytes:
+    body = []
+    for i in ids:
+        body.append(
+            f"<url><loc>https://hongguoduanju.com/detail?series_id={i}</loc>"
+            f"<lastmod>2026-12-16</lastmod></url>"
+        )
+        if with_players:
+            body.append(f"<url><loc>https://hongguoduanju.com/player/{i}/1</loc></url>")
+    return ('<?xml version="1.0" encoding="UTF-8"?><urlset>'
+            + "".join(body) + "</urlset>").encode()
+
+
+def _index_xml(shards: list[str]) -> bytes:
+    return ('<?xml version="1.0" encoding="UTF-8"?><sitemapindex>'
+            + "".join(f"<sitemap><loc>{u}</loc></sitemap>" for u in shards)
+            + "</sitemapindex>").encode()
+
+
+# 字节跳动 acrawler 挑战页的最小特征（不含任何站点正文）
+CHALLENGE_HTML = (
+    b'<html><head><meta charset="UTF-8" /></head><body></body>'
+    b'<script>window.byted_acrawler.init({aid:99999999});var __ac_nonce=1;</script></html>'
+)
+GENRE_HTML = (
+    b'<html><head><meta property="og:novel:category" content="\xe5\x8f\xa4\xe8\xa3\x85" /></head>'
+    b'<body>' + "\u5267".encode() * 3000 + b'</body></html>'
+)
+
+
+class _FakeResp:
+    def __init__(self, body: bytes, status: int = 200):
+        self.content = body
+        self.status_code = status
+        self.headers: dict[str, str] = {}
+        self.url = httpx.URL("https://hongguoduanju.com/x")
+
+
+def _patch_get(monkeypatch, mapping: dict[str, bytes | tuple[bytes, int]]) -> None:
+    """离线打桩 `_safe_get`：单测不碰真实网络（不解析 DNS、不发请求）。"""
+
+    async def fake_safe_get(client, url, *, headers=None, timeout=0.0, max_redirects=3):
+        value = mapping.get(url)
+        if isinstance(value, tuple):
+            return _FakeResp(value[0], value[1])
+        if value is None:
+            return _FakeResp(b"not-found", 404)
+        return _FakeResp(value)
+
+    monkeypatch.setattr(snapshots_mod, "_safe_get", fake_safe_get)
+
+
+def _sitemap_spec():
+    return build_sources(DAY, keys=["hongguo_sitemap"])[0]
+
+
+def _sitemap_mapping(spec, ids: list[int], *, shard_size: int = 100):
+    """把 ID 平均分到 2 个分片，返回 (mapping, shard_urls, index_url)。"""
+    shards = [f"https://hongguoduanju.com/sitemap/hongguoduanju/index{i}.xml"
+              for i in (1, 2)]
+    chunks = [ids[:shard_size], ids[shard_size:]]
+    mapping: dict[str, bytes | tuple[bytes, int]] = {
+        spec.url: _index_xml(shards),
+        shards[0]: _shard_xml(chunks[0]),
+        shards[1]: _shard_xml(chunks[1]),
+    }
+    return mapping, shards, spec.url
+
+
+def test_parse_sitemap_detail_ids_ignores_player_and_dedupes():
+    ids, players = parse_sitemap_detail_ids(_shard_xml([101, 102, 102]))
+    assert ids == ["101", "102"]
+    assert players == 3, "player URL 一个都不取，但要记账"
+
+
+def test_parse_sitemap_locs_unescapes_entities():
+    body = (b'<urlset><url><loc>https://hongguoduanju.com/detail'
+            b'?series_id=1&amp;from=sitemap</loc></url></urlset>')
+    assert parse_sitemap_locs(body) == [
+        "https://hongguoduanju.com/detail?series_id=1&from=sitemap"
+    ]
+
+
+def test_new_ids_since_returns_ascending_numeric_diff():
+    assert new_ids_since(["9", "10", "2"], ["2"]) == ["9", "10"]
+    assert new_ids_since(["1", "2"], None) == [], "没有上一日就绝不猜"
+
+
+def test_state_roundtrip_and_corruption_fails_safe(tmp_path):
+    ids = ["1", "2", "10"]
+    save_sitemap_state(tmp_path, DAY, ids, {"total_ids": 3})
+    path = sitemap_state_path(tmp_path, DAY)
+    assert load_sitemap_state(path) == ["1", "2", "10"]
+    assert ids_sha256(["1", "2", "10"]) == ids_sha256(load_sitemap_state(path))
+    path.write_bytes(b"not-a-gzip-stream")
+    assert load_sitemap_state(path) is None, "损坏必须判无上一日，不能报错也不能猜"
+
+
+def test_previous_state_reused_within_retention_and_reports_gap(tmp_path):
+    inside = tmp_path / "inside"
+    save_sitemap_state(inside, DAY - timedelta(days=2), ["1", "2"], {})
+    prev_day, ids, corrupt = find_previous_sitemap_state(inside, DAY)
+    assert prev_day == DAY - timedelta(days=2) and ids == ["1", "2"]
+    assert corrupt is False
+
+    # 只有超出 3 天回看窗的旧全集 → 判「无上一日」，不拿过期数据冒充
+    outside = tmp_path / "outside"
+    save_sitemap_state(outside, DAY - timedelta(days=4), ["1"], {})
+    assert find_previous_sitemap_state(outside, DAY)[1] is None
+
+
+def test_previous_state_skips_corrupt_file(tmp_path):
+    save_sitemap_state(tmp_path, DAY - timedelta(days=2), ["1", "2"], {})
+    sitemap_state_path(tmp_path, DAY - timedelta(days=1)).write_bytes(b"broken")
+    prev_day, ids, corrupt = find_previous_sitemap_state(tmp_path, DAY)
+    assert prev_day == DAY - timedelta(days=2) and ids == ["1", "2"]
+    assert corrupt is True
+
+
+def test_state_retention_keeps_only_three_days(tmp_path):
+    for back in range(5):
+        save_sitemap_state(tmp_path, DAY - timedelta(days=back), ["1"], {})
+    kept = sorted(p.name for p in tmp_path.glob("ids-*.json.gz"))
+    assert len(kept) == SITEMAP_STATE_RETENTION_DAYS == 3
+    assert sorted(p.name for p in tmp_path.glob("runs-*.json")).__len__() == 3
+
+
+def test_robots_gate_blocks_player_series_and_query_filters():
+    for bad in (
+        "https://hongguoduanju.com/player/7609555844203547673/1",
+        "https://hongguoduanju.com/series/7609555844203547673",
+        "https://hongguoduanju.com/query/x",
+        "https://hongguoduanju.com/category?topic=romance",
+        "https://hongguoduanju.com/category/ai-drama?sort_type=hot",
+        "https://hongguoduanju.com/detail?series_id=1&gender=1",
+    ):
+        with pytest.raises(ValueError):
+            assert_robots_allowed(bad)
+    for good in (
+        "https://hongguoduanju.com/sitemap/hongguoduanju/index1.xml",
+        "https://hongguoduanju.com/detail?series_id=7609555844203547673",
+    ):
+        assert assert_robots_allowed(good) is None
+
+
+def test_detail_page_classification_and_genre_extraction():
+    assert classify_hongguo_detail(CHALLENGE_HTML) == "challenge"
+    assert classify_hongguo_detail(GENRE_HTML) == "ok"
+    assert extract_hongguo_detail_genre(GENRE_HTML) == "\u53e4\u88c5"
+    assert extract_hongguo_detail_genre(CHALLENGE_HTML) is None, "拿不到就 None，不猜"
+
+
+@pytest.mark.asyncio
+async def test_first_run_has_no_previous_and_writes_zero_rows(tmp_path, monkeypatch):
+    spec = _sitemap_spec()
+    mapping, _, _ = _sitemap_mapping(spec, list(range(1, 11)))
+    _patch_get(monkeypatch, mapping)
+    result = await fetch_hongguo_sitemap(
+        object(), spec, day=DAY, timeout=5, state_dir=tmp_path,
+    )
+    assert result.status == "empty" and result.rows == []
+    meta = result.meta or {}
+    assert meta["total_ids"] == 10
+    assert meta["new_ids"] == 0 and meta["state_missing"] is True
+    assert meta["previous_date"] is None and meta["truncated"] is False
+    assert meta["ok_shards"] == 2 and meta["failed_shards"] == 0
+    assert result.state_ids == [str(i) for i in range(1, 11)]
+
+
+@pytest.mark.asyncio
+async def test_second_day_diff_only_new_ids_with_genre_from_detail(
+        tmp_path, monkeypatch):
+    spec = _sitemap_spec()
+    save_sitemap_state(tmp_path, DAY - timedelta(days=1), ["1", "2", "3"], {})
+    mapping, _, _ = _sitemap_mapping(spec, list(range(1, 6)))
+    mapping["https://hongguoduanju.com/detail?series_id=4"] = GENRE_HTML
+    mapping["https://hongguoduanju.com/detail?series_id=5"] = GENRE_HTML
+    _patch_get(monkeypatch, mapping)
+    result = await fetch_hongguo_sitemap(
+        object(), spec, day=DAY, timeout=5, state_dir=tmp_path,
+    )
+    assert result.status == "ok"
+    assert [r.fields["series_id"] for r in result.rows] == ["4", "5"]
+    assert {r.item_key for r in result.rows}.__len__() == 2
+    assert result.rows[0].fields["genre"] == "\u53e4\u88c5"
+    assert result.rows[0].fields["detail_url"].endswith("series_id=4")
+    assert result.rows[0].rank_pos == 1 and result.rows[0].list_size == 2
+    assert result.rows[0].source_key == "hongguo_sitemap_new"
+    meta = result.meta or {}
+    assert meta["new_ids"] == 2 and meta["previous_date"] == (
+        DAY - timedelta(days=1)).isoformat()
+    assert meta["state_missing"] is False and meta["detail_blocked"] is False
+
+
+@pytest.mark.asyncio
+async def test_new_ids_truncated_to_200_ascending(tmp_path, monkeypatch):
+    spec = _sitemap_spec()
+    save_sitemap_state(tmp_path, DAY - timedelta(days=1), list(range(1, 11)), {})
+    mapping, _, _ = _sitemap_mapping(spec, list(range(1, 311)), shard_size=155)
+    _patch_get(monkeypatch, mapping)
+    result = await fetch_hongguo_sitemap(
+        object(), spec, day=DAY, timeout=5, state_dir=tmp_path,
+    )
+    meta = result.meta or {}
+    assert meta["new_ids"] == 300 and meta["truncated"] is True
+    assert meta["selected"] == SITEMAP_NEW_LIMIT == len(result.rows) == 200
+    assert result.rows[0].fields["series_id"] == "11", "截断按 ID 升序，不随机丢"
+
+
+@pytest.mark.asyncio
+async def test_detail_js_wall_breaks_after_at_most_three_probes(
+        tmp_path, monkeypatch):
+    spec = _sitemap_spec()
+    save_sitemap_state(tmp_path, DAY - timedelta(days=1), ["1"], {})
+    mapping, _, _ = _sitemap_mapping(spec, list(range(1, 8)))
+    # 详情页全是 JS 墙：不硬打满 200 次，也不重试
+    for sid in range(2, 8):
+        mapping[f"https://hongguoduanju.com/detail?series_id={sid}"] = CHALLENGE_HTML
+    _patch_get(monkeypatch, mapping)
+    result = await fetch_hongguo_sitemap(
+        object(), spec, day=DAY, timeout=5, state_dir=tmp_path,
+    )
+    meta = result.meta or {}
+    probes = meta["detail_probes"]
+    assert 1 <= len(probes) <= SITEMAP_DETAIL_PROBES == 3
+    assert meta["detail_blocked"] is True
+    assert all(r.fields["genre"] is None for r in result.rows)
+    assert all(r.fields["detail_status"] == "challenge" for r in result.rows)
+
+
+@pytest.mark.asyncio
+async def test_shard_failure_fails_source_and_never_writes_state(
+        tmp_path, monkeypatch):
+    spec = _sitemap_spec()
+    mapping, shards, _ = _sitemap_mapping(spec, list(range(1, 6)))
+    mapping[shards[1]] = (b"", 500)
+    _patch_get(monkeypatch, mapping)
+    result = await fetch_hongguo_sitemap(
+        object(), spec, day=DAY, timeout=5, state_dir=tmp_path,
+    )
+    assert result.status == "failed" and result.rows == []
+    assert "shard2" in (result.error or "")
+    assert result.state_ids is None, "残缺全集绝不能落状态，否则次日误报上新"
+    assert save_sitemap_sidecars([result], state_dir=tmp_path) == []
+    assert not list(tmp_path.glob("ids-*.json.gz"))
+
+
+def test_sidecar_written_only_for_success(tmp_path):
+    ok = SourceResult(
+        source_key="hongguo_sitemap", status="empty", rows=[], http_status=200,
+        latency_ms=10, snapshot_date=DAY, state_ids=["1", "2"],
+        meta={"kind": "sitemap_diff", "total_ids": 2},
+    )
+    failed = SourceResult(
+        source_key="hongguo_sitemap", status="failed", rows=[], error="boom",
+        snapshot_date=DAY, state_ids=["1", "2"],
+    )
+    written = save_sitemap_sidecars([ok, failed], state_dir=tmp_path)
+    assert len(written) == 1
+    assert sitemap_state_path(tmp_path, DAY).is_file()
+    assert not sitemap_state_path(tmp_path, DAY).with_suffix("").exists()
+
+
+@pytest.mark.asyncio
+async def test_collect_all_uses_runner_and_isolates_other_source(
+        tmp_path, monkeypatch):
+    spec = _sitemap_spec()
+    mapping, _, _ = _sitemap_mapping(spec, list(range(1, 4)))
+    _patch_get(monkeypatch, mapping)
+
+    async def fake_fetcher(client, spec, *, day, timeout):
+        raise RuntimeError("其它源失败，不该影响 sitemap")
+
+    results = await collect_all(
+        day=DAY, keys=["hongguo_sitemap", "baidu_hot"], client=object(),
+        interval=0, fetcher=fake_fetcher, state_dir=tmp_path,
+    )
+    assert results[0].source_key == "hongguo_sitemap"
+    assert results[0].status == "empty" and results[0].item_count == 0
+    assert results[0].snapshot_date == DAY
+    assert results[1].status == "failed"
+
+
+@pytest.mark.asyncio
+async def test_cli_dry_run_never_writes_sitemap_state(
+        tmp_path, monkeypatch, capsys):
+    import scripts.collect_snapshots as cli
+
+    async def fake_collect(**kwargs):
+        return [SourceResult(
+            source_key="hongguo_sitemap", status="empty", rows=[], http_status=200,
+            latency_ms=10, snapshot_date=DAY, state_ids=["1"],
+            meta={"kind": "sitemap_diff", "total_ids": 1, "new_ids": 0,
+                  "selected": 0, "truncated": False, "previous_date": None,
+                  "gap_days": None, "state_missing": True, "detail_blocked": False},
+        )]
+
+    monkeypatch.setattr(cli, "collect_all", fake_collect)
+    state_dir = tmp_path / "state"
+    rc = await cli.main([
+        "--db", str(tmp_path / "no.db"), "--source", "hongguo_sitemap",
+        "--state-dir", str(state_dir),
+    ])
+    assert rc == 0
+    assert not state_dir.exists(), "dry-run 不得落状态文件"
+    out = capsys.readouterr().out
+    assert "sitemap-diff" in out and "state_missing=True" in out
+
+
+@pytest.mark.asyncio
+async def test_sitemap_rows_and_run_persist_under_record_key(
+        tmp_path, monkeypatch, db_session):
+    spec = _sitemap_spec()
+    save_sitemap_state(tmp_path, DAY - timedelta(days=1), ["1", "2"], {})
+    mapping, _, _ = _sitemap_mapping(spec, [1, 2, 3, 4])
+    _patch_get(monkeypatch, mapping)
+    result = await fetch_hongguo_sitemap(
+        object(), spec, day=DAY, timeout=5, state_dir=tmp_path,
+    )
+    assert result.source_key == "hongguo_sitemap", "采集单元名不变"
+    assert result.db_key == "hongguo_sitemap_new", "入库源名单独一层"
+    assert all(r.source_key == "hongguo_sitemap_new" for r in result.rows)
+
+    await collect_and_persist(db_session, [result], dry_run=False)
+    runs = (await db_session.execute(select(InspirationSnapshotRun))).scalars().all()
+    snaps = (await db_session.execute(select(InspirationSnapshot))).scalars().all()
+    assert [r.source_key for r in runs] == ["hongguo_sitemap_new"]
+    assert len(snaps) == 2 and {s.source_key for s in snaps} == {"hongguo_sitemap_new"}
+    assert runs[0].item_count == 2 and runs[0].status == "ok"

@@ -9,12 +9,16 @@
   python scripts/collect_snapshots.py --db ... --json
 
 注意：
-- 默认 7 个源：起点月票/新书/分类（catid21）、红果热播 AI 短剧、百度实时热搜、
-  爱奇艺漫剧榜（4 子榜）、爱奇艺短剧榜（12 子榜，子榜 id 从页面现取）。
+- 默认 8 个源：起点月票/新书/分类（catid21）、红果热播 AI 短剧、百度实时热搜、
+  爱奇艺漫剧榜（4 子榜）、爱奇艺短剧榜（12 子榜，子榜 id 从页面现取）、
+  红果 sitemap 日差分（hongguo_sitemap，口径是「新出现条目数（疑似上新）」）。
 - dry-run 仍会真实抓取（否则无法知道行数），只是不写库。
 - `--date` 只标记批次和起点分类榜月份，**不能回填历史页**。
 - 403/429 不重试；单源失败只记录，不影响其它源；全部失败 exit 2。
 - 生产库只允许先复制到 /tmp 再 `--apply`，本脚本不会替你复制。
+- `hongguo_sitemap` 的跨天差分状态写在 `--state-dir`（默认
+  `$DATA_DIR/snapshots/hongguo_sitemap`，保留 3 天）：**只有 --apply 才写**，
+  dry-run 不落任何状态文件。
 """
 from __future__ import annotations
 
@@ -44,6 +48,7 @@ from app.services.inspiration.snapshots import (  # noqa: E402
     collect_all,
     collect_and_persist,
     local_today,
+    save_sitemap_sidecars,
     summary_dict,
 )
 
@@ -57,6 +62,8 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     p.add_argument("--apply", action="store_true", help="真正写库；不带时只打印 dry-run")
     p.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT, help="单源 HTTP 超时秒")
     p.add_argument("--interval", type=float, default=MIN_SOURCE_INTERVAL, help="源间隔秒，默认 1.2")
+    p.add_argument("--state-dir", default=None,
+                   help="sitemap 差分的状态目录（默认 $DATA_DIR/snapshots/hongguo_sitemap）")
     p.add_argument("--json", action="store_true", help="额外输出机器可读摘要")
     return p.parse_args(argv)
 
@@ -82,6 +89,20 @@ def _print_results(summary: dict, *, applied: bool) -> None:
             f"{str(item['http_status'] or '-'):>5s} {str(item['latency_ms'] or '-'):>6s} "
             f"{item['item_count']:>5d} {str(item['list_size'] or '-'):>5s}  "
             f"{item['error'] or ''}"
+        )
+    for item in summary["sources"]:
+        meta = item.get("meta") or {}
+        if meta.get("kind") != "sitemap_diff":
+            continue
+        # 口径降级：这是「sitemap 新出现条目数（疑似上新）」，不是上新量。
+        print(
+            "sitemap-diff: total_ids={t} new_ids={n} selected={s} truncated={tr} "
+            "prev={prev} gap={gap} state_missing={sm} detail_blocked={db}".format(
+                t=meta.get("total_ids"), n=meta.get("new_ids"), s=meta.get("selected"),
+                tr=meta.get("truncated"), prev=meta.get("previous_date"),
+                gap=meta.get("gap_days"), sm=meta.get("state_missing"),
+                db=meta.get("detail_blocked"),
+            )
         )
     print(
         "summary: ok={ok_sources} empty={empty_sources} failed={failed_sources} "
@@ -147,6 +168,7 @@ async def main(argv: list[str] | None = None) -> int:
     try:
         results = await collect_all(
             day=day, keys=keys, timeout=args.timeout, interval=args.interval,
+            state_dir=args.state_dir,
         )
     except ValueError as e:
         print(str(e), file=sys.stderr)
@@ -157,6 +179,10 @@ async def main(argv: list[str] | None = None) -> int:
     _print_results(summary, applied=args.apply)
     if args.apply:
         await _apply(Path(args.db).expanduser(), summary, results)
+        # 状态文件只在真正写库成功后落；dry-run 与失败都不写，避免次日差分被污染。
+        written = save_sitemap_sidecars(results, state_dir=args.state_dir)
+        for path in written:
+            print(f"state: {path}")
     if args.json:
         print(json.dumps(summary, ensure_ascii=False, default=str))
     return _exit_code(results)

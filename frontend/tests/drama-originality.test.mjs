@@ -88,10 +88,43 @@ function createGate(status) {
   if (key === 'unchecked') return { disabled: false, tip: '首次创建时会自动做原创检查，未通过将被拦截' };
   if (key === 'blocked') return { disabled: true, tip: '项目已因原创风险阻止创建' };
   if (key === 'unknown') return { disabled: true, tip: '原创检查未能完成，请先重跑检查' };
-  if (key === 'review') return { disabled: true, tip: '需人工确认原创风险，确认入口待后端上线' };
+  if (key === 'review') return { disabled: false, tip: '该条目被判为需人工确认原创风险' };
   return { disabled: true, tip: '项目已因原创风险阻止创建' };
 }
 function originalityChipClass() { return 'chip !py-0.5 !px-1.5 text-[10.5px] whitespace-nowrap shrink-0'; }
+
+const FORCE_REASON_MAX = 200;
+function forceReasonCheck(raw) {
+  const reason = String(raw ?? '').trim();
+  const remaining = FORCE_REASON_MAX - reason.length;
+  if (!reason) return { ok: false, reason, remaining: FORCE_REASON_MAX, error: '请填写理由：为什么判断可以继续' };
+  if (reason.length > FORCE_REASON_MAX) {
+    return { ok: false, reason, remaining, error: `理由超长 ${reason.length - FORCE_REASON_MAX} 字（上限 ${FORCE_REASON_MAX}）` };
+  }
+  return { ok: true, reason, remaining, error: '' };
+}
+function forceReasonErrorText(body) {
+  const nested = (body?.detail && typeof body.detail === 'object') ? body.detail : null;
+  const code = String(nested?.code || body?.code || '');
+  if (code === 'ORIGINALITY_FORCE_REASON_REQUIRED') return { hit: true, code, text: '必须填写人工确认理由' };
+  if (code === 'ORIGINALITY_FORCE_REASON_TOO_LONG') return { hit: true, code, text: `理由超过 ${FORCE_REASON_MAX} 字上限` };
+  return { hit: false, code, text: '' };
+}
+function showsReviewConfirm(status) { return String(status ?? '').trim() === 'review'; }
+
+// ---------- W270 R5：理由提示三态 + 409 后同步真实状态（与 lib/drama.ts 同源镜像） ----------
+function reasonHintState(ok, touched) {
+  if (ok) return 'none';
+  return touched ? 'error' : 'hint';
+}
+const GATE_SYNC_CODES = ['ITEM_ORIGINALITY_HIGH', 'ITEM_ORIGINALITY_REVIEW', 'ORIGINALITY_UNKNOWN'];
+function shouldSyncAfterGate(code) { return GATE_SYNC_CODES.includes(String(code ?? '').trim()); }
+const GATE_SYNC_STALE_TIP = '状态可能已变化，请刷新页面';
+const GATE_SYNC_REVIEW_TIP = '当前仍为「需人工确认」，可补充更完整的理由后重试';
+function gateSyncNotice(synced, status) {
+  if (!synced) return GATE_SYNC_STALE_TIP;
+  return showsReviewConfirm(status) ? GATE_SYNC_REVIEW_TIP : '';
+}
 
 function parseOriginalityDetail(raw) {
   const o = (raw && typeof raw === 'object') ? raw : null;
@@ -218,10 +251,11 @@ test('R1：blocked / unknown 时两类创建按钮都禁用且提示各归其位
   strictEqual(unknown.tip, '原创检查未能完成，请先重跑检查');
 });
 
-test('R1：review 禁用且不再弹注定失败的确认框', () => {
+test('R1：review 不再弹注定失败的确认框（改为原位确认区）', () => {
   const g = createGate('review');
-  strictEqual(g.disabled, true);
-  strictEqual(g.tip, '需人工确认原创风险，确认入口待后端上线');
+  strictEqual(g.disabled, false, 'force 上线后 review 可点');
+  strictEqual(g.tip, '该条目被判为需人工确认原创风险');
+  strictEqual(showsReviewConfirm('review'), true);
 });
 
 test('R1：命中要素用中文标签键值行，无花括号/引号', () => {
@@ -273,7 +307,7 @@ test('R2：六种取值的门禁结果（unchecked 必须可点）', () => {
   });
   deepStrictEqual(createGate('blocked'), { disabled: true, tip: '项目已因原创风险阻止创建' });
   deepStrictEqual(createGate('unknown'), { disabled: true, tip: '原创检查未能完成，请先重跑检查' });
-  deepStrictEqual(createGate('review'), { disabled: true, tip: '需人工确认原创风险，确认入口待后端上线' });
+  deepStrictEqual(createGate('review'), { disabled: false, tip: '该条目被判为需人工确认原创风险' });
   // 其它未知取值 fail-closed
   strictEqual(createGate('weird_new_status').disabled, true);
   strictEqual(createGate('').disabled, true);
@@ -295,4 +329,122 @@ test('R2：409 兜底覆盖三种真实 code 与重复条目', () => {
   }
   // 非闸门 409 不进红条
   strictEqual(parseOriginalityError({ detail: '该灵感已淘汰或已被替代，不能再创建项目' }).blocked, false);
+});
+
+// ================= W266 R3 review 确认入口 =================
+
+test('R3：blocked / unknown 仍禁用，且绝不出现确认区', () => {
+  for (const st of ['blocked', 'unknown']) {
+    strictEqual(createGate(st).disabled, true, `${st} 必须禁用`);
+    strictEqual(showsReviewConfirm(st), false, `${st} 不得有确认区`);
+  }
+  // 其它取值也没有确认区
+  for (const st of ['passed', 'unchecked', 'weird', '', null]) {
+    strictEqual(showsReviewConfirm(st), false, `${String(st)} 不得有确认区`);
+  }
+});
+
+test('R3：理由校验——空/全空白不可提交，去首尾空白后计数', () => {
+  const empty = forceReasonCheck('');
+  strictEqual(empty.ok, false);
+  ok(empty.error.includes('请填写理由'), empty.error);
+  strictEqual(empty.remaining, FORCE_REASON_MAX);
+
+  const blank = forceReasonCheck('   \n\t  ');
+  strictEqual(blank.ok, false, '全空白等同为空');
+
+  const valid = forceReasonCheck('  已人工核对，仅共享母题  ');
+  strictEqual(valid.ok, true);
+  strictEqual(valid.reason, '已人工核对，仅共享母题', '提交前去掉首尾空白');
+  strictEqual(valid.remaining, FORCE_REASON_MAX - valid.reason.length);
+
+  const full = forceReasonCheck('x'.repeat(FORCE_REASON_MAX));
+  strictEqual(full.ok, true);
+  strictEqual(full.remaining, 0);
+});
+
+test('R3：理由超长不可提交并给出超出字数', () => {
+  const over = forceReasonCheck('x'.repeat(FORCE_REASON_MAX + 5));
+  strictEqual(over.ok, false);
+  strictEqual(over.remaining, -5);
+  ok(over.error.includes('超长 5 字'), over.error);
+});
+
+test('R3：后端 422 的 force 理由错误翻成中文', () => {
+  const req = forceReasonErrorText({ detail: { detail: '人工放行原创 review 必须填写 reason', code: 'ORIGINALITY_FORCE_REASON_REQUIRED' } });
+  strictEqual(req.hit, true);
+  strictEqual(req.code, 'ORIGINALITY_FORCE_REASON_REQUIRED');
+  strictEqual(req.text, '必须填写人工确认理由');
+
+  const long = forceReasonErrorText({ detail: { code: 'ORIGINALITY_FORCE_REASON_TOO_LONG' } });
+  strictEqual(long.hit, true);
+  ok(long.text.includes('200'), long.text);
+
+  strictEqual(forceReasonErrorText({ detail: { code: 'SOMETHING_ELSE' } }).hit, false);
+  strictEqual(forceReasonErrorText(null).hit, false);
+});
+
+test('R3：blocked / unknown 即便带 force 也仍是 409（后端语义）', () => {
+  // 前端不提供放行入口；后端 409 仍按 code 显示
+  for (const [status, code] of [['blocked', 'ITEM_ORIGINALITY_HIGH'], ['unknown', 'ORIGINALITY_UNKNOWN']]) {
+    const r = parseOriginalityError({ detail: { detail: '被拦', code, originality_status: status } });
+    strictEqual(r.blocked, true);
+    strictEqual(r.code, code);
+    strictEqual(r.status, status);
+  }
+});
+
+// ================= W270 R5 状态同步 =================
+
+test('R5：初始不显示红字——未触碰时只是灰色提示，触碰后才转红，理由合格则不显示', () => {
+  // 一打开确认区（理由为空、用户什么都没做）：只能是灰色提示，不能是错误
+  strictEqual(reasonHintState(false, false), 'hint');
+  // 点过一次「确认并创建」/ 失焦且为空之后：才转红
+  strictEqual(reasonHintState(false, true), 'error');
+  // 理由填好：红字消失（触碰标记保留也不影响）
+  strictEqual(reasonHintState(true, true), 'none');
+  strictEqual(reasonHintState(true, false), 'none');
+  // 灰与红是同一句文案，只是语气不同
+  const empty = forceReasonCheck('');
+  ok(empty.error.includes('请填写理由'), empty.error);
+});
+
+test('R5：409 之后按 code 判定是否重新拉详情（每个 409 只同步一次）', () => {
+  // 闸门跑完会落库的三种 code → 必须重新拉详情
+  strictEqual(shouldSyncAfterGate('ITEM_ORIGINALITY_HIGH'), true);
+  strictEqual(shouldSyncAfterGate('ITEM_ORIGINALITY_REVIEW'), true);
+  strictEqual(shouldSyncAfterGate('ORIGINALITY_UNKNOWN'), true);
+  // 重复条目在跑检查之前就抛错，不改库里的状态 → 不刷新
+  strictEqual(shouldSyncAfterGate('ITEM_DUPLICATE'), false);
+  // 非原创闸门的 409、空 code、未知 code → 不刷新
+  strictEqual(shouldSyncAfterGate(''), false);
+  strictEqual(shouldSyncAfterGate(null), false);
+  strictEqual(shouldSyncAfterGate('SOMETHING_ELSE'), false);
+  // 判定是纯函数：同一个 409 多次求值结果一致（组件里每个 409 只调用一次同步）
+  strictEqual(shouldSyncAfterGate('ITEM_ORIGINALITY_HIGH'), shouldSyncAfterGate('ITEM_ORIGINALITY_HIGH'));
+});
+
+test('R5：同步后的真实状态驱动门禁——blocked 收起确认区并禁用，review 保留确认区', () => {
+  // 同步为 blocked：两类按钮禁用、无确认区
+  strictEqual(createGate('blocked').disabled, true);
+  strictEqual(showsReviewConfirm('blocked'), false);
+  // 同步为 unknown：同样禁用、无确认区
+  strictEqual(createGate('unknown').disabled, true);
+  strictEqual(showsReviewConfirm('unknown'), false);
+  // 同步后仍是 review：确认区保留，按钮可点（走确认区）
+  strictEqual(createGate('review').disabled, false);
+  strictEqual(showsReviewConfirm('review'), true);
+});
+
+test('R5：刷新失败必须明说「状态可能已变化，请刷新页面」，不静默', () => {
+  strictEqual(gateSyncNotice(false, 'blocked'), GATE_SYNC_STALE_TIP);
+  strictEqual(gateSyncNotice(false, 'review'), GATE_SYNC_STALE_TIP);
+  strictEqual(gateSyncNotice(false, ''), GATE_SYNC_STALE_TIP);
+  ok(GATE_SYNC_STALE_TIP.includes('刷新页面'), GATE_SYNC_STALE_TIP);
+  // 同步成功且仍是 review：给下一步
+  strictEqual(gateSyncNotice(true, 'review'), GATE_SYNC_REVIEW_TIP);
+  ok(GATE_SYNC_REVIEW_TIP.includes('补充更完整的理由'), GATE_SYNC_REVIEW_TIP);
+  // 同步成功且已 blocked / unknown：徽标与禁用按钮自己说明，不再多嘴
+  strictEqual(gateSyncNotice(true, 'blocked'), '');
+  strictEqual(gateSyncNotice(true, 'unknown'), '');
 });

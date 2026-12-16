@@ -1379,10 +1379,13 @@ PASS/FAIL；脚本以 `mode=ro` 打开 SQLite，不写库、不启应用、不�
 - `title/summary/author` 仅库内溯源；测试断言提示词构造函数不读取本表，
   `to_llm_view()` 白名单不可绕过。
 
-默认采集 7 个源、串行且源间 ≥1.2s：起点月票总榜 / 新书榜 / 分类月票（catid21，月份取
+默认采集 8 个源、串行且源间 ≥1.2s：起点月票总榜 / 新书榜 / 分类月票（catid21，月份取
 批次日期）、红果热播 AI 短剧榜、百度实时热搜、爱奇艺漫剧榜（4 子榜）、爱奇艺短剧榜
-（12 子榜，热搜为空壳）。源由 `snapshots.SOURCE_BLUEPRINTS` 注册表生成，新增源只加
-一条 `SourceBlueprint`；子榜 id 每天从 `.rtab__sub__link` 现取，**禁止硬编码**。
+（12 子榜，热搜为空壳）、红果 sitemap 日差分（第 8 源，口径见下节「疑似上新」）。
+源由 `snapshots.SOURCE_BLUEPRINTS` 注册表生成，新增源只加一条 `SourceBlueprint`；
+子榜 id 每天从 `.rtab__sub__link` 现取，**禁止硬编码**。多请求/跨天状态的源用
+`SourceBlueprint(..., runner=...)` 挂自己的执行器（当前只有 `hongguo_sitemap`），
+其余源仍是单页 parser。
 爱奇艺标题取 `rvi__tit1` 的 `title` 属性（`get_text` 会带名次），指标必须
 `metric_name + metric_raw + metric_value` 成对存；题材榜按 `rvi__type1` 的类型词
 二次过滤并记录 `fields.boards`；`cover_host` 只留封面 host，不存完整 URL/二进制，
@@ -1413,6 +1416,57 @@ python scripts/collect_snapshots.py --db /tmp/app-copy.db --apply
 zongyimi 复诊（2026-12-16）：http/https、带/不带 UA、域名与解析 IP 直连各 2 次，
 10 次全部 TCP 连接超时（10s，无 HTTP 状态码）。结论为当前不可用，疑似站点下线或网络层
 封锁，本机无法区分；不纳入默认快照源。
+
+### 红果 sitemap 日差分（W267）：「疑似上新」，不是上新量
+
+第 8 源 `hongguo_sitemap` 解决「上新速度」：每天拉红果 sitemap 的 33 个分片，取全集
+detail ID 与上一日做差集，新出现的 ID 写入 `inspiration_snapshots`
+（`source_key='hongguo_sitemap_new'`，`fields_json = {detail_url, id, series_id,
+genre, detail_status}`）。**口径必须读对**：
+
+> 这是「sitemap 新出现条目数（疑似上新）」，**不是平台上新量**。三条局限写死在文档和
+> 页面文案里：①「新出现」可能是回填/下架重上/反爬抖动，不等于新发布；②不含题材
+> （详情页被字节跳动 acrawler JS 墙拦，`genre=null`、`detail_blocked=true`）；
+> ③与平台自称在架量无法对齐（分类页可见面仅 800×85，sitemap 有 68.7 万 detail ID）。
+
+实现要点：
+
+- 只认 `robots.txt` 允许的路径：sitemap 可拉，`/detail?series_id=` 可探；
+  `Disallow: /player/*/*`、`/series/`、`/query/` 与 `?topic=/?sort_type=/?time=/
+  ?gender=/?background=/?setting=` 一律不碰（`assert_robots_allowed` 是代码闸门，
+  命中直接抛错）。分片里 detail 与 player 是成对 URL，**player 一个都不取**。
+  20–33 分片只有 `/player/`，故其 ID 数为 0，全集只来自 1–19 分片。
+- 成本：34 次请求/日（index + 33 分片，约 18MB gzip / 169MB 解压，串行 ≥1.2s）；
+  详情页每 run **最多探 3 个**（1.5s 间隔），命中 JS 墙即熔断，不为凑字段重试，
+  不下载封面、不存正文/整页 HTML。
+- 新增上限 200：超出按 ID 升序截断，run 记 `truncated=true`；`item_key =
+  sha256('hongguo:' + detail_url)[:16]`。
+- 跨天状态：`$DATA_DIR/snapshots/hongguo_sitemap/` 下 `ids-YYYY-MM-DD.json.gz`
+  （约 5MB/日）+ `runs-YYYY-MM-DD.json`（总 ID 数/sha256/新增数/truncated/每分片
+  状态/探测记录），**只留 3 天**、**不进 git 仓库**。状态缺失或损坏 → 该次 run 判
+  「无上一日」，写 0 行并记 `state_missing=true`，**绝不误报上新、不重建历史**。
+- 库里不改 schema：`inspiration_snapshot_runs` 仍只记 status / 新增条数 / 延迟 /
+  error；全量 ID 集合只以「总数 + sha256」入 run 元信息文件，**68 万行不进库**。
+- 首次运行没有上一日：`hongguo_sitemap_new` 写 0 行，从第二天开始才有差值。
+- 用法：`--source hongguo_sitemap` 单跑；`--state-dir` 指定状态目录（默认
+  `$DATA_DIR/snapshots/hongguo_sitemap`）。**dry-run 不写状态文件**，只有
+  `--apply` 写库成功后才落状态，避免 dry-run 污染次日差分。
+
+```bash
+cd backend
+# 单跑第 8 源，看 33 分片是否全成功、全集 ID 数（dry-run 不写库也不写状态）
+python scripts/collect_snapshots.py --db /tmp/app-copy.db --source hongguo_sitemap --state-dir /tmp/w267-state
+# 次日：同一状态目录下再跑 --apply（只在 /tmp 副本上）
+python scripts/collect_snapshots.py --db /tmp/app-copy.db --source hongguo_sitemap --state-dir /tmp/w267-state --date 2026-12-18 --apply
+```
+
+实测（2026-12-17，只读 dry-run）：33/33 分片 200，detail ID 并集 **686,918**（探测
+估算的 6.6 万错了约 10 倍），耗时约 60s，`state_missing=true`、0 行。分片形状：1–15
+各 40,959 个 detail ID，16/17/18/19 分别为 17,085 / 28,047 / 26,459 / 1,125，
+20–33 为 0（只有 player）。详情页 `/detail?series_id=` 实测 HTTP 200、72KB，但正文是
+acrawler 挑战页（`byted_acrawler`/`__ac_signature`/`__ac_nonce` + reload），无
+`<title>`/meta/题材，故题材维度另派一单用红果 85 个「体裁×题材」**路径式**分类页
+切片差分来做，本源不承担。定时化时这 34 次/日需运维确认。
 
 ### 原创闸门与存量语义（W250）
 

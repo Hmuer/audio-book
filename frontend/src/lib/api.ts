@@ -251,16 +251,27 @@ export interface VoiceRec {
 // 前端需要拿到 missing_fields 弹「补全后创建」弹窗，不能走 _fetch 的统一 throw。
 export class InspirationCreateValidationError extends Error {
   missingFields: string[];
-  constructor(message: string, missingFields: string[]) {
+  /** 原始错误体：force 理由 422 带 code（ORIGINALITY_FORCE_REASON_*） */
+  body?: any;
+  code?: string;
+  constructor(message: string, missingFields: string[], body?: any) {
     super(message);
     this.name = 'InspirationCreateValidationError';
     this.missingFields = missingFields;
+    this.body = body;
+    this.code = String((body?.detail && typeof body.detail === 'object' ? body.detail.code : body?.code) || '');
   }
 }
 
 async function _inspirationCreate(
   id: number | string,
-  body: { target_type: 'novel' | 'drama'; overrides?: Record<string, unknown> }
+  body: {
+    target_type: 'novel' | 'drama';
+    overrides?: Record<string, unknown>;
+    /** W258：仅 review 档可人工放行，必须带非空理由（≤200 字） */
+    force?: boolean;
+    force_reason?: string;
+  }
 ): Promise<InspirationCreateResp> {
   const token = getToken();
   const headers: Record<string, string> = { 'Content-Type': 'application/json' };
@@ -285,8 +296,11 @@ async function _inspirationCreate(
       else if (d && typeof d === 'object' && typeof d.message === 'string') msg = d.message;
       else if (d) msg = JSON.stringify(d);
       if (Array.isArray(j?.missing_fields)) missing = j.missing_fields.map(String);
-    } catch { /* keep default msg */ }
-    throw new InspirationCreateValidationError(msg, missing);
+      throw new InspirationCreateValidationError(msg, missing, j);
+    } catch (e) {
+      if (e instanceof InspirationCreateValidationError) throw e;
+      /* keep default msg */ }
+    throw new InspirationCreateValidationError(msg, missing, null);
   }
   if (!res.ok) {
     let msg = `HTTP ${res.status}`;
@@ -1081,8 +1095,15 @@ export const api = {
     }),
   // 一键创建：novel/drama 都只走本接口；422 带 missing_fields 时抛
   // InspirationCreateValidationError，由调用方弹「补全后创建」
-  inspirationCreate: (id: number | string, body: { target_type: 'novel' | 'drama'; overrides?: Record<string, unknown> }) =>
-    _inspirationCreate(id, body),
+  inspirationCreate: (
+    id: number | string,
+    body: {
+      target_type: 'novel' | 'drama';
+      overrides?: Record<string, unknown>;
+      force?: boolean;
+      force_reason?: string;
+    },
+  ) => _inspirationCreate(id, body),
   // 运行记录
   inspirationRuns: (page = 1, page_size = 20) =>
     _fetch<any>(`/api/inspirations/runs?page=${page}&page_size=${page_size}`),
