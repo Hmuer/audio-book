@@ -1322,7 +1322,10 @@ function DailyDetail({ date }: { date: string }) {
   }, [detail?.feed_url, config?.feed_url]);
 
   const regenerate = async () => {
-    if (!window.confirm('重新生成本期会覆盖当前音频与文稿，耗时约 2 分钟并消耗 TTS 额度，确定继续？')) {
+    const msg = hasAudio
+      ? '重新生成本期会覆盖当前音频与文稿，耗时约 2 分钟并消耗 TTS 额度，确定继续？'
+      : '开始生成本期？会消耗 TTS 额度，耗时约 2 分钟。';
+    if (!window.confirm(msg)) {
       return;
     }
     setRegenBusy(true);
@@ -1432,7 +1435,7 @@ function DailyDetail({ date }: { date: string }) {
             disabled={regenBusy}
             title="用当前默认音色/设置重新生成本期"
           >
-            {regenBusy ? '提交中…' : '重生成本期'}
+            {regenBusy ? '提交中…' : (hasAudio ? '重生成本期' : '生成本期')}
           </button>
         </div>
       </div>

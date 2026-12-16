@@ -416,7 +416,7 @@ def test_no_legacy_negative_phrases_in_source():
 
 
 def test_prompt_version_bumped_for_director_cache():
-    assert lang.PROMPT_VERSION == "w122-facing-1"
+    assert lang.PROMPT_VERSION == "w229-sixline-1"
 
 
 def test_normalize_keeps_blocking_and_director_prompt_exposes_ids():

@@ -207,6 +207,8 @@ _DRAMA_SHOT_NEW_COLUMNS = {
     # W204：自动质量重试次数 + 最近一次完整 image_qa 结果（§D/§E）。旧行 0 / NULL。
     "image_attempt": "INTEGER NOT NULL DEFAULT 0",
     "image_qa_json": "TEXT",
+    # W229：本次出图使用的提示词模板版本（旧行 NULL，不回填）。
+    "image_prompt_version": "VARCHAR(32)",
 }
 
 # 漫剧成本账本扩展（W150）：LibTV 积分记账。

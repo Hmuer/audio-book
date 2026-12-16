@@ -3391,6 +3391,12 @@ function SettingsTab({
     }
   };
 
+  // 元数据是否已有产物：看真实字段（卖点 / 介绍 / 标签 / 旁白音色），不用「是否点过按钮」
+  const hasMetadata = !!(
+    (project as any).selling_points || (project as any).intro || (project as any).description
+    || (project.tags && String(project.tags).trim()) || (project as any).narrator_voice_id
+  );
+
   const generateMetadata = async () => {
     setErr(null);
     setGeneratingMetadata(true);
@@ -3431,7 +3437,7 @@ function SettingsTab({
           <p className="text-xs text-ink-600">书籍识别时自动生成分类、卖点、介绍、标签和旁白音色。已有书籍可在这里重新生成。</p>
           <button type="button" className="btn-secondary text-sm" onClick={generateMetadata}
             disabled={generatingMetadata || saving || project.chapters.length === 0}>
-            {generatingMetadata ? 'AI 正在生成…' : 'AI 重新生成并覆盖'}
+            {generatingMetadata ? 'AI 正在生成…' : (hasMetadata ? 'AI 重新生成并覆盖' : 'AI 生成书籍信息')}
           </button>
         </div>
 

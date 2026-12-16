@@ -1584,22 +1584,151 @@ async def cleanup_local_artifacts(drama_id: str, user: User = Depends(get_curren
 
 @router.post("/assets/{asset_id}/regenerate-image", status_code=202)
 async def regen_asset_image(asset_id: int, user: User = Depends(get_current_user)):
+    """资产级重出图（兼容旧入口）：目标是该资产的 **default 状态**。
+
+    W231：不再拒绝 prop（道具也出定妆图）；目标 default 已有图时由
+    `asset_states.state_for_image` 推进一个新版本（v2/v3…），旧图永不覆盖。
+    单状态精确重出图用 `POST /assets/{asset_id}/states/{state_id}/regenerate-image`。
+    """
+    return await _regen_asset_image(asset_id, None, user)
+
+
+@router.post("/assets/{asset_id}/states/{state_id}/regenerate-image", status_code=202)
+async def regen_asset_state_image(
+    asset_id: int, state_id: int, user: User = Depends(get_current_user),
+):
+    """单状态版本重出图（W231）：只动该 `state_key` 的当前版本，其它状态一律不碰。
+
+    契约：
+    - 出图落到「该 state_key 的当前最新版本」；已有图则推进 v(n+1)，旧版本行/文件保留，
+      因此**失败不改变原图**（失败时本次新开的空版本会被撤销）。
+    - 同一 `(asset, state_key)` 并发重复点击只排一次任务：第二次返回
+      `status="running"`、`deduplicated=true`，不重复扣费。
+    - 返回 `status` 三态：`accepted`（已受理）/ `running`（已在进行中）/
+      被拒时抛 4xx 且带 `code`（ASSET_STATE_NOT_FOUND / IMAGE_PROVIDER_MISSING /
+      IMAGE_COST_UNKNOWN / BUDGET_EXCEEDED）。
+    """
+    return await _regen_asset_image(asset_id, int(state_id), user)
+
+
+async def _regen_asset_image(asset_id: int, state_id: int | None, user: User):
+    """资产/状态重出图的公共实现（鉴权、在途去重、成本/预算预检、排后台任务）。"""
+    import asyncio
+
+    from ..services.drama import asset_states as asset_states_mod
+    from ..services.drama import assets as assets_mod
+    from ..services.drama.usage import (
+        DramaBudgetExceeded,
+        DramaCostUnknownError,
+        assert_image_cost_known,
+        check_budget,
+    )
+
     factory = get_session_factory()
     async with factory() as s:
         asset = await _get_asset_checked(s, asset_id, user)
-        if asset.kind == "prop":
-            raise HTTPException(422, "道具不出定妆图")
-        project = await s.get(DramaProject, asset.drama_id)
-        asset.status = "draft"
-        await s.commit()
-    import asyncio
+        if state_id is not None:
+            requested = await s.get(DramaAssetState, int(state_id))
+            if requested is None or int(requested.asset_id) != int(asset.id):
+                raise HTTPException(404, detail={
+                    "detail": "状态版本不存在或不属于该资产",
+                    "code": "ASSET_STATE_NOT_FOUND",
+                })
+            state_key = str(requested.state_key or asset_states_mod.DEFAULT_STATE_KEY)
+        else:
+            requested = None
+            state_key = asset_states_mod.DEFAULT_STATE_KEY
 
-    from ..services.drama import assets as assets_mod
+        # 该 state_key 的当前最新版本（出图目标；旧版本 id 也能落到最新版本）
+        latest = (
+            await s.execute(
+                select(DramaAssetState)
+                .where(
+                    DramaAssetState.asset_id == int(asset.id),
+                    DramaAssetState.state_key == state_key,
+                )
+                .order_by(DramaAssetState.version.desc())
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+        has_image = bool(latest is not None and str(latest.image_path or "").strip())
+        next_version = int(latest.version or 1) + (1 if has_image else 0) if latest else 1
+        target_state_id = int(latest.id) if latest is not None else None
 
-    asyncio.create_task(assets_mod.generate_asset_image(
-        asset.drama_id, asset.owner_user_id, asset_id, project, seed_offset=1,
+        def _state_body(status: str, **extra) -> dict:
+            return {
+                "asset_id": int(asset.id),
+                "asset_kind": str(asset.kind),
+                "state_id": target_state_id,
+                "state_key": state_key,
+                "requested_state_id": state_id,
+                "version": next_version,
+                # 三态：accepted（已受理）/ running（已在进行中，未重复排任务）
+                "status": status,
+                # 兼容旧前端：只有真正排了任务才是 queued
+                "queued": status == "accepted",
+                **extra,
+            }
+
+        began = assets_mod.try_begin_asset_run(asset.id, state_key)
+        if not began or await assets_mod.asset_run_in_flight(s, asset.id, state_key):
+            # 已经在途：不排第二个任务、不再扣费（幂等返回）。
+            # 若是「进程内拿到锁但数据库显示另一进程在跑」，必须把刚拿到的锁放回去，
+            # 否则本进程会一直以为在途、挡住后续重试。
+            if began:
+                assets_mod.end_asset_run(asset.id, state_key)
+            return _state_body("running", accepted=False, deduplicated=True,
+                               state_id=target_state_id)
+
+        try:
+            # 预检：模型/单价/预算先判，能当场拒就当场拒（不排任务、不扣费）
+            from ..ai.factory import get_image_provider
+            from ..ai.image_context import media_gen_context
+
+            with media_gen_context(
+                drama_id=asset.drama_id,
+                request_key=f"asset_{asset.id}_state_{target_state_id}_preflight",
+                kind="asset",
+            ):
+                provider = get_image_provider()
+            if provider is None:
+                raise HTTPException(503, detail={
+                    "detail": "未配置图片模型，无法重出定妆图",
+                    "code": "IMAGE_PROVIDER_MISSING",
+                })
+            try:
+                assert_image_cost_known(provider, calls=1)
+            except DramaCostUnknownError as e:
+                raise HTTPException(422, detail={
+                    "detail": str(e), "code": "IMAGE_COST_UNKNOWN",
+                }) from e
+            try:
+                await check_budget(s, asset.drama_id)
+            except DramaBudgetExceeded as e:
+                raise HTTPException(409, detail={
+                    "detail": str(e), "code": "BUDGET_EXCEEDED",
+                }) from e
+
+            project = await s.get(DramaProject, asset.drama_id)
+            if project is None:
+                raise HTTPException(404, "漫剧项目不存在")
+            # 旧入口语义保留：default 还没有可用图时才改成 draft 占位；
+            # 已有旧图时不降级（出图期间旧图继续可用，失败也不影响它）。
+            if state_id is None and not has_image:
+                asset.status = "draft"
+            await s.commit()
+        except HTTPException:
+            assets_mod.end_asset_run(asset.id, state_key)
+            raise
+        except Exception:
+            assets_mod.end_asset_run(asset.id, state_key)
+            raise
+
+    asyncio.create_task(assets_mod.generate_asset_state_image_guarded(
+        asset.drama_id, asset.owner_user_id, asset.id, project,
+        state_id=target_state_id, state_key=state_key,
     ))
-    return {"asset_id": asset_id, "status": "queued"}
+    return _state_body("accepted", accepted=True, deduplicated=False)
 
 
 # =====================================================================

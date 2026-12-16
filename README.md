@@ -1130,6 +1130,50 @@ NOVEL_TTS_HOME="${NOVEL_TTS_HOME:-$HOME/.novel-tts}" \
   「允许场景中本就存在的招牌、门牌、价目表、标语等真实文字元素，但不要出现清晰可读、内容错误的
   伪造文字；不要水印、logo、字幕、UI 浮层」。街景/店铺/牌匾场景强禁文字会让模型把招牌糊成色块，
   反而制造「假文字」缺陷；其它约束（单焦点、防角色复制、参考图分工）不变。
+- **六句分镜图 prompt（W229）**：`shots.build_image_prompt` 从「10+ 个标签段、521–666 字」改为
+  **一段六句**（画风 → 本镜可见瞬间 → 空间与场景 → 角色 → 景别与构图 → 防崩坏），删掉
+  `空间限制` / `可复用位置` / `场景类型提示` / `情绪：` 形容词 / `镜头：` 运镜段（`CAMERA_MAP`
+  只留给视频侧）；`scene_desc` 只取画内子句（画外/另一端/传来/回忆丢弃）并截断，视频 prompt 不变。
+  ① **参考图分工**：每张图带图号与用途（图1=角色、图2=场景锁空间、图3=道具、图N=上一镜），
+  图号由**实际发出的参考图清单**生成（`ref_manifest_json[].prompt_index`，上限裁剪后跟着实际清单走），
+  模板不硬编码；参考图顺序改为 「角色 → 场景 → 道具 → 上一镜」（道具先于链式尾帧，避免场景图被挤掉）。
+  ② **景别锚点**：`prompts.SHOT_SIZE_ANCHORS` 把「中景」展开成「裁切线 + 人物占高 + 机位」，
+  `shot_size` 为空时退回纯景别词。③ **情绪可见体征**：`EMOTION_VISIBLE_MAP` 把「情绪：愤怒」
+  换成眉/眼/下颌/肩背的可见状态（`lines.emotion` 值不变，仍喂 TTS）。④ 场景锁定句
+  「背景以图N为准，不得用其它参考图的背景替换」堵住「拿定妆图背景当场景」。⑤ 长度超目标时
+  按级收紧可选描述（可见瞬间/场景文字锚/光线），mandated 句不动；离线契约断言
+  `shots.assert_image_prompt_contract()`（长度、图号数==清单张数、景别锚点、旧段禁用）只用于
+  测试/报告，不参与生成路径。⑥ `PROMPT_VERSION=w229-sixline-1`（旧导演缓存自然失效），
+  首帧生成写 `drama_shots.image_prompt_version`（旧行 NULL，不回填）。
+- **场景数据闸门（W229）**：`DRAMA_SCENE_GATE_MODE=off|warn|block`，**默认 off**（灰度开关需报批）。
+  `shots.generate_shot_image` 在付费提交之前、整集批量生成在批前逐镜各判一次
+  （`services/drama/scene_gate.py`），结果写 `image_qa_json.scene_gate`（不新增表）：
+  **L0（block 模式阻断）**＝`scene_asset_id` 为空/指向非场景卡/该卡没有 ready 场景图、参考图里出现
+  ≥2 个不同场景资产（跨空间同镜）、参考图资产 status 不在 ready/imaged；**L1（任何模式都不拦）**＝
+  `scene_desc` 提到另一个已登记场景名、`asset_ids` 含不在本场 characters 的角色（画外角色进参考图）、
+  画外表述（画外/声音/传来/回忆）、参考图超上限被裁剪。`warn` 只记录不改出图流程，`off` 不判不写。
+- **剧本侧同口径约束（W229）**：`SCRIPT_PROMPT` 新增三条硬约束——一镜只写一个空间（跨空间必须拆镜）、
+  画外角色/地点不得写进 `asset_ids`（只能以「画外音/声音传来」表述）、`scene_desc` 提到的场景必须就是
+  `scene_asset_id` 那个。数据缺口修复脚本（78/79 镜错绑 32 破屋小院）：
+  `/opt/audio-book/verify/w229/fix_shot78_scene.py`，默认 dry-run，`--apply` 才写库。
+- **资产字段化编辑（W231）**：`GET/PATCH /api/drama/content/asset_profile|asset_state/{id}` 的 JSON 块是
+  **整块替换**（`profile`/`desc`/`overrides` 未提交的用户键即丢失），列字段（`name/role_type/gender/voice`）
+  与 `asset_state.label/locked_prompt` 才按提交写。W231 补三条防御：① 写业务表前检查
+  「`desc.locked_prompt` / `locked_prompt` 当前非空、提交为空/缺失」→ **422**（`CONTENT_INVALID`，
+  错误信息点名缺哪个键）；② `_sources`/`_locked_by_user` 等技术键由服务端沿用旧值（前端隐藏也不丢），
+  用户改过的键自动追加进 `_locked_by_user`；③ `asset_profile`/`asset_state` 的 GET content 改取
+  **业务表当前真值**（版本/ETag 仍来自版本行），避免「某次保存没带 voice，GET 就再也不显示 voice」。
+  字段清单与前端表单建议见 `/opt/audio-book/verify/w231/asset-field-schema.md`。
+- **单目标/单状态出图（W231）**：`POST /api/drama/assets/{id}/regenerate-image` 仍是**资产级**（目标
+  default 状态；已有图则推进 v(n+1)，旧图不覆盖），但**不再拒绝 prop**（旧代码 422「道具不出定妆图」
+  与 `assets._IMAGE_KINDS` 不一致，属缺陷已修）。新增
+  `POST /api/drama/assets/{id}/states/{state_id}/regenerate-image`：只对该 `state_key` 的当前版本出图，
+  其它状态与资产级字段不碰；新版本落盘后旧版本文件/行保留，**失败时本次新开的空版本被撤销，
+  原图不变**；非 default 状态失败不改资产整体 `status`（default 形态失败仍标 `failed` 供页面提示重试）。
+  返回三态：`accepted`（已受理）/ `running`（已在进行中，未重复排任务，防重复扣费）/
+  4xx+`code` 拒绝（`ASSET_STATE_NOT_FOUND` / `IMAGE_PROVIDER_MISSING` /
+  `IMAGE_COST_UNKNOWN` / `BUDGET_EXCEEDED`）；去重靠进程内在途集合 + 数据库 pending 宽限（10 分钟）。
+  记账与批量出图口径不变（`generation_accounting`，attempt 按 `asset_state` 记）。
 - **LibTV CLI 通道（参考图一致性，W71）**：`DRAMA_IMAGE_PROVIDER=libtv` 时漫剧分镜图/定妆图
   改走本地 `libtv` CLI 画布（`LIBTV_CLI_PATH`，默认 `/root/.libtv/libtv`）：
   `upload` 参考图 → `node create -t image --left ... --run`（同步到终态）→ `download` 取回；

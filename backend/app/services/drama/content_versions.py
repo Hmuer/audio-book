@@ -51,6 +51,14 @@ REQUIRED_KEYS: dict[str, tuple[str, ...]] = {
     "shot_prompts": ("image_prompt", "video_prompt"),
 }
 
+#: W231：整块替换语义下**不得被静默清空**的已知字段（当前值非空时，提交内容里必须保留）。
+#: `asset_profile` 的 `desc` / `asset_state` 的 `locked_prompt` 是出图文字锚，缺了会让
+#: 分镜/定妆图退化成只有名字，而且版本表里看只是一次普通保存 —— 所以在写版本前就 422。
+_ASSET_MUST_KEEP: dict[str, tuple[tuple[str, ...], ...]] = {
+    "asset_profile": (("desc", "locked_prompt"),),
+    "asset_state": (("locked_prompt",),),
+}
+
 #: 体积上限（契约 A.2：普通 64 KiB、剧本 256 KiB）
 MAX_CONTENT_BYTES = 64 * 1024
 MAX_SCRIPT_BYTES = 256 * 1024
@@ -451,7 +459,7 @@ async def load_prompt_overrides(s, shot_id: int) -> tuple[str, str]:
 async def write_business_content(s, drama_id: str, target_type: str,
                                  target_id: str, content: dict) -> None:
     """把快照写回业务表（七类统一）。多余键按契约保留在 JSON 里。"""
-    from .util import jdump
+    from .util import jdump, jload
 
     if target_type == "project_outline":
         from ...db.models import DramaProject
@@ -491,13 +499,42 @@ async def write_business_content(s, drama_id: str, target_type: str,
             a.name = str(content["name"])[:128]
         profile = content.get("profile") or {}
         if isinstance(profile, dict):
-            locked = set(profile.get("_locked_by_user") or [])
+            old_profile = jload(a.profile_json, {}) or {}
+            if not isinstance(old_profile, dict):
+                old_profile = {}
+            # W231：技术键由服务端维护——前端把技术键隐藏/不提交时不能让它们丢；
+            # 用户改过的键自动进 `_locked_by_user`（AI 重跑跳过），与旧 PATCH 语义一致。
+            merged = {k: v for k, v in old_profile.items()
+                      if str(k).startswith("_")}
+            changed: list[str] = []
+            for key, value in profile.items():
+                if str(key).startswith("_"):
+                    continue
+                merged[key] = value
+                if old_profile.get(key) != value:
+                    changed.append(str(key))
+            locked = {str(x) for x in (old_profile.get("_locked_by_user") or [])
+                      if isinstance(x, str)}
+            locked |= set(changed)
+            if isinstance(profile.get("_locked_by_user"), list):
+                locked |= {str(x) for x in profile["_locked_by_user"]
+                           if isinstance(x, str)}
             locked |= {k for k in ("role_type", "drama_function", "gender")
                        if k in content}
-            profile = dict(profile)
-            profile["_locked_by_user"] = sorted(locked)
-            a.profile_json = jdump(profile)
-        a.desc_json = jdump(content.get("desc") or {})
+            merged["_locked_by_user"] = sorted(locked)
+            if old_profile.get("_sources") is not None:
+                merged["_sources"] = old_profile["_sources"]
+            a.profile_json = jdump(merged)
+        desc = content.get("desc") or {}
+        if isinstance(desc, dict):
+            # desc 同理：只保留服务端技术键（`_` 前缀），用户键整块替换
+            old_desc = jload(a.desc_json, {}) or {}
+            if isinstance(old_desc, dict):
+                desc = {**{k: v for k, v in old_desc.items()
+                           if str(k).startswith("_")}, **desc}
+            a.desc_json = jdump(desc)
+        else:
+            a.desc_json = jdump(desc)
         if "role_type" in content:
             a.role_type = content["role_type"]
         if "drama_function" in content:
@@ -623,6 +660,42 @@ async def _mark_continuity_stale(s, *, episode_id: str, drama_id: str) -> None:
 # 写版本（唯一入口）
 # ---------------------------------------------------------------------------
 
+def _dig(content: dict, path: tuple[str, ...]):
+    value = content
+    for key in path:
+        value = value.get(key) if isinstance(value, dict) else None
+    return value
+
+
+async def validate_no_field_loss(
+    s, *, drama_id: str, target_type: str, target_id: str, content: dict,
+) -> None:
+    """W231 防御：content 在这些 target_type 上是**整块替换**，缺键即丢。
+
+    当前业务内容里 `desc.locked_prompt`（资产）或 `locked_prompt`（状态）非空时，
+    提交内容里对应字段缺失或为空 → `ContentInvalid`（422），错误信息点名缺哪个键，
+    避免前端只提交部分字段时静默清空出图文字锚。
+    """
+    rules = _ASSET_MUST_KEEP.get(target_type)
+    if not rules:
+        return
+    try:
+        current = await read_business_content(s, drama_id, target_type, str(target_id))
+    except ContentNotFound:
+        return
+    for path in rules:
+        old = _dig(current, path)
+        if not str(old or "").strip():
+            continue
+        new = _dig(content, path)
+        if not str(new or "").strip():
+            field = ".".join(path)
+            raise ContentInvalid(
+                f"{target_type} 的 {field} 会被清空：content 是整块替换、缺键即丢，"
+                f"请提交完整对象（保留 {field}）后重试"
+            )
+
+
 async def append_content_version(
     s, *, drama_id: str, target_type: str, target_id: str, content: dict,
     source: str, expected_version: int | None = None,
@@ -639,6 +712,13 @@ async def append_content_version(
     if source not in _SOURCE_VALUES:
         raise ContentInvalid(f"未知 source：{source}")
     validate_content(target_type, content)
+    if write_business and source == "human":
+        # 只对**人工保存**防丢键：AI 落库是「读现状再记版本」；
+        # 回滚是用户显式选择某个历史版本（哪怕那版没有 locked_prompt），不能被同一条规则挡住。
+        await validate_no_field_loss(
+            s, drama_id=drama_id, target_type=target_type,
+            target_id=str(target_id), content=content,
+        )
     digest = content_hash(content)
 
     cur = await current_version_row(s, drama_id, target_type, str(target_id))

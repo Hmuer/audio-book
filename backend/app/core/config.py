@@ -512,6 +512,9 @@ class Settings(BaseSettings):
     DRAMA_QUEUE_CONCURRENCY: int = 1  # 漫剧车道并发（同一项目内串行）
     DRAMA_SHOT_SECONDS: int = 5  # 默认单镜时长（秒），用于推导镜数
     DRAMA_SHOT_MODE: str = "scene"  # 分镜粒度：scene=一场一镜（默认）/ shot=逐镜（旧行为）
+    # W229 场景数据闸门（付费出图前）：off=不判 / warn=判并记录 / block=L0 阻断。
+    # 灰度默认 off；打开由项目负责人另行报批，不要在这里改默认值。
+    DRAMA_SCENE_GATE_MODE: str = "off"
     DRAMA_SCENE_MAX_SECONDS: int = 30  # scene 模式单段视频时长上限（秒），超出按该上限均分
     DRAMA_MAX_SHOTS_PER_EPISODE: int = 24  # 单集镜数硬上限
     DRAMA_MAX_EPISODES: int = 1000  # 单项目集数上限（千集规模）

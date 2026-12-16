@@ -247,6 +247,17 @@ async def get_content(target_type: str, target_id: str, response: Response,
             cur = await versions_mod.get_current(s, drama, target_type, tid)
         except ContentError as e:
             raise _http_of(e) from e
+        if target_type in ("asset_profile", "asset_state"):
+            # W231：资产的 GET 以**业务表当前值**为准（版本快照只记录被提交过的键；
+            # 例如某次保存没带 voice，快照就缺 voice，但业务表仍是完整真值）。
+            # ETag/version 仍来自版本行，语义不变：内容=当前真值、version=最后落库版本。
+            try:
+                current_business = await versions_mod.read_business_content(
+                    s, drama, target_type, tid,
+                )
+                cur = {**cur, "content": current_business}
+            except ContentError:
+                pass
         try:
             stale = await invalidation_mod.stale_state(s, drama, target_type, tid)
         except Exception as e:  # noqa: BLE001 - 徽标算不出来不能拖垮读内容
@@ -267,6 +278,9 @@ async def get_content(target_type: str, target_id: str, response: Response,
 @router.patch("/content/{target_type}/{target_id}")
 async def patch_content(target_type: str, target_id: str, req: ContentPatchReq,
                         request: Request, user: User = Depends(get_current_user)):
+    # W231：先在事务外补齐内容版本/失效表（幂等）。否则首次保存时 on_content_saved
+    # 会另开一条连接 CREATE INDEX，与本请求未提交的写事务抢 SQLite 写锁。
+    await versions_mod.ensure_content_schema()
     factory = get_session_factory()
     async with factory() as s:
         drama, tid = await _resolve_target(
@@ -345,6 +359,7 @@ async def get_version(target_type: str, target_id: str, version: int,
 @router.post("/content/{target_type}/{target_id}/rollback")
 async def rollback_content(target_type: str, target_id: str, req: RollbackReq,
                            request: Request, user: User = Depends(get_current_user)):
+    await versions_mod.ensure_content_schema()
     factory = get_session_factory()
     async with factory() as s:
         drama, tid = await _resolve_target(s, target_type, target_id, user)
@@ -397,6 +412,7 @@ async def list_invalidations(drama_id: str, status: str = Query("pending"),
 @router.post("/content-invalidations/{invalidation_id}/resolve")
 async def resolve_invalidation(invalidation_id: int, req: ResolveReq,
                                user: User = Depends(get_current_user)):
+    await versions_mod.ensure_content_schema()
     factory = get_session_factory()
     async with factory() as s:
         try:

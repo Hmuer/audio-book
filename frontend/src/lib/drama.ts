@@ -951,10 +951,14 @@ export type ContentTargetType =
 export interface ContentFieldDef {
   key: string;
   label: string;
-  /** text=单行；longtext=多行；lines=每行一项（string[]）；json=对象/数组 JSON */
-  kind: 'text' | 'longtext' | 'lines' | 'json';
+  /** text=单行；longtext=多行；lines=每行一项（string[]）；json=对象/数组 JSON；objectList=对象数组（逐项字段化） */
+  kind: 'text' | 'longtext' | 'lines' | 'json' | 'objectList';
   required: boolean;
   hint?: string;
+  /** 字段在 content 里的路径；缺省为 [key]（如 ['desc','locked_prompt']、['voice','voice_id']） */
+  path?: string[];
+  /** kind='objectList' 时每一项的字段定义 */
+  itemFields?: ContentFieldDef[];
 }
 
 export interface ContentTypeDef {
@@ -987,12 +991,25 @@ export const CONTENT_TYPES: ContentTypeDef[] = [
     requiredKeys: ['name', 'profile', 'desc'],
     fields: [
       { key: 'name', label: '名称', kind: 'text', required: true },
-      { key: 'profile', label: '设定（profile）', kind: 'json', required: true, hint: 'JSON 对象' },
-      { key: 'desc', label: '描述（desc）', kind: 'json', required: true, hint: 'JSON 对象，含 locked_prompt' },
       { key: 'role_type', label: '类型', kind: 'text', required: false },
-      { key: 'drama_function', label: '戏剧作用', kind: 'longtext', required: false },
       { key: 'gender', label: '性别', kind: 'text', required: false },
-      { key: 'voice', label: '音色（voice）', kind: 'json', required: false, hint: 'JSON 对象，如 {"voice_id":"…"}' },
+      { key: 'drama_function', label: '戏剧作用', kind: 'longtext', required: false },
+      { key: 'profile.profile', label: '人物设定', kind: 'longtext', required: false, path: ['profile', 'profile'] },
+      { key: 'profile.speech_style', label: '语言风格', kind: 'text', required: false, path: ['profile', 'speech_style'] },
+      { key: 'profile.speech_flaw', label: '说话的破绽', kind: 'text', required: false, path: ['profile', 'speech_flaw'] },
+      { key: 'profile.memory_hook', label: '设定记忆点', kind: 'longtext', required: false, path: ['profile', 'memory_hook'] },
+      { key: 'profile.arc', label: '弧光', kind: 'text', required: false, path: ['profile', 'arc'] },
+      { key: 'profile.under_pressure', label: '被逼急时怎么做', kind: 'text', required: false, path: ['profile', 'under_pressure'] },
+      { key: 'profile.addressing_rules', label: '称呼规则', kind: 'text', required: false, path: ['profile', 'addressing_rules'] },
+      { key: 'profile.tags', label: '标签', kind: 'lines', required: false, path: ['profile', 'tags'], hint: '每行一条' },
+      { key: 'profile.first_episode', label: '首次出场（集号）', kind: 'text', required: false, path: ['profile', 'first_episode'] },
+      { key: 'profile.key_episodes', label: '关键集次', kind: 'lines', required: false, path: ['profile', 'key_episodes'], hint: '每行一个集号' },
+      { key: 'profile.action_constraints', label: '空间对行动的限制', kind: 'longtext', required: false, path: ['profile', 'action_constraints'] },
+      { key: 'profile.reusable_positions', label: '可复用动作位置', kind: 'longtext', required: false, path: ['profile', 'reusable_positions'] },
+      { key: 'desc.locked_prompt', label: '外观锚描述', kind: 'longtext', required: false, path: ['desc', 'locked_prompt'] },
+      { key: 'voice.voice_id', label: '音色 ID', kind: 'text', required: false, path: ['voice', 'voice_id'] },
+      { key: 'voice.speed', label: '语速', kind: 'text', required: false, path: ['voice', 'speed'] },
+      { key: 'voice.pitch', label: '音调', kind: 'text', required: false, path: ['voice', 'pitch'] },
     ],
   },
   {
@@ -1001,7 +1018,6 @@ export const CONTENT_TYPES: ContentTypeDef[] = [
     fields: [
       { key: 'label', label: '状态名', kind: 'text', required: true },
       { key: 'locked_prompt', label: '外观锚描述', kind: 'longtext', required: true },
-      { key: 'overrides', label: '覆盖项（overrides）', kind: 'json', required: true, hint: 'JSON 对象' },
     ],
   },
   {
@@ -1018,15 +1034,32 @@ export const CONTENT_TYPES: ContentTypeDef[] = [
     fields: [
       { key: 'title', label: '本集标题', kind: 'text', required: true },
       { key: 'logline', label: '本集一句话', kind: 'longtext', required: true },
-      { key: 'outline', label: '集纲（outline）', kind: 'json', required: true, hint: 'JSON 对象' },
+      { key: 'outline.conflict', label: '本集核心冲突', kind: 'longtext', required: false, path: ['outline', 'conflict'] },
+      { key: 'outline.key_events', label: '关键事件', kind: 'lines', required: false, path: ['outline', 'key_events'], hint: '每行一条' },
+      { key: 'outline.closing_hook', label: '本集结尾钩子', kind: 'longtext', required: false, path: ['outline', 'closing_hook'] },
+      { key: 'outline.characters', label: '出场人物', kind: 'lines', required: false, path: ['outline', 'characters'], hint: '每行一个名字' },
     ],
   },
   {
     type: 'episode_script', label: '剧本',
     requiredKeys: ['script', 'scenes'],
     fields: [
-      { key: 'script', label: '本集元信息（script）', kind: 'json', required: true, hint: 'JSON 对象' },
-      { key: 'scenes', label: '分场正文（scenes）', kind: 'json', required: true, hint: 'JSON 数组，至少 1 项' },
+      { key: 'script.title', label: '本集标题', kind: 'text', required: false, path: ['script', 'title'] },
+      { key: 'script.atmosphere', label: '核心氛围', kind: 'longtext', required: false, path: ['script', 'atmosphere'] },
+      { key: 'script.beats', label: '节拍', kind: 'lines', required: false, path: ['script', 'beats'], hint: '每行一条' },
+      { key: 'script.hook', label: '本集钩子', kind: 'longtext', required: false, path: ['script', 'hook'] },
+      { key: 'script.carry_over', label: '承接上集', kind: 'longtext', required: false, path: ['script', 'carry_over'] },
+      {
+        key: 'scenes', label: '分场正文', kind: 'objectList', required: true,
+        hint: '每场一组字段；至少 1 场',
+        itemFields: [
+          { key: 'scene_no', label: '场号', kind: 'text', required: false },
+          { key: 'time', label: '时间', kind: 'text', required: false },
+          { key: 'scene_asset_id', label: '场景资产 ID', kind: 'text', required: false },
+          { key: 'characters', label: '出场人物（资产 ID）', kind: 'lines', required: false, hint: '每行一个 ID' },
+          { key: 'content', label: '正文', kind: 'longtext', required: false },
+        ],
+      },
     ],
   },
   {
@@ -1076,7 +1109,91 @@ export function buildContent(
   return { ok: true, content };
 }
 
-/** content → 表单值（对象/数组转 JSON 文本，string[] 按行） */
+/* ---------- 字段化编辑：路径读写 / 合并保存 / 未知键 / JSON 报错定位 ---------- */
+
+export function deepClone<T>(v: T): T {
+  try { return JSON.parse(JSON.stringify(v ?? null)); } catch { return (v as any); }
+}
+
+export function getPath(obj: any, path: string[]): unknown {
+  let cur: any = obj;
+  for (const k of path) {
+    if (cur == null || typeof cur !== 'object') return undefined;
+    cur = cur[k];
+  }
+  return cur;
+}
+
+/** 写入路径（中间层缺失时补对象；数组下标按字符串键处理） */
+export function setPath(obj: any, path: string[], value: unknown): any {
+  if (!path.length) return obj;
+  let cur = obj;
+  for (let i = 0; i < path.length - 1; i++) {
+    const k = path[i];
+    if (cur[k] == null || typeof cur[k] !== 'object') cur[k] = {};
+    cur = cur[k];
+  }
+  cur[path[path.length - 1]] = value;
+  return obj;
+}
+
+/** 粗定位 JSON 语法错误位置（V8 报错不带 position 时兜底）；找不到返回 -1 */
+export function findJsonErrorPos(raw: string): number {
+  const n = raw.length;
+  let i = 0, inStr = false, esc = false;
+  let prev = ''; // 上一个有效字符
+  while (i < n) {
+    const ch = raw[i];
+    if (inStr) {
+      if (esc) esc = false;
+      else if (ch === '\\') esc = true;
+      else if (ch === '"') inStr = false;
+      i++; continue;
+    }
+    if (ch === '"') { inStr = true; prev = '"'; i++; continue; }
+    if (ch === ' ' || ch === '\n' || ch === '\t' || ch === '\r') { i++; continue; }
+    if (ch === '}' || ch === ']') {
+      // 逗号/冒号/开括号后直接闭合 → 缺值或尾逗号
+      if (prev === ',' || prev === ':' || prev === '{' || prev === '[' || prev === '') return i;
+      prev = ch; i++; continue;
+    }
+    if (ch === ',') {
+      if (prev === ',' || prev === ':' || prev === '{' || prev === '[' || prev === '') return i;
+      prev = ch; i++; continue;
+    }
+    if (ch === '{' || ch === '[' || ch === ':') { prev = ch; i++; continue; }
+    if (/[0-9a-zA-Z.+\-]/.test(ch)) {
+      while (i < n && /[0-9a-zA-Z.+\-]/.test(raw[i])) i++;
+      prev = 'v'; continue;
+    }
+    return i; // 非法字符
+  }
+  if (inStr) return n;   // 字符串未闭合
+  if (prev === ',' || prev === ':') return n; // 末尾缺值
+  return -1;
+}
+
+/** JSON 解析错误 → 带行号/列号的提示；成功返回 null */
+export function jsonParseError(raw: string): string | null {
+  try { JSON.parse(raw); return null; } catch (e: any) {
+    const msg = String(e?.message || 'JSON 解析失败');
+    let pos = -1;
+    const m = msg.match(/position\s+(\d+)/i);
+    if (m) pos = Number(m[1]);
+    if (pos < 0) pos = findJsonErrorPos(raw);
+    if (pos >= 0) {
+      const before = raw.slice(0, pos);
+      const line = before.split('\n').length;
+      const col = pos - before.lastIndexOf('\n');
+      return `第 ${line} 行第 ${col} 列：${msg}`;
+    }
+    return msg;
+  }
+}
+
+function fieldPath(f: ContentFieldDef): string[] { return f.path && f.path.length ? f.path : [f.key]; }
+
+/** 表单值 → content（按 path 写入；objectList 由 lists 提供） */
 export function toFormValues(
   def: ContentTypeDef,
   content: Record<string, any> | null | undefined,
@@ -1084,13 +1201,131 @@ export function toFormValues(
   const c = content || {};
   const out: Record<string, string> = {};
   for (const f of def.fields) {
-    const v = c[f.key];
+    if (f.kind === 'objectList') continue; // 列表单独存
+    const v = getPath(c, fieldPath(f));
     if (v == null) out[f.key] = '';
     else if (f.kind === 'lines') out[f.key] = Array.isArray(v) ? v.join('\n') : String(v);
     else if (f.kind === 'json') out[f.key] = typeof v === 'string' ? v : JSON.stringify(v, null, 2);
     else out[f.key] = String(v);
   }
   return out;
+}
+
+/** 列表字段的当前行（缺省空数组） */
+export function listRows(
+  def: ContentTypeDef,
+  content: Record<string, any> | null | undefined,
+): Record<string, Record<string, any>[]> {
+  const c = content || {};
+  const out: Record<string, Record<string, any>[]> = {};
+  for (const f of def.fields) {
+    if (f.kind !== 'objectList') continue;
+    const v = getPath(c, fieldPath(f));
+    out[f.key] = Array.isArray(v) ? v.map(x => (x && typeof x === 'object' ? { ...x } : {})) : [];
+  }
+  return out;
+}
+
+/** 未被字段覆盖的键（收进「高级（原始 JSON）」只读区，绝不丢弃） */
+export function uncoveredEntries(
+  def: ContentTypeDef,
+  content: Record<string, any> | null | undefined,
+): { path: string; value: unknown }[] {
+  const c = content || {};
+  const covered = new Set<string>();
+  for (const f of def.fields) {
+    const p = fieldPath(f);
+    covered.add(p.join('.'));
+    if (p.length > 1) covered.add(p[0]); // 顶层容器整体算被覆盖（其未知子键另算）
+  }
+  const out: { path: string; value: unknown }[] = [];
+  const walk = (obj: any, prefix: string[], depth: number) => {
+    if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return;
+    for (const k of Object.keys(obj)) {
+      const p = [...prefix, k];
+      const key = p.join('.');
+      const v = obj[k];
+      const isObj = v && typeof v === 'object' && !Array.isArray(v);
+      if (covered.has(key)) {
+        // 叶子字段直接跳过；被字段覆盖的容器（如 profile/desc/voice）要继续往里走，
+        // 否则它下面未字段化的键会被漏掉
+        if (isObj && depth < 3) walk(v, p, depth + 1);
+        continue;
+      }
+      // 下划线开头的系统键（_sources / _locked_by_user）整体显示，不再拆碎
+      if (k.startsWith('_')) { out.push({ path: key, value: v }); continue; }
+      if (isObj && depth < 3) { walk(v, p, depth + 1); continue; }
+      out.push({ path: key, value: v });
+    }
+  };
+  walk(c, [], 0);
+  return out;
+}
+
+/**
+ * 合并保存：在原 content 基础上按字段路径写入，未覆盖的键原样保留。
+ * 任何 JSON 解析失败都阻止保存并给出行号/字段名，不静默写坏。
+ */
+export function mergeContent(
+  def: ContentTypeDef,
+  values: Record<string, string>,
+  base: Record<string, any> | null | undefined,
+  lists?: Record<string, Record<string, any>[]>,
+): { ok: true; content: Record<string, unknown> } | { ok: false; error: string } {
+  const content: any = deepClone(base || {});
+  for (const f of def.fields) {
+    const path = fieldPath(f);
+    if (f.kind === 'objectList') {
+      const rows = (lists && lists[f.key]) || [];
+      if (f.required && rows.length === 0) return { ok: false, error: `「${f.label}」至少需要 1 项` };
+      // 列表项：只覆盖 itemFields 里声明的键，项内未知键保留
+      const merged = rows.map(row => {
+        const next: any = { ...(row || {}) };
+        for (const it of f.itemFields || []) {
+          const raw = String(next[it.key] ?? '').trim();
+          if (it.kind === 'lines') next[it.key] = raw ? raw.split('\n').map(x => x.trim()).filter(Boolean) : [];
+          else if (it.kind === 'json') {
+            if (!raw) { next[it.key] = {}; continue; }
+            const err = jsonParseError(raw);
+            if (err) return { __error: `「${f.label}」第 ${rows.indexOf(row) + 1} 项的「${it.label}」${err}` };
+            next[it.key] = JSON.parse(raw);
+          } else next[it.key] = raw;
+        }
+        return next;
+      });
+      const bad = merged.find((r: any) => r && r.__error);
+      if (bad) return { ok: false, error: String((bad as any).__error) };
+      setPath(content, path, merged);
+      continue;
+    }
+    const raw = (values[f.key] ?? '').trim();
+    if (f.kind === 'lines') {
+      setPath(content, path, raw ? raw.split('\n').map(x => x.trim()).filter(Boolean) : []);
+    } else if (f.kind === 'json') {
+      if (!raw) {
+        if (f.required) return { ok: false, error: `「${f.label}」必填` };
+        setPath(content, path, path[path.length - 1] === 'scenes' ? [] : {});
+        continue;
+      }
+      const err = jsonParseError(raw);
+      if (err) return { ok: false, error: `「${f.label}」${err}` };
+      setPath(content, path, JSON.parse(raw));
+    } else {
+      setPath(content, path, raw);
+    }
+    if (f.required) {
+      const v = getPath(content, path);
+      const empty = v == null || v === '' || (Array.isArray(v) && v.length === 0);
+      if (empty) return { ok: false, error: `「${f.label}」必填` };
+    }
+  }
+  // 契约必需键兜底：原对象里没有就补空值，避免服务端 422
+  for (const k of def.requiredKeys) {
+    if (content[k] === undefined) {
+      content[k] = k === 'scenes' || k === 'selling_points' ? [] : (k === 'profile' || k === 'desc' || k === 'overrides' || k === 'script' || k === 'outline' ? {} : '');
+    }
+  }
+  return { ok: true, content };
 }
 
 /* ---------- 冲突（409，契约 B.3） ---------- */
@@ -1380,6 +1615,82 @@ export function defaultCandidateId(items: ShotCandidate[]): number | null {
   if (selected) return selected.id;
   const ok = [...items].reverse().find(c => c.qaStatus === 'pass' || c.qaStatus === 'ok');
   return (ok || items[items.length - 1]).id;
+}
+
+/* ============================ 生成 / 重新生成 文案规则 ============================ */
+
+export type GenState = 'none' | 'partial' | 'all';
+
+/** 由「有无产物」标记推出批量状态（空数组按 none） */
+export function genStateOf(flags: boolean[]): GenState {
+  if (!flags.length) return 'none';
+  const has = flags.filter(Boolean).length;
+  if (has === 0) return 'none';
+  return has === flags.length ? 'all' : 'partial';
+}
+
+export interface GenAction {
+  label: string;
+  confirm: string;
+}
+
+/**
+ * 单对象动作文案：
+ * 无产物 → 「生成 X」+「开始生成…」；有产物 → 「重新生成 X」+「会覆盖现有 X」。
+ * overwrite=false 用于「旧产物保留不覆盖」的后端语义（如资产重出图推进新版本）。
+ */
+export function singleGenAction(
+  has: boolean,
+  noun: string,
+  opts?: { cost?: string; overwrite?: boolean },
+): GenAction {
+  const cost = opts?.cost ?? '按实际扣费';
+  if (!has) {
+    return { label: `生成${noun}`, confirm: `开始生成${noun}？会消耗积分（${cost}）。` };
+  }
+  const effect = opts?.overwrite === false ? `会新出一版${noun}，旧图保留不覆盖` : `会覆盖现有${noun}`;
+  return { label: `重新生成${noun}`, confirm: `${effect}。会消耗积分（${cost}）。` };
+}
+
+/**
+ * 批量动作文案。批量入口通常只能「补缺失」（后端按缺失去跑），
+ * 所以 regenAll 只在调用方确认入口真能重出全部时才渲染。
+ */
+export function batchGenActions(
+  state: GenState,
+  noun: string,
+  opts: { missing: number; total: number; cost?: string },
+): { fill: GenAction | null; regenAll: GenAction | null; statusText: string } {
+  const cost = opts.cost ?? '按实际扣费';
+  const { missing, total } = opts;
+  if (state === 'none') {
+    return {
+      fill: { label: `生成${noun}`, confirm: `开始生成${noun}（共 ${total} 个）？会消耗积分（${cost}）。` },
+      regenAll: null,
+      statusText: '',
+    };
+  }
+  if (state === 'partial') {
+    return {
+      fill: {
+        label: `生成缺失的${noun}（${missing}/${total}）`,
+        confirm: `只补 ${missing} 个还没有的${noun}，已有的不动。会消耗积分（${cost}）。`,
+      },
+      regenAll: {
+        label: `重新生成全部${noun}`,
+        confirm: `会覆盖现有 ${total - missing} 个${noun}，并补齐其余 ${missing} 个。会消耗积分（${cost}）。`,
+      },
+      statusText: `已有 ${total - missing}/${total} 个${noun}`,
+    };
+  }
+  return {
+    fill: null,
+    regenAll: {
+      label: `重新生成全部${noun}`,
+      confirm: `会覆盖现有全部 ${total} 个${noun}。会消耗积分（${cost}）。`,
+    },
+    statusText: `全部 ${total} 个${noun}已就绪`,
+  };
 }
 
 /* ---------- 原位编辑（DramaInlineContent）纯函数 ---------- */

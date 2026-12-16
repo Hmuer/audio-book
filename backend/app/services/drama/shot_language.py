@@ -29,7 +29,9 @@ SIZE_ALIASES = {
 }
 SCHEMA_VERSION = 1
 # w122-facing-1：归一化新增 staging/eyeline（站位与视线），旧导演缓存按版本自然失效
-PROMPT_VERSION = "w122-facing-1"
+# w229-sixline-1：分镜图 prompt 换成六句模板（图号分工/场景锁定/景别锚点/可见体征），
+# 模板变了就必须让旧导演缓存失效，否则新旧 prompt 混用难以归因。
+PROMPT_VERSION = "w229-sixline-1"
 DEFAULT_MODEL = "GVLM 3.1"
 REPAIR_MODEL = "CVLM 5.5"
 
@@ -1117,8 +1119,14 @@ def resolve_shot_blocking(shot, assets: dict | None = None, *,
 
 
 def render_blocking_parts(staging: dict, eyeline: dict,
-                          asset_names: dict | None = None) -> dict:
-    """把 staging/eyeline 渲染成中文指令句（首帧与视频共用同一份契约）。"""
+                          asset_names: dict | None = None, *,
+                          compact: bool = False) -> dict:
+    """把 staging/eyeline 渲染成中文指令句（首帧与视频共用同一份契约）。
+
+    W229：`compact=True` 只用于**单张分镜图 prompt**（六句模板要控长度）——
+    保留「过肩构图/单人构图 + 20–45°（或 0–15°）+ 口部无遮挡 + 严禁直视镜头」
+    这些可执行 token，省掉重复的防克隆长尾；视频 prompt 仍用完整版。
+    """
     names = {}
     for key, value in (asset_names or {}).items():
         try:
@@ -1145,11 +1153,23 @@ def render_blocking_parts(staging: dict, eyeline: dict,
         pos = _POSITION_ZH.get(str(focus_part.get("screenPosition") or ""), "画面中央")
         facing = _FACING_ZH.get(str(focus_part.get("bodyFacing") or ""), "侧身")
         if mode in ("over_shoulder", "side_profile"):
-            label = "过肩构图（同一机位）" if mode == "over_shoulder" else "侧向构图"
+            if compact:
+                label = "过肩构图" if mode == "over_shoulder" else "侧向构图"
+            else:
+                label = "过肩构图（同一机位）" if mode == "over_shoulder" else "侧向构图"
             staging_text = f"{label}：焦点{focus_name}位于{pos}，身体{facing}"
             if partner is not None:
                 ppos = _POSITION_ZH.get(str(partner.get("screenPosition") or ""), "左侧前景")
-                pvis = _VISIBILITY_ZH.get(str(partner.get("visibility") or ""), "虚化肩背")
+                if compact:
+                    pvis = {
+                        "shoulder_back_blurred": "虚化肩背",
+                        "background_silhouette": "远景剪影",
+                        "offscreen": "画外声",
+                        "full_body_action": "全身入画",
+                    }.get(str(partner.get("visibility") or ""), "虚化肩背")
+                else:
+                    pvis = _VISIBILITY_ZH.get(
+                        str(partner.get("visibility") or ""), "虚化肩背")
                 pname = name_of(partner.get("assetId"), "对话对象")
                 staging_text += f"；{pname}位于{ppos}，仅以{pvis}入画"
                 if partner.get("visibility") == "offscreen":
@@ -1159,9 +1179,10 @@ def render_blocking_parts(staging: dict, eyeline: dict,
                 if p is not focus_part and p is not partner
                 and p.get("visibility") == "background_silhouette"
             ]
-            if others:
+            if others and not compact:
                 staging_text += "；" + "、".join(others) + "仅作远景剪影"
-            staging_text += "；同一人物不得复制或交换站位"
+            if not compact:
+                staging_text += "；同一人物不得复制或交换站位"
         elif mode == "single":
             staging_text = (f"单人构图：{focus_name}位于{pos}，身体{facing}，"
                             "不强行加入第二个对话角色")
@@ -1197,12 +1218,20 @@ def render_blocking_parts(staging: dict, eyeline: dict,
             f"{focus_name}面部相对镜头 {degrees or DEFAULT_CONTACT_DEGREES}°"
             f"（{lo}–{hi}°），保持首帧站位与运镜，不擅自改回侧身")
     elif emode in ("partner", "object", "offscreen") and focus_part is not None:
-        eyeline_text = (
-            f"视线：{focus_name}面部相对镜头光轴约{degrees or DEFAULT_FACE_TURN}°"
-            f"（允许{lo}–{hi}°），"
-            f"视线落向{_DIRECTION_ZH.get(str(eyeline.get('direction') or ''), '')}"
-            f"{('的' + target_name) if target_name else ''}，口部无遮挡，"
-            "严禁直视镜头或对观众口播")
+        direction_zh = _DIRECTION_ZH.get(str(eyeline.get("direction") or ""), "")
+        if compact:
+            eyeline_text = (
+                f"视线：{focus_name}面部约{degrees or DEFAULT_FACE_TURN}°"
+                f"（{lo}–{hi}°），落向{direction_zh}"
+                f"{('的' + target_name) if target_name else ''}，"
+                "口部无遮挡，严禁直视镜头")
+        else:
+            eyeline_text = (
+                f"视线：{focus_name}面部相对镜头光轴约{degrees or DEFAULT_FACE_TURN}°"
+                f"（允许{lo}–{hi}°），"
+                f"视线落向{direction_zh}"
+                f"{('的' + target_name) if target_name else ''}，口部无遮挡，"
+                "严禁直视镜头或对观众口播")
     elif emode == "action":
         eyeline_text = "视线：朝向动作目标，无口型要求；严禁无理由转向镜头"
     elif emode == "narration":

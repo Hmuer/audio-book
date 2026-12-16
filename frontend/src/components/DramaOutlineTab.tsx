@@ -1,6 +1,7 @@
 'use client';
 
-import DramaInlineContent from '@/components/DramaInlineContent';
+import { singleGenAction } from '@/lib/drama';
+import DramaInlineContent, { DramaAssetInlineBlocks } from '@/components/DramaInlineContent';
 import { useState, type ReactNode } from 'react';
 import type { DramaAsset } from '@/lib/api';
 import {
@@ -16,6 +17,12 @@ import {
    ============================================================ */
 
 type FieldDef = { key: string; label: string; long?: boolean; list?: boolean };
+
+/** 原位块（contentTypeDef('project_outline')）已覆盖的键：只读副本不再重复渲染 */
+const INLINE_OUTLINE_KEYS = new Set([
+  'title', 'logline', 'synopsis', 'selling_points', 'protagonist',
+  'antagonist_force', 'theme', 'hook', 'genre_taste',
+]);
 
 const OUTLINE_FIELDS: FieldDef[] = [
   { key: 'synopsis', label: '故事简介', long: true },
@@ -108,44 +115,14 @@ export function AssetGroup({ title, count, note, children }: {
 }
 
 /** 单条资产的可编辑设定卡（人物 / 场景 / 道具共用） */
-function AssetProfileCard({ asset, fields, onSave }: {
+function AssetProfileCard({ asset, push, onContentSaved }: {
   asset: DramaAsset;
-  fields: FieldDef[];
-  onSave: (assetId: number, patch: Record<string, unknown>) => Promise<boolean>;
+  push?: (kind: 'success' | 'error' | 'info', title: string, detail?: string) => void;
+  onContentSaved?: (resp: any) => void;
 }) {
   const profile = asset.profile_json || {};
   const sources: Record<string, string> = (profile._sources as Record<string, string>) || {};
   const lockedList: string[] = Array.isArray(profile._locked_by_user) ? profile._locked_by_user.map(String) : [];
-  const [open, setOpen] = useState(false);
-  const [editKey, setEditKey] = useState<string | null>(null);
-  const [editVal, setEditVal] = useState('');
-  const [busy, setBusy] = useState(false);
-
-  const startEdit = (f: FieldDef) => {
-    setEditKey(f.key);
-    const v = profile[f.key];
-    setEditVal(Array.isArray(v) ? v.join('、') : String(v ?? ''));
-  };
-
-  const commit = async (f: FieldDef) => {
-    const raw = editVal.trim();
-    let val: unknown = raw;
-    if (f.list) val = raw ? raw.split(/[、,，]/).map(x => x.trim()).filter(Boolean) : [];
-    if (f.key === 'first_episode') {
-      const n = Math.round(Number(raw));
-      val = Number.isFinite(n) && n > 0 ? n : null;
-    }
-    if (f.key === 'key_episodes') {
-      val = raw
-        ? raw.split(/[、,，\s]+/).map(x => Math.round(Number(x))).filter(n => Number.isFinite(n) && n > 0)
-        : [];
-    }
-    setBusy(true);
-    const ok = await onSave(asset.id, { [f.key]: val });
-    setBusy(false);
-    if (ok) setEditKey(null);
-  };
-
   return (
     <div className="glass-panel p-3.5 space-y-2">
       <div className="flex items-center gap-2 min-w-0 flex-wrap">
@@ -161,62 +138,14 @@ function AssetProfileCard({ asset, fields, onSave }: {
         )}
       </div>
 
-      {!open && (
+      {/* 设定内容统一走原位块（与「资产」Tab 同一套），不再重复渲染只读副本与旧字段编辑器 */}
+      {push ? (
+        <DramaAssetInlineBlocks asset={asset} push={push} onSaved={onContentSaved} />
+      ) : (
         <div className="text-[11.5px] text-ink-600 leading-6">
           {String(profile.profile || profile.drama_function || asset.drama_function || '—')}
         </div>
       )}
-
-      {open && (
-        <div className="space-y-2">
-          {fields.map(f => {
-            const locked = isFieldLocked(profile, f.key);
-            const editing = editKey === f.key;
-            return (
-              <div key={f.key} className="text-[11.5px] leading-6">
-                <div className="flex items-center gap-1.5 flex-wrap">
-                  <span className="text-ink-500 shrink-0">{f.label}</span>
-                  <SourceTag source={sources[f.key]} />
-                  {locked && (
-                    <span className="chip !py-0.5 !px-1.5 text-[9.5px]" style={toneChipStyle('warn')}
-                      title="已由你编辑，重新生成大纲时不会被覆盖">已锁定</span>
-                  )}
-                  {!editing && (
-                    <button type="button" className="btn-ghost !py-1 !px-2 text-[11px] ml-auto shrink-0"
-                      onClick={() => startEdit(f)}>编辑</button>
-                  )}
-                </div>
-                {editing ? (
-                  <div className="mt-1 space-y-1">
-                    {f.long ? (
-                      <textarea className="textarea w-full !min-h-[64px] text-[11.5px] leading-5" value={editVal}
-                        onChange={e => setEditVal(e.target.value)} />
-                    ) : (
-                      <input className="input !py-1 text-[11.5px]" value={editVal}
-                        onChange={e => setEditVal(e.target.value)} />
-                    )}
-                    <div className="flex items-center gap-1.5 flex-wrap">
-                      <button type="button" className="btn-primary !py-0.5 !px-2 text-[10.5px]" disabled={busy}
-                        onClick={() => commit(f)}>{busy ? '保存中…' : '保存'}</button>
-                      <button type="button" className="btn-ghost !py-0.5 !px-2 text-[10.5px]" disabled={busy}
-                        onClick={() => setEditKey(null)}>取消</button>
-                      {f.list && <span className="text-[10px] text-ink-500">多个用「、」分隔</span>}
-                    </div>
-                  </div>
-                ) : (
-                  <div className={`text-ink-700 ${f.long ? 'whitespace-pre-wrap' : ''}`}>
-                    {fmtFieldValue(f.key, profile[f.key])}
-                  </div>
-                )}
-              </div>
-            );
-          })}
-        </div>
-      )}
-
-      <button type="button" className="btn-ghost w-full !py-1 text-[11px]" onClick={() => setOpen(v => !v)}>
-        {open ? '收起设定' : '展开全部字段'}
-      </button>
     </div>
   );
 }
@@ -300,7 +229,7 @@ export default function OutlineTab({ outline, assets, running, enabled, busy, on
           {showOutline && (
             <button className="btn-ghost shrink-0" disabled={!enabled.ok || busy || running} title={enabled.why}
               onClick={() => onGenerate(true)}>
-              {busy ? '提交中…' : running ? '生成中…' : '重新生成'}
+              {busy ? '提交中…' : running ? '生成中…' : singleGenAction(has, '大纲与设定').label}
             </button>
           )}
         </div>
@@ -318,7 +247,8 @@ export default function OutlineTab({ outline, assets, running, enabled, busy, on
           </div>
         )}
         <div className="space-y-2">
-          {OUTLINE_FIELDS.map(f => {
+          {/* 原位块已覆盖的字段不再重复渲染；这里只补它没有的（总集数/单集时长/创作模式/来源说明） */}
+          {OUTLINE_FIELDS.filter(f => !INLINE_OUTLINE_KEYS.has(f.key)).map(f => {
             const v = outline[f.key];
             if (v == null || v === '') return null;
             return (
@@ -347,7 +277,7 @@ export default function OutlineTab({ outline, assets, running, enabled, busy, on
         ) : (
           <div className="grid grid-cols-1 xl:grid-cols-2 gap-3">
             {characters.map(a => (
-              <AssetProfileCard key={a.id} asset={a} fields={CHARACTER_FIELDS} onSave={onSaveAsset} />
+              <AssetProfileCard key={a.id} asset={a} push={push} onContentSaved={onContentSaved} />
             ))}
           </div>
         )}
@@ -364,7 +294,7 @@ export default function OutlineTab({ outline, assets, running, enabled, busy, on
         ) : (
           <div className="grid grid-cols-1 xl:grid-cols-2 gap-3">
             {scenes.map(a => (
-              <AssetProfileCard key={a.id} asset={a} fields={SCENE_FIELDS} onSave={onSaveAsset} />
+              <AssetProfileCard key={a.id} asset={a} push={push} onContentSaved={onContentSaved} />
             ))}
           </div>
         )}
@@ -375,14 +305,14 @@ export default function OutlineTab({ outline, assets, running, enabled, busy, on
         <div className="flex items-center gap-2 flex-wrap">
           <div className="text-[12.5px] font-semibold text-white">④ 道具设计</div>
           <span className="chip-soft chip !py-0.5">{props.length}</span>
-          <span className="text-[10.5px] text-ink-500">道具不出定妆图，只以文字锚参与出图</span>
+          <span className="text-[10.5px] text-ink-500">道具也会生成定妆图（单件特写）</span>
         </div>
         {props.length === 0 ? (
           <div className="text-[11.5px] text-ink-500 py-3">暂无道具设定</div>
         ) : (
           <div className="grid grid-cols-1 xl:grid-cols-2 gap-3">
             {props.map(a => (
-              <AssetProfileCard key={a.id} asset={a} fields={PROP_FIELDS} onSave={onSaveAsset} />
+              <AssetProfileCard key={a.id} asset={a} push={push} onContentSaved={onContentSaved} />
             ))}
           </div>
         )}

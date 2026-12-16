@@ -1153,6 +1153,9 @@ class DramaShot(Base):
     image_path: Mapped[str | None] = mapped_column(String(512), nullable=True)
     image_key: Mapped[str | None] = mapped_column(String(512), nullable=True)
     image_seed: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # W229：本次出图实际使用的提示词模板版本（shot_language.PROMPT_VERSION）；旧行为 NULL。
+    # 用于事后判断「某个缺陷是不是模板造成的」，不回填、不参与幂等键。
+    image_prompt_version: Mapped[str | None] = mapped_column(String(32), nullable=True)
     image_status: Mapped[str] = mapped_column(String(16), default="pending")
     audio_path: Mapped[str | None] = mapped_column(String(512), nullable=True)
     audio_key: Mapped[str | None] = mapped_column(String(512), nullable=True)

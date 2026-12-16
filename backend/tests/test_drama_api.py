@@ -639,7 +639,9 @@ async def test_read_returns_five_layer_fields(_isolate_data_dir, admin_token):
 
 
 @pytest.mark.asyncio
-async def test_patch_asset_locks_fields_and_prop_image_rejected(_isolate_data_dir, admin_token):
+async def test_patch_asset_locks_fields_and_prop_image_accepted(
+    _isolate_data_dir, admin_token, monkeypatch,
+):
     from backend.app.db.session import get_session_factory
 
     async with _client(admin_token) as c:
@@ -664,10 +666,36 @@ async def test_patch_asset_locks_fields_and_prop_image_rejected(_isolate_data_di
         assert set(body["profile_json"]["_locked_by_user"]) == {"speech_style", "memory_hook"}
         assert body["desc_json"]["locked_prompt"] == body["profile_json"]["memory_hook"]
 
-        # 道具不出定妆图
+        # W231：道具也出定妆图（旧接口曾 422「道具不出定妆图」，属缺陷，已修正）
+        from backend.app.ai import factory as ai_factory
+        from backend.app.services.drama import assets as assets_mod
+
+        class _FakeImage:
+            provider = "fake"
+            model = "fake-image"
+
+            def supports_ref_images(self) -> bool:
+                return False
+
+        async def _no_in_flight(*a, **kw) -> bool:
+            return False
+
+        recorded: list[dict] = []
+
+        async def _rec(*args, **kwargs):
+            recorded.append(kwargs)
+
+        monkeypatch.setattr(ai_factory, "get_image_provider", lambda: _FakeImage())
+        monkeypatch.setattr(assets_mod, "generate_asset_state_image_guarded", _rec)
+        monkeypatch.setattr(assets_mod, "asset_run_in_flight", _no_in_flight)
+        monkeypatch.setattr(assets_mod, "_RUNNING_ASSET_STATES", set())
         r = await c.post(f"/api/drama/assets/{prop_id}/regenerate-image")
-        assert r.status_code == 422
-        assert "道具不出定妆图" in r.json()["detail"]
+        assert r.status_code == 202, r.text
+        body = r.json()
+        assert body["status"] == "accepted" and body["asset_kind"] == "prop"
+        import asyncio
+        await asyncio.sleep(0)
+        assert len(recorded) == 1 and recorded[0].get("state_key") == "default"
 
 
 @pytest.mark.asyncio

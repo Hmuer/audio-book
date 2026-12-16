@@ -4,12 +4,12 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api, ContentApiError } from '@/lib/api';
 import { formatDateTime } from '@/lib/time';
 import {
-  buildContent, buildResolveBody, collapseLabel, conflictBar, contentTypeDef, countChars,
-  estimateRows, invalidationPanel, isLongContent, nextInlineState, parseConflict,
-  parseInvalidation, parseVersionList, lastAiWriteAt, planSaveRetry, sourceLabelOf, staleBadge,
-  toFormValues, toneChipStyle,
-  type ContentConflict, type ContentTypeDef, type InvalidationDecision, type InvalidationView,
-  type InlineState,
+  buildResolveBody, collapseLabel, conflictBar, contentTypeDef, countChars, estimateRows,
+  invalidationPanel, isLongContent, lastAiWriteAt, listRows, mergeContent, nextInlineState,
+  parseConflict, parseInvalidation, parseVersionList, planSaveRetry, sourceLabelOf, staleBadge,
+  toFormValues, toneChipStyle, uncoveredEntries,
+  type ContentConflict, type ContentTypeDef, type ContentFieldDef, type InvalidationDecision,
+  type InvalidationView, type InlineState,
 } from '@/lib/drama';
 import DramaContentVersionHistory from '@/components/DramaContentVersionHistory';
 
@@ -55,6 +55,11 @@ export default function DramaInlineContent({
   const [state, setState] = useState<InlineState>({ version: null, etag: '', source: '', locked: false, updatedAt: '' });
   const [values, setValues] = useState<Record<string, string>>({});
   const [original, setOriginal] = useState<Record<string, string>>({});
+  // 原始 content（合并保存的基线，未覆盖的键靠它保留）
+  const [baseContent, setBaseContent] = useState<Record<string, any>>({});
+  const [lists, setLists] = useState<Record<string, Record<string, any>[]>>({});
+  const [originalLists, setOriginalLists] = useState<Record<string, Record<string, any>[]>>({});
+  const [showAdvanced, setShowAdvanced] = useState(false);
   const [stale, setStale] = useState<boolean | undefined>(undefined);
   const [aiWriteAt, setAiWriteAt] = useState('');
   const [note, setNote] = useState('');
@@ -77,9 +82,13 @@ export default function DramaInlineContent({
     setLoading(true); setLoadError('');
     try {
       const raw: any = await api.dramaContentGet(targetType, String(targetId));
+      const content = raw?.content ?? {};
+      setBaseContent(content);
       if (def) {
-        const v = toFormValues(def, raw?.content ?? {});
+        const v = toFormValues(def, content);
         setValues(v); setOriginal(v);
+        const l = listRows(def, content);
+        setLists(l); setOriginalLists(l);
       }
       const n = Number(raw?.version);
       setState({
@@ -108,7 +117,11 @@ export default function DramaInlineContent({
     () => (def ? def.fields.filter(f => (values[f.key] ?? '') !== (original[f.key] ?? '')).map(f => f.key) : []),
     [def, values, original],
   );
-  const dirty = dirtyKeys.length > 0;
+  const dirtyLists = useMemo(
+    () => Object.keys(lists).filter(k => JSON.stringify(lists[k]) !== JSON.stringify(originalLists[k] ?? [])),
+    [lists, originalLists],
+  );
+  const dirty = dirtyKeys.length > 0 || dirtyLists.length > 0;
 
   /* 未保存保护：登记 + beforeunload */
   useEffect(() => { registerInlineDirty(registryKey, dirty); return () => registerInlineDirty(registryKey, false); }, [registryKey, dirty]);
@@ -126,7 +139,7 @@ export default function DramaInlineContent({
 
   const save = async (forcedVersion?: number, retried = false) => {
     if (!def || savingRef.current) return;
-    const built = buildContent(def, values);
+    const built = mergeContent(def, values, baseContent, lists);
     if (!built.ok) { setFormError(built.error); return; }
     setFormError(''); setLockedHint(''); setSaving(true); savingRef.current = true;
     try {
@@ -139,6 +152,8 @@ export default function DramaInlineContent({
       });
       setState(prev => nextInlineState(prev, resp));
       setOriginal({ ...values });
+      setBaseContent(built.content as Record<string, any>);
+      setOriginalLists(JSON.parse(JSON.stringify(lists)));
       setNote('');
       setConflict(null);
       setHistoryKey(k => k + 1);
@@ -174,7 +189,11 @@ export default function DramaInlineContent({
     }
   };
 
-  const revert = () => { setValues({ ...original }); setConflict(null); setFormError(''); };
+  const revert = () => {
+    setValues({ ...original });
+    setLists(JSON.parse(JSON.stringify(originalLists)));
+    setConflict(null); setFormError('');
+  };
 
   const resolve = async () => {
     if (!invalidation) return;
@@ -228,6 +247,14 @@ export default function DramaInlineContent({
         </span>
         {aiWriteAt && <span>AI 最后写入 {formatDateTime(aiWriteAt)}</span>}
         <span className="flex-1" />
+        {/* 主操作放块头：长内容时不必滚到底才能保存 */}
+        {dirty && (
+          <>
+            <button type="button" className="btn-ghost !py-0.5 !px-2 text-[10.5px]" onClick={revert} disabled={saving}>撤销</button>
+            <button type="button" className="btn-primary !py-0.5 !px-2.5 text-[10.5px]" disabled={saving}
+              onClick={() => void save()}>{saving ? '保存中…' : '保存'}</button>
+          </>
+        )}
         <button type="button" className="btn-ghost !py-0.5 !px-2 text-[10.5px]"
           onClick={() => setShowHistory(true)}>版本历史</button>
       </div>
@@ -241,7 +268,7 @@ export default function DramaInlineContent({
       )}
 
       {/* 字段：正文默认就是 textarea */}
-      {!loading && !loadError && def.fields.map(f => {
+      {!loading && !loadError && def.fields.filter(f => f.kind !== 'objectList').map(f => {
         const val = values[f.key] ?? '';
         const long = isLongContent(val, collapseLines);
         const isExpanded = !!expanded[f.key];
@@ -291,6 +318,90 @@ export default function DramaInlineContent({
           </div>
         );
       })}
+
+      {/* 对象数组字段（如剧本分场）：逐项字段化，不甩 JSON */}
+      {!loading && !loadError && def.fields.filter(f => f.kind === 'objectList').map(f => {
+        const rows = lists[f.key] || [];
+        const changed = dirtyLists.includes(f.key);
+        return (
+          <div key={f.key} className="space-y-2">
+            <div className="flex items-center gap-1.5 text-[11px] text-ink-500">
+              <span>{f.label}</span>
+              {f.required && <span style={{ color: 'rgb(var(--status-error-fg))' }}>*</span>}
+              {f.hint && <span className="text-[10.5px]">{f.hint}</span>}
+              <span className="flex-1" />
+              <span className="tabular-nums">{rows.length} 项</span>
+              {changed && <span className="text-[10.5px]" style={{ color: 'rgb(var(--status-warn-fg))' }}>已改动</span>}
+            </div>
+            {rows.map((row, i) => (
+              <div key={i} className="surface !p-2.5 space-y-1.5" style={{ borderRadius: 'var(--radius-sm)' }}>
+                <div className="flex items-center gap-2 text-[11px] text-ink-500">
+                  <span className="text-white tabular-nums">第 {i + 1} 项</span>
+                  <span className="flex-1" />
+                  <button type="button" className="btn-ghost !py-0.5 !px-2 text-[10.5px]"
+                    disabled={rows.length <= 1}
+                    title={rows.length <= 1 ? '至少保留 1 项' : undefined}
+                    onClick={() => setLists(prev => ({ ...prev, [f.key]: (prev[f.key] || []).filter((_, j) => j !== i) }))}>
+                    删除
+                  </button>
+                </div>
+                {(f.itemFields || []).map((it: ContentFieldDef) => {
+                  const val = row[it.key];
+                  const text = val == null ? '' : (Array.isArray(val) ? val.join('\n') : String(val));
+                  return (
+                    <div key={it.key} className="space-y-0.5">
+                      <div className="text-[10.5px] text-ink-500">{it.label}</div>
+                      {it.kind === 'longtext' ? (
+                        <textarea className="input text-[12px] w-full" rows={estimateRows(text, 2, 12)}
+                          value={text}
+                          onChange={e => setLists(prev => ({
+                            ...prev,
+                            [f.key]: (prev[f.key] || []).map((r, j) => j === i ? { ...r, [it.key]: e.target.value } : r),
+                          }))} />
+                      ) : (
+                        <textarea className="input text-[12px] w-full" rows={it.kind === 'lines' ? 2 : 1}
+                          value={text}
+                          onChange={e => setLists(prev => ({
+                            ...prev,
+                            [f.key]: (prev[f.key] || []).map((r, j) => j === i
+                              ? { ...r, [it.key]: it.kind === 'lines' ? e.target.value.split('\n') : e.target.value }
+                              : r),
+                          }))} />
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            ))}
+            <button type="button" className="btn-ghost !py-0.5 !px-2 text-[10.5px]"
+              onClick={() => setLists(prev => ({ ...prev, [f.key]: [...(prev[f.key] || []), {}] }))}>
+              新增一项
+            </button>
+          </div>
+        );
+      })}
+
+      {/* 高级（原始 JSON）：未被字段覆盖的键，只读、默认收起，仅用于排查 */}
+      {!loading && !loadError && (() => {
+        const extra = uncoveredEntries(def, baseContent);
+        if (!extra.length) return null;
+        return (
+          <div className="space-y-1">
+            <button type="button" className="btn-ghost !py-0.5 !px-2 text-[10.5px]"
+              onClick={() => setShowAdvanced(v => !v)}>
+              {showAdvanced ? '收起高级（原始 JSON）' : `高级（原始 JSON）· ${extra.length} 项未字段化`}
+            </button>
+            {showAdvanced && (
+              <div className="surface !p-2.5 space-y-1" style={{ borderRadius: 'var(--radius-sm)' }}>
+                <div className="text-[10.5px] text-ink-500">仅用于排查：这些键不会被改动，保存时原样保留。</div>
+                <pre className="text-[10.5px] text-ink-600 whitespace-pre-wrap break-words max-h-[220px] overflow-auto">
+                  {JSON.stringify(Object.fromEntries(extra.map(e => [e.path, e.value])), null, 2)}
+                </pre>
+              </div>
+            )}
+          </div>
+        );
+      })()}
 
       {formError && (
         <div className="text-[11px]" style={{ color: 'rgb(var(--status-error-fg))' }}>{formError}</div>
@@ -359,18 +470,13 @@ export default function DramaInlineContent({
         </div>
       )}
 
-      {/* 块底状态条 */}
+      {/* 块底：只保留状态字样；主操作已在块头 */}
       <div className="flex items-center gap-2 flex-wrap text-[11px]">
         {dirty ? (
           <>
             <input className="input text-[11.5px] flex-1 min-w-[160px]" placeholder="修改说明（可选，显示在版本历史）"
               value={note} maxLength={512} onChange={e => setNote(e.target.value)} />
             <span className="text-ink-500">Ctrl/Cmd+Enter 保存</span>
-            <button type="button" className="btn-ghost !py-1 !px-2 text-[11px]" onClick={revert} disabled={saving}>撤销</button>
-            <button type="button" className="btn-primary !py-1 !px-3 text-[11px]"
-              disabled={saving} onClick={() => void save()}>
-              {saving ? '保存中…' : '保存'}
-            </button>
           </>
         ) : (
           <span className="text-ink-500">
@@ -395,6 +501,31 @@ export default function DramaInlineContent({
           }}
           push={push} />
       )}
+    </div>
+  );
+}
+
+/* ============================================================
+   资产原位块（设定 + 角色卡描述）：「设定」Tab 与「资产」Tab 共用同一套，避免两处逻辑分叉
+   ============================================================ */
+export function DramaAssetInlineBlocks({ asset, push, onSaved }: {
+  asset: any;
+  push: Push;
+  onSaved?: (resp: any) => void;
+}) {
+  const stateId = asset?.states?.[0]?.id ?? asset?.default_state_id ?? asset?.id;
+  const stateFallback = asset?.states?.[0]?.id == null && asset?.default_state_id == null;
+  return (
+    <div className="space-y-3">
+      <DramaInlineContent
+        targetType="asset_profile" targetId={asset.id}
+        label={`${asset.name || '未命名'} · 设定`}
+        push={push} onSaved={onSaved} />
+      <div style={{ borderTop: '1px solid rgb(var(--ink-300))' }} />
+      <DramaInlineContent
+        targetType="asset_state" targetId={stateId}
+        label={`${asset.name || '未命名'} · 角色卡描述${stateFallback ? '（默认状态）' : ''}`}
+        push={push} onSaved={onSaved} />
     </div>
   );
 }

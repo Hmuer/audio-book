@@ -8,7 +8,7 @@ import DramaVolumesPanel from '@/components/DramaVolumesPanel';
 import DramaPromptPanel, { PromptSummary } from '@/components/DramaPromptPanel';
 import DramaShotChips from '@/components/DramaShotChips';
 import DramaSeasonOverview from '@/components/DramaSeasonOverview';
-import DramaInlineContent, { hasInlineDirty } from '@/components/DramaInlineContent';
+import DramaInlineContent, { DramaAssetInlineBlocks, hasInlineDirty } from '@/components/DramaInlineContent';
 import DramaShotCandidates from '@/components/DramaShotCandidates';
 import {
   api, errToLog, getToken,
@@ -20,7 +20,8 @@ import { formatDateTime, relativeTime } from '@/lib/time';
 import {
   STEPS, canRunStage, dramaErrInfo, episodeStatusMeta, explainConflict, fmtMoney,
   isBudgetExhausted, isShotDialogueFailed, isShotVideoReady, projectProgressPct, projectStatusMeta, shotStatusMeta,
-  parseBlockedReason, shotsReadyRatio, stageLabel, stageReachedIndex, taskStatusMeta, toneChipStyle, videoStatusMeta,
+  batchGenActions, genStateOf, parseBlockedReason, shotsReadyRatio, singleGenAction, stageLabel,
+  stageReachedIndex, taskStatusMeta, toneChipStyle, videoStatusMeta,
   isProjectStage, assetKindLabel, roleTypeLabel, sourceLabel, isFieldLocked, stageActionLabel,
   GLOBAL_TABS, EPISODE_TABS, WORKSPACES, buildWorkbenchHash, resolvePromptView,
   takeCreationResult, type CreationSummary,
@@ -745,8 +746,8 @@ export default function DramaWorkbenchPage({ id, vol, ep, stage, globalTab }: {
       onGenerate={force => {
         if (force) {
           setConfirm({
-            title: '重新生成大纲与设定？',
-            desc: '会覆盖人物 / 场景 / 道具中未被你手动编辑（未锁定）的字段。已锁定的字段与各集已生成的分镜、图片、配音都会保留。',
+            title: `重新生成大纲与设定？`,
+            desc: '会覆盖现有的大纲与人物 / 场景 / 道具中未被你手动编辑（未锁定）的字段；已锁定的字段与各集已生成的分镜、图片、配音都会保留。会调用模型重新生成（计费）。',
             confirmText: '重新生成',
             onConfirm: () => { setConfirm(null); submitStage('outline', { force: true }); },
           });
@@ -819,7 +820,10 @@ export default function DramaWorkbenchPage({ id, vol, ep, stage, globalTab }: {
               {' · '}分场 {epScenes.length} · 镜数 {shots.length}
             </div>
           </div>
-          <StageButton stage="script" label={epStatus === 'draft' ? '生成本集剧本' : '重新生成剧本'} />
+          {(() => {
+            const has = epScenes.length > 0 || !!(scriptMeta && Object.keys(scriptMeta).length > 0);
+            return <StageButton stage="script" label={singleGenAction(has, '本集剧本').label} />;
+          })()}
         </div>
         {!hasOutline && (
           <div className="rounded-lg px-3 py-2.5 text-[11.5px] leading-6 flex items-start gap-2 flex-wrap"
@@ -830,26 +834,6 @@ export default function DramaWorkbenchPage({ id, vol, ep, stage, globalTab }: {
         )}
         {(epDetail?.title || currentEp?.title) && <div className="text-[13.5px] text-white">{epDetail?.title || currentEp?.title}</div>}
         {epDetail?.synopsis && <div className="text-[12.5px] text-ink-600 leading-6 whitespace-pre-wrap">{epDetail.synopsis}</div>}
-        {scriptMeta && (
-          <div className="rounded-lg px-3 py-2.5 space-y-1.5"
-            style={{ background: 'rgb(var(--ink-50))', border: '1px solid rgb(var(--ink-300))', borderRadius: 'var(--radius-sm)' }}>
-            {scriptMeta.atmosphere && (
-              <div className="text-[11.5px] text-ink-600"><span className="text-ink-500">核心氛围：</span>{String(scriptMeta.atmosphere)}</div>
-            )}
-            {Array.isArray(scriptMeta.beats) && scriptMeta.beats.length > 0 && (
-              <div className="text-[11.5px] text-ink-600">
-                <span className="text-ink-500">节拍：</span>
-                {(scriptMeta.beats as string[]).map((b, i) => <span key={i} className="mr-2">·{b}</span>)}
-              </div>
-            )}
-            {scriptMeta.hook && (
-              <div className="text-[11.5px] text-ink-600"><span className="text-ink-500">本集钩子：</span>{String(scriptMeta.hook)}</div>
-            )}
-            {scriptMeta.carry_over && (
-              <div className="text-[11.5px] text-ink-600"><span className="text-ink-500">承接上集：</span>{String(scriptMeta.carry_over)}</div>
-            )}
-          </div>
-        )}
         {epDetail?.prev_summary && (
           <div className="text-[11.5px] text-ink-500 leading-6">
             <span className="text-ink-600">前情摘要：</span>{epDetail.prev_summary}
@@ -861,31 +845,6 @@ export default function DramaWorkbenchPage({ id, vol, ep, stage, globalTab }: {
         )}
       </div>
 
-      {/* ⑤ 分场正文 */}
-      {epScenes.length > 0 && (
-        <div className="glass-panel p-4 sm:p-5 space-y-2.5">
-          <div className="flex items-center gap-2 flex-wrap">
-            <div className="text-[12.5px] font-semibold text-white">分场正文</div>
-            <span className="chip-soft chip !py-0.5">{epScenes.length} 场</span>
-          </div>
-          {epScenes.map(sc => {
-            const sceneAsset = (project.assets || []).find(a => a.id === Number(sc.scene_asset_id));
-            const names = (sc.characters || []).map(id =>
-              (project.assets || []).find(a => a.id === Number(id))?.name || `#${id}`);
-            return (
-              <div key={sc.scene_no} className="surface !p-3 space-y-1.5" style={{ borderRadius: 'var(--radius-sm)' }}>
-                <div className="flex items-center gap-2 flex-wrap text-[11.5px]">
-                  <span className="font-mono text-white tabular-nums">{sc.scene_no}</span>
-                  <span className="text-ink-600">{sceneAsset?.name || `场景 #${sc.scene_asset_id}`}</span>
-                  <span className="text-ink-500">· {sc.time}</span>
-                  <span className="text-ink-500">· 出场：{names.join('、') || '—'}</span>
-                </div>
-                <div className="text-[12px] text-ink-600 leading-6 whitespace-pre-wrap">{sc.content}</div>
-              </div>
-            );
-          })}
-        </div>
-      )}
       {shots.length > 0 && (
         <div className="glass-panel !p-0 overflow-hidden">
           <table className="w-full min-w-[680px] text-[12.5px]">
@@ -935,11 +894,21 @@ export default function DramaWorkbenchPage({ id, vol, ep, stage, globalTab }: {
               {' · '}文字设定由「大纲」阶段产出，本阶段只出定妆图
             </div>
           </div>
-          <StageButton stage="assets" label={characters.length || scenes.length ? '重新生成定妆图' : '生成定妆图'} />
+          {(() => {
+            // 批量入口只补没图的（后端 todo = image_path 为空），所以不给「重新生成全部」
+            const flags = (assets || []).map((a: any) => a.status === 'imaged' && !!a.image_path);
+            const total = flags.length;
+            const missing = flags.filter((x: boolean) => !x).length;
+            const act = batchGenActions(genStateOf(flags), '定妆图', { missing, total });
+            if (!act.fill) {
+              return <span className="text-[11px] text-ink-500 shrink-0">{act.statusText}；逐个重出见卡片</span>;
+            }
+            return <StageButton stage="assets" label={act.fill.label} />;
+          })()}
         </div>
         {!imageActive && <WarnLine text="请先在「系统 → 设置」激活图片模型，否则无法生成定妆图。" />}
         <div className="text-[10.5px] text-ink-500 mt-1">
-          道具不出定妆图，只以文字锚参与出图；修改文字设定请到「大纲」Tab。
+          角色、场景、道具都会生成定妆图（道具为单件特写）；修改文字设定请到「设定」Tab。
         </div>
         {assets.length === 0 && (
           <div className="py-8 text-center text-[12.5px] text-ink-500">
@@ -955,10 +924,11 @@ export default function DramaWorkbenchPage({ id, vol, ep, stage, globalTab }: {
             <AssetCard
               key={a.id} asset={a} aspect={project.aspect_ratio} voices={voices}
               onContentSaved={() => { void loadAll(); }}
+              onReload={() => loadProject()}
               onRegen={() => setConfirm({
-                title: `重新生成「${a.name}」定妆图？`,
-                desc: '会换一个 seed 重新出图（不影响其他资产）。',
-                confirmText: '重新生成',
+                title: `${a.status === 'imaged' && a.image_path ? '重新生成' : '生成'}「${a.name}」定妆图？`,
+                desc: `${singleGenAction(a.status === 'imaged' && !!a.image_path, '定妆图', { overwrite: false }).confirm} 不影响其他资产。`,
+                confirmText: a.status === 'imaged' && a.image_path ? '重新生成' : '生成',
                 onConfirm: async () => {
                   setConfirm(null);
                   try {
@@ -988,10 +958,11 @@ export default function DramaWorkbenchPage({ id, vol, ep, stage, globalTab }: {
             <AssetCard
               key={a.id} asset={a} aspect={project.aspect_ratio} voices={voices}
               onContentSaved={() => { void loadAll(); }}
+              onReload={() => loadProject()}
               onRegen={() => setConfirm({
-                title: `重新生成「${a.name}」场景图？`,
-                desc: '会换一个 seed 重新出图（不影响其他资产）。',
-                confirmText: '重新生成',
+                title: `${a.status === 'imaged' && a.image_path ? '重新生成' : '生成'}「${a.name}」场景图？`,
+                desc: `${singleGenAction(a.status === 'imaged' && !!a.image_path, '场景图', { overwrite: false }).confirm} 不影响其他资产。`,
+                confirmText: a.status === 'imaged' && a.image_path ? '重新生成' : '生成',
                 onConfirm: async () => {
                   setConfirm(null);
                   try {
@@ -1008,14 +979,27 @@ export default function DramaWorkbenchPage({ id, vol, ep, stage, globalTab }: {
         </AssetGroup>
       )}
 
-      {/* 道具（不出图） */}
+      {/* 道具（后端 W231 起同样出定妆图：单件特写） */}
       {props.length > 0 && (
-        <AssetGroup title="道具" count={props.length} note="只显示文字设定，不出定妆图">
+        <AssetGroup title="道具" count={props.length} note="道具也出定妆图（单件特写）">
           {props.map(a => (
             <AssetCard
               key={a.id} asset={a} aspect={project.aspect_ratio} voices={[]}
-              noImage
-              onRegen={() => { /* 道具无出图入口 */ }}
+              onContentSaved={() => { void loadAll(); }}
+              onReload={() => loadProject()}
+              onRegen={() => setConfirm({
+                title: `${a.status === 'imaged' && a.image_path ? '重新生成' : '生成'}「${a.name}」定妆图？`,
+                desc: `${singleGenAction(a.status === 'imaged' && !!a.image_path, '定妆图', { overwrite: false }).confirm} 不影响其他资产。`,
+                confirmText: a.status === 'imaged' && a.image_path ? '重新生成' : '生成',
+                onConfirm: async () => {
+                  setConfirm(null);
+                  try {
+                    await api.dramaRegenAssetImage(a.id);
+                    push('info', '已提交重新出图', '稍后刷新查看');
+                    setTimeout(() => { loadProject().catch(() => {}); }, 2500);
+                  } catch (e) { push('error', '提交失败', errMsg(e)); }
+                },
+              })}
               onSaveVoice={async () => { /* 道具无音色 */ }}
               push={push}
             />
@@ -1041,7 +1025,17 @@ export default function DramaWorkbenchPage({ id, vol, ep, stage, globalTab }: {
             {ratio.failed > 0 && (
               <StageButton stage="shots" label="只补失败镜" compact variant="secondary" />
             )}
-            <StageButton stage="shots" label={shots.length ? '重新生成本集分镜图' : '生成本集分镜图'} />
+            {(() => {
+              // 批量入口只补 pending/failed/stale（后端 todo），不给「重新生成全部」
+              const flags = shots.map((s: any) => s.image_status === 'ready' || s.image_status === 'stale');
+              const total = flags.length;
+              const missing = flags.filter((x: boolean) => !x).length;
+              const act = batchGenActions(genStateOf(flags), '本集分镜图', { missing, total });
+              if (!act.fill) {
+                return <span className="text-[11px] text-ink-500 shrink-0">{act.statusText}；逐镜重出见卡片</span>;
+              }
+              return <StageButton stage="shots" label={act.fill.label} />;
+            })()}
           </div>
         </div>
         {!imageActive && <WarnLine text="请先在「系统 → 设置」激活图片模型，否则无法生成分镜图。" />}
@@ -1148,7 +1142,17 @@ export default function DramaWorkbenchPage({ id, vol, ep, stage, globalTab }: {
               {epDetail?.duration_actual_sec ? ` · 集时长 ${epDetail.duration_actual_sec}s` : ''}
             </div>
           </div>
-          <StageButton stage="tts" label={shots.some(s => s.audio_status === 'ready') ? '重新生成本集配音' : '生成本集配音'} />
+          {(() => {
+            // 批量入口只补 pending/failed/stale（后端 todo）
+            const flags = shots.map((s: any) => s.audio_status === 'ready');
+            const total = flags.length;
+            const missing = flags.filter((x: boolean) => !x).length;
+            const act = batchGenActions(genStateOf(flags), '本集配音', { missing, total });
+            if (!act.fill) {
+              return <span className="text-[11px] text-ink-500 shrink-0">{act.statusText}；逐镜重配见分镜表</span>;
+            }
+            return <StageButton stage="tts" label={act.fill.label} />;
+          })()}
         </div>
         <div className="text-[10.5px] text-ink-500 mt-1">台词按角色绑定音色合成；旁白用项目旁白音色。改动台词后重跑只重配 stale 镜。</div>
       </div>
@@ -1968,7 +1972,7 @@ function ComposeOutputs({ ep, projectTitle, videoActive, canFull, push }: {
 }
 
 /* ============================ 资产卡片 ============================ */
-function AssetCard({ asset, aspect, voices, onRegen, onSaveVoice, push, noImage, onContentSaved }: {
+function AssetCard({ asset, aspect, voices, onRegen, onSaveVoice, push, noImage, onContentSaved, onReload }: {
   asset: DramaAsset;
   aspect: string;
   voices: Voice[];
@@ -1978,16 +1982,65 @@ function AssetCard({ asset, aspect, voices, onRegen, onSaveVoice, push, noImage,
   /** 道具：不出定妆图，只显示文字设定 */
   noImage?: boolean;
   onContentSaved?: (resp: any) => void;
+  /** 轮询用：重新拉项目数据 */
+  onReload?: () => Promise<any> | void;
 }) {
   const [voice, setVoice] = useState(asset.voice_id || '');
-  const [desc, setDesc] = useState(String(asset.desc_json?.locked_prompt || ''));
-  const [savingDesc, setSavingDesc] = useState(false);
-  const [showDesc, setShowDesc] = useState(false);
+  // 单个目标手动出图：确认 → 提交 → 轮询 → 原地换图
+  const [imgConfirm, setImgConfirm] = useState(false);
+  const [imgBusy, setImgBusy] = useState(false);
+  const [imgError, setImgError] = useState('');
+  const [modelLabel, setModelLabel] = useState('');
+  const startStatusRef = useRef<string>('');
   const [ttsBusy, setTtsBusy] = useState(false);
   const [audioUrl, setAudioUrl] = useState<string | null>(null);
   const audioRef = useRef<string | null>(null);
 
   useEffect(() => () => { if (audioRef.current) URL.revokeObjectURL(audioRef.current); }, []);
+
+  // 后端资产视图没有 image_status：用 status==='imaged' + image_path 判断有无图
+  const hasImage = asset.status === 'imaged' && !!asset.image_path;
+
+  const openImgConfirm = async () => {
+    setImgError('');
+    setImgConfirm(true);
+    if (!modelLabel) {
+      try {
+        const cfg: any = await api.providersGet();
+        const act = cfg?.active?.image || {};
+        const prov = (cfg?.providers || []).find((p: any) => p.id === act.provider_id);
+        const mdl = (prov?.models || []).find((m: any) => m.id === act.model_id);
+        setModelLabel(mdl?.label || act.model_id || prov?.label || '未配置图片模型');
+      } catch { setModelLabel('未配置图片模型'); }
+    }
+  };
+
+  const submitRegen = async () => {
+    setImgBusy(true); setImgError('');
+    startStatusRef.current = `${asset.status}:${asset.image_seed ?? ''}:${asset.image_path ?? ''}`;
+    try {
+      await api.dramaRegenAssetImage(asset.id);
+      setImgConfirm(false);
+      push('info', '已提交出图', '生成中，完成后自动换图');
+    } catch (e: any) {
+      setImgError(String(e?.detail || e?.message || '提交失败'));
+      setImgBusy(false);
+    }
+  };
+
+  // 轮询：父组件刷新后状态变化即结束
+  useEffect(() => {
+    if (!imgBusy) return;
+    const now = `${asset.status}:${asset.image_seed ?? ''}:${asset.image_path ?? ''}`;
+    if (now !== startStatusRef.current) {
+      setImgBusy(false);
+      if (asset.status === 'imaged' && asset.image_path) push('success', '定妆图已生成');
+      else if (asset.status === 'failed') setImgError('出图失败，请查看任务记录');
+      return;
+    }
+    const t = setTimeout(() => { void onReload?.(); }, 4000);
+    return () => clearTimeout(t);
+  }, [imgBusy, asset.status, asset.image_seed, asset.image_path, onReload, push]);
 
   const preview = async () => {
     if (!voice) { push('error', '请先绑定音色'); return; }
@@ -2008,24 +2061,44 @@ function AssetCard({ asset, aspect, voices, onRegen, onSaveVoice, push, noImage,
       {noImage ? (
         <div className="w-full grid place-items-center surface py-6"
           style={{ borderRadius: 'var(--radius-sm)' }}>
-          <span className="text-[11px] text-ink-500">道具不出定妆图</span>
+          <span className="text-[11px] text-ink-500">此资产不出图</span>
         </div>
       ) : (
         <AssetImage asset={asset} aspect={aspect} />
       )}
-      {/* 资产原位编辑：设定 + 角色卡描述（无 state 主键时退回资产 id，标默认状态） */}
-      <div className="pt-1 space-y-3" style={{ borderTop: '1px solid rgb(var(--ink-300))' }}>
-        <DramaInlineContent
-          targetType="asset_profile" targetId={asset.id}
-          label={`${asset.name || '未命名'} · 设定`}
-          push={push} onSaved={onContentSaved} />
-        <DramaInlineContent
-          targetType="asset_state"
-          targetId={(asset as any).states?.[0]?.id ?? (asset as any).default_state_id ?? asset.id}
-          label={`${asset.name || '未命名'} · 角色卡描述${
-            (asset as any).states?.[0]?.id != null || (asset as any).default_state_id != null ? '' : '（默认状态）'
-          }`}
-          push={push} onSaved={onContentSaved} />
+      {/* 单个目标手动出图：二次确认写明计费 */}
+      <div className="space-y-1.5">
+        <div className="flex items-center gap-2 flex-wrap">
+          <button type="button" className="btn-ghost !py-0.5 !px-2 text-[10.5px]"
+            disabled={imgBusy} onClick={() => void openImgConfirm()}>
+            {imgBusy ? '生成中…' : singleGenAction(hasImage, '定妆图', { overwrite: false }).label}
+          </button>
+          {imgError && (
+            <span className="text-[10.5px]" style={{ color: 'rgb(var(--status-error-fg))' }}>{imgError}</span>
+          )}
+        </div>
+        {imgConfirm && (
+          <div className="surface !p-2.5 space-y-1.5" style={{ borderRadius: 'var(--radius-sm)' }}>
+            <div className="text-[11.5px] text-white">
+              {hasImage ? '重新生成这张定妆图？' : '生成这张定妆图？'}
+            </div>
+            <div className="text-[10.5px] text-ink-600">
+              {singleGenAction(hasImage, '定妆图', { overwrite: false }).confirm}
+              {' '}当前模型：{modelLabel || '读取中…'}；预估积分：按实际扣费。
+            </div>
+            <div className="flex items-center gap-2 justify-end">
+              <button type="button" className="btn-ghost !py-0.5 !px-2 text-[10.5px]"
+                onClick={() => setImgConfirm(false)}>取消</button>
+              <button type="button" className="btn-primary !py-0.5 !px-2.5 text-[10.5px]"
+                disabled={imgBusy} onClick={() => void submitRegen()}>确认生成</button>
+            </div>
+          </div>
+        )}
+      </div>
+
+      {/* 资产原位编辑：与「设定」Tab 共用同一套块 */}
+      <div className="pt-1" style={{ borderTop: '1px solid rgb(var(--ink-300))' }}>
+        <DramaAssetInlineBlocks asset={asset} push={push} onSaved={onContentSaved} />
       </div>
 
       <div className="flex items-center gap-2 min-w-0">
@@ -2037,31 +2110,6 @@ function AssetCard({ asset, aspect, voices, onRegen, onSaveVoice, push, noImage,
         {asset.gender && <span className="text-[10.5px] text-ink-500">{asset.gender === 'female' ? '女' : asset.gender === 'male' ? '男' : ''}</span>}
       </div>
 
-      {showDesc ? (
-        <div className="space-y-1.5">
-          <textarea className="textarea w-full !min-h-[70px] text-[11px] leading-5" value={desc}
-            onChange={e => setDesc(e.target.value)} placeholder="外观锚描述（locked_prompt），用于分镜一致性" />
-          <div className="flex items-center gap-2">
-            <button className="btn-ghost !py-0.5 !px-2 text-[10.5px]" onClick={() => setShowDesc(false)}>收起</button>
-            <button className="btn-primary !py-0.5 !px-2 text-[10.5px]" disabled={savingDesc}
-              onClick={async () => {
-                setSavingDesc(true);
-                try {
-                  await api.dramaPatchAsset(asset.id, { desc_json: { locked_prompt: desc } });
-                  push('success', '设定已保存');
-                  setShowDesc(false);
-                } catch (e) { push('error', '保存失败', errMsg(e)); }
-                finally { setSavingDesc(false); }
-              }}>{savingDesc ? '保存中…' : '保存'}</button>
-          </div>
-        </div>
-      ) : (
-        <button className="text-[11px] text-left w-full truncate underline underline-offset-2"
-          style={{ color: 'rgb(var(--ink-500))' }} onClick={() => setShowDesc(true)}
-          title={String(asset.desc_json?.locked_prompt || '')}>
-          {String(asset.desc_json?.locked_prompt || '（无设定描述，点击添加）')}
-        </button>
-      )}
 
       {asset.kind === 'character' && (
         <div className="space-y-1.5">
@@ -2080,7 +2128,9 @@ function AssetCard({ asset, aspect, voices, onRegen, onSaveVoice, push, noImage,
       )}
 
       {!noImage && (
-        <button className="btn-ghost w-full !py-1 text-[11.5px]" onClick={onRegen}>重新生成定妆图</button>
+        <button className="btn-ghost w-full !py-1 text-[11.5px]" onClick={onRegen}>
+          {singleGenAction(hasImage, '定妆图', { overwrite: false }).label}
+        </button>
       )}
     </div>
   );

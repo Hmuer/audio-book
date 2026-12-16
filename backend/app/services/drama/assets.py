@@ -3,7 +3,8 @@
 资产设定由 `outline` 阶段生成（§8.1.2–8.1.4）；这里只读取已有资产出定妆图。
 
 一场一镜（scene 模式）后参考图会成为首帧的主体，因此定妆图规范整体重做：
-- 出图范围：character / scene / prop 三类，`image_path` 为空的都出（道具不再跳过）；
+- 出图范围：character / scene / prop 三类，`image_path` 为空的都出（道具不再跳过；
+  W231 起单资产/单状态重出图接口也不再拒绝 prop）；
 - 统一输出 832×1472 竖版（provider 尺寸不可控，落盘前用 ffmpeg 归一化）；
 - 图面**零文字**：模板本身不再出现「设定图」字样，且 `locked_prompt` 里的角色名、
   身高体重、色板等标注会先清洗掉——图上有汉字会被视频模型当水印抄进正片；
@@ -13,6 +14,7 @@ from __future__ import annotations
 
 import logging
 import re
+from datetime import UTC, datetime
 from pathlib import Path
 
 from sqlalchemy import select
@@ -187,15 +189,21 @@ async def _mark_asset_image_failed(asset_id: int, state_id: int | None) -> None:
     factory = get_session_factory()
     async with factory() as s:
         asset = await s.get(DramaAsset, asset_id)
-        if asset is not None:
-            asset.status = "failed"
         state = await s.get(DramaAssetState, state_id) if state_id else None
+        # W231：只有 default 形态的失败才影响资产整体状态（分镜参考图按资产 status 判可用性）；
+        # 某个非 default 状态（受伤/换装）出图失败不能把主资产标 failed，更不能动它的原图。
+        is_default = state is None or state.state_key == asset_states.DEFAULT_STATE_KEY
         if state is not None:
             if (not str(state.image_path or "").strip()
                     and int(state.version or 1) > 1):
                 await s.delete(state)
             else:
                 state.image_status = "failed"
+            await s.flush()
+        if asset is not None and is_default:
+            # default 形态失败：沿用 W78 契约标 failed（页面据此提示重试），
+            # 但旧图行/文件不动（失败不改变原图）。非 default 状态失败不碰资产 status（W231）。
+            asset.status = "failed"
         await s.commit()
 
 
@@ -222,11 +230,81 @@ async def _record_asset_image_outcome(
                        state_id, type(e).__name__, e)
 
 
+# ---------------------------------------------------------------------------
+# W231：同一状态「在途出图」去重（防并发重复点击重复扣费）
+# ---------------------------------------------------------------------------
+
+#: 进程内在途键 `{asset_id}:{state_key}`。单进程 uvicorn 下精确生效；
+#: 跨进程再看数据库（最新状态行 image_status=pending 且更新时间在宽限内）。
+_RUNNING_ASSET_STATES: set[str] = set()
+#: 数据库 pending 宽限（秒）：崩溃残留的 pending 行最多挡这么久，之后允许重试
+_ASSET_RUNNING_GRACE_SECONDS = 600
+
+
+def asset_run_key(asset_id: int, state_key: str) -> str:
+    return f"{int(asset_id)}:{str(state_key or asset_states.DEFAULT_STATE_KEY)}"
+
+
+def try_begin_asset_run(asset_id: int, state_key: str) -> bool:
+    """登记一次在途出图；已在途返回 False（调用方按「已在进行中」返回，不再排任务）。"""
+    key = asset_run_key(asset_id, state_key)
+    if key in _RUNNING_ASSET_STATES:
+        return False
+    _RUNNING_ASSET_STATES.add(key)
+    return True
+
+
+def end_asset_run(asset_id: int, state_key: str) -> None:
+    _RUNNING_ASSET_STATES.discard(asset_run_key(asset_id, state_key))
+
+
+async def asset_run_in_flight(
+    s, asset_id: int, state_key: str, *,
+    grace_seconds: float = _ASSET_RUNNING_GRACE_SECONDS,
+) -> bool:
+    """跨进程/重启后的兜底：该状态最新版还是 pending 且更新时间在宽限内 → 视为在途。"""
+    from datetime import timedelta
+
+    row = (
+        await s.execute(
+            select(DramaAssetState)
+            .where(
+                DramaAssetState.asset_id == int(asset_id),
+                DramaAssetState.state_key == str(state_key),
+            )
+            .order_by(DramaAssetState.version.desc())
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+    if row is None or str(row.image_status or "") != "pending":
+        return False
+    updated = getattr(row, "updated_at", None)
+    if updated is None:
+        return False
+    try:
+        return (datetime.now(UTC).replace(tzinfo=None) - updated).total_seconds() < grace_seconds
+    except TypeError:  # 历史行可能是字符串
+        return False
+
+
+async def generate_asset_state_image_guarded(
+    drama_id: str, owner_user_id: int | None, asset_id: int, project: DramaProject, *,
+    state_id: int | None = None, state_key: str = "",
+) -> None:
+    """后台任务包装：无论成功/失败都释放「在途」标记（释放失败不能让任务结果丢失）。"""
+    try:
+        await generate_asset_image(
+            drama_id, owner_user_id, asset_id, project, state_id=state_id,
+        )
+    finally:
+        end_asset_run(asset_id, state_key or asset_states.DEFAULT_STATE_KEY)
+
+
 async def generate_asset_image(
     drama_id: str, owner_user_id: int | None, asset_id: int, project: DramaProject,
     seed_offset: int = 0, *, state_id: int | None = None,
 ) -> None:
-    """生成单条资产定妆图（seed 固定；重生成增 seed_offset）。道具不出图。
+    """生成单条资产定妆图（seed 固定；重生成增 seed_offset）。character/scene/prop 三类都出。
 
     `state_id` 指定要出图的状态版本；省略 = 该资产的 default 当前形态（W78）。
     目标状态已有图时会先推进一个新版本（v2/v3…），图名

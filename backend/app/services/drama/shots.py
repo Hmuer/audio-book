@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import subprocess
 from datetime import UTC, datetime
 from pathlib import Path
@@ -13,7 +14,7 @@ from ...core.config import settings
 from ...db.models import DramaAsset, DramaEpisode, DramaProject, DramaShot
 from ...db.session import get_session_factory
 from .archive import archive_in_background, set_shot_key
-from .prompts import CAMERA_MAP, EMOTION_MAP, STYLE_BASE
+from .prompts import EMOTION_VISIBLE_MAP, SHOT_SIZE_ANCHORS, STYLE_BASE
 from .usage import (
     DramaBudgetExceeded,
     DramaCostUnknownError,
@@ -23,6 +24,7 @@ from .usage import (
 from .generation_accounting import next_attempt, record_media_generation
 from . import asset_states
 from . import image_qa
+from . import scene_gate
 from . import precheck
 from .util import aspect_size, fit_image_to, jdump, jload, sha256_short, stable_hash
 
@@ -88,10 +90,13 @@ def clear_shot_blocked(shot: DramaShot, *, reason: str = "", user_id: int | None
     shot.error = None
 
 
-_SCENE_TYPE_HINT = {
-    "interior": "内景：室内光源，注意门窗与室内陈设的空间关系",
-    "exterior": "外景：自然光与天气，注意环境纵深与背景层次",
-}
+#: W229：本镜「可见瞬间」截断上限（字）。scene 模式 scene_desc 可能几百字，
+#: 整段塞进图 prompt 会把参考图分工/景别锚点淹掉（见 W225 §4）。
+_MOMENT_MAX_CHARS = 90
+#: 画外表述：这类子句画不进单帧，出图 prompt 直接丢弃（视频 prompt 不受影响）
+_OFFSCREEN_MARKERS = (
+    "画外", "另一端", "与此同时", "传音", "回忆", "闪回", "传来", "只闻其声",
+)
 
 
 def _state_text(asset: DramaAsset, state: "asset_states.DramaAssetState | None") -> str:
@@ -121,12 +126,14 @@ _ANTI_CLONE = (
     "严禁同一人物复制出现（同框重复、镜像复制、多胞胎式重复、"
     "画面里出现两个一模一样的角色）"
 )
+#: W229 图片 prompt 用的短 token：防崩坏句要压到 ≤40 字
+_ANTI_CLONE_SHORT = "严禁同一人物复制出现"
 
 
 def single_focus_clause(
     focus_name: str = "", *, scene_type: str = "", staging: dict | None = None,
     eyeline: dict | None = None, partner_name: str = "",
-    camera_contact: str = "forbidden",
+    camera_contact: str = "forbidden", compact: bool = False,
 ) -> str:
     """单清晰脸 + 防克隆约束（实测必需：同框两个以上清晰角色，模型必然复制同一个人）。
 
@@ -134,8 +141,18 @@ def single_focus_clause(
     压成背影的旧措辞，改为按场景分档——对话场让对话对象以虚化肩背/画外声音承接，
     焦点因此有可对视的对象，而不是被迫正对镜头。位置与视线细节由
     `shot_language.render_blocking_parts()` 在更早的位置给出，这里只做最终护栏。
+
+    W229：`compact=True` 时只输出「单清晰脸防复制 + 严禁同一人物复制出现」一句
+    （≤40 字，防崩坏句最多 3 条），用于六句模板的图片 prompt；视频 prompt 仍用完整版
+    ——对话对象的虚化肩背/画外承接由 `render_blocking_parts` 的站位句承载，不丢约束。
     """
     who = f"「{focus_name}」" if focus_name else "唯一主角"
+    if compact:
+        # 图片 prompt 的防崩坏句压到 ≤40 字、最多 3 条；镜头接触的许可由第 4 句的
+        # 视线渲染（0–15° + 口部无遮挡）承载，不在这里重复，避免触发「严禁直视镜头」冲突。
+        return (
+            f"单清晰脸防复制：只允许 {who} 一张人脸清晰可辨；{_ANTI_CLONE_SHORT}。"
+        )
     if camera_contact not in ("", "forbidden"):
         # 允许镜头接触（POV / 第四墙 / 人工保留）：只说单清晰脸与防克隆，
         # 不得残留「20–45° 侧身、不直视镜头」这类冲突句。
@@ -203,71 +220,156 @@ def shot_blocking(shot: DramaShot, assets: dict[int, DramaAsset] | None,
 
 
 def _blocking_parts(shot: DramaShot, assets: dict[int, DramaAsset] | None,
-                    capability=None) -> dict:
+                    capability=None, *, compact: bool = False) -> dict:
     from . import shot_language
 
     blocking = shot_blocking(shot, assets, capability=capability)
     return {
         "blocking": blocking,
         "rendered": shot_language.render_blocking_parts(
-            blocking["staging"], blocking["eyeline"], asset_name_map(assets)),
+            blocking["staging"], blocking["eyeline"], asset_name_map(assets),
+            compact=compact),
         "continuity": shot_language.continuity_clause(
             blocking["staging"], blocking["eyeline"]),
     }
 
 
+def _clip_text(text: str, limit: int) -> str:
+    """按子句边界截断到 limit 字（不切半个词）。"""
+    text = str(text or "").strip()
+    if len(text) <= limit:
+        return text
+    out = ""
+    for part in re.split(r"[，,；;]", text):
+        part = part.strip()
+        if not part:
+            continue
+        candidate = f"{out}，{part}" if out else part
+        if len(candidate) > limit:
+            break
+        out = candidate
+    return out or text[:limit]
+
+
+def visible_moment(shot: DramaShot, *, limit: int = _MOMENT_MAX_CHARS,
+                   with_action: bool = True) -> str:
+    """本镜「可见瞬间」：只留画内内容，画外句（声音/回忆/另一端）丢弃后截断。
+
+    W229：原先整段 `scene_desc` 原样注入，画外段落会诱导模型补第二套空间/
+    第二个角色（W225 §1.1）。图 prompt 只保留「这一帧看得见」的部分；
+    视频 prompt 仍用完整 scene_desc，不受影响。
+    """
+    raw = str(getattr(shot, "scene_desc", "") or "").strip()
+    kept: list[str] = []
+    for clause in re.split(r"[。；;！!？?，,\n]+", raw):
+        clause = clause.strip()
+        if not clause:
+            continue
+        if any(mark in clause for mark in _OFFSCREEN_MARKERS):
+            continue
+        kept.append(clause)
+    moment = "，".join(kept)
+    action = str(getattr(shot, "character_action", "") or "").strip()
+    if with_action and action and action not in moment and len(moment) < limit // 2:
+        moment = f"{moment}；{action}" if moment else action
+    return _clip_text(moment, limit)
+
+
+def _ref_index_map(
+    shot: DramaShot, assets: dict[int, DramaAsset], *, states: dict | None = None,
+    capability=None, manifest: list[dict] | None = None,
+) -> tuple[dict[int, int], int | None]:
+    """参考图图号：{asset_id: 图N} + 上一镜图号。
+
+    图号**必须**由「实际发出的参考图清单」生成（W229 §二）：manifest 每条带
+    `prompt_index`（1 起），被上限裁剪后编号跟着实际清单走，模板里不硬编码。
+    没有清单（单测/旧调用）时按同一排序给「计划图号」，只用于离线渲染。
+    """
+    entries: list[dict]
+    if manifest is None:
+        limit = int(getattr(capability, "ref_image_limit", _MAX_REF_IMAGES)
+                    or _MAX_REF_IMAGES)
+        entries = []
+        for source, obj, _state in _ref_order(
+                shot, assets, None, states, capability=capability)[:limit]:
+            if source == "prev_shot":
+                continue
+            entries.append({"source": source, "asset_id": int(obj.id)})
+    else:
+        entries = list(manifest or [])
+    by_asset: dict[int, int] = {}
+    prev_index: int | None = None
+    for pos, entry in enumerate(entries, 1):
+        try:
+            idx = int(entry.get("prompt_index") or pos)
+        except (TypeError, ValueError):
+            idx = pos
+        if str(entry.get("source") or "") == "prev_shot":
+            prev_index = idx
+            continue
+        aid = entry.get("asset_id")
+        if aid is None:
+            continue
+        try:
+            by_asset[int(aid)] = idx
+        except (TypeError, ValueError):
+            continue
+    return by_asset, prev_index
+
+
 def build_image_prompt(
     project: DramaProject, shot: DramaShot, assets: dict[int, DramaAsset],
     *, scene_mode: bool | None = None, states: dict | None = None,
-    capability=None,
+    capability=None, manifest: list[dict] | None = None,
 ) -> str:
-    """文字锚（§8.3）：风格基底 + 本场核心瞬间 + 空间约束 + 角色/道具锁定 + 情绪/机位。
+    """单张分镜图 prompt（W229 六句模板）：风格 / 可见瞬间 / 场景 / 角色 / 景别构图 / 防崩坏。
 
     scene 模式（一场一镜）下**不复述角色外观**：有参考图时冗长外观描述会与参考图抢
-    权重，反而让模型重设角色。此时角色只保留名字与「外观以参考图为准」。
+    权重，反而让模型重设角色。此时角色只写「图N=名字（角色）」+ 只取什么、不取什么。
+
+    `manifest` 是本次**实际发出**的参考图清单（`ref_images_and_manifest` 产出，含
+    `prompt_index`）；省略时按同一排序给计划图号（离线渲染/单测用）。
 
     `states` 为本镜解析出的资产状态版本（{asset_id: DramaAssetState}，W78 由
     `asset_states.resolve_shot_states` 按 `shot.asset_state_map_json` 计算）；
     省略 = 全用资产自身字段，与 W78 之前完全一致。
+
+    删除项（W229）：`空间限制` / `可复用位置` / `场景类型提示` / `情绪：` 形容词 /
+    `镜头：` 运镜段（`CAMERA_MAP` 只留给视频侧）。这些是分镜/视频阶段的调度约束，
+    写进单帧 prompt 只会稀释主体（W225 §4）。
     """
     if scene_mode is None:
         from .script import shot_mode  # 延迟导入：script 反向依赖本模块的常量
 
         scene_mode = shot_mode() == "scene"
-    parts = [STYLE_BASE.format(style=project.style or "2D国漫厚涂")]
-    parts.append("本场核心瞬间：" + (shot.scene_desc or ""))
-    # W86：首帧景别 + 全场唯一光线基调（不写后续动作/路线）
+
+    # 景别：字段优先，空则回退导演归一化结果 / 正文推断（W86 行为不变）
     try:
         language = jload(getattr(shot, "shot_language_json", "{}") or "{}", {})
     except Exception:  # noqa: BLE001
         language = {}
     normalized = language.get("normalized") if isinstance(language, dict) else {}
-    size = str(getattr(shot, "shot_size", "") or "").strip()
+    raw_size = str(getattr(shot, "shot_size", "") or "").strip()
+    size = raw_size
     if not size and isinstance(normalized, dict):
         route = normalized.get("shotSizeRoute") or []
         size = str(route[0].get("shotSize") or "") if route else ""
     if not size:
         from .shot_language import size_from_text
         size = size_from_text(shot.scene_desc) or ""
-    if size:
-        parts.append(f"景别：{size}")
 
+    index_by_asset, prev_index = _ref_index_map(
+        shot, assets, states=states, capability=capability, manifest=manifest,
+    )
     scene = assets.get(shot.scene_asset_id) if shot.scene_asset_id else None
-    if scene is not None and scene.kind == "scene":
-        profile = jload(scene.profile_json, {})
-        parts.append(f"场景「{scene.name}」：{_state_text(scene, _state_of(states, scene.id))}")
-        constraints = (profile.get("action_constraints") or "").strip()
-        if constraints:
-            parts.append("空间限制：" + constraints)
-        positions = (profile.get("reusable_positions") or "").strip()
-        if positions:
-            parts.append("可复用位置：" + positions)
-        hint = _SCENE_TYPE_HINT.get(profile.get("scene_type") or scene.role_type or "")
-        if hint:
-            parts.append(hint)
 
+    # ---- 预计算：与长度无关的分块素材 ---------------------------------
+    # 探测「多人同框」决定长度上限：单人 450，多人 500（W229 §三）
+    multi_person = False
+    char_labels: list[str] = []
+    char_bodies: list[str] = []
+    no_ref_chars: list[tuple[str, str]] = []
     seen: set[int] = {scene.id} if scene is not None else set()
-    has_character = False
     for aid in jload(shot.asset_ids_json, []) or []:
         try:
             key = int(aid)
@@ -279,62 +381,168 @@ def build_image_prompt(
         if asset is None:
             continue
         seen.add(key)
+        if asset.kind != "character":
+            continue
         state = _state_of(states, asset.id)
         clause = asset_states.state_label_clause(state)
-        body = _state_text(asset, state)
-        if asset.kind == "character":
-            has_character = True
-            if scene_mode:
-                parts.append(
-                    f"角色「{asset.name}」{clause}：外观、服装以参考图为准，不得改换；"
-                    "只取长相、发型、服装与材质，不复制参考图的站姿、手势、机位、"
-                    "景别与背景")
-            else:
-                parts.append(f"角色「{asset.name}」外观{clause}：{body}")
-        elif asset.kind == "prop":
-            parts.append(
-                f"道具「{asset.name}」{clause}：{body}；只取造型、材质与细节，"
-                "不复制参考图的摆放位置、机位、景别与背景")
-        elif asset.kind == "scene":
-            parts.append(f"场景「{asset.name}」{clause}：{body}")
+        char_index = index_by_asset.get(int(asset.id))
+        label = f"{asset.name}{clause}"
+        if char_index:
+            char_labels.append(f"图{char_index}={label}")
+        else:
+            # 没有可用参考图的角色：只作画外/远景，不给第二张清晰脸
+            no_ref_chars.append((str(asset.name), label))
+        char_bodies.append(_state_text(asset, state))
+    multi_person = len(char_labels) >= 2
+    limit = (IMAGE_PROMPT_MAX_CHARS_MULTI if multi_person
+             else IMAGE_PROMPT_MAX_CHARS)
 
-    lighting = str(getattr(shot, "lighting_and_atmosphere", "") or "").strip()
-    if not lighting and isinstance(normalized, dict):
-        lighting = str((normalized.get("lightingAndAtmosphere") or {}).get("base") or "")
-    if lighting:
-        parts.append("光线氛围：" + lighting)
-    parts.append("情绪：" + EMOTION_MAP.get(shot.emotion or "calm", "平静"))
-    parts.append("镜头：" + CAMERA_MAP.get(shot.camera_move or "static", "固定机位"))
-    if scene_mode:
-        parts.append(
-            "构图：同一空间内连续布景，不拼接、不叠多视图；"
-            "允许场景中本就存在的招牌、门牌、价目表、标语等真实文字元素，"
-            "但不要出现清晰可读、内容错误的伪造文字；"
-            "不要水印、logo、字幕、UI 浮层")
-    # W123：定妆图只锁身份，不继承正面站姿（assets.py 的 looking forward 只作身份参考）
-    if has_character:
-        parts.append(
-            "定妆图仅提供五官、发型、服装与身份参考，不继承其正面站姿、视线方向和"
-            "镜头关系，本镜一律以站位与视线约束为准"
-        )
-    blocked = _blocking_parts(shot, assets, capability=capability)
+    scene_text = ""
+    scene_index = None
+    if scene is not None and scene.kind == "scene":
+        scene_text = _state_text(scene, _state_of(states, scene.id))
+        scene_index = index_by_asset.get(int(scene.id))
+    props: list[DramaAsset] = []
+    for aid in jload(shot.asset_ids_json, []) or []:
+        try:
+            key = int(aid)
+        except (TypeError, ValueError):
+            continue
+        asset = assets.get(key)
+        if asset is not None and asset.kind == "prop":
+            props.append(asset)
+    prop_bits: list[str] = []
+    if props:
+        labels: list[str] = []
+        for asset in props:
+            state = _state_of(states, asset.id)
+            clause = asset_states.state_label_clause(state)
+            prop_index = index_by_asset.get(int(asset.id))
+            label = (f"图{prop_index}={asset.name}{clause}" if prop_index
+                     else f"「{asset.name}」{clause}")
+            body = _state_text(asset, state)
+            if not prop_index and body and body != str(asset.name):
+                label += f"（{_clip_text(body, 30)}）"
+            labels.append(label)
+        prop_bits.append(
+            "、".join(labels)
+            + "；只取造型、材质与细节，不复制参考图的摆放位置、机位、景别与背景")
+    # W221：场景固有文字允许，伪造可读文字/水印/logo/字幕/UI 仍然禁止
+    text_rules = ("允许场景中本就存在的招牌、门牌、价目表、标语，"
+                  "但不要出现清晰可读、内容错误的伪造文字；"
+                  "不要水印、logo、字幕、UI 浮层") if scene_mode else ""
+    composition = "同一空间内连续布景，不拼接、不叠多视图" if scene_mode else ""
+
+    character_division = ""
+    if char_labels:
+        character_division = (
+            "、".join(char_labels)
+            + "；只取长相、发型、服装与材质，"
+            "不复制参考图的站姿、手势、机位、景别与背景")
+    if not char_labels and no_ref_chars:
+        # 全部角色都没有参考图：仍要给出身份锚，避免模型凭空造人
+        char_labels = [f"「{label}」" for _name, label in no_ref_chars]
+        no_ref_chars = []
+    char_body_text = ""
+    if char_labels and not scene_mode:
+        char_body_text = _clip_text("、".join(b for b in char_bodies if b), 60)
+    # W123：定妆图只锁身份，不继承正面站姿
+    costume_note = (
+        "定妆图仅提供五官、发型、服装与身份参考，以参考图为准，"
+        "不继承其正面站姿与镜头关系") if char_labels else ""
+    visible = (EMOTION_VISIBLE_MAP.get(str(getattr(shot, "emotion", "") or "calm"), "")
+               if char_labels else "")
+
+    anchor = SHOT_SIZE_ANCHORS.get(size) if raw_size else ""
+    size_bit = (f"景别：{size}" + (f"；{anchor}" if anchor else "")) if size else ""
+    lighting_full = str(getattr(shot, "lighting_and_atmosphere", "") or "").strip()
+    if not lighting_full and isinstance(normalized, dict):
+        lighting_full = str(
+            (normalized.get("lightingAndAtmosphere") or {}).get("base") or "")
+
+    blocked = _blocking_parts(shot, assets, capability=capability, compact=True)
     rendered = blocked["rendered"]
-    if rendered.get("staging"):
-        parts.append(rendered["staging"])
-    if rendered.get("eyeline"):
-        parts.append(rendered["eyeline"])
-    eyeline = blocked["blocking"].get("eyeline") or {}
-    partner_id = eyeline.get("toAssetId")
-    partner_name = asset_name_map(assets).get(partner_id, "") if partner_id is not None else ""
-    parts.append(single_focus_clause(
+    eyeline_block = blocked["blocking"].get("eyeline") or {}
+    partner_id = eyeline_block.get("toAssetId")
+    partner_name = (asset_name_map(assets).get(partner_id, "")
+                    if partner_id is not None else "")
+    anti_clone = single_focus_clause(
         focus_character_name(shot, assets),
         scene_type=blocked["blocking"].get("sceneType", ""),
         staging=blocked["blocking"].get("staging"),
-        eyeline=eyeline,
+        eyeline=eyeline_block,
         partner_name=partner_name,
-        camera_contact=str(eyeline.get("cameraContact") or "forbidden"),
-    ))
-    return "。".join(p for p in parts if p)
+        camera_contact=str(eyeline_block.get("cameraContact") or "forbidden"),
+        compact=True,
+    )
+
+    style_part = STYLE_BASE.format(style=project.style or "2D国漫厚涂")
+    # scene 模式的 scene_desc 是合场正文，动作已在其中；逐镜模式才补 characterAction
+    moment_full = visible_moment(shot, with_action=not scene_mode)
+
+    # ---- 六句拼装：长度超预算时逐级收紧可选描述（mandated 句不动） --------
+    # 级别：(可见瞬间上限, 场景锚上限, 光线上限)。只收紧可选描述，mandated 句不动。
+    levels = ((90, 60, 40), (55, 45, 25), (40, 35, 15), (30, 30, 15))
+    prompt = ""
+    for moment_cap, scene_cap, light_cap in levels:
+        parts: list[str] = [style_part]
+        moment = _clip_text(moment_full, moment_cap)
+        if moment:
+            parts.append("本镜画面：" + moment)
+        scene_bits: list[str] = []
+        if scene_text:
+            scene_bits.append(
+                "场景「" + str(scene.name) + "」：" + _clip_text(scene_text, scene_cap))
+        if scene_index:
+            scene_bits.append(
+                f"背景以图{scene_index}为准，不得用其它参考图的背景替换")
+        scene_bits.extend(prop_bits)
+        if text_rules:
+            scene_bits.append(text_rules)
+        if scene_bits:
+            parts.append("；".join(scene_bits))
+        char_bits: list[str] = []
+        if character_division:
+            char_bits.append(character_division)
+        # 已被站位/视线句描述到的角色（虚化肩背/画外声）不再重复；其余补「无参考图」说明
+        shown = "".join(str(v) for v in rendered.values())
+        lacking = [label for name, label in no_ref_chars if name not in shown]
+        if lacking:
+            char_bits.append(
+                "无参考图角色：" + "、".join(lacking)
+                + "（只以画外声或远景剪影出现，不给清晰脸）")
+        if char_body_text:
+            char_bits.append("外观：" + char_body_text)
+        if costume_note:
+            char_bits.append(costume_note)
+        if visible:
+            char_bits.append("可见体征：" + visible)
+        if rendered.get("staging"):
+            char_bits.append(rendered["staging"])
+        if rendered.get("eyeline"):
+            char_bits.append(rendered["eyeline"])
+        if char_bits:
+            parts.append("；".join(char_bits))
+        comp_bits: list[str] = []
+        if size_bit:
+            comp_bits.append(size_bit)
+        if lighting_full:
+            comp_bits.append("光线氛围：" + _clip_text(lighting_full, light_cap))
+        if prev_index:
+            comp_bits.append(
+                f"图{prev_index}=上一镜成图：只延续光线、色温与陈设位置，"
+                "人物姿势以本镜描述为准")
+        if composition:
+            comp_bits.append(composition)
+        if comp_bits:
+            parts.append("；".join(comp_bits))
+        parts.append(anti_clone)
+        # 句与句之间用「。」收紧；STYLE_BASE 自带句号，避免出现「。。」
+        prompt = "。".join(p.rstrip("。") for p in parts if p)
+        if len(prompt) <= limit:
+            break
+    return prompt
+    return "。".join(p.rstrip("。") for p in parts if p)
 
 
 _MAX_REF_IMAGES = 4  # 参考图硬上限：多图会互相抢权重
@@ -417,11 +625,13 @@ def _ref_order(
     shot: DramaShot, assets: dict[int, DramaAsset], prev_shot: DramaShot | None,
     states: dict | None = None, capability=None,
 ):
-    """参考图优先级：角色 > 场景 > 上一镜成图（链式） > 道具。
+    """参考图优先级（W229 调整）：角色 > 场景 > 道具 > 上一镜成图（链式）。
 
     返回 (来源, 资产/分镜, 状态版本或 None)——状态版本决定用哪张图。
-    W123：双人/多人对话场改为「焦点角色 > 主场景 > 兼容的上一镜 > 道具」，
-    非焦点角色的正面定妆图默认不进参考图，避免强化第二张正脸。
+    顺序就是 prompt 里「图1/图2/图3」的顺序：剧情资产（人/空间/物）先占号，
+    上一镜成图退到最后，避免链式尾帧挤掉场景图（W225 §3.1 缺陷 1 的直接成因）。
+    W123：双人/多人对话场只放焦点角色，非焦点角色的正面定妆图不进参考图，
+    避免强化第二张正脸。
     """
     order: list[tuple[str, object, object]] = []
     scene = assets.get(shot.scene_asset_id) if shot.scene_asset_id else None
@@ -451,6 +661,8 @@ def _ref_order(
         order.extend(("character", a, _state_of(states, a.id)) for a in characters)
     if scene is not None and scene.kind == "scene":
         order.append(("scene", scene, _state_of(states, scene.id)))
+    for asset in props:
+        order.append(("prop", asset, _state_of(states, asset.id)))
     if prev_shot is not None and (prev_shot.image_path or "").strip():
         prev_path = Path(prev_shot.image_path)
         ready = (prev_shot.image_status or "") in _REF_OK_STATUS
@@ -458,8 +670,6 @@ def _ref_order(
             shot, prev_shot, assets, blocking)
         if ready and compatible and prev_path.is_file():
             order.append(("prev_shot", prev_shot, None))
-    for asset in props:
-        order.append(("prop", asset, _state_of(states, asset.id)))
     return order
 
 
@@ -473,6 +683,9 @@ def ref_images_and_manifest(
     返回 (参考图字节列表, 清单)。清单落 `drama_shots.ref_manifest_json`，
     供 L1 契约断言「齐全 / status 合法 / 无 draft 混入」与复现排查。
     上限与「剔除非焦点正面图」由 ModelCapabilityProfile 决定。
+
+    W229：每条清单带 `prompt_index`（1 起），与 prompt 里的「图N」一一对应。
+    图号由**实际加入的图**决定：读不到/被上限裁掉的图不占号，模板不硬编码图号。
     """
     out: list[bytes] = []
     manifest: list[dict] = []
@@ -493,6 +706,7 @@ def ref_images_and_manifest(
             manifest.append({
                 "source": "prev_shot", "asset_id": None, "shot_id": int(obj.id),
                 "hash": sha256_short(data), "status": obj.image_status,
+                "prompt_index": len(manifest) + 1,
             })
             continue
         asset = obj
@@ -505,6 +719,7 @@ def ref_images_and_manifest(
             "hash": sha256_short(data),
             "status": (str(getattr(state, "image_status", "") or "")
                        or getattr(asset, "status", "")),
+            "prompt_index": len(manifest) + 1,
         }
         if state is not None:  # W78：记下用的是哪一版状态图，便于复现与追溯
             entry["state_id"] = int(state.id)
@@ -525,6 +740,201 @@ def ref_images_for_shot(
         shot, assets, drama_id=drama_id, aspect=aspect, prev_shot=prev_shot,
         states=states, capability=capability,
     )[0]
+
+
+# ---------------------------------------------------------------------------
+# W229：图片 prompt 离线契约断言（不花钱；测试与报告用，不在生成路径抛错）
+# ---------------------------------------------------------------------------
+IMAGE_PROMPT_MIN_CHARS = 250
+IMAGE_PROMPT_MAX_CHARS = 560
+IMAGE_PROMPT_MAX_CHARS_MULTI = 560
+#: 六句模板里必须不存在的旧段前缀（W225 §4 的「噪声段落」）
+IMAGE_PROMPT_BANNED = ("空间限制", "可复用位置", "情绪：")
+
+
+def _int_list(values) -> list[int]:
+    out: list[int] = []
+    for value in values or []:
+        try:
+            key = int(value)
+        except (TypeError, ValueError):
+            continue
+        if key not in out:
+            out.append(key)
+    return out
+
+
+def assert_image_prompt_contract(
+    prompt: str, *, manifest: list[dict] | None = None, shot_size: str = "",
+    multi_person: bool = False,
+) -> None:
+    """离线断言六句模板契约；违反就抛 ValueError（不参与生成路径）。
+
+    1. 长度：250–560 字（多人同框 ≤560）；
+    2. 图号数量 == 本次实际参考图张数（且从 1 连续）；
+    3. `shot_size` 非空时必须带景别锚点（裁切线/占高/机位）；
+    4. 不得残留 `空间限制` / `可复用位置` / `情绪：` 这些旧段前缀。
+    """
+    text = str(prompt or "")
+    limit = IMAGE_PROMPT_MAX_CHARS_MULTI if multi_person else IMAGE_PROMPT_MAX_CHARS
+    if len(text) < IMAGE_PROMPT_MIN_CHARS:
+        raise ValueError(f"图片 prompt 过短：{len(text)} 字（契约 ≥{IMAGE_PROMPT_MIN_CHARS}）")
+    if len(text) > limit:
+        raise ValueError(f"图片 prompt 过长：{len(text)} 字（契约 ≤{limit}）")
+    for banned in IMAGE_PROMPT_BANNED:
+        if banned in text:
+            raise ValueError(f"图片 prompt 仍含已删除的旧段前缀：{banned}")
+    if shot_size and str(shot_size) in SHOT_SIZE_ANCHORS:
+        anchor = SHOT_SIZE_ANCHORS[str(shot_size)]
+        first = anchor.split("；")[0]
+        if first not in text:
+            raise ValueError(f"景别 {shot_size} 缺少景别锚点：{first}")
+    if manifest is not None:
+        numbers = {int(n) for n in re.findall(r"图(\d+)=", text)}
+        expected = set(range(1, len(manifest) + 1))
+        if numbers != expected:
+            raise ValueError(
+                f"图号与参考图清单不一致：prompt={sorted(numbers)} "
+                f"manifest={sorted(expected)}（{len(manifest)} 张）")
+
+
+# ---------------------------------------------------------------------------
+# W229：场景数据闸门（写入 image_qa_json.scene_gate，不新增表）
+# ---------------------------------------------------------------------------
+
+def _scene_context(shot: DramaShot, episode, assets: dict[int, DramaAsset]):
+    """读本场 characters / 其它已登记场景名 / 角色名表（门闸用）。"""
+    character_names = {
+        int(a.id): str(a.name or "") for a in (assets or {}).values()
+        if getattr(a, "kind", "") == "character"
+    }
+    blocks = (jload(getattr(episode, "scenes_json", "") or "[]", [])
+              if episode is not None else [])
+    scene_chars: set[int] | None = None
+    if isinstance(blocks, list):
+        target = None
+        scene_no = str(getattr(shot, "scene_no", "") or "")
+        for block in blocks:
+            if not isinstance(block, dict):
+                continue
+            if scene_no and str(block.get("scene_no") or "") == scene_no:
+                target = block
+                break
+        if target is None and getattr(shot, "scene_asset_id", None):
+            for block in blocks:
+                if not isinstance(block, dict):
+                    continue
+                try:
+                    if int(block.get("scene_asset_id")) == int(shot.scene_asset_id):
+                        target = block
+                        break
+                except (TypeError, ValueError):
+                    continue
+        if target is not None and isinstance(target.get("characters"), list):
+            chars = set(_int_list(target.get("characters")))
+            if chars:
+                scene_chars = chars
+    scene = assets.get(shot.scene_asset_id) if shot.scene_asset_id else None
+    other_names = [
+        str(a.name or "") for a in (assets or {}).values()
+        if getattr(a, "kind", "") == "scene"
+        and (scene is None or int(a.id) != int(scene.id))
+    ]
+    return scene_chars, other_names, character_names
+
+
+def _scene_asset_facts(shot: DramaShot, assets: dict[int, DramaAsset], states) -> dict | None:
+    """本镜绑定的场景卡：{"id","name","kind","has_image","status"}；未绑定返回 None。"""
+    scene = assets.get(shot.scene_asset_id) if shot.scene_asset_id else None
+    if scene is None:
+        return None
+    state = _state_of(states, scene.id)
+    path, status = asset_states.state_image_ref(scene, state)
+    has_image = (bool(path) and Path(str(path)).is_file()
+                 and str(status or "") in _REF_OK_STATUS)
+    return {
+        "id": int(scene.id), "name": str(scene.name or ""),
+        "kind": str(scene.kind or ""), "has_image": has_image,
+        "status": str(status or ""),
+    }
+
+
+def _ref_status_plan(
+    shot: DramaShot, assets: dict[int, DramaAsset], *, prev_shot=None,
+    states=None, capability=None,
+) -> list[dict]:
+    """参考图「计划清单」：与 `_ref_order` 同序同裁剪，但不读图片字节。
+
+    闸门用它判「跨空间/资产状态」——真读字节的 `ref_images_and_manifest` 会**跳过**
+    读不到或状态不可用的图，那些正是要在付费前拦下的情况。
+    """
+    limit = int(getattr(capability, "ref_image_limit", _MAX_REF_IMAGES) or _MAX_REF_IMAGES)
+    plan: list[dict] = []
+    for pos, (source, obj, state) in enumerate(
+            _ref_order(shot, assets, prev_shot, states, capability=capability)[:limit], 1):
+        if source == "prev_shot":
+            plan.append({
+                "source": "prev_shot", "asset_id": None, "shot_id": int(obj.id),
+                "status": str(getattr(obj, "image_status", "") or ""),
+                "prompt_index": pos,
+            })
+            continue
+        plan.append({
+            "source": source, "asset_id": int(obj.id),
+            "status": (str(getattr(state, "image_status", "") or "")
+                       or str(getattr(obj, "status", "") or "")),
+            "prompt_index": pos,
+        })
+    return plan
+
+
+def _apply_scene_gate(
+    shot: DramaShot, assets: dict[int, DramaAsset], *, episode=None, states=None,
+    capability=None, prev_shot=None, mode: str | None = None,
+) -> list[dict]:
+    """判一次场景闸门并把结果写进 `image_qa_json.scene_gate`（off 模式不判不写）。
+
+    返回问题列表（L0 在前）；调用方在 `block` 模式下用 `scene_gate.l0_issues()`
+    决定是否阻断。任何模式都不改出图流程之外的东西。
+    """
+    raw_mode = settings.DRAMA_SCENE_GATE_MODE if mode is None else mode
+    if not scene_gate.is_known_mode(raw_mode):
+        logger.warning("[drama] DRAMA_SCENE_GATE_MODE=%r 非法，按 off 处理", raw_mode)
+    gate_mode = scene_gate.normalize_mode(raw_mode)
+    if gate_mode == "off":
+        return []
+    plan = _ref_status_plan(shot, assets, prev_shot=prev_shot, states=states,
+                            capability=capability)
+    limit = int(getattr(capability, "ref_image_limit", _MAX_REF_IMAGES) or _MAX_REF_IMAGES)
+    candidate_count = len(_ref_order(shot, assets, prev_shot, states,
+                                     capability=capability))
+    scene_chars, other_names, character_names = _scene_context(shot, episode, assets)
+    issues = scene_gate.evaluate(
+        mode=gate_mode,
+        scene_asset_id=getattr(shot, "scene_asset_id", None),
+        scene_asset=_scene_asset_facts(shot, assets, states),
+        manifest=plan,
+        asset_ids=_int_list(jload(getattr(shot, "asset_ids_json", "[]"), [])),
+        character_names=character_names,
+        scene_characters=scene_chars,
+        scene_desc=str(getattr(shot, "scene_desc", "") or ""),
+        other_scene_names=other_names,
+        ref_limit=limit,
+        truncated=candidate_count > limit,
+    )
+    data = jload(getattr(shot, "image_qa_json", "") or "{}", {})
+    if not isinstance(data, dict):
+        data = {}
+    data["scene_gate"] = scene_gate.payload(gate_mode, issues)
+    shot.image_qa_json = jdump(data)
+    return issues
+
+
+def _prompt_version() -> str:
+    """当前图片 prompt 模板版本（落 `drama_shots.image_prompt_version`）。"""
+    from . import shot_language
+
+    return str(getattr(shot_language, "PROMPT_VERSION", "") or "")
 
 
 async def load_assets(drama_id: str) -> dict[int, DramaAsset]:
@@ -626,12 +1036,12 @@ async def generate_shot_image(
         from . import model_capabilities
 
         capability = model_capabilities.resolve_video_profile()
-        prompt = build_image_prompt(project, shot, assets, states=shot_states,
-                                    capability=capability)
         refs: list[bytes] = []
         manifest: list[dict] = []
         ref_candidates = 0
-        if image_provider is not None and image_provider.supports_ref_images():
+        supports_refs = (image_provider is not None
+                         and image_provider.supports_ref_images())
+        if supports_refs:
             ref_candidates = len(_ref_order(shot, assets, prev, shot_states,
                                             capability=capability))
             refs, manifest = await asyncio.to_thread(
@@ -639,6 +1049,24 @@ async def generate_shot_image(
                 drama_id=drama_id, aspect=aspect, prev_shot=prev, states=shot_states,
                 capability=capability,
             )
+        # W229：场景数据闸门必须在**付费提交之前**（提示词修不好数据错误）。
+        # block 模式拦 L0；warn 模式只记录；off 模式不判不写。
+        episode = await s.get(DramaEpisode, shot.episode_id)
+        gate_issues = _apply_scene_gate(
+            shot, assets, episode=episode, states=shot_states,
+            capability=capability, prev_shot=prev,
+        )
+        gate_l0 = scene_gate.l0_issues(gate_issues)
+        if gate_l0 and scene_gate.normalize_mode(settings.DRAMA_SCENE_GATE_MODE) == "block":
+            shot.image_status = "failed"
+            shot.error = ("场景闸门未通过：" + scene_gate.summarize(gate_l0))[:500]
+            await s.commit()
+            logger.warning("[drama] 场景闸门阻断 shot=%s: %s", shot_id, shot.error)
+            return
+        prompt = build_image_prompt(
+            project, shot, assets, states=shot_states, capability=capability,
+            manifest=manifest if supports_refs else [],
+        )
         # G1 分镜图前自检：L0（scene 模式 0 参考图 / 参考图坏图）阻断本镜出图
         from .script import shot_mode
         issues = precheck.check_before_image(
@@ -661,6 +1089,8 @@ async def generate_shot_image(
             f"{m.get('state_id') or 0}:{m.get('hash') or ''}" for m in manifest
         )
         shot.image_prompt = prompt          # AI 计算稿（永不写 override）
+        # W229：记下本次用的模板版本，事后查「缺陷是不是模板造成的」不用猜
+        shot.image_prompt_version = _prompt_version()
         shot.ref_manifest_json = jdump(manifest)
         shot.image_status = "pending"
         # W205：人工 override 优先；AI 稿仍留在 image_prompt，供「回到 AI 稿」
@@ -774,6 +1204,10 @@ async def generate_shot_image(
             shot = await s.get(DramaShot, shot_id)
             if shot is None:
                 return
+            # W229：质检结果覆盖 image_qa_json 时保留场景闸门结论（同一字段两段语义）
+            prior = jload(getattr(shot, "image_qa_json", "") or "{}", {})
+            if isinstance(prior, dict) and isinstance(prior.get("scene_gate"), dict):
+                qa_payload["scene_gate"] = prior["scene_gate"]
             shot.image_qa_json = jdump(qa_payload)
             if qa.status == "fail":
                 shot.image_path = str(cand_path)
@@ -947,6 +1381,48 @@ async def generate_episode_shots(
             provider_obj = get_image_provider()
         if provider_obj is not None:
             assert_image_cost_known(provider_obj, calls=len(todo))
+
+    # W229：整集批量出图前逐镜判一次场景闸门（批次内任何上游提交之前）。
+    # 闸门读的是「计划清单」而不是已加载的图片字节——付费前不读图也判得出跨空间/坏状态。
+    gate_blocked = 0
+    gate_mode = scene_gate.normalize_mode(settings.DRAMA_SCENE_GATE_MODE)
+    if gate_mode != "off" and todo:
+        from . import model_capabilities
+
+        async with factory() as s:
+            gate_assets = await load_assets(drama_id)
+            gate_states = await asset_states.load_states(drama_id)
+            gate_cap = model_capabilities.resolve_video_profile()
+            blocked_ids: set[int] = set()
+            for row in todo:
+                shot_id = int(row.id)
+                current = await s.get(DramaShot, shot_id)
+                if current is None:
+                    continue
+                shot_states = asset_states.resolve_shot_states(current, gate_states)
+                prev_row = None
+                if current.idx is not None:
+                    prev_row = (await s.execute(
+                        select(DramaShot).where(
+                            DramaShot.episode_id == current.episode_id,
+                            DramaShot.idx == int(current.idx) - 1,
+                        )
+                    )).scalar_one_or_none()
+                episode = await s.get(DramaEpisode, current.episode_id)
+                issues = _apply_scene_gate(
+                    current, gate_assets, episode=episode, states=shot_states,
+                    capability=gate_cap, prev_shot=prev_row,
+                )
+                l0 = scene_gate.l0_issues(issues)
+                if l0 and gate_mode == "block":
+                    current.image_status = "failed"
+                    current.error = ("场景闸门未通过：" + scene_gate.summarize(l0))[:500]
+                    blocked_ids.add(shot_id)
+            await s.commit()
+        if blocked_ids:
+            gate_blocked = len(blocked_ids)
+            todo = [x for x in todo if int(x.id) not in blocked_ids]
+            logger.warning("[drama] 场景闸门整批阻断 ep=%s n=%s", episode_id, gate_blocked)
     concurrency = max(1, int(settings.DRAMA_IMAGE_CONCURRENCY))
     sem = asyncio.Semaphore(concurrency)
 
@@ -971,4 +1447,5 @@ async def generate_episode_shots(
         if episode is not None:
             episode.error = None
         await s.commit()
-    return {"done": ready, "failed": failed, "blocked": blocked, "total": total}
+    return {"done": ready, "failed": failed, "blocked": blocked,
+            "total": total, "gate_blocked": gate_blocked}
