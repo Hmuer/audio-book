@@ -1174,6 +1174,25 @@ NOVEL_TTS_HOME="${NOVEL_TTS_HOME:-$HOME/.novel-tts}" \
   4xx+`code` 拒绝（`ASSET_STATE_NOT_FOUND` / `IMAGE_PROVIDER_MISSING` /
   `IMAGE_COST_UNKNOWN` / `BUDGET_EXCEEDED`）；去重靠进程内在途集合 + 数据库 pending 宽限（10 分钟）。
   记账与批量出图口径不变（`generation_accounting`，attempt 按 `asset_state` 记）。
+- **质检「始终检测、只记录不重跑」（W234）**：`DRAMA_SCENE_GATE_MODE` 的 `off` 不再等于「不检测」——
+  `off/warn/block` **三种模式都做本地检测并写入** `drama_shots.image_qa_json.scene_gate`
+  （`mode`、命中规则 `rule`、级别 `kind=L0/L1`、原因 `msg`、检测时间 `at`、当时
+  `image_prompt_version`、异常时的 `error`），单镜与整集批量都在付费前判一次；差异只在
+  「是否影响流程」：`off` 完全不拦、`warn` 只多打一条 warning 日志、`block` 拦 L0。检测自身异常
+  只记 `error`，绝不影响出图。默认值仍为 `off`。
+- **质检结果与人工稿透出（W234）**：`GET /api/drama/episodes/{ep_id}` 的每个 shot 新增只读
+  `image_qa`（解析后的 `image-qa/v1` + `scene_gate`）、`image_prompt_version`、
+  `image_prompt_override`、`image_prompt_effective`（有 override 用 override，否则 AI 稿）。
+  另新增 `GET /api/drama/episodes/{ep_id}/qa-summary`：每镜 `shot_id/idx/status/issues`
+  （分类 `scene_gate_L0 / scene_gate_L1 / image_qa_warn / image_qa_fail`，字段沿用现有
+  `rule/kind/msg` 与 `code/severity/detail`）+ 本集计数（`total_shots/shots_with_issues/各分类数`），
+  供页面做「只看有问题的镜」筛选；纯只读，不触发检测或生成。
+- **人工提示词 override（W234）**：`PUT /api/drama/shots/{shot_id}/prompt-override`
+  （body `image_prompt` / `video_prompt` / `edit_note` / `expected_version`）只写该镜的
+  `image_prompt_override` / `video_prompt_override`：未传字段保持、空串=清除回到 AI 稿；
+  ready 的图/视频按契约 A.3-3 置 `stale`（不删产物），并落一条 `shot_prompts` 内容版本
+  （`source=human`，内容=生效稿，可选 `expected_version` 并发校验）；**不触发任何自动重跑**，
+  不影响其它镜，override 只在该镜下次生成时生效。
 - **LibTV CLI 通道（参考图一致性，W71）**：`DRAMA_IMAGE_PROVIDER=libtv` 时漫剧分镜图/定妆图
   改走本地 `libtv` CLI 画布（`LIBTV_CLI_PATH`，默认 `/root/.libtv/libtv`）：
   `upload` 参考图 → `node create -t image --left ... --run`（同步到终态）→ `download` 取回；

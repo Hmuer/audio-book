@@ -54,12 +54,15 @@ def _entry(source: str, asset_id=None, status="ready", index=1) -> dict:
 
 # ------------------------------------------------------------------ 纯规则 --
 
-def test_off_mode_never_judges_even_with_every_problem():
+def test_off_mode_still_judges_every_problem():
+    """W234：off 只是「不影响流程」，检测照做（页面要能看到问题镜）。"""
     issues = scene_gate.evaluate(
-        mode="off", scene_asset_id=None, manifest=[], scene_desc="画外传来声音",
+        mode="off", scene_asset_id=None, manifest=[], scene_desc="画外传来声音，孤峰石台那边有回应",
         other_scene_names=["孤峰石台"], ref_limit=4, truncated=True,
     )
-    assert issues == []
+    rules = {i["rule"] for i in issues}
+    assert {"sg_scene_unbound", "sg_offscreen_words",
+            "sg_desc_other_scene"} <= rules
 
 
 def test_unknown_mode_falls_back_to_off():
@@ -246,9 +249,10 @@ async def test_warn_mode_records_but_still_generates(
 
 
 @pytest.mark.asyncio
-async def test_off_mode_does_not_write_gate(
+async def test_off_mode_still_writes_gate_but_does_not_block(
     _isolate_data_dir, db_session, monkeypatch,
 ):
+    """W234：off 也检测并记录；流程不受影响（照常出图、不中断）。"""
     ids = await _seed([{"idx": 1}])
     await init_db()
     prov = _Image()
@@ -257,9 +261,11 @@ async def test_off_mode_does_not_write_gate(
     await _gen(ids[1])
 
     shot = await _shot(ids[1])
-    assert prov.calls == 1
+    assert prov.calls == 1, "off 不得影响出图流程"
     qa = json.loads(shot.image_qa_json or "{}")
-    assert "scene_gate" not in qa
+    gate = qa["scene_gate"]
+    assert gate["mode"] == "off" and gate["l0_count"] >= 1
+    assert gate["issues"][0]["rule"] == "sg_scene_unbound"
 
 
 @pytest.mark.asyncio

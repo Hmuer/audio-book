@@ -1194,6 +1194,15 @@ export const api = {
       }));
   },
 
+  // ---------- 质检可见 + 人工稿（W234 契约；后端未上线时调用方按缺失降级） ----------
+  dramaEpisodeQaSummary: (epId: string) =>
+    _fetch<any>(`/api/drama/episodes/${encodeURIComponent(epId)}/qa-summary`, { method: 'GET' }),
+  /** 保存 / 清除人工稿：传 null 表示清除（后端契约：字段名 image_prompt，空串=清除、缺省=不改） */
+  dramaShotPromptOverride: (shotId: number, override: string | null) =>
+    _fetch<any>(`/api/drama/shots/${shotId}/prompt-override`, {
+      method: 'PUT', body: JSON.stringify({ image_prompt: override ?? '' }),
+    }),
+
   // ---------- 出图候选与 blocked 放行（生产接口；mock 仅自测时开） ----------
   dramaShotCandidates: (shotId: number) =>
     _qaFetch<any>(`/api/drama/shots/${shotId}/candidates`, { method: 'GET' }),

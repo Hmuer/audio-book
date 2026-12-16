@@ -1617,6 +1617,164 @@ export function defaultCandidateId(items: ShotCandidate[]): number | null {
   return (ok || items[items.length - 1]).id;
 }
 
+/* ============================ 质检结果可见 + 人工决定重跑 ============================ */
+
+export type ShotIssueKind = 'scene_l0' | 'scene_l1' | 'image_qa';
+
+export interface ShotIssue {
+  kind: ShotIssueKind;
+  /** 规则名（scene_gate.rule / image_qa.rule），缺失为空串 */
+  rule: string;
+  /** 原因原文（scene_gate.msg / image_qa.detail） */
+  text: string;
+}
+
+export interface ShotQaView {
+  /** 是否有任何问题（用于「只看有问题的镜」） */
+  hasIssue: boolean;
+  sceneL0: number;
+  sceneL1: number;
+  imageQa: number;
+  issues: ShotIssue[];
+  /** 发生时间：场景闸门 at / 图像质检 created_at */
+  gateAt: string;
+  qaAt: string;
+  /** 当时的模板版本；字段缺失为「未知」 */
+  promptVersion: string;
+  /** 后端未透出 image_qa 时为 true（界面标未知，不臆测） */
+  unknown: boolean;
+  /** 三种稿：本次实际生效 / AI 稿 / 人工稿 */
+  effective: string;
+  ai: string;
+  override: string;
+  /** 人工稿是否生效（override 非空） */
+  overrideActive: boolean;
+  /** 稿来源是否可判定（字段缺失时为未知） */
+  promptUnknown: boolean;
+}
+
+export function issueChipMeta(kind: ShotIssueKind): { label: string; tone: Tone } {
+  if (kind === 'scene_l0') return { label: '场景数据问题 L0', tone: 'bad' };
+  if (kind === 'scene_l1') return { label: '场景数据告警 L1', tone: 'warn' };
+  return { label: '图像质检告警', tone: 'warn' };
+}
+
+/** 解析单镜质检视图；字段缺失一律 unknown，不臆测 */
+export function parseShotQa(shot: Record<string, any> | null | undefined): ShotQaView {
+  const s = shot || {};
+  const qa = (s.image_qa && typeof s.image_qa === 'object') ? s.image_qa : null;
+  const gate = (qa && qa.scene_gate && typeof qa.scene_gate === 'object') ? qa.scene_gate : null;
+  const issues: ShotIssue[] = [];
+
+  for (const it of (Array.isArray(gate?.issues) ? gate!.issues : [])) {
+    const kind = String(it?.kind || '').toUpperCase() === 'L0' ? 'scene_l0' : 'scene_l1';
+    issues.push({ kind, rule: pickStr(it?.rule), text: pickStr(it?.msg) || pickStr(it?.detail) });
+  }
+  const qaIssues = Array.isArray(qa?.issues) ? qa!.issues : [];
+  for (const it of qaIssues) {
+    issues.push({ kind: 'image_qa', rule: pickStr(it?.rule) || pickStr(it?.code), text: pickStr(it?.detail) || pickStr(it?.msg) });
+  }
+
+  const sceneL0 = issues.filter(i => i.kind === 'scene_l0').length;
+  const sceneL1 = issues.filter(i => i.kind === 'scene_l1').length;
+  const imageQa = issues.filter(i => i.kind === 'image_qa').length;
+
+  const effective = pickStr(s.image_prompt_effective);
+  const ai = pickStr(s.image_prompt);
+  const override = pickStr(s.image_prompt_override);
+  const promptUnknown = !('image_prompt_effective' in s) && !('image_prompt' in s);
+
+  return {
+    hasIssue: issues.length > 0,
+    sceneL0, sceneL1, imageQa, issues,
+    gateAt: pickStr(gate?.at),
+    qaAt: pickStr(qa?.created_at),
+    promptVersion: pickStr(s.image_prompt_version) || UNKNOWN_LABEL,
+    unknown: qa == null,
+    effective: effective || ai,
+    ai,
+    override,
+    overrideActive: !!override.trim(),
+    promptUnknown,
+  };
+}
+
+export interface QaSummary {
+  total: number;
+  withIssue: number;
+  sceneL0: number;
+  sceneL1: number;
+  imageQa: number;
+  /** 有镜缺 image_qa 字段（后端未透出） */
+  unknownShots: number;
+}
+
+/** 本集概览统计：优先用后端 qa-summary，缺失时由分镜本地聚合 */
+export function qaSummaryOf(shots: Record<string, any>[] | null | undefined): QaSummary {
+  const arr = Array.isArray(shots) ? shots : [];
+  const out: QaSummary = { total: arr.length, withIssue: 0, sceneL0: 0, sceneL1: 0, imageQa: 0, unknownShots: 0 };
+  for (const s of arr) {
+    const v = parseShotQa(s);
+    if (v.unknown) out.unknownShots += 1;
+    if (v.hasIssue) out.withIssue += 1;
+    // 统计口径：按「有该类问题的镜数」计，不是问题条数
+    if (v.sceneL0 > 0) out.sceneL0 += 1;
+    if (v.sceneL1 > 0) out.sceneL1 += 1;
+    if (v.imageQa > 0) out.imageQa += 1;
+  }
+  return out;
+}
+
+/** 解析后端 qa-summary 响应；形状不认时返回 null（调用方回退本地聚合） */
+export function parseQaSummary(raw: any): QaSummary | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const n = (k: string) => { const v = Number(raw[k]); return Number.isFinite(v) ? v : null; };
+  const total = n('total') ?? n('shot_count');
+  const sceneL0 = n('scene_l0') ?? n('scene_gate_l0');
+  const sceneL1 = n('scene_l1') ?? n('scene_gate_l1');
+  const imageQa = n('image_qa') ?? n('image_qa_warn');
+  const withIssue = n('with_issue') ?? n('issue_shots');
+  if (total == null && sceneL0 == null && sceneL1 == null && imageQa == null) return null;
+  return {
+    total: total ?? 0,
+    withIssue: withIssue ?? ((sceneL0 ?? 0) + (sceneL1 ?? 0) + (imageQa ?? 0)),
+    sceneL0: sceneL0 ?? 0,
+    sceneL1: sceneL1 ?? 0,
+    imageQa: imageQa ?? 0,
+    unknownShots: n('unknown_shots') ?? 0,
+  };
+}
+
+/** 只看有问题的镜 */
+export function filterIssueShots<T>(
+  shots: T[] | null | undefined,
+  onlyIssues: boolean,
+): T[] {
+  const arr = Array.isArray(shots) ? shots : [];
+  if (!onlyIssues) return arr;
+  return arr.filter(s => parseShotQa(s as any).hasIssue);
+}
+
+export type PromptTab = 'effective' | 'ai' | 'override';
+
+/** 提示词页签：默认看「本次实际生效的稿」 */
+export function promptTabText(v: ShotQaView, tab: PromptTab): string {
+  if (tab === 'ai') return v.ai;
+  if (tab === 'override') return v.override;
+  return v.effective;
+}
+
+export function promptTabLabel(tab: PromptTab): string {
+  if (tab === 'ai') return 'AI 稿';
+  if (tab === 'override') return '人工稿';
+  return '本次生效的稿';
+}
+
+/** 单张重出二次确认文案（写明计费 / 用哪份稿 / 不影响其它镜） */
+export function shotRegenConfirm(overrideActive: boolean): string {
+  return `重出这一镜会消耗积分；用的是当前生效的提示词（${overrideActive ? '人工稿' : 'AI 稿'}）；不影响其它镜。`;
+}
+
 /* ============================ 生成 / 重新生成 文案规则 ============================ */
 
 export type GenState = 'none' | 'partial' | 'all';

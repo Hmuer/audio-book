@@ -10,6 +10,7 @@ import DramaShotChips from '@/components/DramaShotChips';
 import DramaSeasonOverview from '@/components/DramaSeasonOverview';
 import DramaInlineContent, { DramaAssetInlineBlocks, hasInlineDirty } from '@/components/DramaInlineContent';
 import DramaShotCandidates from '@/components/DramaShotCandidates';
+import DramaShotQaPanel from '@/components/DramaShotQaPanel';
 import {
   api, errToLog, getToken,
   type DramaAsset, type DramaEpisode, type DramaScene, type DramaVoiceOption, type DramaEpisodeDetail, type DramaProjectDetail,
@@ -20,7 +21,8 @@ import { formatDateTime, relativeTime } from '@/lib/time';
 import {
   STEPS, canRunStage, dramaErrInfo, episodeStatusMeta, explainConflict, fmtMoney,
   isBudgetExhausted, isShotDialogueFailed, isShotVideoReady, projectProgressPct, projectStatusMeta, shotStatusMeta,
-  batchGenActions, genStateOf, parseBlockedReason, shotsReadyRatio, singleGenAction, stageLabel,
+  batchGenActions, filterIssueShots, genStateOf, issueChipMeta, parseBlockedReason, parseQaSummary,
+  parseShotQa, qaSummaryOf, shotsReadyRatio, singleGenAction, stageLabel,
   stageReachedIndex, taskStatusMeta, toneChipStyle, videoStatusMeta,
   isProjectStage, assetKindLabel, roleTypeLabel, sourceLabel, isFieldLocked, stageActionLabel,
   GLOBAL_TABS, EPISODE_TABS, WORKSPACES, buildWorkbenchHash, resolvePromptView,
@@ -394,6 +396,23 @@ export default function DramaWorkbenchPage({ id, vol, ep, stage, globalTab }: {
   const [mobileActionOpen, setMobileActionOpen] = useState(false);
   const [lightboxShot, setLightboxShot] = useState<DramaShot | null>(null);
   const [promptOpenId, setPromptOpenId] = useState<number | null>(null);
+  // 质检：只看有问题的镜 + 行内展开的镜
+  const [onlyIssues, setOnlyIssues] = useState(false);
+  const [qaOpenId, setQaOpenId] = useState<number | null>(null);
+  const [qaSummaryApi, setQaSummaryApi] = useState<ReturnType<typeof parseQaSummary>>(null);
+
+  // 本集质检概览：优先后端 qa-summary，接口缺失时用分镜上的 image_qa 本地聚合。
+  // hook 必须放在任何提前 return 之前，所以只依赖早声明的 epId / 刷新计数。
+  const [qaReloadKey, setQaReloadKey] = useState(0);
+  useEffect(() => {
+    let on = true;
+    if (!epId) { setQaSummaryApi(null); return; }
+    api.dramaEpisodeQaSummary(epId)
+      .then((raw: any) => { if (on) setQaSummaryApi(parseQaSummary(raw)); })
+      .catch(() => { if (on) setQaSummaryApi(null); });
+    return () => { on = false; };
+  }, [epId, qaReloadKey]);
+
   // 出图候选 / blocked 放行面板：当前打开的镜
   const [candidateShot, setCandidateShot] = useState<DramaShot | null>(null);
   // 创建结果说明（画幅锁定 / 时长默认）：详情页创建后暂存，跳转过来读一次即清
@@ -1009,6 +1028,9 @@ export default function DramaWorkbenchPage({ id, vol, ep, stage, globalTab }: {
     </div>
   );
 
+  const qaSummary = qaSummaryApi || qaSummaryOf(shots as any);
+  const galleryShots = filterIssueShots(shots, onlyIssues);
+
   const tabShots = (
     <div className="space-y-4">
       <div className="glass-panel p-4 sm:p-5">
@@ -1038,6 +1060,24 @@ export default function DramaWorkbenchPage({ id, vol, ep, stage, globalTab }: {
             })()}
           </div>
         </div>
+        {/* 本集质检概览：只记录问题，由人决定是否重出（界面不提供自动重跑） */}
+        {shots.length > 0 && (
+          <div className="mt-2 pt-2 flex items-center gap-2 flex-wrap text-[11px] text-ink-600"
+            style={{ borderTop: '1px solid rgb(var(--ink-300))' }}>
+            <span>本集 {qaSummary.total} 镜</span>
+            <span>· 场景数据问题 L0 {qaSummary.sceneL0} 镜</span>
+            <span>· 场景数据告警 L1 {qaSummary.sceneL1} 镜</span>
+            <span>· 图像质检告警 {qaSummary.imageQa} 镜</span>
+            {qaSummary.unknownShots > 0 && (
+              <span className="text-ink-500">· {qaSummary.unknownShots} 镜未返回质检结果（未知）</span>
+            )}
+            <span className="flex-1" />
+            <label className="flex items-center gap-1 cursor-pointer">
+              <input type="checkbox" checked={onlyIssues} onChange={e => setOnlyIssues(e.target.checked)} />
+              只看有问题的镜
+            </label>
+          </div>
+        )}
         {!imageActive && <WarnLine text="请先在「系统 → 设置」激活图片模型，否则无法生成分镜图。" />}
         {shots.length === 0 && <div className="py-8 text-center text-[12.5px] text-ink-500">还没有分镜，请先生成剧本</div>}
       </div>
@@ -1048,7 +1088,7 @@ export default function DramaWorkbenchPage({ id, vol, ep, stage, globalTab }: {
           <div className="glass-panel p-3.5">
             <div className="text-[12px] font-semibold text-white mb-2.5">画廊</div>
             <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 gap-2.5">
-              {shots.map(s => (
+              {galleryShots.map(s => (
                 <div key={s.id} className="space-y-1">
                   <ShotImage shot={s} aspect={project.aspect_ratio} onOpen={() => setLightboxShot(s)} />
                   <div className="flex items-center justify-between gap-1">
@@ -1067,6 +1107,28 @@ export default function DramaWorkbenchPage({ id, vol, ep, stage, globalTab }: {
                       </div>
                     );
                   })()}
+                  {/* 问题标签：点击展开该镜质检与提示词 */}
+                  {(() => {
+                    const v = parseShotQa(s);
+                    if (!v.issues.length) return null;
+                    const kinds = Array.from(new Set(v.issues.map(i => i.kind)));
+                    return (
+                      <button type="button" className="flex items-center gap-1 flex-wrap text-left"
+                        onClick={() => setQaOpenId(prev => prev === s.id ? null : s.id)}>
+                        {kinds.map(k => {
+                          const meta = issueChipMeta(k);
+                          const st = toneChipStyle(meta.tone);
+                          return (
+                            <span key={k} className="chip !py-0 !px-1.5 text-[10px] !h-[18px] !leading-[18px] align-middle"
+                              style={{ background: st.background, color: st.color }}>
+                              <span className="badge-dot" style={{ backgroundColor: st.color }} />
+                              {meta.label}
+                            </span>
+                          );
+                        })}
+                      </button>
+                    );
+                  })()}
                   {/* 卡面摘要：最多 2 行，不平铺全文 */}
                   <PromptSummary text={resolvePromptView(s).sections.find(x => x.key === 'content')?.text ?? null} />
                   <div className="flex items-center gap-1">
@@ -1081,10 +1143,26 @@ export default function DramaWorkbenchPage({ id, vol, ep, stage, globalTab }: {
                       onClick={() => setCandidateShot(s)}>
                       {s.image_status === 'blocked' ? '候选/放行' : '候选'}
                     </button>
+                    <button type="button" className="btn-ghost !py-0.5 !px-1.5 text-[10.5px]"
+                      aria-expanded={qaOpenId === s.id}
+                      onClick={() => setQaOpenId(prev => prev === s.id ? null : s.id)}>
+                      {qaOpenId === s.id ? '收起质检' : '质检'}
+                    </button>
                   </div>
                 </div>
               ))}
             </div>
+            {/* 展开的质检面板（问题原因 / 提示词 / 单张重出），行内不弹窗 */}
+            {qaOpenId != null && (() => {
+              const s = shots.find(x => x.id === qaOpenId);
+              return s ? (
+                <div className="mt-3 pt-3" style={{ borderTop: '1px solid rgb(var(--ink-300))' }}>
+                  <DramaShotQaPanel shot={s as any} push={push}
+                    onReload={() => { setQaReloadKey(k => k + 1); if (epDetail) return loadEpisode(epDetail.id); }}
+                    onSaved={() => { setQaReloadKey(k => k + 1); if (epDetail) void loadEpisode(epDetail.id); }} />
+                </div>
+              ) : null;
+            })()}
             {/* 展开的 prompt 面板脱离网格，避免挤在窄列里 */}
             {promptOpenId != null && (() => {
               const s = shots.find(x => x.id === promptOpenId);

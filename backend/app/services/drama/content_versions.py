@@ -441,6 +441,51 @@ async def read_business_content(s, drama_id: str, target_type: str,
     raise ContentInvalid(f"未知 target_type：{target_type}")
 
 
+async def load_prompt_overrides_bulk(
+    s, shot_ids: list[int] | tuple[int, ...] | set[int],
+) -> dict[int, tuple[str, str]]:
+    """一次读多镜 override：{shot_id: (image_override, video_override)}（列缺失返回 {}）。"""
+    ids = sorted({int(x) for x in (shot_ids or [])})
+    if not ids:
+        return {}
+    placeholders = ",".join(str(x) for x in ids)  # 已强制 int，无注入面
+    try:
+        rows = (await s.execute(
+            text("SELECT id, image_prompt_override, video_prompt_override "
+                 f"FROM drama_shots WHERE id IN ({placeholders})"),
+        )).mappings().all()
+    except Exception:  # noqa: BLE001 列不存在时按无 override 处理
+        return {}
+    return {
+        int(r["id"]): (r["image_prompt_override"] or "",
+                       r["video_prompt_override"] or "")
+        for r in rows
+    }
+
+
+async def write_prompt_overrides(
+    s, *, shot_id: int, image_prompt: str | None, video_prompt: str | None,
+) -> tuple[str, str]:
+    """写人工 override 两列（空串 = 清除，回到 AI 稿）+ 按契约 A.3-3 把 ready 产物标 stale。
+
+    只影响该镜的**下次生成**，不会触发任何自动重跑。
+    """
+    img = str(image_prompt or "").strip()
+    vid = str(video_prompt or "").strip()
+    await s.execute(
+        text("UPDATE drama_shots SET image_prompt_override=:i, "
+             "video_prompt_override=:v WHERE id=:id"),
+        {"i": img or None, "v": vid or None, "id": int(shot_id)},
+    )
+    await mark_shot_prompts_stale(s, int(shot_id))
+    return img, vid
+
+
+async def mark_shot_prompts_stale(s, shot_id: int) -> None:
+    """契约 A.3-3：人工改提示词后，ready 的图/视频置 stale（不删产物、不自动重跑）。"""
+    await _mark_shot_prompts_stale(s, shot_id)
+
+
 async def load_prompt_overrides(s, shot_id: int) -> tuple[str, str]:
     """读人工 override（列可能尚未建：返回空串）。"""
     try:

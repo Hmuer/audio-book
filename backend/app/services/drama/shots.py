@@ -892,41 +892,53 @@ def _apply_scene_gate(
     shot: DramaShot, assets: dict[int, DramaAsset], *, episode=None, states=None,
     capability=None, prev_shot=None, mode: str | None = None,
 ) -> list[dict]:
-    """判一次场景闸门并把结果写进 `image_qa_json.scene_gate`（off 模式不判不写）。
+    """判一次场景闸门并把结果写进 `image_qa_json.scene_gate`。
 
-    返回问题列表（L0 在前）；调用方在 `block` 模式下用 `scene_gate.l0_issues()`
-    决定是否阻断。任何模式都不改出图流程之外的东西。
+    W234：**off / warn / block 三种模式都判、都写**（纯本地判断、零成本），
+    页面据此显示「哪些镜质量差」，由人决定要不要重跑；调用方只在 `block` 模式下用
+    `scene_gate.l0_issues()` 决定是否阻断。检测自身异常只记 `scene_gate.error`，
+    绝不影响出图。
     """
     raw_mode = settings.DRAMA_SCENE_GATE_MODE if mode is None else mode
     if not scene_gate.is_known_mode(raw_mode):
         logger.warning("[drama] DRAMA_SCENE_GATE_MODE=%r 非法，按 off 处理", raw_mode)
     gate_mode = scene_gate.normalize_mode(raw_mode)
-    if gate_mode == "off":
-        return []
-    plan = _ref_status_plan(shot, assets, prev_shot=prev_shot, states=states,
-                            capability=capability)
-    limit = int(getattr(capability, "ref_image_limit", _MAX_REF_IMAGES) or _MAX_REF_IMAGES)
-    candidate_count = len(_ref_order(shot, assets, prev_shot, states,
-                                     capability=capability))
-    scene_chars, other_names, character_names = _scene_context(shot, episode, assets)
-    issues = scene_gate.evaluate(
-        mode=gate_mode,
-        scene_asset_id=getattr(shot, "scene_asset_id", None),
-        scene_asset=_scene_asset_facts(shot, assets, states),
-        manifest=plan,
-        asset_ids=_int_list(jload(getattr(shot, "asset_ids_json", "[]"), [])),
-        character_names=character_names,
-        scene_characters=scene_chars,
-        scene_desc=str(getattr(shot, "scene_desc", "") or ""),
-        other_scene_names=other_names,
-        ref_limit=limit,
-        truncated=candidate_count > limit,
-    )
+    issues: list[dict] = []
+    error = ""
+    try:
+        plan = _ref_status_plan(shot, assets, prev_shot=prev_shot, states=states,
+                                capability=capability)
+        limit = int(getattr(capability, "ref_image_limit", _MAX_REF_IMAGES)
+                    or _MAX_REF_IMAGES)
+        candidate_count = len(_ref_order(shot, assets, prev_shot, states,
+                                         capability=capability))
+        scene_chars, other_names, character_names = _scene_context(shot, episode, assets)
+        issues = scene_gate.evaluate(
+            mode=gate_mode,
+            scene_asset_id=getattr(shot, "scene_asset_id", None),
+            scene_asset=_scene_asset_facts(shot, assets, states),
+            manifest=plan,
+            asset_ids=_int_list(jload(getattr(shot, "asset_ids_json", "[]"), [])),
+            character_names=character_names,
+            scene_characters=scene_chars,
+            scene_desc=str(getattr(shot, "scene_desc", "") or ""),
+            other_scene_names=other_names,
+            ref_limit=limit,
+            truncated=candidate_count > limit,
+        )
+    except Exception as e:  # noqa: BLE001 - 检测失败不得影响出图，只记错误
+        error = f"{type(e).__name__}: {e}"
+        logger.warning("[drama] 场景闸门检测异常 shot=%s: %s", shot.id, error)
     data = jload(getattr(shot, "image_qa_json", "") or "{}", {})
     if not isinstance(data, dict):
         data = {}
-    data["scene_gate"] = scene_gate.payload(gate_mode, issues)
+    data["scene_gate"] = scene_gate.payload(
+        gate_mode, issues, prompt_version=_prompt_version(), error=error,
+    )
     shot.image_qa_json = jdump(data)
+    if issues and gate_mode == "warn":
+        logger.warning("[drama] 场景闸门 warn shot=%s 命中 %s 条：%s",
+                       shot.id, len(issues), scene_gate.summarize(issues))
     return issues
 
 
@@ -1386,7 +1398,8 @@ async def generate_episode_shots(
     # 闸门读的是「计划清单」而不是已加载的图片字节——付费前不读图也判得出跨空间/坏状态。
     gate_blocked = 0
     gate_mode = scene_gate.normalize_mode(settings.DRAMA_SCENE_GATE_MODE)
-    if gate_mode != "off" and todo:
+    # W234：off 也要逐镜判一次并记录（不阻断），页面才能看到问题镜
+    if todo:
         from . import model_capabilities
 
         async with factory() as s:

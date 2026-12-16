@@ -5,11 +5,14 @@
 还把画外角色列进参考图。这类错误改 prompt 只会「把错的内容画得更精致」，
 所以付费生成之前先做一次确定性判定。
 
-模式由 `DRAMA_SCENE_GATE_MODE` 决定，**默认 off**（灰度开关由项目负责人另行报批）：
+模式由 `DRAMA_SCENE_GATE_MODE` 决定，**默认 off**（灰度开关由项目负责人另行报批）。
+W234 起**三种模式都做本地检测并记录**（纯本地、零成本），区别只在「是否影响流程」：
 
-- `off`  ：不判、不记录、零开销；
-- `warn` ：判并记录到 `drama_shots.image_qa_json.scene_gate`，任何问题都不改出图流程；
+- `off`  ：检测并记录到 `drama_shots.image_qa_json.scene_gate`，完全不影响出图（默认）；
+- `warn` ：检测并记录，流程与 off 相同，命中问题多打一条 warning 日志；
 - `block`：L0（精确事实）阻断本镜出图，L1 仍只告警。
+
+这样页面始终能看到「哪些镜有问题」，由人决定要不要重跑。
 
 判定分档（与 `services/drama/precheck.py` 同口径）：
 - **L0**：谓词精确、无歧义，放行就等于付钱画错 → block 模式下阻断；
@@ -77,7 +80,10 @@ def evaluate(
     ref_limit: int = 4,
     truncated: bool = False,
 ) -> list[dict]:
-    """判一次本镜的场景闸门，返回问题列表（[] = 通过）。off 模式直接返回 []。
+    """判一次本镜的场景闸门，返回问题列表（[] = 通过）。
+
+    W234：**任何模式都判**（off/warn/block 结果一致），mode 只由调用方决定是否阻断。
+    
 
     参数（由 `shots.py` 从真实数据算好再传，本函数不碰库）：
     - `scene_asset`：{"id","name","kind","has_image","status"}，资产不存在时传 None；
@@ -86,9 +92,6 @@ def evaluate(
     - `other_scene_names`：本项目其它已登记场景名（不含本镜绑定场景）；
     - `truncated`：参考图候选数超过上限、已被裁剪。
     """
-    if normalize_mode(mode) == "off":
-        return []
-
     issues: list[dict] = []
     manifest = list(manifest or [])
     asset_ids = list(asset_ids or [])
@@ -202,8 +205,13 @@ def l0_issues(issues: list[dict]) -> list[dict]:
     return [i for i in (issues or []) if str(i.get("kind")) == "L0"]
 
 
-def payload(mode: str, issues: list[dict]) -> dict:
-    """落库载荷（写进 `image_qa_json.scene_gate`，不新增表/列）。"""
+def payload(mode: str, issues: list[dict], *, prompt_version: str = "",
+            error: str = "") -> dict:
+    """落库载荷（写进 `image_qa_json.scene_gate`，不新增表/列）。
+
+    W234：三模式都写；`image_prompt_version` 记当时使用的模板版本，
+    检测自身异常记进 `error`（有 error 时 issues 为空，不影响出图）。
+    """
     items = list(issues or [])
     return {
         "mode": normalize_mode(mode),
@@ -211,6 +219,8 @@ def payload(mode: str, issues: list[dict]) -> dict:
         "issues": items,
         "l0_count": len(l0_issues(items)),
         "l1_count": len(items) - len(l0_issues(items)),
+        "image_prompt_version": str(prompt_version or "") or None,
+        "error": (str(error) or None),
     }
 
 

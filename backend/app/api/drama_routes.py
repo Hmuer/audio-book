@@ -148,7 +148,14 @@ def _episode_public(ep: DramaEpisode) -> dict:
     }
 
 
-def _shot_public(s: DramaShot) -> dict:
+def _shot_public(s: DramaShot, overrides: tuple[str, str] = ("", "")) -> dict:
+    """分镜公开字段。`overrides=(image_override, video_override)` 由调用方批量查好传入。
+
+    W234：新增只读 `image_qa` / `image_prompt_version` / `image_prompt_override` /
+    `image_prompt_effective`——页面据此显示质检结论与「人工稿是否生效」，不改任何旧字段。
+    """
+    image_override, _video_override = overrides
+    ai_prompt = s.image_prompt or ""
     return {
         "id": s.id, "idx": s.idx, "scene_no": s.scene_no, "scene_desc": s.scene_desc,
         "asset_ids": jload(s.asset_ids_json, []), "scene_asset_id": s.scene_asset_id,
@@ -176,6 +183,11 @@ def _shot_public(s: DramaShot) -> dict:
         "error": s.error,
         # W219：结构化 blocked 原因（新前端只认这两个字段；error 保留兼容）
         **shot_blocked_fields(s),
+        # W234：质检与提示词只读视图
+        "image_qa": jload(getattr(s, "image_qa_json", "") or "{}", {}),
+        "image_prompt_version": getattr(s, "image_prompt_version", None),
+        "image_prompt_override": image_override or "",
+        "image_prompt_effective": (image_override.strip() or ai_prompt),
     }
 
 
@@ -564,8 +576,93 @@ async def get_episode(ep_id: str, user: User = Depends(get_current_user)):
             select(DramaShot).where(DramaShot.episode_id == ep_id).order_by(DramaShot.idx)
         )).scalars().all()
         pub = _episode_public(ep)
-        pub["shots"] = [_shot_public(x) for x in shots]
+        from ..services.drama import content_versions as _cv
+
+        overrides = await _cv.load_prompt_overrides_bulk(
+            s, [int(x.id) for x in shots])
+        pub["shots"] = [_shot_public(x, overrides.get(int(x.id), ("", "")))
+                        for x in shots]
         return pub
+
+
+QA_CATEGORIES = ("scene_gate_L0", "scene_gate_L1", "image_qa_warn", "image_qa_fail")
+
+
+def _shot_qa_issues(shot: DramaShot) -> list[dict]:
+    """把一镜的两类质检结论统一成问题列表（不造新 schema：
+    `scene_gate` 用 rule/kind/msg，图像质检用 code/severity/detail）。"""
+    qa = jload(getattr(shot, "image_qa_json", "") or "{}", {})
+    if not isinstance(qa, dict):
+        qa = {}
+    issues: list[dict] = []
+    gate = qa.get("scene_gate") if isinstance(qa.get("scene_gate"), dict) else {}
+    for item in gate.get("issues") or []:
+        if not isinstance(item, dict):
+            continue
+        kind = str(item.get("kind") or "").upper()
+        issues.append({
+            "category": f"scene_gate_{kind}" if kind else "scene_gate",
+            "code": item.get("rule"),
+            "severity": kind.lower() or None,
+            "detail": item.get("msg"),
+            "rule": item.get("rule"),
+        })
+    for item in qa.get("issues") or []:
+        if not isinstance(item, dict):
+            continue
+        severity = str(item.get("severity") or "").lower()
+        if severity not in ("warn", "fail"):
+            continue
+        issues.append({
+            "category": f"image_qa_{severity}",
+            "code": item.get("code"),
+            "severity": severity,
+            "detail": item.get("detail"),
+            "rule": item.get("rule"),
+        })
+    return issues
+
+
+@router.get("/episodes/{ep_id}/qa-summary")
+async def get_episode_qa_summary(ep_id: str, user: User = Depends(get_current_user)):
+    """按集汇总质检问题（W234）：页面用 `shots_with_issues` / 分类计数做「只看有问题的镜」筛选。
+
+    只读；数据来自该镜 `image_qa_json`（`scene_gate` + `image-qa/v1`），不触发任何检测或生成。
+    类别固定为 `scene_gate_L0 / scene_gate_L1 / image_qa_warn / image_qa_fail`。
+    """
+    factory = get_session_factory()
+    async with factory() as s:
+        ep = await _get_episode_checked(s, ep_id, user)
+        shots = (await s.execute(
+            select(DramaShot).where(DramaShot.episode_id == ep_id)
+            .order_by(DramaShot.idx)
+        )).scalars().all()
+        items: list[dict] = []
+        # 分类计数按「镜」去重：同一镜有两条同类问题也只算 1 镜（页面文案是「x 镜」）
+        cat_shots: dict[str, set[int]] = {c: set() for c in QA_CATEGORIES}
+        counts = {"total_shots": len(shots), "shots_with_issues": 0,
+                  **{category: 0 for category in QA_CATEGORIES}}
+        for shot in shots:
+            issues = _shot_qa_issues(shot)
+            for item in issues:
+                category = str(item.get("category") or "")
+                if category in cat_shots:
+                    cat_shots[category].add(int(shot.id))
+            if issues:
+                counts["shots_with_issues"] += 1
+            gate = jload(getattr(shot, "image_qa_json", "") or "{}", {})
+            gate = gate.get("scene_gate") if isinstance(gate, dict) else {}
+            items.append({
+                "shot_id": int(shot.id), "idx": int(shot.idx or 0),
+                "status": shot.image_status,
+                "image_prompt_version": getattr(shot, "image_prompt_version", None),
+                "scene_gate_mode": (gate or {}).get("mode"),
+                "issues": issues,
+            })
+        for category, shot_ids in cat_shots.items():
+            counts[category] = len(shot_ids)
+        return {"episode_id": ep_id, "episode_idx": ep.idx,
+                "items": items, "counts": counts}
 
 
 @router.get("/projects/{drama_id}/assets")
@@ -1081,6 +1178,80 @@ def _visual_changed(old: DramaShot, spec: ShotPatch) -> bool:
 # =====================================================================
 # 7.6 单元重试
 # =====================================================================
+
+class PromptOverrideReq(BaseModel):
+    # None = 不修改这一项；空串 = 清除 override 回到 AI 稿
+    image_prompt: str | None = Field(default=None, max_length=8000)
+    video_prompt: str | None = Field(default=None, max_length=8000)
+    edit_note: str | None = Field(default=None, max_length=512)
+    expected_version: int | None = Field(default=None, ge=0)
+
+
+@router.put("/shots/{shot_id}/prompt-override")
+async def put_shot_prompt_override(
+    shot_id: int, req: PromptOverrideReq, user: User = Depends(get_current_user),
+):
+    """人工提示词 override 的写入口（W234）。
+
+    - 只写 `image_prompt_override` / `video_prompt_override` 两列；未传的字段保持原值，
+      传空串 = **清除 override 回到 AI 稿**；
+    - 落一条内容版本（`target_type=shot_prompts`、`source=human`、带 note），并发沿用版本机制
+      （可选 `expected_version`，不匹配 409）；
+    - ready 的图/视频按契约 A.3-3 置 `stale`（不删产物）；**不触发任何自动重跑**，
+      也不影响其它镜；override 只影响该镜下次生成。
+    """
+    from ..services.drama import content_versions as _cv
+
+    # 先补齐 override 列/版本表（幂等，事务外），避免首次写入时报缺列
+    await _cv.ensure_content_schema()
+    factory = get_session_factory()
+    async with factory() as s:
+        shot = await _get_shot_checked(s, shot_id, user)
+        current_img, current_vid = await _cv.load_prompt_overrides(s, int(shot.id))
+        new_img = (current_img if req.image_prompt is None
+                   else str(req.image_prompt).strip())
+        new_vid = (current_vid if req.video_prompt is None
+                   else str(req.video_prompt).strip())
+        try:
+            await _cv.write_prompt_overrides(
+                s, shot_id=int(shot.id), image_prompt=new_img, video_prompt=new_vid,
+            )
+            # 版本内容 = 本次修改后的**生效稿**（write_business=False：避免把 AI 稿固化成 override）
+            effective = await _cv.read_business_content(
+                s, shot.drama_id, "shot_prompts", str(shot.id),
+            )
+            result = await _cv.append_content_version(
+                s, drama_id=shot.drama_id, target_type="shot_prompts",
+                target_id=str(shot.id), content=effective, source="human",
+                expected_version=req.expected_version,
+                edit_note=(req.edit_note or "人工提示词 override"),
+                actor_user_id=user.id, locked=True, write_business=False,
+            )
+            await s.commit()
+        except _cv.ContentError as e:
+            await s.rollback()
+            detail = {"detail": str(e), "code": e.code}
+            if isinstance(e, _cv.ContentVersionConflict):
+                detail.update({
+                    "current_version": e.current_version,
+                    "current_content_hash": e.current_hash,
+                    "etag": _cv.make_etag(e.current_version, e.current_hash or ""),
+                })
+            raise HTTPException(status_code=e.status, detail=detail) from e
+        result = result or {}
+        return {
+            "shot_id": int(shot.id),
+            "image_prompt_override": new_img,
+            "video_prompt_override": new_vid,
+            "image_prompt_effective": effective.get("image_prompt", ""),
+            "video_prompt_effective": effective.get("video_prompt", ""),
+            "version": result.get("version"),
+            "content_hash": result.get("content_hash"),
+            "etag": result.get("etag"),
+            "stale": True,
+            "note": req.edit_note or "人工提示词 override",
+        }
+
 
 @router.post("/shots/{shot_id}/regenerate-image", status_code=202)
 async def regen_shot_image(shot_id: int, trigger: str = Query("manual"),
