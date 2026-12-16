@@ -361,9 +361,18 @@ function _mockSeed(type: string, id: string): _MockTarget {
   const content = type === 'shot_prompts'
     ? { image_prompt: '金殿内，沈砚着青色襕衫，立于殿中偏左，45° 侧身看向右侧考官。', video_prompt: '固定中景，机位略低于视线；缓慢抬眼，不要转向镜头。' }
     : type === 'episode_script'
-      ? { script: { title: '除名之日' }, scenes: [{ scene_no: 1, location: '宗门大殿', content: '沈砚被当众除名。' }] }
+      ? {
+        script: { atmosphere: '压抑、肃杀', beats: ['当众除名', '觉醒系统', '立誓'], hook: '系统提示音响起' },
+        scenes: [
+          { scene_no: '1-1', time: '夜', scene_asset_id: 120, characters: [111, 106], content: '沈砚被当众除名。' },
+          { scene_no: '1-2', time: '夜', scene_asset_id: 120, characters: [111], content: '林晚在殿外等他。' },
+        ],
+      }
       : type === 'episode_outline'
-        ? { title: '除名之日', logline: '沈砚被除名后觉醒系统。', outline: { beats: ['被除名', '觉醒'] } }
+        ? {
+          title: '除名之日', logline: '沈砚被除名后觉醒系统。',
+          outline: { conflict: '宗门长老逼迫', key_events: ['被除名', '觉醒'], closing_hook: '系统给出第一个任务', characters: ['沈砚', '林晚'] },
+        }
         : type === 'volume_outline'
           ? { title: '第一卷 宗门弃徒', summary: '从被除名到第一次打脸。' }
           : type === 'asset_state'

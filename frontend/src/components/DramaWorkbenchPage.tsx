@@ -21,8 +21,9 @@ import { formatDateTime, relativeTime } from '@/lib/time';
 import {
   STEPS, canRunStage, dramaErrInfo, episodeStatusMeta, explainConflict, fmtMoney,
   isBudgetExhausted, isShotDialogueFailed, isShotVideoReady, projectProgressPct, projectStatusMeta, shotStatusMeta,
-  batchGenActions, filterIssueShots, genStateOf, issueChipMeta, parseBlockedReason, parseQaSummary,
-  parseShotQa, qaSummaryOf, shotsReadyRatio, singleGenAction, stageLabel,
+  batchGenActions, cameraLabel, emotionLabel, filterIssueShots, genStateOf, issueChipMeta, parseBlockedReason,
+  parseQaSummary, parseShotQa, qaSummaryOf, shotsReadyRatio, singleGenAction, splitSceneDesc, stageLabel,
+  stepStatusText,
   stageReachedIndex, taskStatusMeta, toneChipStyle, videoStatusMeta,
   isProjectStage, assetKindLabel, roleTypeLabel, sourceLabel, isFieldLocked, stageActionLabel,
   GLOBAL_TABS, EPISODE_TABS, WORKSPACES, buildWorkbenchHash, resolvePromptView,
@@ -316,8 +317,12 @@ function ConfirmDialog({ open, title, desc, confirmText = '确认', danger, onCo
 }
 
 // ---------------- 步骤条 ----------------
-function StepBar({ episode, videoActive, hasOutline }: {
+function StepBar({ episode, videoActive, hasOutline, ctx }: {
   episode: DramaEpisode | null; videoActive: boolean; hasOutline: boolean;
+  ctx: {
+    assetsCount: number; imagedCount: number; shotsCount: number;
+    shotsImaged: number; voicedCount: number;
+  };
 }) {
   // outline 是项目级：未生成时第一步为「当前」，其余全部未完成
   const reached = stageReachedIndex(episode?.status, hasOutline);
@@ -344,12 +349,19 @@ function StepBar({ episode, videoActive, hasOutline }: {
                 <div className={`text-[10.5px] whitespace-nowrap ${state === 'active' ? 'text-white font-medium' : 'text-ink-500'}`}>
                   {s.label}
                 </div>
-                {isVideo && !videoActive && (
-                  <span className="chip !py-0.5 !px-1.5 text-[9.5px]"
-                    style={{ background: 'rgba(var(--status-muted-bg),0.14)', color: 'rgb(var(--status-muted-fg))' }}>
-                    待配置视频模型
-                  </span>
-                )}
+                {(() => {
+                  const st = stepStatusText(s.stage, { hasOutline, videoActive, ...ctx });
+                  if (state === 'done') return null;
+                  return (
+                    <span className="chip !py-0.5 !px-1.5 text-[9.5px]" title={st.hint}
+                      style={{
+                        background: state === 'active' ? 'rgba(var(--status-info-bg),0.14)' : 'rgba(var(--status-muted-bg),0.14)',
+                        color: state === 'active' ? 'rgb(var(--status-info-fg))' : 'rgb(var(--status-muted-fg))',
+                      }}>
+                      {st.label}
+                    </span>
+                  );
+                })()}
               </div>
             );
           })}
@@ -826,6 +838,7 @@ export default function DramaWorkbenchPage({ id, vol, ep, stage, globalTab }: {
           <DramaInlineContent
             targetType="episode_script" targetId={currentEp.id}
             label={`第 ${currentEp.idx} 集 · 剧本`}
+            assets={assets as any}
             push={push} onSaved={() => { void loadAll(); }} />
         </div>
       )}
@@ -836,7 +849,7 @@ export default function DramaWorkbenchPage({ id, vol, ep, stage, globalTab }: {
             <div className="text-[11px] text-ink-500 mt-0.5">
               {currentEp ? `第 ${currentEp.idx} 集` : '尚未创建集'}
               {epDetail?.duration_actual_sec ? ` · 实际时长 ${epDetail.duration_actual_sec}s` : ''}
-              {' · '}分场 {epScenes.length} · 镜数 {shots.length}
+              {' · '}镜头 {shots.length} 个（分场数见下方「分场正文」）
             </div>
           </div>
           {(() => {
@@ -876,7 +889,7 @@ export default function DramaWorkbenchPage({ id, vol, ep, stage, globalTab }: {
                 <th className="px-2.5 py-2 font-medium w-12 hidden sm:table-cell">时长</th>
                 <th className="px-2.5 py-2 font-medium w-14 hidden md:table-cell">情绪</th>
                 <th className="px-2.5 py-2 font-medium w-14 hidden md:table-cell">运镜</th>
-                <th className="px-2.5 py-2 font-medium w-12">台词</th>
+                <th className="px-2.5 py-2 font-medium w-20" title="该镜的台词条数">台词条数</th>
               </tr>
             </thead>
             <tbody>
@@ -884,12 +897,36 @@ export default function DramaWorkbenchPage({ id, vol, ep, stage, globalTab }: {
                 <tr key={s.id} className="border-b border-ink-300/40" style={{ height: 47 }}>
                   <td className="px-2.5 py-2 text-ink-500 tabular-nums">{s.idx}</td>
                   <td className="px-2.5 py-2 text-ink-500 font-mono hidden sm:table-cell">{s.scene_no || '—'}</td>
-                  <td className="px-2.5 py-2 text-ink-700 max-w-[260px] truncate" title={s.scene_desc}>{s.scene_desc}</td>
+                  <td className="px-2.5 py-2 text-ink-700 max-w-[260px]">
+                    {(() => {
+                      const d = splitSceneDesc(s.scene_desc);
+                      return (
+                        <>
+                          <div className="truncate" title={d.text}>{d.text || '—'}</div>
+                          {d.tags.length > 0 && (
+                            <div className="flex flex-wrap gap-1 mt-0.5">
+                              {d.tags.map((t, i) => (
+                                <span key={i} className="chip !py-0 !px-1 text-[9.5px] !h-[16px] !leading-[16px] align-middle"
+                                  style={{ background: 'rgb(var(--ink-200))', color: 'rgb(var(--ink-500))' }}>{t}</span>
+                              ))}
+                            </div>
+                          )}
+                        </>
+                      );
+                    })()}
+                  </td>
                   <td className="px-2.5 py-2 hidden lg:table-cell"><DramaShotChips shot={s} /></td>
                   <td className="px-2.5 py-2 text-ink-600 tabular-nums hidden sm:table-cell">{s.duration_sec}s</td>
-                  <td className="px-2.5 py-2 text-ink-600 hidden md:table-cell">{s.emotion || '—'}</td>
-                  <td className="px-2.5 py-2 text-ink-600 hidden md:table-cell">{s.camera_move || '—'}</td>
-                  <td className="px-2.5 py-2 text-ink-600 tabular-nums">{s.lines?.length || 0}</td>
+                  <td className="px-2.5 py-2 text-ink-600 hidden md:table-cell">
+                    {(() => { const e = emotionLabel(s.emotion); return <span title={e.unknown ? '未识别的枚举值' : undefined}>{e.text}</span>; })()}
+                  </td>
+                  <td className="px-2.5 py-2 text-ink-600 hidden md:table-cell">
+                    {(() => { const c = cameraLabel(s.camera_move); return <span title={c.unknown ? '未识别的枚举值' : undefined}>{c.text}</span>; })()}
+                  </td>
+                  <td className="px-2.5 py-2 text-ink-600 tabular-nums"
+                    title={(s.lines || []).map((l: any) => String(l.text || '')).filter(Boolean).join(' / ') || '该镜没有台词'}>
+                    {s.lines?.length || 0} 条
+                  </td>
                 </tr>
               ))}
             </tbody>
@@ -1528,7 +1565,14 @@ export default function DramaWorkbenchPage({ id, vol, ep, stage, globalTab }: {
 
         {workspace === 'episode' && (
           <>
-            <StepBar episode={epDetail} videoActive={videoActive} hasOutline={hasOutline} />
+            <StepBar episode={epDetail} videoActive={videoActive} hasOutline={hasOutline}
+              ctx={{
+                assetsCount: (project.assets || []).length,
+                imagedCount: (project.assets || []).filter((a: any) => a.status === 'imaged' && !!a.image_path).length,
+                shotsCount: shots.length,
+                shotsImaged: shots.filter((s: any) => s.image_status === 'ready' || s.image_status === 'stale').length,
+                voicedCount: shots.filter((s: any) => s.audio_status === 'ready').length,
+              }} />
             <div className="flex items-center gap-2 flex-wrap">
               {currentEp ? (
                 <span className="text-[11px] text-ink-500">

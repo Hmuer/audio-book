@@ -4,10 +4,10 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api, ContentApiError } from '@/lib/api';
 import { formatDateTime } from '@/lib/time';
 import {
-  buildResolveBody, collapseLabel, conflictBar, contentTypeDef, countChars, estimateRows,
-  invalidationPanel, isLongContent, lastAiWriteAt, listRows, mergeContent, nextInlineState,
-  parseConflict, parseInvalidation, parseVersionList, planSaveRetry, sourceLabelOf, staleBadge,
-  toFormValues, toneChipStyle, uncoveredEntries,
+  assetOptions, assetRefLabel, autoRows, buildResolveBody, collapseLabel, conflictBar, contentTypeDef,
+  countChars, estimateRows, invalidationPanel, isLongContent, lastAiWriteAt, listRows, mergeContent,
+  nextInlineState, normalizeLines, parseConflict, parseInvalidation, parseVersionList, planSaveRetry,
+  sourceLabelOf, staleBadge, toFormValues, toneChipStyle, uncoveredEntries,
   type ContentConflict, type ContentTypeDef, type ContentFieldDef, type InvalidationDecision,
   type InvalidationView, type InlineState,
 } from '@/lib/drama';
@@ -42,10 +42,12 @@ interface Props {
   collapseLines?: number;
   /** 外层容器类名（用于贴合所在卡片） */
   className?: string;
+  /** 已加载的资产（用于场景 / 人物引用下拉与显示名） */
+  assets?: Record<string, any>[];
 }
 
 export default function DramaInlineContent({
-  targetType, targetId, label, extraPatch, onSaved, push, collapseLines = 12, className = '',
+  targetType, targetId, label, extraPatch, onSaved, push, collapseLines = 12, className = '', assets,
 }: Props) {
   const def: ContentTypeDef | null = useMemo(() => contentTypeDef(targetType), [targetType]);
   const registryKey = `${targetType}:${targetId}`;
@@ -60,6 +62,9 @@ export default function DramaInlineContent({
   const [lists, setLists] = useState<Record<string, Record<string, any>[]>>({});
   const [originalLists, setOriginalLists] = useState<Record<string, Record<string, any>[]>>({});
   const [showAdvanced, setShowAdvanced] = useState(false);
+  // lines 字段的行列表（可增删单条）
+  const [lineRows, setLineRows] = useState<Record<string, string[]>>({});
+  const [originalLineRows, setOriginalLineRows] = useState<Record<string, string[]>>({});
   const [stale, setStale] = useState<boolean | undefined>(undefined);
   const [aiWriteAt, setAiWriteAt] = useState('');
   const [note, setNote] = useState('');
@@ -89,6 +94,13 @@ export default function DramaInlineContent({
         setValues(v); setOriginal(v);
         const l = listRows(def, content);
         setLists(l); setOriginalLists(l);
+        const rows: Record<string, string[]> = {};
+        for (const f of def.fields) {
+          if (f.kind !== 'lines') continue;
+          const raw = v[f.key] ?? '';
+          rows[f.key] = raw ? raw.split('\n') : [];
+        }
+        setLineRows(rows); setOriginalLineRows(JSON.parse(JSON.stringify(rows)));
       }
       const n = Number(raw?.version);
       setState({
@@ -121,7 +133,11 @@ export default function DramaInlineContent({
     () => Object.keys(lists).filter(k => JSON.stringify(lists[k]) !== JSON.stringify(originalLists[k] ?? [])),
     [lists, originalLists],
   );
-  const dirty = dirtyKeys.length > 0 || dirtyLists.length > 0;
+  const dirtyLines = useMemo(
+    () => Object.keys(lineRows).filter(k => JSON.stringify(lineRows[k]) !== JSON.stringify(originalLineRows[k] ?? [])),
+    [lineRows, originalLineRows],
+  );
+  const dirty = dirtyKeys.length > 0 || dirtyLists.length > 0 || dirtyLines.length > 0;
 
   /* 未保存保护：登记 + beforeunload */
   useEffect(() => { registerInlineDirty(registryKey, dirty); return () => registerInlineDirty(registryKey, false); }, [registryKey, dirty]);
@@ -139,8 +155,11 @@ export default function DramaInlineContent({
 
   const save = async (forcedVersion?: number, retried = false) => {
     if (!def || savingRef.current) return;
-    const built = mergeContent(def, values, baseContent, lists);
+    const merged: Record<string, any> = { ...values };
+    for (const k of Object.keys(lineRows)) merged[k] = lineRows[k];
+    const built = mergeContent(def, merged, baseContent, lists);
     if (!built.ok) { setFormError(built.error); return; }
+    if (built.notes?.length) setFormError(built.notes.join('；'));
     setFormError(''); setLockedHint(''); setSaving(true); savingRef.current = true;
     try {
       const resp: any = await api.dramaContentPatch(targetType, String(targetId), {
@@ -154,6 +173,7 @@ export default function DramaInlineContent({
       setOriginal({ ...values });
       setBaseContent(built.content as Record<string, any>);
       setOriginalLists(JSON.parse(JSON.stringify(lists)));
+      setOriginalLineRows(JSON.parse(JSON.stringify(lineRows)));
       setNote('');
       setConflict(null);
       setHistoryKey(k => k + 1);
@@ -192,6 +212,7 @@ export default function DramaInlineContent({
   const revert = () => {
     setValues({ ...original });
     setLists(JSON.parse(JSON.stringify(originalLists)));
+    setLineRows(JSON.parse(JSON.stringify(originalLineRows)));
     setConflict(null); setFormError('');
   };
 
@@ -268,11 +289,12 @@ export default function DramaInlineContent({
       )}
 
       {/* 字段：正文默认就是 textarea */}
-      {!loading && !loadError && def.fields.filter(f => f.kind !== 'objectList').map(f => {
+      {!loading && !loadError && def.fields.filter(f => f.kind !== 'objectList' && f.kind !== 'lines').map(f => {
         const val = values[f.key] ?? '';
         const long = isLongContent(val, collapseLines);
         const isExpanded = !!expanded[f.key];
-        const rows = estimateRows(val, f.kind === 'longtext' ? 4 : 3, f.kind === 'longtext' ? 24 : 12);
+        // 自适应：按内容行数，min 1–2 行、max 约 10 行，超出滚动
+        const rows = autoRows(val, f.kind === 'longtext' ? 2 : 1, 10);
         const collapsed = long && !isExpanded;
         return (
           <div key={f.key} className="space-y-1">
@@ -301,6 +323,8 @@ export default function DramaInlineContent({
                 className="input text-[12.5px] w-full"
                 style={{
                   minHeight: rows * 18,
+                  maxHeight: 10 * 18,
+                  overflowY: 'auto',
                   fontFamily: f.kind === 'json' ? 'var(--font-mono, monospace)' : undefined,
                 }}
                 rows={rows}
@@ -315,6 +339,49 @@ export default function DramaInlineContent({
               <button type="button" className="btn-ghost !py-0.5 !px-2 text-[10.5px]"
                 onClick={() => setExpanded(e => ({ ...e, [f.key]: false }))}>收起</button>
             )}
+          </div>
+        );
+      })}
+
+      {/* lines 字段：可增删单条的行列表（后端仍按字符串数组保存） */}
+      {!loading && !loadError && def.fields.filter(f => f.kind === 'lines').map(f => {
+        const rows = lineRows[f.key] || [];
+        const changed = dirtyLines.includes(f.key);
+        const dup = normalizeLines(rows).duplicates;
+        return (
+          <div key={f.key} className="space-y-1.5">
+            <div className="flex items-center gap-1.5 text-[11px] text-ink-500">
+              <span>{f.label}</span>
+              {f.required && <span style={{ color: 'rgb(var(--status-error-fg))' }}>*</span>}
+              <span className="text-[10.5px]">共 {rows.length} 条</span>
+              <span className="flex-1" />
+              {changed && <span className="text-[10.5px]" style={{ color: 'rgb(var(--status-warn-fg))' }}>已改动</span>}
+            </div>
+            {rows.map((row, i) => (
+              <div key={i} className="flex items-start gap-1.5">
+                <textarea className="input text-[12px] flex-1" rows={autoRows(row, 1, 6)}
+                  style={{ maxHeight: 6 * 18, overflowY: 'auto' }}
+                  value={row}
+                  onChange={e => setLineRows(prev => ({
+                    ...prev, [f.key]: (prev[f.key] || []).map((r, j) => j === i ? e.target.value : r),
+                  }))} />
+                <button type="button" className="btn-ghost !py-0.5 !px-2 text-[10.5px] shrink-0"
+                  onClick={() => setLineRows(prev => ({
+                    ...prev, [f.key]: (prev[f.key] || []).filter((_, j) => j !== i),
+                  }))}>删除</button>
+              </div>
+            ))}
+            <div className="flex items-center gap-2">
+              <button type="button" className="btn-ghost !py-0.5 !px-2 text-[10.5px]"
+                onClick={() => setLineRows(prev => ({ ...prev, [f.key]: [...(prev[f.key] || []), ''] }))}>
+                新增一条
+              </button>
+              {dup > 0 && (
+                <span className="text-[10.5px]" style={{ color: 'rgb(var(--status-warn-fg))' }}>
+                  有 {dup} 条重复，保存时会自动去重
+                </span>
+              )}
+            </div>
           </div>
         );
       })}
@@ -348,6 +415,67 @@ export default function DramaInlineContent({
                 {(f.itemFields || []).map((it: ContentFieldDef) => {
                   const val = row[it.key];
                   const text = val == null ? '' : (Array.isArray(val) ? val.join('\n') : String(val));
+
+                  // 资产引用：显示名字 + 下拉选择（按类型过滤）
+                  if (it.kind === 'assetRef' || it.kind === 'assetRefs') {
+                    const opts = assetOptions(assets, it.assetKind || '');
+                    const ids = it.kind === 'assetRefs'
+                      ? (Array.isArray(val) ? val.map(String) : (val == null || val === '' ? [] : [String(val)]))
+                      : (val == null || val === '' ? [] : [String(val)]);
+                    const ref = it.kind === 'assetRef' ? assetRefLabel(assets, val) : null;
+                    return (
+                      <div key={it.key} className="space-y-0.5">
+                        <div className="text-[10.5px] text-ink-500">{it.label}</div>
+                        {it.kind === 'assetRef' ? (
+                          <select className="input text-[12px] w-full" value={ids[0] ?? ''}
+                            onChange={e => setLists(prev => ({
+                              ...prev,
+                              [f.key]: (prev[f.key] || []).map((r, j) => j === i
+                                ? { ...r, [it.key]: e.target.value === '' ? null : Number(e.target.value) } : r),
+                            }))}>
+                            <option value="">未选</option>
+                            {opts.map(o => <option key={o.id} value={o.id}>{o.name}</option>)}
+                            {!ref?.known && !ref?.empty && (
+                              <option value={ids[0]}>{`#${ids[0]}（未加载到的资产）`}</option>
+                            )}
+                          </select>
+                        ) : (
+                          <div className="flex flex-wrap gap-2">
+                            {opts.length === 0 && (
+                              <span className="text-[10.5px] text-ink-500">没有可选的{it.assetKind === 'character' ? '角色' : '资产'}</span>
+                            )}
+                            {opts.map(o => {
+                              const on = ids.includes(String(o.id));
+                              return (
+                                <label key={o.id} className="flex items-center gap-1 text-[11px] text-ink-600">
+                                  <input type="checkbox" checked={on}
+                                    onChange={e => setLists(prev => ({
+                                      ...prev,
+                                      [f.key]: (prev[f.key] || []).map((r, j) => {
+                                        if (j !== i) return r;
+                                        const cur = Array.isArray(r[it.key]) ? r[it.key].map(String) : [];
+                                        const next = e.target.checked
+                                          ? Array.from(new Set([...cur, String(o.id)]))
+                                          : cur.filter((x: string) => x !== String(o.id));
+                                        return { ...r, [it.key]: next.map(Number) };
+                                      }),
+                                    }))} />
+                                  {o.name}
+                                </label>
+                              );
+                            })}
+                            {ids.filter(x => !opts.some(o => String(o.id) === x)).map(x => (
+                              <span key={x} className="text-[10.5px] text-ink-500">#{x}（未加载到的资产）</span>
+                            ))}
+                          </div>
+                        )}
+                        {it.kind === 'assetRef' && !ref?.empty && (
+                          <div className="text-[10px] text-ink-500">ID {ids[0]}</div>
+                        )}
+                      </div>
+                    );
+                  }
+
                   return (
                     <div key={it.key} className="space-y-0.5">
                       <div className="text-[10.5px] text-ink-500">{it.label}</div>

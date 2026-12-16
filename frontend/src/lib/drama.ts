@@ -951,14 +951,20 @@ export type ContentTargetType =
 export interface ContentFieldDef {
   key: string;
   label: string;
-  /** text=单行；longtext=多行；lines=每行一项（string[]）；json=对象/数组 JSON；objectList=对象数组（逐项字段化） */
-  kind: 'text' | 'longtext' | 'lines' | 'json' | 'objectList';
+  /**
+   * text=单行；longtext=多行；lines=每行一项（string[]，行列表编辑器）；
+   * json=对象/数组 JSON；objectList=对象数组（逐项字段化）；
+   * assetRef=单个资产引用（下拉）；assetRefs=多个资产引用（多选）
+   */
+  kind: 'text' | 'longtext' | 'lines' | 'json' | 'objectList' | 'assetRef' | 'assetRefs';
   required: boolean;
   hint?: string;
   /** 字段在 content 里的路径；缺省为 [key]（如 ['desc','locked_prompt']、['voice','voice_id']） */
   path?: string[];
   /** kind='objectList' 时每一项的字段定义 */
   itemFields?: ContentFieldDef[];
+  /** assetRef / assetRefs：可选资产类型（scene / character） */
+  assetKind?: string;
 }
 
 export interface ContentTypeDef {
@@ -1044,7 +1050,6 @@ export const CONTENT_TYPES: ContentTypeDef[] = [
     type: 'episode_script', label: '剧本',
     requiredKeys: ['script', 'scenes'],
     fields: [
-      { key: 'script.title', label: '本集标题', kind: 'text', required: false, path: ['script', 'title'] },
       { key: 'script.atmosphere', label: '核心氛围', kind: 'longtext', required: false, path: ['script', 'atmosphere'] },
       { key: 'script.beats', label: '节拍', kind: 'lines', required: false, path: ['script', 'beats'], hint: '每行一条' },
       { key: 'script.hook', label: '本集钩子', kind: 'longtext', required: false, path: ['script', 'hook'] },
@@ -1055,8 +1060,8 @@ export const CONTENT_TYPES: ContentTypeDef[] = [
         itemFields: [
           { key: 'scene_no', label: '场号', kind: 'text', required: false },
           { key: 'time', label: '时间', kind: 'text', required: false },
-          { key: 'scene_asset_id', label: '场景资产 ID', kind: 'text', required: false },
-          { key: 'characters', label: '出场人物（资产 ID）', kind: 'lines', required: false, hint: '每行一个 ID' },
+          { key: 'scene_asset_id', label: '场景', kind: 'assetRef', required: false, assetKind: 'scene' },
+          { key: 'characters', label: '出场人物', kind: 'assetRefs', required: false, assetKind: 'character' },
           { key: 'content', label: '正文', kind: 'longtext', required: false },
         ],
       },
@@ -1271,23 +1276,40 @@ export function mergeContent(
   values: Record<string, string>,
   base: Record<string, any> | null | undefined,
   lists?: Record<string, Record<string, any>[]>,
-): { ok: true; content: Record<string, unknown> } | { ok: false; error: string } {
+): { ok: true; content: Record<string, unknown>; notes?: string[] } | { ok: false; error: string } {
   const content: any = deepClone(base || {});
+  const notes: string[] = [];
   for (const f of def.fields) {
     const path = fieldPath(f);
     if (f.kind === 'objectList') {
       const rows = (lists && lists[f.key]) || [];
       if (f.required && rows.length === 0) return { ok: false, error: `「${f.label}」至少需要 1 项` };
       // 列表项：只覆盖 itemFields 里声明的键，项内未知键保留
-      const merged = rows.map(row => {
+      const merged = rows.map((row, idx) => {
         const next: any = { ...(row || {}) };
         for (const it of f.itemFields || []) {
-          const raw = String(next[it.key] ?? '').trim();
-          if (it.kind === 'lines') next[it.key] = raw ? raw.split('\n').map(x => x.trim()).filter(Boolean) : [];
-          else if (it.kind === 'json') {
+          const cur = next[it.key];
+          if (it.kind === 'assetRef') {
+            const v = String(cur ?? '').trim();
+            next[it.key] = v === '' ? null : (Number.isFinite(Number(v)) ? Number(v) : v);
+            continue;
+          }
+          if (it.kind === 'assetRefs') {
+            const arr = Array.isArray(cur) ? cur : (cur == null || cur === '' ? [] : [cur]);
+            next[it.key] = Array.from(new Set(arr.map((x: any) => String(x).trim()).filter(Boolean)))
+              .map((x: string) => (Number.isFinite(Number(x)) ? Number(x) : x));
+            continue;
+          }
+          const raw = String(cur ?? '').trim();
+          if (it.kind === 'lines') {
+            const src = Array.isArray(cur) ? cur.map(String) : raw.split('\n');
+            const norm = normalizeLines(src);
+            if (norm.duplicates) notes.push(`「${f.label}」第 ${idx + 1} 项的「${it.label}」有 ${norm.duplicates} 条重复已去重`);
+            next[it.key] = norm.items;
+          } else if (it.kind === 'json') {
             if (!raw) { next[it.key] = {}; continue; }
             const err = jsonParseError(raw);
-            if (err) return { __error: `「${f.label}」第 ${rows.indexOf(row) + 1} 项的「${it.label}」${err}` };
+            if (err) return { __error: `「${f.label}」第 ${idx + 1} 项的「${it.label}」${err}` };
             next[it.key] = JSON.parse(raw);
           } else next[it.key] = raw;
         }
@@ -1300,7 +1322,16 @@ export function mergeContent(
     }
     const raw = (values[f.key] ?? '').trim();
     if (f.kind === 'lines') {
-      setPath(content, path, raw ? raw.split('\n').map(x => x.trim()).filter(Boolean) : []);
+      const src = Array.isArray((values as any)[f.key]) ? (values as any)[f.key] : raw.split('\n');
+      const norm = normalizeLines(src);
+      if (norm.duplicates) notes.push(`「${f.label}」有 ${norm.duplicates} 条重复已去重`);
+      setPath(content, path, norm.items);
+    } else if (f.kind === 'assetRef') {
+      setPath(content, path, raw === '' ? null : (Number.isFinite(Number(raw)) ? Number(raw) : raw));
+    } else if (f.kind === 'assetRefs') {
+      const src = Array.isArray((values as any)[f.key]) ? (values as any)[f.key] : raw.split('\n');
+      const ids = Array.from(new Set((src as any[]).map((x: any) => String(x).trim()).filter(Boolean)));
+      setPath(content, path, ids.map((x: string) => (Number.isFinite(Number(x)) ? Number(x) : x)));
     } else if (f.kind === 'json') {
       if (!raw) {
         if (f.required) return { ok: false, error: `「${f.label}」必填` };
@@ -1325,7 +1356,7 @@ export function mergeContent(
       content[k] = k === 'scenes' || k === 'selling_points' ? [] : (k === 'profile' || k === 'desc' || k === 'overrides' || k === 'script' || k === 'outline' ? {} : '');
     }
   }
-  return { ok: true, content };
+  return notes.length ? { ok: true, content, notes } : { ok: true, content };
 }
 
 /* ---------- 冲突（409，契约 B.3） ---------- */
@@ -1615,6 +1646,141 @@ export function defaultCandidateId(items: ShotCandidate[]): number | null {
   if (selected) return selected.id;
   const ok = [...items].reverse().find(c => c.qaStatus === 'pass' || c.qaStatus === 'ok');
   return (ok || items[items.length - 1]).id;
+}
+
+/* ============================ 枚举翻译 / 描述清洗 / 资产名 / 步骤状态 ============================ */
+
+/** 情绪枚举 → 中文（对齐后端 prompts.EMOTION_MAP） */
+export const EMOTION_LABEL: Record<string, string> = {
+  calm: '平静', happy: '喜悦', sad: '悲伤', angry: '愤怒',
+  fearful: '恐惧', surprised: '惊讶', disgusted: '厌恶', tense: '紧张',
+};
+
+/** 运镜枚举 → 中文（对齐后端 prompts.CAMERA_MAP） */
+export const CAMERA_LABEL: Record<string, string> = {
+  static: '固定', push_in: '推近', pull_out: '拉远',
+  pan: '横移', tilt: '俯仰', shake: '晃动',
+};
+
+function normEnum(raw: unknown): string {
+  return String(raw ?? '').trim().toLowerCase().replace(/[\s-]+/g, '_');
+}
+
+/** 枚举 → 中文；无法映射时原样显示并标 unknown，不吞掉 */
+export function enumLabel(map: Record<string, string>, raw: unknown): { text: string; unknown: boolean } {
+  const key = normEnum(raw);
+  if (!key) return { text: '—', unknown: false };
+  const hit = map[key];
+  return hit ? { text: hit, unknown: false } : { text: `${String(raw)}（unknown）`, unknown: true };
+}
+
+export function emotionLabel(raw: unknown) { return enumLabel(EMOTION_LABEL, raw); }
+export function cameraLabel(raw: unknown) { return enumLabel(CAMERA_LABEL, raw); }
+
+/**
+ * 画面描述清洗：把【本场开场镜|0-30秒|中景|旧数据回退…】这类技术标记从正文里摘出来，
+ * 单独成标签，正文只留给人读的内容。
+ */
+export function splitSceneDesc(desc: unknown): { text: string; tags: string[] } {
+  const raw = typeof desc === 'string' ? desc : '';
+  const tags: string[] = [];
+  const text = raw.replace(/【[^】]*】/g, (m) => {
+    const inner = m.slice(1, -1);
+    for (const part of inner.split('|')) {
+      const t = part.trim();
+      if (t) tags.push(t);
+    }
+    return '';
+  }).replace(/\s{2,}/g, ' ').trim();
+  return { text, tags };
+}
+
+/** 资产引用 → 显示名；找不到时显示「未选」或原始 ID */
+export function assetRefLabel(
+  assets: Record<string, any>[] | null | undefined,
+  id: unknown,
+): { text: string; known: boolean; empty: boolean } {
+  const raw = String(id ?? '').trim();
+  if (!raw || raw === '0') return { text: '未选', known: false, empty: true };
+  const hit = (assets || []).find(a => String(a?.id) === raw);
+  return hit
+    ? { text: String(hit.name || `#${raw}`), known: true, empty: false }
+    : { text: `#${raw}`, known: false, empty: false };
+}
+
+/** 按类型筛可选资产（场景只能选 scene、人物只能选 character） */
+export function assetOptions(
+  assets: Record<string, any>[] | null | undefined,
+  kind: string,
+): { id: number; name: string }[] {
+  return (assets || [])
+    .filter(a => String(a?.kind || '') === kind)
+    .map(a => ({ id: Number(a.id), name: String(a.name || `#${a.id}`) }));
+}
+
+/** lines 字段规范化：去空行、去首尾空白、去重；返回重复条数供提示 */
+export function normalizeLines(rows: string[] | null | undefined): { items: string[]; duplicates: number } {
+  const seen = new Set<string>();
+  const items: string[] = [];
+  let duplicates = 0;
+  for (const r of rows || []) {
+    const t = String(r ?? '').trim();
+    if (!t) continue;
+    if (seen.has(t)) { duplicates += 1; continue; }
+    seen.add(t); items.push(t);
+  }
+  return { items, duplicates };
+}
+
+/** 字段框自适应行数：min 1–2 行、max 约 10 行，超出滚动 */
+export function autoRows(text: unknown, min = 2, max = 10, charsPerLine = 42): number {
+  const t = typeof text === 'string' ? text : '';
+  if (!t) return min;
+  const lines = t.split('\n').reduce((n, line) => n + Math.max(1, Math.ceil(line.length / charsPerLine)), 0);
+  return Math.max(min, Math.min(max, lines));
+}
+
+/** 步骤条状态文案：能表达真实状态 + 悬浮提示「缺什么才能进入下一步」 */
+export function stepStatusText(stage: string, ctx: {
+  hasOutline: boolean;
+  assetsCount: number;
+  imagedCount: number;
+  shotsCount: number;
+  shotsImaged: number;
+  voicedCount: number;
+  videoActive: boolean;
+}): { label: string; hint: string } {
+  switch (stage) {
+    case 'outline':
+      return ctx.hasOutline
+        ? { label: '已完成', hint: '大纲与设定已生成' }
+        : { label: '待生成', hint: '缺：大纲与设定（生成后才能出剧本）' };
+    case 'script':
+      return ctx.shotsCount > 0
+        ? { label: '已完成', hint: `已有 ${ctx.shotsCount} 个镜头` }
+        : { label: ctx.hasOutline ? '待生成' : '未开始', hint: ctx.hasOutline ? '缺：本集剧本与分镜' : '先完成大纲与设定' };
+    case 'assets':
+      if (ctx.assetsCount === 0) return { label: '待生成设定', hint: '缺：角色 / 场景 / 道具设定' };
+      return ctx.imagedCount >= ctx.assetsCount
+        ? { label: '已完成', hint: `${ctx.assetsCount} 个资产都已出图` }
+        : { label: '待出图', hint: `缺：${ctx.assetsCount - ctx.imagedCount} 个资产还没出定妆图` };
+    case 'shots':
+      if (ctx.shotsCount === 0) return { label: '未开始', hint: '先完成剧本与分镜' };
+      return ctx.shotsImaged >= ctx.shotsCount
+        ? { label: '已完成', hint: `${ctx.shotsCount} 镜都已出图` }
+        : { label: '待出图', hint: `缺：${ctx.shotsCount - ctx.shotsImaged} 镜还没出图` };
+    case 'tts':
+      return ctx.shotsCount === 0
+        ? { label: '未开始', hint: '先完成分镜' }
+        : ctx.voicedCount >= ctx.shotsCount
+          ? { label: '已完成', hint: `${ctx.shotsCount} 镜都已配音` }
+          : { label: '待配音', hint: `缺：${ctx.shotsCount - ctx.voicedCount} 镜还没配音` };
+    case 'video':
+      if (!ctx.videoActive) return { label: '待配置视频模型', hint: '缺：激活视频模型' };
+      return { label: '待生成', hint: '缺：本集视频' };
+    default:
+      return { label: '待合成', hint: '缺：成片合成' };
+  }
 }
 
 /* ============================ 质检结果可见 + 人工决定重跑 ============================ */
