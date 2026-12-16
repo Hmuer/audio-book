@@ -1370,12 +1370,14 @@ async def persist_script(
         episode.status = "scripted"
         episode.text_status = "scripted"
         episode.error = None
-        # 整批替换旧镜：先删后 flush，释放 (episode_id, idx) 唯一索引
+        # 整批替换旧镜：先删后 flush，释放 (episode_id, idx) 唯一索引。
+        # W241：同时清掉从属的候选图行与 shot_prompts 版本，防自增 id 复用后串历史。
         old = (await s.execute(
             select(DramaShot).where(DramaShot.episode_id == episode_id)
         )).scalars().all()
-        for shot in old:
-            await s.delete(shot)
+        from .shots import delete_shots_cascade
+
+        await delete_shots_cascade(s, [int(x.id) for x in old])
         await s.flush()
         scene_chars: dict[str, set[int]] = {}
         scene_chars_by_asset: dict[int, set[int]] = {}

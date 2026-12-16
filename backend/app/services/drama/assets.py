@@ -32,6 +32,7 @@ from .generation_accounting import next_attempt, record_media_generation
 from .util import fit_image_to, stable_hash
 from . import asset_states
 from . import voice_casting
+from .freeze import ensure_project_writable
 
 logger = logging.getLogger(__name__)
 
@@ -258,6 +259,11 @@ def end_asset_run(asset_id: int, state_key: str) -> None:
     _RUNNING_ASSET_STATES.discard(asset_run_key(asset_id, state_key))
 
 
+def asset_run_active(asset_id: int, state_key: str) -> bool:
+    """该状态当前是否在本进程内出图（只读查询，供「无图但在途」的接口判定用）。"""
+    return asset_run_key(asset_id, state_key) in _RUNNING_ASSET_STATES
+
+
 async def asset_run_in_flight(
     s, asset_id: int, state_key: str, *,
     grace_seconds: float = _ASSET_RUNNING_GRACE_SECONDS,
@@ -315,6 +321,8 @@ async def generate_asset_image(
 
     factory = get_session_factory()
     async with factory() as s:
+        # W246：冻结守卫（单张/单状态定妆图）
+        await ensure_project_writable(s, drama_id, "资产定妆图生成")
         asset = await s.get(DramaAsset, asset_id)
         if asset is None:
             return
@@ -438,6 +446,8 @@ async def generate_episode_assets(
     """`assets` 阶段：为角色/场景/道具出定妆图（跳过已有图）+ 角色音色推荐。"""
     factory = get_session_factory()
     async with factory() as s:
+        # W246：冻结守卫（批量资产出图）
+        await ensure_project_writable(s, drama_id, "资产定妆图批量生成")
         rows = (await s.execute(
             select(DramaAsset).where(DramaAsset.drama_id == drama_id)
         )).scalars().all()

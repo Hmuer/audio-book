@@ -31,10 +31,20 @@ def _enable_inspiration(monkeypatch):
     monkeypatch.setattr(cfgmod.settings, "INSPIRATION_ENABLED", True)
 
 
+_TITLE_POOL = (
+    "玄幻宗门系统新书登榜",
+    "都市复仇打脸短剧破亿",
+    "悬疑凶案单元剧口碑走高",
+    "玄幻升级流新作霸榜",
+)
+
+
 def _signals(n=4, sid_prefix="a1b2c3d4"):
+    """多题材信号：保证 build_cells 至少聚出 3 个不同题材/引擎的格子。"""
     return [
         Signal(
-            sid=f"s{i}_{sid_prefix}{i:02d}", title=f"玄幻题材信号{i}", url=f"https://a.com/{sid_prefix}/{i}",
+            sid=f"s{i}_{sid_prefix}{i:02d}", title=_TITLE_POOL[i % len(_TITLE_POOL)],
+            url=f"https://a.com/{sid_prefix}/{i}",
             excerpt=f"摘录{i}" * 30, source_id=i + 1, source_name=f"src{i + 1}",
             source_type="rss", weight=1.0, published=NOW, fetched_at=NOW,
         )
@@ -63,13 +73,15 @@ async def _seed_sources(session, n=4):
 
 
 async def _seed_run(session, run_id="run_pipe", *, trigger="manual", status="running",
-                    started_at=None, regenerate_from=None, created_at=None):
+                    started_at=None, regenerate_from=None, created_at=None,
+                    regenerate_reason=None):
     now = started_at or datetime.now(UTC).replace(tzinfo=None)
     session.add(InspirationRun(
         id=run_id, run_date=date(2026, 12, 6), trigger=trigger, status=status,
         stage="collect" if status == "running" else "failed", progress=0,
         started_at=now, created_at=created_at or now, log_tail="",
         regenerate_from_item_id=regenerate_from,
+        regenerate_reason=regenerate_reason,
     ))
     await session.commit()
 
@@ -98,9 +110,9 @@ async def test_run_pipeline_end_to_end(_isolate_data_dir, db_session, monkeypatc
         assert run.signals_after_dedupe == 4
         assert run.finished_at is not None
 
-        # 阶段耗时：五个阶段都有毫秒级耗时
+        # 阶段耗时：六个阶段都有毫秒级耗时（W248 新增 tagging）
         timings = json.loads(run.stage_timings_json)
-        assert set(timings) == {"collect", "dedupe", "score", "distill", "persist"}
+        assert set(timings) == {"collect", "dedupe", "tagging", "score", "distill", "persist"}
         for stage, v in timings.items():
             assert isinstance(v["elapsed_ms"], int) and v["elapsed_ms"] >= 0, stage
 
@@ -122,10 +134,17 @@ async def test_run_pipeline_end_to_end(_isolate_data_dir, db_session, monkeypatc
         assert 1500 <= novel_payload["words_per_chapter"] <= 4000
         assert len(json.loads(item.novel_payload_json)["theme"]) >= 200
 
+        items = (await s.execute(select(InspirationItem).order_by(InspirationItem.id)
+        )).scalars().all()
+        assert len(items) == 3, "items_per_run=3 应落 3 条可见条目"
+        assert len({i.genre_major for i in items}) == 3, "同轮每题材 ≤1"
+        cells = json.loads(run.query_plan_json)
+        assert len(cells.get("queries", [])) == 3
+
         rows = (await s.execute(select(InspirationItemSource).where(
             InspirationItemSource.item_id == item_id).order_by(InspirationItemSource.sort_order)
         )).scalars().all()
-        assert len(rows) >= 3, "至少 3 条来源证据"
+        assert len(rows) >= 2, "格子内信号都应落成来源证据"
         assert all(len(r.excerpt) <= 300 for r in rows)
         assert rows[0].sort_order == 0
 
@@ -248,7 +267,7 @@ async def test_topic_dedupe_blocks_repeat(_isolate_data_dir, db_session, monkeyp
     assert "重复" in str(ei.value)
 
     async with get_session_factory()() as s:
-        assert len((await s.execute(select(InspirationItem))).scalars().all()) == 1
+        assert len((await s.execute(select(InspirationItem))).scalars().all()) == 3
 
 
 @pytest.mark.asyncio
@@ -259,7 +278,8 @@ async def test_regenerate_supersedes_old_item(_isolate_data_dir, db_session, mon
 
     await _seed_run(db_session, "run_1")
     old_id = await pipeline.run_pipeline("run_1", None)
-    await _seed_run(db_session, "run_2", regenerate_from=old_id)
+    await _seed_run(db_session, "run_2", regenerate_from=old_id,
+                    regenerate_reason="人工重做")
     # 重新生成允许同主题（旧条目会被替代）：临时放宽主题去重
     monkeypatch.setattr(pipeline, "_topic_dedupe_keys", _no_keys)
     new_id = await pipeline.run_pipeline("run_2", None)

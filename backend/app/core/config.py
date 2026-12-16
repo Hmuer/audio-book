@@ -478,9 +478,12 @@ class Settings(BaseSettings):
     # 「灵感」功能（inspiration）—— 每日选题情报，见 docs/inspiration-ps.md §5.7
     # =====================================================================
     INSPIRATION_ENABLED: bool = True  # 总开关；关闭后不自动运行，手动也禁用
+    # W250 原创闸门总开关（默认开；关掉后 create_project 不做原创拦截，仅测试/应急用）
+    ORIGINALITY_GATE_ENABLED: bool = True
     INSPIRATION_DAILY_TIME: str = "05:00"  # 每日运行时间 HH:MM（非法回退 05:00 并告警）
     INSPIRATION_TIMEZONE: str = "Asia/Shanghai"  # 调度时区（非法回退 Asia/Shanghai 并告警）
-    INSPIRATION_ITEMS_PER_RUN: int = 1  # 每次生成条数（本期固定 1）
+    INSPIRATION_ITEMS_PER_RUN: int = 3  # 每次生成条数（同轮每题材/每引擎最多 1 条）
+    INSPIRATION_TARGET_SIGNALS: int = 60  # 单轮目标信号数；单源配额 = ceil(目标/启用源数)
     INSPIRATION_DEDUPE_DAYS: int = 30  # 主题去重窗口（天）
     INSPIRATION_SIGNAL_WINDOW_HOURS: int = 72  # 信号时间窗口（小时）
     INSPIRATION_MAX_SIGNALS: int = 200  # 单次最多处理信号数

@@ -6,10 +6,10 @@ import difflib
 import logging
 
 from ...ai.base import BaseLLMProvider
-from .constants import AUDIENCES, NOVEL_GENRES, RECOMMENDED_TYPES, genre_hint
+from .constants import AUDIENCES, NOVEL_GENRES, RECOMMENDED_TYPES
+from .profile import DemandCell, assert_no_title_leak, normalize_text
 from .prompts import DISTILL_SYSTEM, render_distill_prompt, render_genre_map
-from .score import _signal_public
-from .types import DistilledInspiration, InspirationError, TopicCluster
+from .types import DistilledInspiration, InspirationError
 
 logger = logging.getLogger(__name__)
 
@@ -28,11 +28,7 @@ def _normalize_genre(d: DistilledInspiration) -> None:
     """
     major = (d.genre_major or "").strip()
     if major not in NOVEL_GENRES:
-        text = " ".join([
-            d.title or "", d.theme or "", d.logline or "", d.hook or "",
-        ])
-        hint = genre_hint(text)
-        fixed_major = hint or next(iter(NOVEL_GENRES))
+        fixed_major = next(iter(NOVEL_GENRES))
         logger.warning(
             "[inspiration] 一级题材 %r 非法，修正为 %r", d.genre_major, fixed_major,
         )
@@ -50,8 +46,12 @@ def _normalize_genre(d: DistilledInspiration) -> None:
         d.genre_minor = fixed_minor
 
 
-def validate_distilled(d: DistilledInspiration, cluster: TopicCluster) -> None:
-    """校验提炼结果，非法则抛 InspirationError（触发重试）。"""
+def validate_distilled(d: DistilledInspiration, *, cell: DemandCell) -> None:
+    """校验提炼结果，非法则抛 InspirationError（触发重试）。
+
+    W248：题材/受众由需求格强制（保证同轮题材唯一），模型只负责创意内容；
+    证据（source_ids）由代码从格子内信号回填，模型写什么都不会落库。
+    """
     audience = (d.audience or "").strip()
     if audience not in AUDIENCES:
         raise InspirationError(f"audience 非法：{audience or '（空）'}")
@@ -60,19 +60,27 @@ def validate_distilled(d: DistilledInspiration, cluster: TopicCluster) -> None:
     if rec not in RECOMMENDED_TYPES:
         raise InspirationError(f"recommended_type 非法：{rec or '（空）'}")
 
+    if cell.genre_major in NOVEL_GENRES:
+        d.genre_major = cell.genre_major
     _normalize_genre(d)
+    if cell.audience in AUDIENCES:
+        d.audience = cell.audience
 
     if not (d.title or "").strip():
         raise InspirationError("title 为空")
     if not (d.theme or "").strip():
         raise InspirationError("theme 为空")
 
-    # source_ids 必须引用簇内信号（防编造），至少 1 条；不再要求来源数量下限
-    valid_sids = {s.sid for s in cluster.signals}
-    cited = [str(x) for x in (d.source_ids or []) if str(x) in valid_sids]
-    if not cited:
-        raise InspirationError("source_ids 未引用任何簇内信号")
-    d.source_ids = cited
+    # 原创闸门（轻量）：生成的标题不得等于任何输入信号标题（输入本来就没标题，
+    # 仍相等说明模型背出了训练语料里的书名/复述了采集数据）
+    norm_title = normalize_text(d.title)
+    for sig in cell.signals:
+        if norm_title and norm_title == normalize_text(sig.title):
+            raise InspirationError("title 与采集信号标题完全相同，疑似复述，非原创")
+
+    # 证据由代码回填：只引用格子内真实信号，上限 20 条
+    valid_sids = [s.sid for s in cell.signals]
+    d.source_ids = valid_sids[:20]
 
     # novel_payload.theme 必须 200–4000 字
     # 注意：novel_payload.theme 是「小说主题正文」（完整段落），
@@ -334,8 +342,18 @@ def _apply_inference_flags(
     )
 
 
+def _empty_cell_view() -> dict:
+    """空格子视图：用于扣除静态模板/题材库自带的文本，避免误报标题泄漏。"""
+    return {
+        "id": "", "genre_major": "", "tags": [], "audience": "",
+        "audience_channel": "", "story_engine": "",
+        "count": 0, "source_count": 0, "avg_heat_percentile": 0.0,
+        "new_ratio": 0.0, "votes_sum": 0, "queries": [], "newness_mix": {},
+    }
+
+
 async def distill(
-    cluster: TopicCluster,
+    cell: DemandCell,
     llm: BaseLLMProvider,
     *,
     model: str | None = None,
@@ -343,14 +361,21 @@ async def distill(
 ) -> DistilledInspiration:
     """LLM 提炼（硬校验失败重试 2 次，指数退避 2s/8s）。
 
+    W248：输入是需求格画像（无标题/简介/链接）；渲染后先做标题零泄漏扫描。
     W79 追加一道「尺度是否按内容推断」的自检：命中占位符/整组旧默认/越界/缺少
     inference_notes 时，**前几次**照常重试；最后一次仍不合格就放行但标记
     `inference_missing`（不把占位符落库，也不因一个数字废掉整次付费运行）。
     """
+    genre_map = render_genre_map()
     prompt = render_distill_prompt(
-        [_signal_public(s) for s in cluster.signals],
-        genre_map=render_genre_map(),
-        genre_pref=genre_pref,
+        cell.to_view(), genre_map=genre_map, genre_pref=genre_pref,
+    )
+    assert_no_title_leak(
+        prompt,
+        [s.title for s in cell.signals],
+        baseline_prompt=render_distill_prompt(
+            _empty_cell_view(), genre_map=genre_map, genre_pref=genre_pref,
+        ),
     )
     extra = {"model": model} if model else {}
     last: Exception | None = None
@@ -364,7 +389,8 @@ async def distill(
                 max_tokens=6000,
                 **extra,
             )
-            validate_distilled(parsed, cluster)
+            validate_distilled(parsed, cell=cell)
+            parsed.demand_cell_id = cell.cell_id
             reasons, fields = check_inference(parsed)
             if reasons and attempt < DISTILL_RETRIES:
                 raise InspirationError("尺度未按内容推断：" + "；".join(reasons))

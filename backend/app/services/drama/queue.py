@@ -15,6 +15,7 @@ from ...db.models import (
     DramaQueueItem,
 )
 from ...db.session import get_session_factory
+from .freeze import ensure_project_writable
 from .pipeline import run_stage
 from .season_text import SEASON_TEXT_STAGE, SeasonTextFailure, SeasonTextPaused, run_season_text
 from .usage import DramaBudgetExceeded
@@ -122,6 +123,8 @@ async def submit(
     """
     factory = get_session_factory()
     async with factory() as s:
+        # W246：冻结守卫（入队即拒，不产生任务/队列行）
+        await ensure_project_writable(s, drama_id, f"阶段排队 {stage}")
         episode_match = (
             DramaGenerationTask.episode_id.is_(None) if episode_id is None
             else DramaGenerationTask.episode_id == episode_id

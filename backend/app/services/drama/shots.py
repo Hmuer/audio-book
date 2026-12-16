@@ -8,10 +8,12 @@ import subprocess
 from datetime import UTC, datetime
 from pathlib import Path
 
-from sqlalchemy import select
+from sqlalchemy import delete, select
 
 from ...core.config import settings
-from ...db.models import DramaAsset, DramaEpisode, DramaProject, DramaShot
+from ...db.models import (
+    DramaAsset, DramaEpisode, DramaProject, DramaShot, DramaShotCandidate,
+)
 from ...db.session import get_session_factory
 from .archive import archive_in_background, set_shot_key
 from .prompts import EMOTION_VISIBLE_MAP, SHOT_SIZE_ANCHORS, STYLE_BASE
@@ -26,6 +28,7 @@ from . import asset_states
 from . import image_qa
 from . import scene_gate
 from . import precheck
+from .freeze import ensure_project_writable
 from .util import aspect_size, fit_image_to, jdump, jload, sha256_short, stable_hash
 
 logger = logging.getLogger(__name__)
@@ -949,6 +952,33 @@ def _prompt_version() -> str:
     return str(getattr(shot_language, "PROMPT_VERSION", "") or "")
 
 
+async def delete_shots_cascade(s, shot_ids) -> int:
+    """删除分镜行**及其从属数据**（候选图行 + `shot_prompts` 内容版本），返回删除的分镜数。
+
+    W241：分镜整批重建（剧本重生成 / 人工重建分镜表）先删后建会**复用 SQLite 自增 id**；
+    不清理候选与版本历史，新镜会看到旧镜的候选图和历史版本。调用方必须在删除前调用，
+    并在之后 `flush()` 释放 `(episode_id, idx)` 唯一索引。
+    """
+    ids = sorted({int(x) for x in (shot_ids or [])})
+    if not ids:
+        return 0
+    from . import content_versions as _cv
+
+    drama_ids = {
+        str(x) for x in (await s.execute(
+            select(DramaShot.drama_id).where(DramaShot.id.in_(ids))
+        )).scalars().all()
+    }
+    await s.execute(
+        delete(DramaShotCandidate).where(DramaShotCandidate.shot_id.in_(ids)))
+    for drama_id in drama_ids:
+        await _cv.purge_target_versions(
+            s, drama_id=drama_id, target_type="shot_prompts", target_ids=ids,
+        )
+    await s.execute(delete(DramaShot).where(DramaShot.id.in_(ids)))
+    return len(ids)
+
+
 async def load_assets(drama_id: str) -> dict[int, DramaAsset]:
     factory = get_session_factory()
     async with factory() as s:
@@ -1019,9 +1049,12 @@ async def generate_shot_image(
     from ...ai.factory import get_image_provider
     from ...ai.image_context import media_gen_context
 
+    factory = get_session_factory()
+    # W246：冻结项目拒绝出图（在任何 provider 构造/上游调用之前；服务层守卫，队列/脚本直调也拦）
+    async with factory() as s:
+        await ensure_project_writable(s, drama_id, "分镜图生成")
     with media_gen_context(drama_id=drama_id, request_key=f"shot_{shot_id}", kind="shot"):
         image_provider = get_image_provider()
-    factory = get_session_factory()
     aspect = project.aspect_ratio or "9:16"
     async with factory() as s:
         shot = await s.get(DramaShot, shot_id)
@@ -1364,6 +1397,8 @@ async def generate_episode_shots(
 
     factory = get_session_factory()
     async with factory() as s:
+        # W246：冻结守卫（批前）
+        await ensure_project_writable(s, drama_id, "整集分镜图生成")
         shots = (await s.execute(
             select(DramaShot).where(DramaShot.episode_id == episode_id).order_by(DramaShot.idx)
         )).scalars().all()

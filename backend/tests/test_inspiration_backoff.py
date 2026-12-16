@@ -63,6 +63,10 @@ def _signals(n=4):
     ]
 
 
+async def _no_recent_context():
+    return [], {}, {}
+
+
 async def _no_keys() -> set[str]:
     return set()
 
@@ -286,6 +290,8 @@ async def test_pipeline_skips_backoff_source(_isolate_data_dir, db_session, monk
     ids = await _seed_sources(db_session, n=2)
     monkeypatch.setattr(pipeline, "get_llm", lambda: _isolate_data_dir["llm"])
     monkeypatch.setattr(pipeline, "_topic_dedupe_keys", _no_keys)
+    # 本用例只测退避，不受跨天去重影响（两轮返回同一批信号）
+    monkeypatch.setattr(pipeline, "_recent_context", _no_recent_context)
 
     calls: list[list[int]] = []
 
@@ -325,6 +331,7 @@ async def test_manual_force_bypasses_backoff(_isolate_data_dir, db_session, monk
     ids = await _seed_sources(db_session, n=2)
     monkeypatch.setattr(pipeline, "get_llm", lambda: _isolate_data_dir["llm"])
     monkeypatch.setattr(pipeline, "_topic_dedupe_keys", _no_keys)
+    monkeypatch.setattr(pipeline, "_recent_context", _no_recent_context)
 
     calls: list[list[int]] = []
 

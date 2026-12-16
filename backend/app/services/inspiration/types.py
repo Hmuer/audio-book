@@ -14,7 +14,12 @@ class InspirationError(RuntimeError):
 
 @dataclass(slots=True)
 class Signal:
-    """一条采集到的原始信号。"""
+    """一条采集到的原始信号。
+
+    `meta_json` 存榜单页上**真实解析到**的元数据（名次/月票/分类/字数/作者/query）
+    与规则派生字段（heat_percentile/newness/audience_channel/genre_major/tags）。
+    标题/摘录/链接都留在这三个专属字段里，永不经 `to_llm_view()` 进提示词。
+    """
 
     sid: str                     # 供 LLM 引用的短 id（如 "s0"）
     title: str
@@ -27,6 +32,7 @@ class Signal:
     published: datetime | None = None
     fetched_at: datetime | None = None
     credibility: str = "medium"  # high | medium | low
+    meta_json: dict = field(default_factory=dict)
 
 
 @dataclass(slots=True)
@@ -77,9 +83,39 @@ class SignalScore(BaseModel):
 
 
 class ScoreBatchResult(BaseModel):
-    """一批信号打分的 LLM 输出容器。"""
+    """一批信号打分的 LLM 输出容器（旧逐条打分，保留给历史调用/测试）。"""
 
     items: list[SignalScore] = Field(default_factory=list)
+
+
+class TagItem(BaseModel):
+    """批分类器对单条信号的爽点标签（封闭词表）。"""
+
+    id: str = ""
+    tags: list[str] = Field(default_factory=list)
+
+
+class TagBatchResult(BaseModel):
+    """一次批分类器的输出（全部信号一次调用）。"""
+
+    items: list[TagItem] = Field(default_factory=list)
+
+
+class CellScore(BaseModel):
+    """LLM 对单个需求格的四维打分 + 一句话理由（没有标题可打）。"""
+
+    id: str = ""
+    heat: int = Field(default=0, ge=0, le=100)
+    gap: int = Field(default=0, ge=0, le=100)
+    competition: int = Field(default=0, ge=0, le=100)
+    feasibility: int = Field(default=0, ge=0, le=100)
+    reason: str = ""
+
+
+class CellScoreBatchResult(BaseModel):
+    """一批需求格打分的 LLM 输出容器。"""
+
+    items: list[CellScore] = Field(default_factory=list)
 
 
 class DistilledInspiration(BaseModel):
@@ -106,6 +142,8 @@ class DistilledInspiration(BaseModel):
     # 以下两个由代码置位（SkipJsonSchema：不进 JSON Schema，免得反过来教模型抄格式）
     inference_missing: SkipJsonSchema[bool] = False
     inference_missing_fields: SkipJsonSchema[list] = Field(default_factory=list)
+    # W248：本条灵感来自哪个需求格（代码置位，不进 schema）
+    demand_cell_id: SkipJsonSchema[str] = ""
     scores: dict = Field(default_factory=dict)
     source_ids: list = Field(default_factory=list)
 

@@ -1648,6 +1648,168 @@ export function defaultCandidateId(items: ShotCandidate[]): number | null {
   return (ok || items[items.length - 1]).id;
 }
 
+/* ============================ 项目冻结（W246） ============================ */
+
+export interface FrozenState {
+  frozen: boolean;
+  reason: string;
+  at: string;
+}
+
+/** 项目对象 → 冻结状态；字段缺失一律视为未冻结（不臆测） */
+export function parseFrozen(project: Record<string, any> | null | undefined): FrozenState {
+  const p = project || {};
+  const at = typeof p.frozen_at === 'string' ? p.frozen_at : '';
+  const reason = typeof p.frozen_reason === 'string' ? p.frozen_reason : '';
+  return { frozen: !!at, reason, at };
+}
+
+/** 顶部红条文案：已冻结：{原因} · 冻结于 {时间}（时间由调用方格式化） */
+export function frozenBannerText(f: FrozenState, fmtTime?: (iso: string) => string): string {
+  if (!f.frozen) return '';
+  const reason = f.reason || '未填写原因';
+  const when = f.at ? (fmtTime ? fmtTime(f.at) : f.at) : '未知时间';
+  return `已冻结：${reason} · 冻结于 ${when}`;
+}
+
+/** 禁用态悬浮提示 */
+export const FROZEN_TIP = '项目已冻结，禁止生成';
+
+/** 解冻二次确认文案 */
+export function unfreezeConfirmText(reason: string): string {
+  return `解冻后项目会恢复计费，所有生成入口重新可用${reason ? `（冻结原因：${reason}）` : ''}。确认解冻？`;
+}
+
+/** 错误兜底：解析 PROJECT_FROZEN 错误体 */
+export function parseFrozenError(body: any): { frozen: boolean; reason: string } {
+  if (!body || typeof body !== 'object') return { frozen: false, reason: '' };
+  const nested = (body.detail && typeof body.detail === 'object') ? body.detail : null;
+  const code = String(nested?.code || body.code || '');
+  if (code !== 'PROJECT_FROZEN') return { frozen: false, reason: '' };
+  const msg = (typeof body.detail === 'string' ? body.detail : '') || String(nested?.detail || '');
+  return { frozen: true, reason: msg };
+}
+
+/**
+ * 会产生费用的动作（冻结时禁用）。文本编辑 / 内容版本 / 提示词 / 查看统计不在此列。
+ */
+export const PAID_ACTIONS = [
+  'stage',            // 所有阶段提交（大纲/剧本/设定/分镜图/配音/视频/合成）
+  'shot_image',       // 分镜图单张
+  'shot_audio',       // 配音单镜
+  'shot_video',       // 视频单镜
+  'asset_image',      // 资产单张
+  'asset_state_image',// 资产状态级
+  'download',         // 导出
+  'unblock',          // 预算人工放行（会恢复计费）
+] as const;
+export type PaidAction = typeof PAID_ACTIONS[number];
+
+export function isPaidAction(action: string): action is PaidAction {
+  return (PAID_ACTIONS as readonly string[]).includes(action);
+}
+
+/** 冻结时该动作是否禁用（未冻结时一切照旧，不新增噪音） */
+export function actionDisabled(frozen: boolean, action: string): boolean {
+  return frozen && isPaidAction(action);
+}
+
+/* ============================ 资产状态（state）级重出图 ============================ */
+
+export interface AssetStateRow {
+  id: number;
+  key: string;
+  label: string;
+  version: number;
+  hasImage: boolean;
+  status: string;
+  isDefault: boolean;
+}
+
+/** 资产 states 归一化（后端只返回每个 state_key 的当前版本） */
+export function assetStateRows(asset: Record<string, any> | null | undefined): AssetStateRow[] {
+  const a = asset || {};
+  const arr = Array.isArray(a.states) ? a.states : [];
+  const defaultId = a.default_state_id != null ? Number(a.default_state_id) : null;
+  return arr
+    .map((st: any) => {
+      const id = Number(st?.id);
+      if (!Number.isFinite(id)) return null;
+      const key = String(st?.state_key || '');
+      return {
+        id,
+        key,
+        label: String(st?.label || key || '默认'),
+        version: Number(st?.version) || 1,
+        hasImage: !!String(st?.image_path || '').trim(),
+        status: String(st?.image_status || ''),
+        isDefault: defaultId != null ? id === defaultId : key === 'default',
+      } as AssetStateRow;
+    })
+    .filter((x): x is AssetStateRow => !!x);
+}
+
+/** 只有多状态才展开层级；单状态不套多余折叠 */
+export function shouldShowStateRows(rows: AssetStateRow[]): boolean {
+  return rows.length > 1;
+}
+
+/** state 行按钮文案：无图 →「生成这套的图」；有图 →「重新生成这套」 */
+export function stateButtonLabel(hasImage: boolean): string {
+  return hasImage ? '重新生成这套' : '生成这套的图';
+}
+
+/** 资产级按钮：说清它只作用于默认状态 */
+export function assetLevelButtonLabel(hasImage: boolean): string {
+  return hasImage ? '重新生成默认状态的图' : '生成默认状态的图';
+}
+
+/** state 级二次确认文案 */
+export function stateConfirmText(label: string): string {
+  return `重出「${label}」这一套会消耗积分；只影响这一套，其它状态不动；旧图不会被覆盖（保留为历史版本）。`;
+}
+
+export interface StateRowModel {
+  label: string;
+  disabled: boolean;
+  running: boolean;
+}
+
+/** state 行按钮状态：running 时禁用并显示「生成中…」 */
+export function stateRowModel(hasImage: boolean, busy: boolean): StateRowModel {
+  return {
+    label: busy ? '生成中…' : stateButtonLabel(hasImage),
+    disabled: busy,
+    running: busy,
+  };
+}
+
+/** 解析 state 级重出返回（三态：accepted / running / 4xx+code） */
+export function parseStateRegen(resp: any): { status: 'accepted' | 'running'; deduplicated: boolean; version: number | null } {
+  const status = String(resp?.status || '') === 'running' ? 'running' : 'accepted';
+  const v = Number(resp?.version);
+  return {
+    status,
+    deduplicated: !!resp?.deduplicated,
+    version: Number.isFinite(v) ? v : null,
+  };
+}
+
+/** 错误码 → 中文（后端真实 code） */
+export function stateRegenErrorText(body: any, fallback = '提交失败'): string {
+  const nested = (body?.detail && typeof body.detail === 'object') ? body.detail : null;
+  const code = String(nested?.code || body?.code || '');
+  const msg = String((typeof body?.detail === 'string' ? body.detail : '') || nested?.detail || '');
+  const map: Record<string, string> = {
+    ASSET_STATE_NOT_FOUND: '状态版本不存在或不属于该资产',
+    IMAGE_PROVIDER_MISSING: '未配置图片模型，无法出图',
+    IMAGE_COST_UNKNOWN: '图片单价未知，已拒绝出图（避免不明扣费）',
+    BUDGET_EXCEEDED: '预算不足，已拒绝出图',
+  };
+  if (code && map[code]) return map[code];
+  return msg || fallback;
+}
+
 /* ============================ 枚举翻译 / 描述清洗 / 资产名 / 步骤状态 ============================ */
 
 /** 情绪枚举 → 中文（对齐后端 prompts.EMOTION_MAP） */

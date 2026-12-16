@@ -1,4 +1,4 @@
-"""去重、打分、提炼校验单测（不依赖 LLM / 网络）。"""
+"""去重、需求格打分、提炼校验单测（不依赖 LLM / 网络）。"""
 from __future__ import annotations
 
 from datetime import UTC, datetime
@@ -8,27 +8,42 @@ import pytest
 from backend.app.services.inspiration.constants import NOVEL_GENRES, validate_genre
 from backend.app.services.inspiration.dedupe import (
     dedupe_signals,
+    find_cross_day_duplicate,
     normalize_url,
     topic_dedupe_key,
     is_topic_duplicate,
 )
 from backend.app.services.inspiration.distill import validate_distilled
-from backend.app.services.inspiration.score import select_topic, total_score
+from backend.app.services.inspiration.profile import TAG_TO_ENGINE, DemandCell
+from backend.app.services.inspiration.score import (
+    ScoredCell,
+    select_cells,
+    total_score,
+)
 from backend.app.services.inspiration.types import (
     DistilledInspiration,
     InspirationError,
-    ScoredSignal,
     Signal,
-    TopicCluster,
 )
 
 
-def _sig(sid, title, url, source_id, excerpt="", genre=None):
+def _sig(sid, title, url, source_id, excerpt="", genre=None, tags=None):
     t = (genre or "") + " " + title if genre else title
+    meta = {"tags": list(tags or []), "genre_major": genre or ""}
     return Signal(
         sid=sid, title=t, url=url, excerpt=excerpt, source_id=source_id,
         source_name=f"src{source_id}", source_type="rss", weight=1.0,
         published=datetime.now(UTC), fetched_at=datetime.now(UTC),
+        meta_json=meta,
+    )
+
+
+def _cell(genre="玄幻", tag="系统", audience="male", channel="general_web", signals=None):
+    return DemandCell(
+        cell_id=f"c_{genre}-{tag}", genre_major=genre, tag=tag, audience=audience,
+        audience_channel=channel,
+        story_engine=TAG_TO_ENGINE.get(tag, "其他"),
+        signals=list(signals or []),
     )
 
 
@@ -60,7 +75,7 @@ def test_topic_dedupe_key_deterministic():
 
 
 # ---------------------------------------------------------------------------
-# 打分
+# 需求格打分
 # ---------------------------------------------------------------------------
 
 def test_total_score_formula():
@@ -68,39 +83,83 @@ def test_total_score_formula():
     assert total_score(88, 79, 62, 90) == 76
 
 
-def _scored(seed_signal, total):
-    return ScoredSignal(seed_signal, heat=total, gap=total, competition=50, feasibility=total)
+def _scored(cell, total, *, gap=None):
+    return ScoredCell(
+        cell=cell, heat=total, gap=total if gap is None else gap,
+        competition=50, feasibility=total,
+    )
 
 
-def test_select_topic_picks_top_scoring_cluster():
-    signals = [
-        _sig("s0", "某玄幻爆款一", "https://a.com/1", 1, genre="玄幻"),
-        _sig("s1", "某玄幻爆款二", "https://b.com/2", 2, genre="玄幻"),
-        _sig("s2", "某玄幻爆款三", "https://c.com/3", 3, genre="玄幻"),
-        _sig("s3", "都市题材另一条", "https://d.com/4", 4, genre="都市"),
+def test_select_cells_top_and_unique_genre_engine():
+    cells = [
+        _scored(_cell("玄幻", "系统"), 91),
+        _scored(_cell("玄幻", "升级"), 90),   # 同题材，必须被同轮唯一性挡掉
+        _scored(_cell("都市", "复仇"), 85),
+        _scored(_cell("悬疑", "悬疑"), 80),
     ]
-    # 玄幻三条分更高 → 最高分 seed 落在玄幻簇，按题材聚类带上同题材其他信号
-    scored = [_scored(s, 80 + i) for i, s in enumerate(signals[:3])]
-    scored.append(_scored(signals[3], 60))
-    cluster = select_topic(scored)
-    assert len(cluster.source_ids) == 3
-    assert {s.title for s in cluster.signals} == {
-        "玄幻 某玄幻爆款一", "玄幻 某玄幻爆款二", "玄幻 某玄幻爆款三",
+    picked = select_cells(cells, count=3)
+    assert [c.cell.genre_major for c in picked] == ["玄幻", "都市", "悬疑"]
+    assert all(c.cell.genre_major in {"玄幻", "都市", "悬疑"} for c in picked)
+
+
+def test_select_cells_excludes_recent_genre_but_allows_high_gap():
+    recent = _scored(_cell("玄幻", "系统"), 90, gap=80)
+    high_gap = _scored(_cell("玄幻", "升级"), 88, gap=90)
+    other = _scored(_cell("都市", "复仇"), 70, gap=70)
+    # gap 不高于 85 → 题材近 7 天 ≥2 条直接降备选
+    assert select_cells([recent, other], count=2, exclude_genres={"玄幻"}) == [other]
+    # gap > 85 的格子例外放行
+    assert select_cells([high_gap, other], count=2, exclude_genres={"玄幻"})[0] is high_gap
+
+
+# ---------------------------------------------------------------------------
+# 跨天去重三通道
+# ---------------------------------------------------------------------------
+
+def _row(id_, title, logline="", theme="", elements=None):
+    return {
+        "id": id_, "title": title, "logline": logline, "theme": theme,
+        "protagonist_json": elements or {}, "genre_minor": "",
     }
-    assert cluster.primary is not None
 
 
-def test_select_topic_single_source_succeeds():
-    """单来源（同一 source_id）不再被卡：直接返回最高分主题簇。"""
-    signals = [
-        _sig("s0", "某玄幻一", "https://a.com/1", 1, genre="玄幻"),
-        _sig("s1", "某玄幻二", "https://a.com/2", 1, genre="玄幻"),
-    ]
-    scored = [_scored(s, 80) for s in signals]
-    cluster = select_topic(scored)
-    assert cluster.source_ids == [1]
-    assert len(cluster.signals) >= 1
-    assert cluster.primary is not None
+def test_cross_day_title_channel_returns_earliest():
+    old = _row(1, "被宗门除名后我靠养猪成圣")
+    new = _row(None, "被宗门除名后我靠养猪成圣了")
+    assert find_cross_day_duplicate(new, [old]) is old
+
+
+def test_cross_day_logline_and_theme_channels():
+    old = _row(1, "旧标题甲", logline="杂役弟子被逐出宗门后靠一头会说话的猪逆袭")
+    assert find_cross_day_duplicate(
+        _row(None, "完全不同标题", logline="杂役弟子被逐出宗门后靠一头会说话的猪翻盘"),
+        [old],
+    ) is old
+    old2 = _row(2, "旧标题乙", theme="至亲背叛后的隐忍反杀")
+    assert find_cross_day_duplicate(
+        _row(None, "另一个标题", theme="至亲背叛后的隐忍反杀与复仇"),
+        [old2],
+    ) is old2
+
+
+def test_cross_day_element_overlap_channel():
+    elements = {
+        "identity": "青云宗杂役弟子", "desire": "重新修炼证明自己",
+        "obstacle": "灵根被废宗门驱逐", "golden_finger": "一头会说话的猪",
+    }
+    old = _row(1, "旧标题", elements=elements)
+    # 标题/logline/theme 全不同，但四要素 ≥3 相同
+    new = _row(
+        None, "新标题", logline="另一个卖点", theme="另一种情绪",
+        elements={**elements, "golden_finger": "一枚会说话的铜钱"},
+    )
+    assert find_cross_day_duplicate(new, [old]) is old
+
+
+def test_cross_day_no_match_returns_none():
+    old = _row(1, "养猪成圣", logline="宗门杂役翻身", theme="底层逆袭")
+    new = _row(None, "星际拾荒", logline="废土少年捡到飞船", theme="孤独远航")
+    assert find_cross_day_duplicate(new, [old]) is None
 
 
 # ---------------------------------------------------------------------------
@@ -124,8 +183,8 @@ def _distilled(**overrides) -> DistilledInspiration:
     return DistilledInspiration(**base)
 
 
-def _cluster():
-    return TopicCluster(signals=[
+def _cell_with_signals():
+    return _cell("玄幻", "系统", signals=[
         _sig("s0", "一", "https://a.com/1", 1, genre="玄幻"),
         _sig("s1", "二", "https://b.com/2", 2, genre="玄幻"),
         _sig("s2", "三", "https://c.com/3", 3, genre="玄幻"),
@@ -133,64 +192,58 @@ def _cluster():
 
 
 def test_validate_distilled_ok():
-    validate_distilled(_distilled(), _cluster())
+    validate_distilled(_distilled(), cell=_cell_with_signals())
 
 
 def test_validate_distilled_bad_audience():
     with pytest.raises(InspirationError):
-        validate_distilled(_distilled(audience="general"), _cluster())
+        validate_distilled(_distilled(audience="general"), cell=_cell_with_signals())
 
 
-def test_validate_distilled_bad_genre_falls_back():
-    """一级题材非法 → 从标题文本扫描合法题材，扫不到取第一个题材大类，不 raise。"""
-    d = _distilled(genre_major="不存在题材")
-    validate_distilled(d, _cluster())
-    assert d.genre_major in NOVEL_GENRES
-
-
-def test_validate_distilled_bad_genre_hint_from_title():
-    """标题含题材词时，修正为该题材。"""
-    d = _distilled(title="某科幻爆款", genre_major="不存在题材")
-    validate_distilled(d, _cluster())
-    assert d.genre_major == "科幻"
+def test_validate_distilled_forces_cell_genre_and_audience():
+    """W248：题材/受众由需求格强制，模型写别的也以格子为准。"""
+    d = _distilled(genre_major="不存在题材", audience="female")
+    validate_distilled(d, cell=_cell_with_signals())
+    assert d.genre_major == "玄幻" and d.audience == "male"
+    d2 = _distilled(genre_major="都市")
+    validate_distilled(d2, cell=_cell_with_signals())
+    assert d2.genre_major == "玄幻"
 
 
 def test_validate_distilled_bad_subgenre_falls_back():
     """细分题材非法 → 修正为该一级的合法细分，不 raise。"""
     d = _distilled(genre_minor="错误细分")
-    validate_distilled(d, _cluster())
+    validate_distilled(d, cell=_cell_with_signals())
     assert d.genre_major == "玄幻"
     assert d.genre_minor in NOVEL_GENRES["玄幻"]
 
 
-def test_validate_distilled_subgenre_fuzzy_match():
-    """LLM 措辞波动（乡村年代）→ difflib 修正到最接近的合法细分。"""
-    d = _distilled(genre_major="年代种田", genre_minor="乡村年代")
-    validate_distilled(d, _cluster())
-    assert d.genre_major == "年代种田"
-    assert d.genre_minor in NOVEL_GENRES["年代种田"]
-    # 乡村年代 与 年代文 最接近（共享「年代」），与乡村生活共享「乡村」
-    assert d.genre_minor in ("年代文", "乡村生活")
-
-
 def test_validate_distilled_empty_subgenre_falls_back_to_first():
     d = _distilled(genre_major="玄幻", genre_minor="")
-    validate_distilled(d, _cluster())
+    validate_distilled(d, cell=_cell_with_signals())
     assert d.genre_minor == NOVEL_GENRES["玄幻"][0]
 
 
-def test_validate_distilled_requires_half_source_ids():
-    """不再要求 ≥ min_sources：引用 1 条即可，0 条才失败。"""
-    validate_distilled(_distilled(source_ids=["s0"]), _cluster())
+def test_validate_distilled_backfills_source_ids():
+    """证据由代码从格子内信号回填，模型返回空也落真实 sid。"""
+    d = _distilled(source_ids=[])
+    validate_distilled(d, cell=_cell_with_signals())
+    assert d.source_ids == ["s0", "s1", "s2"]
+
+
+def test_validate_distilled_rejects_title_equal_to_signal_title():
+    """轻量原创闸门：生成标题等于任一输入信号标题 → 拒绝。"""
     with pytest.raises(InspirationError):
-        validate_distilled(_distilled(source_ids=[]), _cluster())
+        validate_distilled(
+            _distilled(title="玄幻 一"), cell=_cell_with_signals(),
+        )
 
 
 def test_validate_distilled_theme_too_short():
     with pytest.raises(InspirationError):
         validate_distilled(
             _distilled(novel_payload={"theme": "太短", "genre": "玄幻"}),
-            _cluster(),
+            cell=_cell_with_signals(),
         )
 
 

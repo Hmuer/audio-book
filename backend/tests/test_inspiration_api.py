@@ -323,7 +323,7 @@ async def test_item_detail_generation_info(_isolate_data_dir, admin_token, db_se
         assert d["run_id"] == "run_gen"
         assert d["llm_model"] == "MiniMax-M3"
         assert d["trigger"] == "auto"
-        assert d["prompt_version"] == "inspire-v1"
+        assert d["prompt_version"] == "inspire-v2"
         assert d["generated_at"]
         # 平铺子分 + 原始 payload 字符串
         assert d["score_total"] == d["scores"]["total"]

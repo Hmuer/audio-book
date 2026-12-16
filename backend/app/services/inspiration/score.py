@@ -1,22 +1,19 @@
-"""打分与选题：LLM 批量打分 → 综合分 → 聚类选题。"""
+"""需求格打分与选题：LLM 批量打分 → 综合分 → 选 3 个需求格。
+
+W248 起没有「逐条信号」打分：信号标题/摘录不进提示词，打分对象是
+`DemandCell.to_view()`（题材×爽点×受众×渠道 + 统计量）。
+"""
 from __future__ import annotations
 
 import asyncio
-import difflib
 import logging
-import re
+from dataclasses import dataclass
 from typing import Any
 
 from ...ai.base import BaseLLMProvider
-from .constants import genre_hint
-from .prompts import SCORE_SYSTEM, render_score_prompt
-from .types import (
-    InspirationError,
-    ScoreBatchResult,
-    ScoredSignal,
-    Signal,
-    TopicCluster,
-)
+from .profile import DemandCell
+from .prompts import CELL_SCORE_SYSTEM, render_cell_score_prompt
+from .types import CellScoreBatchResult, InspirationError
 
 logger = logging.getLogger(__name__)
 
@@ -65,84 +62,86 @@ async def call_structured_with_retry(
     raise last
 
 
-def _signal_public(s: Signal) -> dict[str, Any]:
-    return {
-        "id": s.sid,
-        "title": s.title,
-        "excerpt": s.excerpt or "（无摘录）",
-        "source": s.source_name,
-        "published": s.published.isoformat() if s.published else None,
-    }
+@dataclass(slots=True)
+class ScoredCell:
+    cell: DemandCell
+    heat: int
+    gap: int
+    competition: int
+    feasibility: int
+    reason: str = ""
+
+    @property
+    def total(self) -> int:
+        return total_score(self.heat, self.gap, self.competition, self.feasibility)
 
 
-async def score_signals(
-    signals: list[Signal],
+async def score_cells(
+    cells: list[DemandCell],
     llm: BaseLLMProvider,
     *,
     model: str | None = None,
-) -> dict[str, ScoredSignal]:
-    """LLM 批量打分（每批 20 条）。返回 sid -> ScoredSignal。"""
-    by_sid = {s.sid: s for s in signals}
-    result: dict[str, ScoredSignal] = {}
-    for i in range(0, len(signals), BATCH_SIZE):
-        batch = signals[i:i + BATCH_SIZE]
+) -> list[ScoredCell]:
+    """LLM 批量打分（每批 20 格），返回按综合分降序的 ScoredCell 列表。"""
+    by_id = {c.cell_id: c for c in cells}
+    scored: list[ScoredCell] = []
+    for i in range(0, len(cells), BATCH_SIZE):
+        batch = cells[i:i + BATCH_SIZE]
         parsed = await call_structured_with_retry(
             llm,
-            render_score_prompt([_signal_public(s) for s in batch]),
-            ScoreBatchResult,
-            system_prompt=SCORE_SYSTEM,
+            render_cell_score_prompt([c.to_view() for c in batch]),
+            CellScoreBatchResult,
+            system_prompt=CELL_SCORE_SYSTEM,
             temperature=0.3,
             max_tokens=4000,
             model=model,
         )
         for item in parsed.items:
-            sig = by_sid.get(item.id)
-            if sig is None:
+            cell = by_id.get(item.id)
+            if cell is None:
                 continue
-            result[sig.sid] = ScoredSignal(
-                sig,
-                heat=item.heat,
-                gap=item.gap,
-                competition=item.competition,
-                feasibility=item.feasibility,
+            scored.append(ScoredCell(
+                cell=cell, heat=item.heat, gap=item.gap,
+                competition=item.competition, feasibility=item.feasibility,
                 reason=item.reason,
-            )
-    return result
+            ))
+    if not scored:
+        raise InspirationError("本次没有可用的需求格打分结果，请检查来源与 LLM 输出")
+    return sorted(scored, key=lambda s: (s.total, s.cell.count), reverse=True)
 
 
-def _norm_title(title: str) -> str:
-    text = re.sub(r"[\s\-—_|:：,，.。!！?？\"'“”‘’()（）\[\]【】]+", "", title or "")
-    return text.lower()
+def select_cells(
+    scored: list[ScoredCell],
+    *,
+    count: int = 3,
+    exclude_genres: set[str] | None = None,
+) -> list[ScoredCell]:
+    """按综合分降序选格：同轮每题材、每故事引擎各 ≤1。
 
-
-def _belongs(seed: Signal, other: Signal, hint: str) -> bool:
-    """判断 other 是否与 seed 属同一主题簇。"""
-    other_hint = genre_hint(other.title + " " + other.excerpt)
-    if hint:
-        return other_hint == hint
-    # 无题材关键词时按标题相似度兜底
-    a, b = _norm_title(seed.title), _norm_title(other.title)
-    if not a or not b:
-        return False
-    return difflib.SequenceMatcher(None, a, b).ratio() >= 0.5
-
-
-def select_topic(scored: list[ScoredSignal]) -> TopicCluster:
-    """按综合分降序，取最高分主题簇（不设来源数量门槛，单来源也能选题）。"""
-    ordered = sorted(
-        scored,
-        key=lambda x: (x.total, len(x.signal.excerpt)),
-        reverse=True,
-    )
-    if not ordered:
-        raise InspirationError("本次没有可用的打分结果，请检查来源是否可用")
-    seed = ordered[0]
-    hint = genre_hint(seed.signal.title + " " + seed.signal.excerpt)
-    members = [seed.signal]
-    for other in ordered[1:]:
-        if _belongs(seed.signal, other.signal, hint):
-            members.append(other.signal)
-    return TopicCluster(signals=members)
+    `exclude_genres` 是「近 7 天已出过 ≥2 条」的题材（C4 降备选）；gap>85 的格子
+    允许例外放行（人工 override 另由 pipeline 的 force 处理）。
+    """
+    excluded = set(exclude_genres or set())
+    seen_genres: set[str] = set()
+    seen_engines: set[str] = set()
+    picked: list[ScoredCell] = []
+    for item in scored:
+        genre = item.cell.genre_major
+        engine = item.cell.story_engine
+        # 「其他」是标签失败/无标签时的兜底引擎，不当作一个引擎限流，
+        # 否则标签批分类一失败本轮就只能出 1 条。
+        engine_blocked = engine != "其他" and engine in seen_engines
+        if genre in seen_genres or engine_blocked:
+            continue
+        if genre in excluded and item.gap <= 85:
+            continue
+        picked.append(item)
+        seen_genres.add(genre)
+        if engine != "其他":
+            seen_engines.add(engine)
+        if len(picked) >= count:
+            break
+    return picked
 
 
 def total_score(heat: int, gap: int, competition: int, feasibility: int) -> int:

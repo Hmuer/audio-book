@@ -532,7 +532,7 @@ async def _count_deleted_rows(drama_id: str) -> dict:
 
 @pytest.mark.asyncio
 async def test_delete_project_cascade_owner(_isolate_data_dir):
-    """owner 可删：6 张子表全清 + 项目删除 + 本地产物目录清理。"""
+    """owner 可删：运营性从属表全清 + 项目删除 + 本地产物目录清理；usage 留账。"""
     from backend.app.core import config as cfgmod
 
     token = await _make_user("owner_del")
@@ -547,8 +547,9 @@ async def test_delete_project_cascade_owner(_isolate_data_dir):
 
     counts = await _count_deleted_rows(proj["id"])
     assert counts["project"] is None
+    # W241：drama_usage 是费用账本，删项目保留（其余运营性表全部清零）
     assert counts == {"episodes": 0, "assets": 0, "shots": 0,
-                      "tasks": 0, "queue": 0, "usage": 0, "project": None}
+                      "tasks": 0, "queue": 0, "usage": 1, "project": None}
     assert not (Path(cfgmod.settings.DATA_DIR) / "drama" / proj["id"]).exists()
 
     # 幂等：再删 → 404

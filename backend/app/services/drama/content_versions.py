@@ -441,6 +441,36 @@ async def read_business_content(s, drama_id: str, target_type: str,
     raise ContentInvalid(f"未知 target_type：{target_type}")
 
 
+async def _existing_tables(s) -> set[str]:
+    """当前库已建的表名（内容版本表由本模块幂等创建，旧库/测试库可能还没有）。"""
+    from sqlalchemy import inspect
+
+    return set(await s.run_sync(
+        lambda sync_s: set(inspect(sync_s.connection()).get_table_names())))
+
+
+async def purge_target_versions(
+    s, *, drama_id: str, target_type: str, target_ids: list[int] | tuple[int, ...],
+) -> int:
+    """删除某些对象的全部内容版本（对象将被删/被整批替换时调用，防 id 复用后串历史）。
+
+    `drama_content_version.target_id` 是字符串；分镜整批重建会**复用自增 id**，
+    不清理会让新镜读到旧镜的提示词版本历史。返回删除条数。
+    """
+    ids = [str(int(x)) for x in (target_ids or [])]
+    if not ids or "drama_content_version" not in await _existing_tables(s):
+        return 0
+    placeholders = ",".join(f":i{n}" for n in range(len(ids)))
+    params = {"d": str(drama_id), "t": str(target_type)}
+    params.update({f"i{n}": v for n, v in enumerate(ids)})
+    result = await s.execute(
+        text("DELETE FROM drama_content_version WHERE drama_id=:d "
+             f"AND target_type=:t AND target_id IN ({placeholders})"),
+        params,
+    )
+    return int(result.rowcount or 0)
+
+
 async def load_prompt_overrides_bulk(
     s, shot_ids: list[int] | tuple[int, ...] | set[int],
 ) -> dict[int, tuple[str, str]]:

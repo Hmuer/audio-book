@@ -4,7 +4,7 @@ import { useCallback, useEffect, useState } from 'react';
 import { api, errToLog, type DramaProject } from '@/lib/api';
 import { relativeTime } from '@/lib/time';
 import {
-  episodeStatusMeta, fmtMoney, projectProgressPct, projectStatusMeta, toneChipStyle,
+  episodeStatusMeta, fmtMoney, parseFrozen, projectProgressPct, projectStatusMeta, toneChipStyle,
 } from '@/lib/drama';
 import { NOVEL_GENRES } from '@/lib/novelGenres';
 import CreateDramaDialog from '@/components/CreateDramaDialog';
@@ -59,6 +59,20 @@ function StatusChip({ status }: { status: string }) {
     <span className="chip" style={{ background: s.background, color: s.color }}>
       <span className="badge-dot" style={{ backgroundColor: s.color }} />
       {meta.label}
+    </span>
+  );
+}
+
+/** 冻结标记：一眼看出哪些项目停了（未冻结时不渲染，不新增噪音） */
+function FrozenChip({ project }: { project: Record<string, any> }) {
+  const f = parseFrozen(project);
+  if (!f.frozen) return null;
+  const s = toneChipStyle('bad');
+  return (
+    <span className="chip" style={{ background: s.background, color: s.color }}
+      title={f.reason ? `已冻结：${f.reason}` : '项目已冻结'}>
+      <span className="badge-dot" style={{ backgroundColor: s.color }} />
+      已冻结
     </span>
   );
 }
@@ -215,7 +229,12 @@ export default function DramaPage() {
                         <td className="px-4 py-3 text-ink-600 whitespace-nowrap hidden sm:table-cell">
                           {p.genre_major || '—'}{p.genre_minor ? ` · ${p.genre_minor}` : ''}
                         </td>
-                        <td className="px-4 py-3"><StatusChip status={p.status} /></td>
+                        <td className="px-4 py-3">
+                          <div className="flex items-center gap-1.5 flex-wrap">
+                            <StatusChip status={p.status} />
+                            <FrozenChip project={p as any} />
+                          </div>
+                        </td>
                         <td className="px-4 py-3">
                           <div className="flex items-center gap-2">
                             <div className="flex-1"><Bar percent={pct} /></div>

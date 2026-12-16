@@ -19,7 +19,7 @@ import uuid
 from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.exc import IntegrityError
 
@@ -38,16 +38,20 @@ from . import backoff as backoff_mod
 from . import collect as collect_mod
 from . import dedupe as dedupe_mod
 from . import distill as distill_mod
+from . import matrix as matrix_mod
+from . import profile as profile_mod
 from . import score as score_mod
+from . import tagging as tagging_mod
 from .constants import target_today
-from .types import InspirationError, TopicCluster
+from .dedupe import find_cross_day_duplicate
+from .types import InspirationError
 
 logger = logging.getLogger(__name__)
 
 MAX_LOG_LINES = 200
 STALE_MINUTES = 30
 #: Prompt 版本：prompts.py 模板变更时递增，写入灵感详情「生成信息」
-PROMPT_VERSION = "inspire-v1"
+PROMPT_VERSION = "inspire-v2"
 CIRCUIT_RESET_KEY = "inspiration_circuit_reset_at"
 
 # 「同一时刻全局只允许一个运行」的模块级锁：调度器与手动触发共用。
@@ -268,6 +272,7 @@ async def start_run(
     run_date: date | None = None,
     genre_pref: str = "",
     regenerate_from_item_id: int | None = None,
+    regenerate_reason: str = "",
     force: bool = False,
 ) -> dict[str, Any]:
     """启动一次运行（手动/自动/补跑）。已运行/熔断/禁用时抛 InspirationError。
@@ -307,6 +312,7 @@ async def start_run(
                 created_at=now,
                 log_tail="",
                 regenerate_from_item_id=regenerate_from_item_id,
+                regenerate_reason=(str(regenerate_reason or "").strip()[:512] or None),
                 llm_model=active_llm_model() or None,
             ))
             try:
@@ -497,6 +503,44 @@ async def _topic_dedupe_keys() -> set[str]:
         return set(rows)
 
 
+async def _recent_context() -> tuple[list[dict[str, Any]], dict[str, int], dict[int, int]]:
+    """近 7 天条目：用于跨天去重、题材配额、单源占比配额（W248 C1/C4/C5）。
+
+    返回 (条目列表（时间升序）, 各题材条数, 各来源贡献条数)。
+    """
+    days = dedupe_mod.CROSS_DAY_DAYS
+    cutoff = _utcnow() - timedelta(days=days)
+    factory = get_session_factory()
+    async with factory() as s:
+        rows = (await s.execute(
+            select(
+                InspirationItem.id, InspirationItem.title, InspirationItem.logline,
+                InspirationItem.theme, InspirationItem.protagonist_json,
+                InspirationItem.genre_major, InspirationItem.genre_minor,
+            ).where(InspirationItem.created_at >= cutoff)
+            .order_by(InspirationItem.created_at.asc(), InspirationItem.id.asc())
+        )).all()
+        items = [
+            {
+                "id": r[0], "title": r[1], "logline": r[2], "theme": r[3],
+                "protagonist_json": r[4], "genre_major": r[5], "genre_minor": r[6],
+            }
+            for r in rows
+        ]
+        genre_counts: dict[str, int] = {}
+        for it in items:
+            key = str(it.get("genre_major") or "")
+            genre_counts[key] = genre_counts.get(key, 0) + 1
+        src_rows = (await s.execute(
+            select(InspirationItemSource.source_id, func.count())
+            .join(InspirationItem, InspirationItem.id == InspirationItemSource.item_id)
+            .where(InspirationItem.created_at >= cutoff)
+            .group_by(InspirationItemSource.source_id)
+        )).all()
+        source_counts = {int(sid): int(n) for sid, n in src_rows if sid is not None}
+    return items, genre_counts, source_counts
+
+
 async def _filter_backoff(
     sources: list[dict[str, Any]], *, force: bool,
 ) -> tuple[list[dict[str, Any]], str, int]:
@@ -532,12 +576,52 @@ async def _filter_backoff(
     return available, f"[collect] 退避跳过 {len(blocked)} 个来源：{detail}", len(blocked)
 
 
+def _source_quotas(
+    sources: list[dict[str, Any]], source_counts: dict[int, int], *,
+    target: int, cap_ratio: float = 0.4,
+) -> dict[int, int]:
+    """单源单轮配额（W248 C1）：ceil(目标/启用源数)，近 7 天占比 ≥40% 的源再压低。
+
+    等额配额本身已保证「单源 ≤1/启用源数」；40% 上限用于拉平历史集中度，
+    当启用源 ≥3 时等额配额（≤33%）自动满足 40%，此处只在源数更少或历史
+    极端倾斜时生效。
+    """
+    n = max(1, len(sources))
+    base = max(1, -(-int(target) // n))
+    cap = max(1, int(int(target) * cap_ratio))
+    total = sum(max(0, int(v)) for v in source_counts.values())
+    quotas: dict[int, int] = {}
+    for src in sources:
+        sid = int(src.get("id") or 0)
+        quota = base
+        if total >= 5:
+            share = source_counts.get(sid, 0) / total
+            if share >= cap_ratio:
+                quota = min(base, cap)
+        quotas[sid] = max(1, quota)
+    return quotas
+
+
+def _distill_to_row(distilled: Any) -> dict[str, Any]:
+    """提炼结果 → 跨天去重可比的 dict（只做比较，不落库）。"""
+    return {
+        "title": distilled.title,
+        "logline": distilled.logline,
+        "theme": distilled.theme,
+        "protagonist_json": distilled.protagonist_json,
+        "genre_major": distilled.genre_major,
+        "genre_minor": distilled.genre_minor,
+    }
+
+
 async def run_pipeline(
     run_id: str, owner_user_id: int | None, *, genre_pref: str = "",
     progress: _Progress | None = None, force: bool = False,
 ) -> int:
-    """同步执行一次运行（后台任务与测试都直接调它）。返回灵感条目 id。
+    """同步执行一次运行（后台任务与测试都直接调它）。返回第一条灵感条目 id。
 
+    W248 流水线：采集（配额 + query 矩阵 + 榜单轮转）→ 去重 → 标签分类
+    → 需求格聚合 → 逐格打分 → 选题（题材/引擎/跨天去重）→ 多条目入库。
     `force=True` 绕过来源退避（手动触发），默认 False 遵循退避。
     """
     factory = get_session_factory()
@@ -547,9 +631,27 @@ async def run_pipeline(
             raise InspirationError("运行记录不存在")
         run_date = run.run_date
         regenerate_from_item_id = run.regenerate_from_item_id
+        regenerate_reason = str(getattr(run, "regenerate_reason", "") or "").strip()
+        if regenerate_from_item_id is not None:
+            old = await s.get(InspirationItem, regenerate_from_item_id)
+            if old is not None and old.status == "adopted" and not regenerate_reason:
+                raise InspirationError(
+                    "重新生成 adopted 条目必须显式 force=True 并填写原因"
+                )
 
     llm: BaseLLMProvider = get_llm()
     progress = progress if progress is not None else _Progress(run_id)
+    items_per_run = (
+        1 if regenerate_from_item_id is not None
+        else max(1, min(3, int(settings.INSPIRATION_ITEMS_PER_RUN or 1)))
+    )
+    target_signals = max(1, int(settings.INSPIRATION_TARGET_SIGNALS or 60))
+
+    # 近 7 天上下文：跨天去重 / 题材配额 / 单源占比（只读，采集前取）
+    recent_items, genre_counts, source_counts = await _recent_context()
+    if regenerate_from_item_id is not None:
+        # 重新生成要替换旧条目：旧条目不能把自己的内容判成「跨天重复」
+        recent_items = [it for it in recent_items if it.get("id") != regenerate_from_item_id]
 
     # 1. collect（5–30）
     await progress.set("collect", progress=5, log="[collect] 开始采集")
@@ -557,8 +659,38 @@ async def run_pipeline(
     sources, backoff_log, backoff_count = await _filter_backoff(sources, force=force)
     if backoff_log:
         await progress.set("collect", log=backoff_log)
+    quotas = _source_quotas(sources, source_counts, target=target_signals)
+
+    # query 矩阵（W248 C3）：每轮 3 条，按日期轮转渠道/题材/时间窗，7 天不重复。
+    plan = matrix_mod.plan_queries(run_date, count=3)
+    api_sources = [s for s in sources if str(s.get("source_type")) == "api"]
+    # 3 条 query 只发给前 3 个 api 源（每个 1 条）；其余 api 源显式置空 = 本轮跳过，
+    # 避免每个源再回退 config.query 把搜索次数放大到「源数 × 默认词」。
+    api_queries: dict[int, list[str]] = {}
+    if api_sources:
+        if len(api_sources) >= len(plan):
+            for i, src in enumerate(api_sources):
+                sid = int(src.get("id") or 0)
+                api_queries[sid] = [plan[i].query] if i < len(plan) else []
+        else:
+            for i, q in enumerate(plan):
+                src = api_sources[i % len(api_sources)]
+                sid = int(src.get("id") or 0)
+                api_queries.setdefault(sid, []).append(q.query)
+    await progress.set(
+        "collect", query_plan_json=json.dumps(
+            {"date": run_date.isoformat(),
+             "queries": [q.to_dict() for q in plan]},
+            ensure_ascii=False,
+        ),
+        log="[collect] query 矩阵：" + "；".join(q.query for q in plan),
+    )
+
     statuses: dict[int, dict[str, Any]] = {}
-    signals, errors = await collect_mod.collect_sources(sources, statuses=statuses)
+    signals, errors = await collect_mod.collect_sources(
+        sources, statuses=statuses, max_signals=target_signals,
+        api_queries=api_queries, source_quotas=quotas, run_date=run_date,
+    )
     await update_source_status(statuses)
     try:
         await backoff_mod.record(statuses)
@@ -570,58 +702,156 @@ async def run_pipeline(
     skipped_note = (
         f"，退避跳过 {backoff_count} 个来源" if backoff_count and not force else ""
     )
+    quota_note = "，".join(f"{sid}:{q}" for sid, q in sorted(quotas.items()))
     await progress.set(
         "collect", progress=30, signals_fetched=len(signals),
-        log=f"[collect] {len(signals)} 条候选，失败源 {len(errors)}" + skipped_note,
+        log=(
+            f"[collect] {len(signals)} 条候选（配额 {quota_note}），"
+            f"失败源 {len(errors)}" + skipped_note
+        ),
     )
 
     # 2. dedupe（30–45）
     await progress.set("dedupe", progress=30, log="[dedupe] URL/标题去重")
     signals = dedupe_mod.dedupe_signals(signals)
-    if not signals:
-        # 不设来源/条数门槛：单来源、少量信号都能继续；0 条才无法提炼
-        raise InspirationError("本次没有采集到任何信号，请检查来源是否可用")
-    existing_keys = await _topic_dedupe_keys()
     await progress.set(
         "dedupe", progress=45, signals_after_dedupe=len(signals),
         log=f"[dedupe] 去重后 {len(signals)} 条",
     )
+    if not signals:
+        # 不设来源/条数门槛：单来源、少量信号都能继续；0 条才无法提炼
+        raise InspirationError("本次没有采集到任何信号，请检查来源是否可用")
+    existing_keys = await _topic_dedupe_keys()
 
-    # 3. score（45–65）
-    await progress.set("score", progress=45, log="[score] LLM 批量打分")
-    scored = await score_mod.score_signals(signals, llm, **_llm_kwargs())
+    # 3. tagging（45–55）：唯一读标题/简介的 LLM 调用，输出必须落在封闭词表
+    await progress.set("tagging", progress=45, log="[tagging] 爽点标签批分类")
+    tags_by_sid = await tagging_mod.classify_tags(signals, llm, **_llm_kwargs())
+    for sig in signals:
+        meta = dict(sig.meta_json or {})
+        meta["tags"] = list(tags_by_sid.get(sig.sid, []))
+        sig.meta_json = meta
+    tagged = sum(1 for v in tags_by_sid.values() if v)
     await progress.set(
-        "score", progress=65, log=f"[score] 完成 {len(scored)} 条打分",
+        "tagging", progress=55,
+        log=f"[tagging] {tagged}/{len(signals)} 条信号拿到标签",
     )
 
-    # 4. distill（65–90）
-    await progress.set("distill", progress=65, log="[distill] 聚类选题 + 提炼")
-    cluster = score_mod.select_topic(list(scored.values()))
-    distilled = await distill_mod.distill(
-        cluster, llm, genre_pref=genre_pref, **_llm_kwargs(),
+    # 4. cells（55–65）：信号 → 需求格（题材×爽点×受众×渠道）
+    cells = profile_mod.build_cells(signals)
+    if not cells:
+        raise InspirationError("本次没有可聚合的需求格，请检查采集结果")
+    ranked_cells = sorted(
+        cells,
+        key=lambda c: (c.count >= 2, c.count, c.avg_heat_percentile, c.votes_sum),
+        reverse=True,
     )
-    # 主题去重：与近 N 天已有灵感的 dedupe_key 比对（§8.2）
-    dkey = dedupe_mod.topic_dedupe_key(distilled.genre_major, distilled.theme)
-    if dkey in existing_keys:
+    score_input = ranked_cells[:40]
+    await progress.set(
+        "score", progress=55,
+        log=f"[cells] {len(signals)} 条信号聚成 {len(cells)} 格，送评前 {len(score_input)} 格",
+    )
+
+    # 5. score（65–75）：逐格打分（没有标题可打）
+    scored = await score_mod.score_cells(score_input, llm, **_llm_kwargs())
+    await progress.set(
+        "score", progress=75, log=f"[score] 完成 {len(scored)} 格打分",
+    )
+
+    # 6. distill（75–90）
+    await progress.set("distill", progress=75, log="[distill] 选题 + 提炼")
+    exclude_genres = {g for g, n in genre_counts.items() if n >= 2 and g}
+    candidates = score_mod.select_cells(
+        scored, count=max(8, items_per_run * 3), exclude_genres=exclude_genres,
+    )
+    if not candidates:
         raise InspirationError(
-            f"主题与近 {max(1, int(settings.INSPIRATION_DEDUPE_DAYS))} 天已有灵感重复，"
-            "请调整来源或稍后重试"
+            f"所有需求格对应题材近 {dedupe_mod.CROSS_DAY_DAYS} 天已有 ≥2 条，"
+            "本轮全部降为备选；请调整来源或稍后重试"
         )
+    if exclude_genres:
+        await progress.set(
+            "distill", log=(
+                f"[distill] 近 7 天 ≥2 条的题材降备选：{'、'.join(sorted(exclude_genres))}"
+            ),
+        )
+
+    recent_rows = list(recent_items)
+    accepted: list[dict[str, Any]] = []
+    entries: list[dict[str, Any]] = []
+    last_error: Exception | None = None
+    for candidate in candidates[:6]:
+        cell = candidate.cell
+        try:
+            distilled = await distill_mod.distill(
+                cell, llm, genre_pref=genre_pref, **_llm_kwargs(),
+            )
+        except InspirationError as e:
+            last_error = e
+            logger.warning("[inspiration] 需求格 %s 提炼失败：%s", cell.cell_id, e)
+            continue
+
+        row = _distill_to_row(distilled)
+        row["_local_index"] = len(accepted)
+        match = find_cross_day_duplicate(row, recent_rows + accepted)
+        dkey = dedupe_mod.topic_dedupe_key(distilled.genre_major, distilled.theme)
+        if match is not None or dkey in existing_keys:
+            pointer: tuple[str, int] | None = None
+            if match is not None:
+                if "_local_index" in match:
+                    pointer = ("local", int(match["_local_index"]))
+                else:
+                    pointer = ("db", int(match["id"]))
+            entries.append({
+                # W250 D：重复合并只用 duplicate_of_id，不再把 status 改成 superseded
+                # （superseded 只表示「被重新生成覆盖」）。
+                "distilled": distilled, "cell": cell, "status": "new",
+                "duplicate_of": pointer,
+            })
+            logger.info(
+                "[inspiration] 跨天重复，落 duplicate_of（指向 %s）：%s",
+                pointer, distilled.title,
+            )
+            continue
+
+        accepted.append(row)
+        entries.append({
+            "distilled": distilled, "cell": cell, "status": "new",
+            "duplicate_of": None,
+        })
+        existing_keys.add(dkey)
+        if len(accepted) >= items_per_run:
+            break
+
+    if not accepted:
+        raise InspirationError(
+            f"本轮提炼的 {len(entries)} 条全部与近 "
+            f"{dedupe_mod.CROSS_DAY_DAYS} 天重复"
+            + (f"：{last_error}" if last_error else "")
+        )
+
     await progress.set(
-        "distill", progress=90, log=f"[distill] 主题《{distilled.title}》",
+        "distill", progress=90,
+        log=(
+            f"[distill] 可见 {len(accepted)} 条（候选 {len(candidates)} 格，"
+            f"重复 {len(entries) - len(accepted)} 条）"
+        ),
     )
 
-    # 5. persist（90–100）
+    # 7. persist（90–100）：单事务多条目
     await progress.set("persist", progress=90, log="[persist] 单事务入库")
-    item_id = await _persist(
-        run_id, owner_user_id, run_date, distilled, cluster, scored,
-        regenerate_from_item_id=regenerate_from_item_id,
+    item_id = await _persist_items(
+        run_id, owner_user_id, run_date, entries,
+        scored=scored, regenerate_from_item_id=regenerate_from_item_id,
     )
     await progress.finish(
-        status="success", message=f"[done] 完成 item_id={item_id}",
+        status="success",
+        message=f"[done] 完成 item_id={item_id}（可见 {len(accepted)} 条）",
         item_id=item_id, finished_at=_utcnow(), error=None, progress=100,
     )
-    logger.info("[inspiration] 运行成功 run_id=%s item_id=%s", run_id, item_id)
+    logger.info(
+        "[inspiration] 运行成功 run_id=%s item_id=%s items=%s",
+        run_id, item_id, len(entries),
+    )
     return item_id
 
 
@@ -643,37 +873,24 @@ def _drama_payload_json(distilled: Any) -> dict:
     return payload
 
 
-async def _persist(
-    run_id: str,
-    owner_user_id: int | None,
-    run_date: date,
-    distilled: Any,
-    cluster: TopicCluster,
-    scored: dict[str, Any],
+def _build_item(
+    run_id: str, owner_user_id: int | None, run_date: date,
+    distilled: Any, cell: profile_mod.DemandCell,
     *,
+    status: str = "new",
+    duplicate_of_id: int | None = None,
     regenerate_from_item_id: int | None = None,
-) -> int:
-    """单事务写入 item + sources（+ 重新生成时把旧条目置 superseded）。失败回滚。"""
-    cited = {str(x) for x in (distilled.source_ids or [])}
-    evidence = [s for s in cluster.signals if s.sid in cited] or list(cluster.signals)
-
+    score_reason: str = "",
+    now: datetime,
+) -> InspirationItem:
+    """一条灵感条目（未 flush，id 由调用方 flush 后取）。"""
     scores = distilled.scores or {}
     heat = int(scores.get("heat") or 0)
     competition = int(scores.get("competition") or 0)
     gap = int(scores.get("gap") or 0)
     feasibility = int(scores.get("feasibility") or 0)
     total = score_mod.total_score(heat, gap, competition, feasibility)
-
-    # 一句话理由：取 cluster primary 信号的打分理由
-    primary = cluster.primary
-    score_reason = ""
-    if primary is not None and scored.get(primary.sid) is not None:
-        score_reason = scored[primary.sid].reason
-
-    dkey = dedupe_mod.topic_dedupe_key(distilled.genre_major, distilled.theme)
-    now = _utcnow()
-
-    item = InspirationItem(
+    return InspirationItem(
         owner_user_id=owner_user_id,
         run_id=run_id,
         item_date=run_date,
@@ -682,7 +899,7 @@ async def _persist(
         recommended_type=distilled.recommended_type,
         audience=distilled.audience,
         audience_detail=(distilled.audience_detail or "")[:256] or None,
-        genre_major=(distilled.genre_major or "")[:64],
+        genre_major=((distilled.genre_major or "") if cell is None else cell.genre_major)[:64],
         genre_minor=(distilled.genre_minor or "")[:64],
         theme=(distilled.theme or "")[:2048],
         hook=(distilled.hook or "")[:1024],
@@ -700,37 +917,135 @@ async def _persist(
         score_feasibility=feasibility,
         score_total=total,
         score_reason=score_reason[:2000] or None,
-        status="new",
+        status=status,
+        duplicate_of_id=duplicate_of_id,
         regenerated_from_id=regenerate_from_item_id,
-        dedupe_key=dkey,
+        demand_cell_id=getattr(cell, "cell_id", "") or getattr(distilled, "demand_cell_id", "") or None,
+        dedupe_key=dedupe_mod.topic_dedupe_key(distilled.genre_major, distilled.theme),
         created_at=now,
         updated_at=now,
     )
 
+
+async def _persist_items(
+    run_id: str,
+    owner_user_id: int | None,
+    run_date: date,
+    entries: list[dict[str, Any]],
+    *,
+    scored: dict[str, Any] | None = None,
+    regenerate_from_item_id: int | None = None,
+) -> int:
+    """单事务写入多条 item + sources；重复条目后写并指向最早条目。
+
+    `entries` 每项：{distilled, cell, status, duplicate_of}。`duplicate_of` 为
+    ("local", idx)（本轮可见条目下标）或 ("db", id)（近 7 天已有条目）。
+    返回第一条**可见**条目 id（没有可见条目时取第一条）。
+    """
+    now = _utcnow()
+    # run_pipeline 传 list[ScoredCell]，旧兼容入口传 dict[cell_id, ScoredCell]
+    scored_map: dict[str, Any] = {}
+    if isinstance(scored, dict):
+        scored_map = scored
+    elif scored:
+        scored_map = {
+            getattr(getattr(sc, "cell", None), "cell_id", ""): sc
+            for sc in scored
+        }
     factory = get_session_factory()
     async with factory() as s:
-        s.add(item)
-        await s.flush()
-        for idx, sig in enumerate(evidence):
-            s.add(InspirationItemSource(
-                item_id=item.id,
-                owner_user_id=owner_user_id,
-                source_id=sig.source_id,
-                title=sig.title[:512],
-                url=sig.url[:1024],
-                published_at=(sig.published.replace(tzinfo=None) if sig.published else None),
-                fetched_at=(sig.fetched_at.replace(tzinfo=None) if sig.fetched_at else now),
-                excerpt=(sig.excerpt or "")[:300],
-                credibility=sig.credibility,
-                sort_order=idx,
-            ))
-        if regenerate_from_item_id is not None:
+        visible_ids: list[int] = []
+        for entry in [e for e in entries if not e.get("duplicate_of")]:
+            d = entry["distilled"]
+            cell = entry["cell"]
+            sc = scored_map.get(getattr(cell, "cell_id", ""))
+            item = _build_item(
+                run_id, owner_user_id, run_date, d, cell,
+                status=str(entry.get("status") or "new"),
+                regenerate_from_item_id=regenerate_from_item_id,
+                score_reason=(sc.reason if sc is not None else ""),
+                now=now,
+            )
+            s.add(item)
+            await s.flush()
+            visible_ids.append(item.id)
+            for idx, sig in enumerate(list(cell.signals)[:20]):
+                s.add(InspirationItemSource(
+                    item_id=item.id, owner_user_id=owner_user_id,
+                    source_id=sig.source_id, title=sig.title[:512], url=sig.url[:1024],
+                    published_at=(sig.published.replace(tzinfo=None) if sig.published else None),
+                    fetched_at=(sig.fetched_at.replace(tzinfo=None) if sig.fetched_at else now),
+                    excerpt=(sig.excerpt or "")[:300], credibility=sig.credibility,
+                    sort_order=idx,
+                ))
+        for entry in [e for e in entries if e.get("duplicate_of")]:
+            d = entry["distilled"]
+            cell = entry["cell"]
+            pointer = entry.get("duplicate_of")
+            duplicate_of_id: int | None = None
+            if isinstance(pointer, tuple) and pointer[0] == "local":
+                idx = pointer[1]
+                duplicate_of_id = visible_ids[idx] if idx < len(visible_ids) else None
+            elif isinstance(pointer, tuple) and pointer[0] == "db":
+                duplicate_of_id = pointer[1]
+            elif isinstance(pointer, int):
+                duplicate_of_id = pointer
+            sc = scored_map.get(getattr(cell, "cell_id", ""))
+            item = _build_item(
+                run_id, owner_user_id, run_date, d, cell,
+                status="new", duplicate_of_id=duplicate_of_id,
+                score_reason=(sc.reason if sc is not None else ""),
+                now=now,
+            )
+            s.add(item)
+            await s.flush()
+            for idx, sig in enumerate(list(cell.signals)[:20]):
+                s.add(InspirationItemSource(
+                    item_id=item.id, owner_user_id=owner_user_id,
+                    source_id=sig.source_id, title=sig.title[:512], url=sig.url[:1024],
+                    published_at=(sig.published.replace(tzinfo=None) if sig.published else None),
+                    fetched_at=(sig.fetched_at.replace(tzinfo=None) if sig.fetched_at else now),
+                    excerpt=(sig.excerpt or "")[:300], credibility=sig.credibility,
+                    sort_order=idx,
+                ))
+        if entries and regenerate_from_item_id is not None:
             old = await s.get(InspirationItem, regenerate_from_item_id)
-            if old is not None and old.status in ("new", "adopted"):
+            run = await s.get(InspirationRun, run_id)
+            reason = str(getattr(run, "regenerate_reason", "") or "").strip() if run else ""
+            # W250 D4：只有显式 force + 原因才覆盖旧条；管道内再兜一道，
+            # 防止绕过 API 的脚本把 adopted 静默改成 superseded。
+            if old is not None and old.status in ("new", "adopted") and reason:
                 old.status = "superseded"
                 old.updated_at = now
         run = await s.get(InspirationRun, run_id)
         if run is not None:
-            run.item_id = item.id
+            run.item_id = visible_ids[0] if visible_ids else None
         await s.commit()
-    return item.id
+    return visible_ids[0] if visible_ids else 0
+
+
+async def _persist(
+    run_id: str,
+    owner_user_id: int | None,
+    run_date: date,
+    distilled: Any,
+    cluster: Any,
+    scored: dict[str, Any],
+    *,
+    regenerate_from_item_id: int | None = None,
+) -> int:
+    """单条入库的兼容包装（测试/旧调用）；新流程用 `_persist_items`。
+
+    `cluster` 可以是 `TopicCluster`（旧）或 `DemandCell`（新），取 `.signals`。
+    """
+    cell = cluster
+    score_reason = ""
+    sc = scored.get(getattr(cell, "cell_id", ""))
+    if sc is not None:
+        score_reason = getattr(sc, "reason", "") or ""
+    return await _persist_items(
+        run_id, owner_user_id, run_date,
+        [{"distilled": distilled, "cell": cell, "status": "new", "duplicate_of": None}],
+        scored=scored,
+        regenerate_from_item_id=regenerate_from_item_id,
+    )

@@ -72,6 +72,10 @@ export function errToLog(e: unknown): { message: string; name?: string; cause?: 
   return e;
 }
 
+/** 项目冻结监听：任何请求意外返回 PROJECT_FROZEN 时立刻通知界面（不等本地状态刷新） */
+let _onFrozen: ((reason: string) => void) | null = null;
+export function setFrozenListener(fn: ((reason: string) => void) | null) { _onFrozen = fn; }
+
 async function _fetch<T>(path: string, init?: RequestInit): Promise<T> {
   const token = getToken();
   const headers: Record<string, string> = {};
@@ -98,9 +102,16 @@ async function _fetch<T>(path: string, init?: RequestInit): Promise<T> {
     let logid: string | undefined;
     // 原始 detail 文案（不含 HTTP 前缀），供 409/422 的语义化提示复用
     let rawDetail = '';
+    let errBody: any = null;
+    let errCode = '';
     try {
       const j = await res.json();
+      errBody = j;
       const d = (j as any)?.detail;
+      errCode = String((j as any)?.detail?.code ?? (j as any)?.code ?? '');
+      if (errCode === 'PROJECT_FROZEN' && _onFrozen) {
+        _onFrozen(typeof d === 'string' ? d : String(d?.detail || '项目已冻结'));
+      }
       // FastAPI 的 HTTPException.detail 可能是 string / {message,logid} / 校验错误数组
       if (typeof d === 'string') {
         msg += `: ${d}`;
@@ -132,9 +143,11 @@ async function _fetch<T>(path: string, init?: RequestInit): Promise<T> {
     if (logid) msg += ` (logid=${logid})`;
     // 把 HTTP 状态码与原始 detail 挂到 Error 上：调用方需要区分 409（乐观锁冲突 /
     // 未配置视频模型 / 该阶段已在运行）与 422（依赖链未满足）等语义，不能只靠字符串匹配。
-    const err = new Error(msg) as Error & { status?: number; detail?: string };
+    const err = new Error(msg) as Error & { status?: number; detail?: string; code?: string; body?: any };
     err.status = res.status;
     err.detail = rawDetail;
+    err.code = errCode;
+    err.body = errBody;
     throw err;
   }
   return (await res.json()) as T;
@@ -1119,6 +1132,33 @@ export const api = {
     _fetch<DramaAsset>(`/api/drama/assets/${assetId}`, { method: 'PATCH', body: JSON.stringify(body) }),
   dramaRegenAssetImage: (assetId: number) =>
     _fetch<{ asset_id: number; status: string }>(`/api/drama/assets/${assetId}/regenerate-image`, { method: 'POST' }),
+  /**
+   * 单状态重出图（W231）：只动该 state_key 的当前最新版本；旧版本保留不覆盖。
+   * 单独走 fetch：需要把后端错误体里的 `code`（ASSET_STATE_NOT_FOUND / IMAGE_PROVIDER_MISSING /
+   * IMAGE_COST_UNKNOWN / BUDGET_EXCEEDED）原样带给界面，_fetch 只保留 detail 字符串。
+   */
+  dramaRegenAssetStateImage: async (assetId: number, stateId: number) => {
+    const token = getToken();
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (token) headers['Authorization'] = `Bearer ${token}`;
+    const res = await fetch(`${BASE}/api/drama/assets/${assetId}/states/${stateId}/regenerate-image`, {
+      method: 'POST', headers,
+    });
+    if (res.status === 401) {
+      clearToken();
+      if (_onAuthFail) _onAuthFail();
+      throw new Error('登录已失效，请重新登录');
+    }
+    if (!res.ok) {
+      let body: any = null;
+      try { body = await res.json(); } catch { /* 非 JSON */ }
+      const err = new Error('state regen failed') as Error & { status?: number; body?: any };
+      err.status = res.status;
+      err.body = body;
+      throw err;
+    }
+    return (await res.json()) as any;
+  },
   // 阶段执行：202 { task_id, status? }
   // 阶段执行：202 { task_id, status?, notice? }
   // outline 为项目级（不带 episode_id）；已有设定时须带 ?force=true（后端 409 人工闸门）
@@ -1202,6 +1242,14 @@ export const api = {
         gender: v.gender ? String(v.gender) : null,
       }));
   },
+
+  // ---------- 项目冻结（W246 契约；后端未上线时字段缺失 → 视为未冻结） ----------
+  dramaFreeze: (id: string, reason: string) =>
+    _fetch<any>(`/api/drama/projects/${encodeURIComponent(id)}/freeze`, {
+      method: 'POST', body: JSON.stringify({ reason }),
+    }),
+  dramaUnfreeze: (id: string) =>
+    _fetch<any>(`/api/drama/projects/${encodeURIComponent(id)}/unfreeze`, { method: 'POST' }),
 
   // ---------- 质检可见 + 人工稿（W234 契约；后端未上线时调用方按缺失降级） ----------
   dramaEpisodeQaSummary: (epId: string) =>
@@ -2266,6 +2314,12 @@ export interface DramaAsset {
   image_path: string | null;
   image_seed: number | null;
   status: string;
+  /** W210 加法字段：每个 state_key 的当前版本 + 默认状态 id */
+  default_state_id?: number | null;
+  states?: {
+    id: number; state_key: string; label: string; version: number;
+    image_path: string | null; image_status: string;
+  }[];
 }
 
 /** GET /api/drama/voices 的单个音色（字段以后端实际返回为准） */

@@ -30,6 +30,7 @@ from ...db.models import (
     DramaVolume,
 )
 from ...db.session import get_session_factory
+from .freeze import ensure_project_writable
 from . import facts as facts_mod
 from . import outline as outline_mod
 from . import script as script_mod
@@ -216,6 +217,8 @@ async def submit_season_text(
         project = await s.get(DramaProject, drama_id)
         if project is None:
             raise LookupError("漫剧项目不存在")
+        # W246：冻结项目不允许再投入 LLM 编排（服务层守卫）
+        await ensure_project_writable(s, drama_id, "全季文本编排")
         rows = list((await s.execute(
             select(DramaGenerationTask).where(
                 DramaGenerationTask.drama_id == drama_id,

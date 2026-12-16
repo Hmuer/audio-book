@@ -193,9 +193,11 @@ def _default_queries() -> list[str]:
 async def seed_default_sources() -> int:
     """首次启动 seed：inspiration_sources 表为空时插入默认来源。
 
-    - N 条 api 搜索来源（N=默认查询词数，一源一词）——每个查询词独立 source_id，
-      覆盖全部默认查询词（选题已不设来源数量门槛，多源仍便于信号互补）；
-    - 追加实测可抓的 HTML 榜单来源（HTML_RANK_SOURCES，当前为起点月票榜移动端）；
+    - N 条 api 搜索来源（N=默认查询词数）——只作为稳定 source_id/配额锚点；
+      W248 起运行时搜索词由 `matrix.plan_queries(run_date)` 的 3 条日期矩阵覆盖，
+      不再一轮跑完 config 里的全部默认词；
+    - 追加实测可抓的 HTML 榜单来源（HTML_RANK_SOURCES：起点 + zongyimi 短剧榜；
+      起点 URL 由采集器按日期轮转为月票/新书/分类榜）；
     - 每条：owner 取 seed admin、enabled=True、weight=1.0；
     - 幂等：表已有任意来源（含手动预置）则不重复插入。
     返回本次插入条数（0 或 N+len(HTML_RANK_SOURCES)）。

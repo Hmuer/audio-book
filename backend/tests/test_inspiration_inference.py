@@ -21,27 +21,46 @@ from backend.app.services.inspiration.distill import (
     check_inference,
     normalize_inference,
 )
+from backend.app.services.inspiration.profile import build_cells
 from backend.app.services.inspiration.types import (
     DistilledInspiration,
     InspirationError,
     Signal,
-    TopicCluster,
 )
 
 NOW = datetime(2026, 12, 10, 2, 0, tzinfo=UTC)
 LEGACY_TRIPLE = (10, 90, "2D国漫厚涂")
 
 
+def _genre_tags(title: str) -> tuple[str, list[str]]:
+    if any(w in title for w in ("权谋", "朝堂", "宫斗", "夺嫡")):
+        return "古代言情", ["宫斗"]
+    if any(w in title for w in ("复仇", "打脸", "都市", "职场")):
+        return "都市", ["复仇"]
+    if any(w in title for w in ("悬疑", "凶案", "推理", "诡")):
+        return "悬疑", ["悬疑"]
+    return "玄幻", ["系统"]
+
+
 def _signal(title: str, idx: int = 0, excerpt: str = "") -> Signal:
+    genre, tags = _genre_tags(title)
     return Signal(
         sid=f"s{idx}_a1b2c3d4", title=title, url=f"https://example.com/{idx}",
         excerpt=excerpt or f"{title}的摘录内容", source_id=1, source_name="测试来源",
         source_type="html", weight=1.0, published=NOW, fetched_at=NOW,
+        meta_json={"genre_major": genre, "tags": tags, "platform": "测试平台"},
     )
 
 
-def _cluster(*titles: str) -> TopicCluster:
-    return TopicCluster(signals=[_signal(t, i) for i, t in enumerate(titles)])
+def _cell(*titles: str):
+    """把一组标题聚成一个需求格（W248 起 distill 的入参）。"""
+    cells = build_cells([_signal(t, i) for i, t in enumerate(titles)])
+    assert len(cells) == 1, f"测试标题应聚成 1 格，实际 {len(cells)}"
+    return cells[0]
+
+
+def _cell_view() -> dict:
+    return _cell("古装权谋剧《夺嫡》登顶长线榜", "朝堂争斗题材回暖").to_view()
 
 
 def _base_output(**overrides) -> dict:
@@ -111,7 +130,7 @@ def _no_sleep(monkeypatch):
 
 def test_prompt_has_no_default_bias():
     text = prompts.render_distill_prompt(
-        [{"id": "s0_a1b2c3d4"}], genre_map=prompts.render_genre_map(), genre_pref="",
+        _cell_view(), genre_map=prompts.render_genre_map(), genre_pref="",
     )
     # 旧措辞必须消失
     assert "（默认 2D国漫厚涂）" not in text
@@ -122,7 +141,7 @@ def test_prompt_has_no_default_bias():
 
 def test_prompt_example_values_are_placeholders():
     text = prompts.render_distill_prompt(
-        [{"id": "s0_a1b2c3d4"}], genre_map=prompts.render_genre_map(), genre_pref="",
+        _cell_view(), genre_map=prompts.render_genre_map(), genre_pref="",
     )
     for field in ("episodes_target", "duration_target_sec", "style",
                   "target_chapters", "words_per_chapter", "episodes", "duration_sec"):
@@ -138,7 +157,7 @@ def test_prompt_example_values_are_placeholders():
 
 def test_prompt_states_inference_dimensions_and_notes_requirement():
     text = prompts.render_distill_prompt(
-        [{"id": "s0_a1b2c3d4"}], genre_map=prompts.render_genre_map(), genre_pref="",
+        _cell_view(), genre_map=prompts.render_genre_map(), genre_pref="",
     )
     for kw in ("叙事容量", "爽点密度", "平台与受众", "固定 9:16",
                "不要一律填 2D国漫厚涂", "按题材篇幅与叙事密度推断"):
@@ -152,7 +171,7 @@ def test_prompt_states_inference_dimensions_and_notes_requirement():
 def test_prompt_distinguishes_public_theme_from_novel_theme():
     """W84：两个 theme 同名是歧义根源，prompt 必须显式区分「一句话」与「主题正文」。"""
     text = prompts.render_distill_prompt(
-        [{"id": "s0_a1b2c3d4"}], genre_map=prompts.render_genre_map(), genre_pref="",
+        _cell_view(), genre_map=prompts.render_genre_map(), genre_pref="",
     )
     assert "顶层 theme 与 novel_payload.theme 是两个不同字段" in text
     assert "≤40 字" in text, "公共 theme 要写明一句话长度上限"
@@ -173,9 +192,9 @@ async def test_three_distinct_signal_sets_yield_distinct_scales(monkeypatch):
 
     llm = MockLLMProvider()
     groups = {
-        "古装权谋": _cluster("古装权谋剧《夺嫡》登顶长线榜", "朝堂争斗题材回暖"),
-        "都市复仇": _cluster("都市复仇爽剧《归来》播放破亿", "打脸剧情成短视频热门"),
-        "悬疑单元": _cluster("悬疑单元剧《雨夜凶案》口碑走高", "推理类内容需求上升"),
+        "古装权谋": _cell("古装权谋剧《夺嫡》登顶长线榜", "朝堂争斗题材回暖"),
+        "都市复仇": _cell("都市复仇爽剧《归来》播放破亿", "打脸剧情成短视频热门"),
+        "悬疑单元": _cell("悬疑单元剧《雨夜凶案》口碑走高", "推理类内容需求上升"),
     }
     seen: dict[str, tuple] = {}
     for name, cluster in groups.items():
@@ -197,14 +216,14 @@ async def test_three_distinct_signal_sets_yield_distinct_scales(monkeypatch):
     assert len(episodes) == 3, f"三组信号的集数必须不同：{seen}"
     assert len(durations) == 3, f"三组信号的时长必须不同：{seen}"
     assert len(styles) == 3, f"三组信号的风格必须不同：{seen}"
-    assert len(aspects) >= 2, f"画幅应随投放形态变化：{seen}"
+    assert aspects == {"9:16"}, f"W111 起画幅固定 9:16：{seen}"
     assert not any(v[:3] == LEGACY_TRIPLE for v in seen.values()), "不得出现旧版写死的 10/90/2D国漫厚涂"
 
 
 @pytest.mark.asyncio
 async def test_valid_content_output_passes_without_retry():
     llm = _FixedLLM(_base_output())
-    out = await distill_mod.distill(_cluster("古装权谋剧登顶"), llm)
+    out = await distill_mod.distill(_cell("古装权谋剧登顶"), llm)
     assert llm.calls == 1, "合规结果不应触发重试"
     assert out.inference_missing is False
     assert out.scale_json["episodes"] == out.drama_payload["episodes_target"] == 48
@@ -220,7 +239,7 @@ async def test_single_legit_vertical_aspect_is_not_penalized():
         "episodes_target：36 集；duration_target_sec：100 秒；"
         "style：写实生活；aspect_ratio：9:16（明确竖屏短剧）"
     )))
-    out = await distill_mod.distill(_cluster("都市复仇爽剧"), llm)
+    out = await distill_mod.distill(_cell("都市复仇爽剧"), llm)
     assert llm.calls == 1
     assert out.inference_missing is False and out.drama_payload["aspect_ratio"] == "9:16"
 
@@ -245,7 +264,7 @@ async def test_legacy_defaults_retry_then_flag():
         inference_notes="",
     )
     llm = _FixedLLM(payload)
-    out = await distill_mod.distill(_cluster("玄幻题材信号"), llm)
+    out = await distill_mod.distill(_cell("玄幻题材信号"), llm)
 
     assert llm.calls == DISTILL_RETRIES + 1, "照抄旧默认必须重试满次数"
     assert out.inference_missing is True
@@ -276,7 +295,7 @@ async def test_placeholder_values_are_dropped_not_stored():
         inference_notes="<逐项引用信号线索>",
     )
     llm = _FixedLLM(payload)
-    out = await distill_mod.distill(_cluster("玄幻题材信号"), llm)
+    out = await distill_mod.distill(_cell("玄幻题材信号"), llm)
 
     assert llm.calls == DISTILL_RETRIES + 1
     assert out.inference_missing is True
@@ -300,7 +319,7 @@ async def test_out_of_range_numbers_clamped_and_flagged():
         scale_json={"episodes": 999, "duration_sec": 5},
     )
     llm = _FixedLLM(payload)
-    out = await distill_mod.distill(_cluster("悬疑凶案单元剧"), llm)
+    out = await distill_mod.distill(_cell("悬疑凶案单元剧"), llm)
 
     assert llm.calls == DISTILL_RETRIES + 1
     assert out.inference_missing is True
@@ -346,7 +365,7 @@ async def test_one_line_novel_theme_rejected_with_diagnostic():
         "notes": "", "target_chapters": 80, "words_per_chapter": 2800,
     }))
     with pytest.raises(InspirationError) as ei:
-        await distill_mod.distill(_cluster("玄幻题材信号"), llm)
+        await distill_mod.distill(_cell("玄幻题材信号"), llm)
     message = str(ei.value)
     assert "小说主题正文" in message and "不是顶层一句话" in message
     assert llm.calls == DISTILL_RETRIES + 1, "硬校验失败应重试满次数后报错"

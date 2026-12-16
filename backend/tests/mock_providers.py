@@ -68,64 +68,123 @@ class MockLLMProvider(BaseLLMProvider):
 
         schema_name = output_schema.__name__
 
-        # 「灵感」功能：打分 / 提炼。prompt 里的信号 JSON 形如 {"id": "s0_ab12cd34", ...}
-        if schema_name in ("ScoreBatchResult", "DistilledInspiration"):
+        # 「灵感」功能 W248：标签分类 / 需求格打分 / 提炼
+        if schema_name == "TagBatchResult":
             import json as _json
             import re as _re
-            sids = _re.findall(r'"id":\s*"(s\d+_[0-9a-f]{6,})"', prompt)
-            if schema_name == "ScoreBatchResult":
-                return output_schema.model_validate({"items": [
-                    {"id": sid, "heat": 80, "gap": 70, "competition": 50,
-                     "feasibility": 80, "reason": "多源共振，题材上升期"}
-                    for sid in sids
-                ]})
-            # W79：尺度/风格必须随信号内容变化——同一份 mock 不能永远返回
-            # 旧示例里那组「推荐值」（10/90/2D国漫厚涂/9:16），否则会把
-            # 「按内容推断」这条契约测不出来。
-            # 只在「信号列表」之后找关键词：前面正文含全部题材库，会让匹配恒真
-            signals_text = prompt.rsplit("信号列表：", 1)[-1]
+            text = prompt.rsplit("信号：", 1)[-1]
+            items = []
+            for m in _re.finditer(r'\{"id": "[^"]*", "title": "[^"]*", "excerpt": "[^"]*"\}', text):
+                try:
+                    obj = _json.loads(m.group(0))
+                except ValueError:
+                    continue
+                body = f"{obj.get('title', '')} {obj.get('excerpt', '')}"
+                if any(w in body for w in ("权谋", "朝堂", "宫斗", "夺嫡")):
+                    tags = ["宫斗", "群像"]
+                elif any(w in body for w in ("复仇", "打脸", "都市", "职场")):
+                    tags = ["复仇", "职场"]
+                elif any(w in body for w in ("悬疑", "凶案", "推理", "诡")):
+                    tags = ["悬疑", "灵异"]
+                elif any(w in body for w in ("年代", "种田", "乡村", "六零")):
+                    tags = ["年代", "种田"]
+                elif any(w in body for w in ("系统", "修仙", "宗门", "玄幻")):
+                    tags = ["系统", "升级"]
+                else:
+                    tags = ["逆袭"]
+                items.append({"id": obj.get("id", ""), "tags": tags})
+            return output_schema.model_validate({"items": items})
 
-            def _has(*words: str) -> bool:
-                return any(w in signals_text for w in words)
+        if schema_name == "CellScoreBatchResult":
+            import json as _json
+            import re as _re
+            text = prompt.rsplit("需求格：", 1)[-1]
+            try:
+                cells = _json.loads(text)
+            except ValueError:
+                cells = []
+            items = []
+            for i, cell in enumerate(cells):
+                heat = min(95, 55 + int(round(40 * float(cell.get("avg_heat_percentile") or 0)))
+                           + min(10, int(cell.get("count") or 0)))
+                gap = 92 - i * 3 if i < 4 else 70 - i
+                items.append({
+                    "id": cell.get("id", ""), "heat": heat,
+                    "gap": max(30, gap), "competition": 40 + i * 3,
+                    "feasibility": 85, "reason": f"格子热度 {heat}，缺口按序递减",
+                })
+            return output_schema.model_validate({"items": items})
 
-            if _has("权谋", "朝堂", "宫廷", "夺嫡"):
+        if schema_name == "DistilledInspiration":
+            import json as _json
+            import re as _re
+            text = prompt.rsplit("需求格画像：", 1)[-1]
+            try:
+                cell = _json.loads(text)
+            except ValueError:
+                cell = {}
+            cid = str(cell.get("id") or "c_unknown")
+            genre = str(cell.get("genre_major") or "玄幻")
+            tags = "、".join(str(t) for t in (cell.get("tags") or []))
+            body = f"{genre} {tags} {cell.get('story_engine', '')}"
+
+            # W79：尺度必须随格子画像变化，不能永远返回旧示例值
+            if any(w in body for w in ("权谋", "宫斗", "朝堂", "夺嫡")):
                 drama, chapters, words_per_chapter = {
                     "style": "写实电影质感", "episodes_target": 72,
-                    "duration_target_sec": 180, "aspect_ratio": "16:9",
+                    "duration_target_sec": 180, "aspect_ratio": "9:16",
                     "visual_refs": "金线蟒袍、丹墀、烛火侧逆光",
                 }, 180, 3200
-            elif _has("复仇", "打脸", "都市", "职场"):
+            elif any(w in body for w in ("复仇", "打脸", "都市", "职场")):
                 drama, chapters, words_per_chapter = {
                     "style": "写实生活", "episodes_target": 36,
                     "duration_target_sec": 100, "aspect_ratio": "9:16",
                     "visual_refs": "写字楼玻璃反光、雨夜霓虹、白衬衫",
                 }, 60, 2400
-            elif _has("悬疑", "凶案", "推理", "诡"):
+            elif any(w in body for w in ("悬疑", "凶案", "推理", "诡")):
                 drama, chapters, words_per_chapter = {
                     "style": "冷调写实", "episodes_target": 12,
-                    "duration_target_sec": 60, "aspect_ratio": "1:1",
+                    "duration_target_sec": 60, "aspect_ratio": "9:16",
                     "visual_refs": "冷蓝走廊、法证台灯、雨夜窗格",
                 }, 24, 2000
             else:
                 drama, chapters, words_per_chapter = {
                     "style": "2D赛璐璐动画", "episodes_target": 48,
-                    "duration_target_sec": 110, "aspect_ratio": "16:9",
+                    "duration_target_sec": 110, "aspect_ratio": "9:16",
                     "visual_refs": "金色宗门、青色灵光、粗粝麻衣",
                 }, 80, 2800
 
+            # 标题/卖点/情绪必须随题材变化：否则三通道去重会把不同格子判成同一故事
+            stories = {
+                "玄幻": ("被逐出宗门的杂役弟子，靠一头会说话的猪逆袭成圣。",
+                         "宗门弃徒带着一头会说话的猪，在修仙界重新立名。"),
+                "都市": ("被公司扫地出门的中年人，靠一场直播把当年的人拉回谈判桌。",
+                         "落魄中年人重返商场，在写字楼雨夜里一个个清算旧账。"),
+                "悬疑": ("暴雨夜的一具无名尸，牵出整座小城被掩埋的旧案。",
+                         "法证灯下的冷蓝走廊，每一道划痕都指向同一个失踪者。"),
+                "古代言情": ("深宫弃妃以退为进，在朝堂棋局里反杀权臣。",
+                            "被废的宫妃借一纸旧诏重登丹墀，把当年构陷她的人逐个清算。"),
+            }
+            logline, theme = stories.get(genre, (
+                f"{genre}题材下的一群小人物，在{cid}号格子的赛道上各自翻身。",
+                f"{genre}题材的底层翻盘与身份反转。",
+            ))
+            title = f"{genre}{tags or '原创'}异闻录{cid.rsplit('_', 1)[-1]}"
             return output_schema.model_validate({
-                "title": "被宗门除名后我靠养猪成圣",
-                "logline": "被逐出宗门的杂役弟子，靠一头会说话的猪逆袭成圣。",
+                "title": title,
+                "logline": logline,
                 "recommended_type": "drama",
                 "audience": "male",
                 "audience_detail": "18-30 岁男性，通勤/睡前刷竖屏短剧",
-                "genre_major": "玄幻",
-                "genre_minor": "东方玄幻",
-                "theme": "底层逆袭与反套路金手指",
-                "hook": "被逐出宗门那天，只有一头猪开口叫了他一声主人。",
+                "genre_major": genre,
+                "genre_minor": "",
+                "theme": theme,
+                "hook": "开局三秒，主角被所有人认定已经死了。",
                 "protagonist_json": {
-                    "identity": "青云宗杂役弟子", "desire": "重新修炼、证明自己",
-                    "obstacle": "灵根被废、宗门驱逐", "golden_finger": "一头会说话、能预知机缘的猪",
+                    "identity": f"{genre}线的{tags or '通用'}主角",
+                    "desire": f"在{tags or '通用'}赛道上翻盘",
+                    "obstacle": f"{genre}题材的固有困局",
+                    "golden_finger": f"{cid}号格子独有的金手指",
                 },
                 "rhythm": "每 30 秒一个小反转，每集结尾一个打脸钩子",
                 "platform_advice": "抖音/快手竖屏；番茄漫剧频道",
@@ -133,7 +192,7 @@ class MockLLMProvider(BaseLLMProvider):
                 "scale_json": {"episodes": drama["episodes_target"],
                                "duration_sec": drama["duration_target_sec"]},
                 "novel_payload": {
-                    "audience": "male", "genre": "玄幻", "subgenre": "东方玄幻",
+                    "audience": "male", "genre": genre, "subgenre": "",
                     "theme": "杂役弟子被逐出宗门后，靠一头会说话的猪踏上修仙路。" * 12,
                     "notes": "节奏快、打脸密、避免苦大仇深",
                     "target_chapters": chapters, "words_per_chapter": words_per_chapter,
@@ -146,7 +205,7 @@ class MockLLMProvider(BaseLLMProvider):
                     f"aspect_ratio：{drama['aspect_ratio']}，按投放形态推"
                 ),
                 "scores": {"heat": 80, "competition": 50, "gap": 70, "feasibility": 80, "total": 75},
-                "source_ids": sids[:3] if len(sids) >= 3 else sids,
+                "source_ids": [],
             })
 
         # 「AI 漫剧」：项目级四层（outline）

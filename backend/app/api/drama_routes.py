@@ -16,7 +16,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import FileResponse, RedirectResponse, Response
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field
-from sqlalchemy import delete, func, select, update
+from sqlalchemy import delete, func, select, text, update
 
 from ..core.config import get_active, settings
 from ..db.models import (
@@ -214,6 +214,72 @@ class CreateDramaReq(BaseModel):
     narrator_voice_id: str | None = Field(default=None, max_length=64)
 
 
+async def _ensure_writable(s, drama_id: str, action: str = "") -> None:
+    """W246：冻结项目拒绝生成/导出（路由层早拦；服务层另有守卫兜底）。
+
+    后台任务型入口（create_task）必须在**提交任务前**同步判一次，否则用户看到 202
+    而后台静默失败。
+    """
+    from ..services.drama.freeze import ProjectFrozen, ensure_project_writable
+    from ..services.inspiration.originality import (
+        ProjectOriginalityHigh,
+        ensure_project_originality,
+    )
+
+    try:
+        await ensure_project_writable(s, drama_id, action)
+    except ProjectFrozen as e:
+        raise HTTPException(409, detail={
+            "detail": str(e), "code": e.code,
+            "frozen_reason": e.reason, "drama_id": e.drama_id,
+        }) from e
+    # W250 D：原创高风险项目同样拦付费/生成入口；与冻结守卫并存，两条都拦得住
+    try:
+        await ensure_project_originality(s, drama_id, action)
+    except ProjectOriginalityHigh as e:
+        raise HTTPException(409, detail={
+            "detail": str(e), "code": e.code,
+            "drama_id": e.drama_id, "originality_check_id": e.check_id,
+        }) from e
+
+
+class FreezeReq(BaseModel):
+    reason: str = Field(default="", max_length=512)
+
+
+@router.post("/projects/{drama_id}/freeze")
+async def freeze_drama_project(
+    drama_id: str, req: FreezeReq | None = None,
+    user: User = Depends(get_current_user),
+):
+    """冻结项目（W246，幂等）：停止一切生成与导出，保留产物；重复冻结不刷新时间。"""
+    from ..services.drama import freeze as freeze_mod
+
+    factory = get_session_factory()
+    async with factory() as s:
+        project = await _get_checked(s, drama_id, user)
+        await freeze_mod.freeze_project(
+            s, project, reason=(req.reason if req is not None else ""), user_id=user.id,
+        )
+        await s.commit()
+        return {"ok": True, **drama_service.drama_public(project)}
+
+
+@router.post("/projects/{drama_id}/unfreeze")
+async def unfreeze_drama_project(
+    drama_id: str, user: User = Depends(get_current_user),
+):
+    """解冻项目（W246）：显式调用才恢复生成能力。"""
+    from ..services.drama import freeze as freeze_mod
+
+    factory = get_session_factory()
+    async with factory() as s:
+        project = await _get_checked(s, drama_id, user)
+        await freeze_mod.unfreeze_project(s, project, user_id=user.id)
+        await s.commit()
+        return {"ok": True, **drama_service.drama_public(project)}
+
+
 @router.get("/projects")
 async def list_projects(
     page: int = Query(default=1, ge=1),
@@ -359,9 +425,13 @@ async def add_episode(drama_id: str, user: User = Depends(get_current_user)):
 
 @router.delete("/projects/{drama_id}")
 async def delete_project(drama_id: str, user: User = Depends(get_current_user)):
-    """删除漫剧项目：显式级联删 6 张子表 + 项目（SQLite 未开 FK），再清本地目录。
+    """删除漫剧项目：显式级联删项目拥有的全部从属表 + 项目（SQLite 未开 FK）。
 
-    未完成的队列项/任务先置 cancelled，避免 worker 继续跑已删项目。
+    W241 补齐：资产状态版本（`drama_asset_states`，无 drama_id，按项目资产删）、
+    候选图行（`drama_shot_candidates`）、内容版本/失效（`drama_content_version` /
+    `drama_content_invalidation`，ORM 未映射，按 drama_id 直接删）。
+    `drama_usage` **保留**（花钱账本，删除项目不该抹掉已发生的费用记录）；未完成的
+    队列项/任务先置 cancelled 再删除，避免 worker 继续跑已删项目。
     本地目录清理失败只记 warning，不回滚已提交的数据库删除。
     """
     factory = get_session_factory()
@@ -385,14 +455,37 @@ async def delete_project(drama_id: str, user: User = Depends(get_current_user)):
         # 事实使用记录只有 episode_id，先按本项目集清掉（W66）
         ep_ids = select(DramaEpisode.id).where(DramaEpisode.drama_id == drama_id)
         await s.execute(delete(DramaFactUsage).where(DramaFactUsage.episode_id.in_(ep_ids)))
+        # W241：资产状态版本没有 drama_id，必须按「本项目资产」先删（在 assets 之前）
+        asset_ids = select(DramaAsset.id).where(DramaAsset.drama_id == drama_id)
+        await s.execute(
+            delete(DramaAssetState).where(DramaAssetState.asset_id.in_(asset_ids)))
         for model in (
-            DramaShot, DramaAsset, DramaEpisode,
-            DramaGenerationTask, DramaQueueItem, DramaUsage,
+            DramaShotCandidate, DramaShot, DramaAsset, DramaEpisode,
+            DramaGenerationTask, DramaQueueItem,
             DramaVolume, DramaFact,
         ):
             await s.execute(delete(model).where(model.drama_id == drama_id))
+        # W241：内容版本/失效是独立表（ORM 未映射），按 drama_id 删；旧库可能还没建表
+        from sqlalchemy import inspect as _inspect
+
+        table_names = set(await s.run_sync(
+            lambda sync_s: set(_inspect(sync_s.connection()).get_table_names())))
+        for table in ("drama_content_invalidation", "drama_content_version"):
+            if table in table_names:
+                await s.execute(
+                    text(f"DELETE FROM {table} WHERE drama_id = :d"),
+                    {"d": drama_id},
+                )
+        # drama_usage 故意保留（费用账本）；删项目不改已发生的花费记录
+        retained_usage = int((await s.execute(
+            select(func.count()).select_from(DramaUsage).where(
+                DramaUsage.drama_id == drama_id)
+        )).scalar_one() or 0)
         await s.delete(project)
         await s.commit()
+        if retained_usage:
+            logger.info("[drama] 删除项目保留账本行 drama=%s usage=%d",
+                        drama_id[:8], retained_usage)
 
     # 3) 本地产物目录（shots/audio/assets/compose 都在这里）
     base = Path(settings.DATA_DIR) / "drama" / drama_id
@@ -460,6 +553,8 @@ async def list_volumes(drama_id: str, user: User = Depends(get_current_user)):
     factory = get_session_factory()
     async with factory() as s:
         await _get_checked(s, drama_id, user)
+        # W246：冻结项目不得再投入 LLM 编排（路由层早拦）
+        await _ensure_writable(s, drama_id, "全季文本编排")
     items = await volumes_service.volume_progress(drama_id)
     return {"items": items}
 
@@ -865,6 +960,8 @@ async def submit_stage(
     notice: str | None = None
     async with factory() as s:
         project = await _get_checked(s, drama_id, user)
+        # W246：冻结优先于阶段依赖检查 —— 冻结项目任何阶段都不该被受理
+        await _ensure_writable(s, drama_id, f"阶段 {stage}")
         if stage in _PROJECT_STAGES:
             episode_id = None
             if stage == "outline":
@@ -1010,9 +1107,11 @@ async def patch_shots(ep_id: str, req: ShotsPatchReq, user: User = Depends(get_c
                     DramaAsset.drama_id == ep.drama_id, DramaAsset.kind == "character",
                 )
             )).scalars().all()}
-        # 整批重建：先删旧镜并 flush 释放 (episode_id, idx) 唯一索引，再按请求重建
-        for shot in existing.values():
-            await s.delete(shot)
+        # 整批重建：先删旧镜并 flush 释放 (episode_id, idx) 唯一索引，再按请求重建。
+        # W241：连同候选图行与 shot_prompts 版本一起删，防自增 id 复用后新镜看到旧镜数据。
+        from ..services.drama.shots import delete_shots_cascade
+
+        await delete_shots_cascade(s, [int(x.id) for x in existing.values()])
         await s.flush()
         for i, spec in enumerate(req.shots, 1):
             old = old_by_id.get(spec.id) if spec.id else None
@@ -1263,6 +1362,7 @@ async def regen_shot_image(shot_id: int, trigger: str = Query("manual"),
     factory = get_session_factory()
     async with factory() as s:
         shot = await _get_shot_checked(s, shot_id, user)
+        await _ensure_writable(s, shot.drama_id, "分镜图重生成")
         project = await s.get(DramaProject, shot.drama_id)
         shot.image_status = "pending"
         await s.commit()
@@ -1283,6 +1383,7 @@ async def regen_shot_audio(shot_id: int, user: User = Depends(get_current_user))
     factory = get_session_factory()
     async with factory() as s:
         shot = await _get_shot_checked(s, shot_id, user)
+        await _ensure_writable(s, shot.drama_id, "配音重生成")
         project = await s.get(DramaProject, shot.drama_id)
         shot.audio_status = "pending"
         await s.commit()
@@ -1305,6 +1406,7 @@ async def regen_shot_video(shot_id: int, user: User = Depends(get_current_user))
     factory = get_session_factory()
     async with factory() as s:
         shot = await _get_shot_checked(s, shot_id, user)
+        await _ensure_writable(s, shot.drama_id, "视频重生成")
         shot.video_status = "pending"
         await s.commit()
         drama_id, owner_user_id = shot.drama_id, shot.owner_user_id
@@ -1410,6 +1512,8 @@ async def unblock_project(drama_id: str, user: User = Depends(get_current_user))
     factory = get_session_factory()
     async with factory() as s:
         project = await _get_checked(s, drama_id, user)
+        # W246：预算放行可能让冻结项目继续生成 —— 同样拦
+        await _ensure_writable(s, drama_id, "预算放行")
         if float(project.spent_cny or 0) >= float(project.budget_cny or 0):
             raise HTTPException(409, "预算仍不满足（spent >= budget），请先调大 budget_cny")
         if project.status == "blocked":
@@ -1536,6 +1640,8 @@ async def create_download_ticket(
     async with factory() as s:
         ep = await _get_episode_checked(s, ep_id, user)
         await _get_checked(s, ep.drama_id, user)
+        # W246：冻结项目不得导出成片
+        await _ensure_writable(s, ep.drama_id, "导出成片")
         await _raise_if_qa_blocked(s, ep)
     if variant not in _DOWNLOAD_VARIANTS:
         raise HTTPException(422, "variant 不支持")
@@ -1683,10 +1789,14 @@ async def download_episode(
             project = await s.get(DramaProject, ep.drama_id)
             if project is None:
                 raise HTTPException(404, "漫剧项目不存在")
+            # W246：冻结项目不得导出成片（ticket 路径同样拦）
+            await _ensure_writable(s, ep.drama_id, "导出成片")
         else:
             user = await get_current_user(creds=creds, token=token)
             ep = await _get_episode_checked(s, ep_id, user)
             project = await _get_checked(s, ep.drama_id, user)
+            # W246：冻结项目不得导出成片
+            await _ensure_writable(s, ep.drama_id, "导出成片")
         await _raise_if_qa_blocked(s, ep)
     return await _download_response(ep, project, variant)
 
@@ -1798,6 +1908,8 @@ async def _regen_asset_image(asset_id: int, state_id: int | None, user: User):
     factory = get_session_factory()
     async with factory() as s:
         asset = await _get_asset_checked(s, asset_id, user)
+        # W246：冻结项目不得再出定妆图（单张/单状态都在这里拦）
+        await _ensure_writable(s, asset.drama_id, "资产定妆图重生成")
         if state_id is not None:
             requested = await s.get(DramaAssetState, int(state_id))
             if requested is None or int(requested.asset_id) != int(asset.id):
@@ -2008,6 +2120,65 @@ async def _asset_with_project(session, asset_id: int, user: User) -> tuple[Drama
         raise HTTPException(404, "资产不存在")
     project = await _project_owned(session, asset.drama_id, user)
     return asset, project
+
+
+@router.get("/assets/{asset_id}/states/{state_id}/image")
+async def get_asset_state_image(
+    asset_id: int, state_id: int, user: User = Depends(get_current_user),
+):
+    """W242：按状态版本取定妆图（只读当前版本；供前端多状态缩略图）。
+
+    与资产级 `/assets/{id}/image` 的差异：
+    - 取的是**该 `state_key` 的当前版本**（前端传旧版本 id 也显示当前图，与单状态重出图一致）；
+    - `state` 必须属于该 asset（跨资产一律 404，防越权）；
+    - 没有图时返回结构化 404：在途生成 → `code=IMAGE_PENDING`，从未生成 → `code=ASSET_STATE_IMAGE_MISSING`；
+    - 有 `image_key` 时沿用资产级接口的归档回源/预签名逻辑，不暴露绝对路径与 key。
+    """
+    factory = get_session_factory()
+    async with factory() as s:
+        asset, project = await _asset_with_project(s, asset_id, user)
+        state = await s.get(DramaAssetState, int(state_id))
+        if state is None or int(state.asset_id) != int(asset.id):
+            raise HTTPException(404, detail={
+                "detail": "状态版本不存在或不属于该资产",
+                "code": "ASSET_STATE_NOT_FOUND",
+            })
+        # 同一 state_key 的当前版本（旧版本 id 也能看到当前图）
+        current = (
+            await s.execute(
+                select(DramaAssetState)
+                .where(
+                    DramaAssetState.asset_id == int(asset.id),
+                    DramaAssetState.state_key == str(state.state_key),
+                )
+                .order_by(DramaAssetState.version.desc())
+                .limit(1)
+            )
+        ).scalar_one_or_none() or state
+        image_path = str(current.image_path or "").strip()
+        image_key = str(current.image_key or "").strip()
+        label = str(current.label or current.state_key or "").strip()
+        name = _safe_media_name(f"{project.title}_{asset.name}_{label}.png", "定妆图.png")
+        if image_path or image_key:
+            return await _media_response(
+                current.image_path, download_name=name,
+                not_found="该状态的定妆图不存在", storage_key=current.image_key,
+            )
+        # 无图：区分「在途生成」与「从未生成」（进程内在途集合 + 数据库 pending 宽限）
+        from ..services.drama import assets as assets_mod
+
+        in_flight = (
+            assets_mod.asset_run_active(asset.id, current.state_key)
+            or await assets_mod.asset_run_in_flight(s, asset.id, current.state_key)
+        )
+        raise HTTPException(404, detail={
+            "detail": "该状态正在生成，请稍后再试" if in_flight else "该状态尚无定妆图",
+            "code": "IMAGE_PENDING" if in_flight else "ASSET_STATE_IMAGE_MISSING",
+            "asset_id": int(asset.id),
+            "state_id": int(current.id),
+            "state_key": str(current.state_key),
+            "image_status": str(current.image_status or ""),
+        })
 
 
 @router.get("/shots/{shot_id}/image")

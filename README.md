@@ -1054,12 +1054,34 @@ NOVEL_TTS_HOME="${NOVEL_TTS_HOME:-$HOME/.novel-tts}" \
   drama_generation_task / drama_queue_items / drama_usage`；W66 新增 `drama_volumes /
   drama_facts / drama_fact_usage` 与 `drama_episodes` 的 `volume_id/logline/outline_json/
   continuity_state_json/text_status`；旧库启动自动补列/补索引，并按卷容量回填旧集的卷归属。
+- **项目冻结（W246）**：`drama_projects.frozen_at` / `frozen_reason`（null=未冻结，启动时幂等 ALTER 补列）。
+  `POST /api/drama/projects/{id}/freeze`（body `reason`，幂等，重复冻结不刷新时间）与
+  `POST .../unfreeze`；项目详情/列表返回 `frozen_at`/`frozen_reason`。冻结后**一切产生费用或新媒体产物的入口**
+  返回 409 + `code=PROJECT_FROZEN`（带 `frozen_reason`）且**不向上游发起任何调用**：
+  `services/drama/freeze.py::ensure_project_writable` 统一守卫，服务层（分镜图/资产图/TTS/视频提交与重试/
+  合成/`pipeline.run_stage`/`queue.submit`/全季文本）都拦——队列或脚本直调同样无效；API 层
+  （阶段提交、单镜图片/配音/视频补跑、资产级/状态级重出图、预算放行、下载票据与下载成片）
+  在起后台任务前同步早拦。**不拦**：文本编辑、内容版本/回滚、提示词 override、只读查看、统计、
+  质检报告；冻结是停止投入，不是锁死整理。批量冻结脚本：
+  `/opt/audio-book/scripts/freeze_projects.py --ids a,b --reason "..."`（默认 dry-run，`--apply` 才写）。
+- **删除项目的级联（W241）**：`DELETE /api/drama/projects/{id}` 显式删除项目拥有的全部从属表
+  （SQLite 未开 FK，DDL 的 `ON DELETE CASCADE` 不生效）：`drama_episodes / drama_volumes /
+  drama_shots / drama_assets / drama_asset_states / drama_shot_candidates / drama_facts /
+  drama_fact_usage / drama_generation_task / drama_queue_items / drama_content_version /
+  drama_content_invalidation`。`drama_asset_states` 无 `drama_id`，按「本项目资产 id」在删资产前删；
+  内容版本/失效表按 `drama_id` 直删（表未建时跳过）。**`drama_usage` 保留**——它是费用账本，
+  删项目不抹掉已发生的花费记录（项目行删除后这些行按 `drama_id` 留存，接口不可达）。
+  分镜整批重建（剧本重生成 / `PATCH /episodes/{ep}/shots`）同样会清掉旧镜的候选图行与
+  `shot_prompts` 内容版本，避免 SQLite 自增 id 复用后新镜看到旧镜数据。
 - **预算熔断**：每次模型调用写 `drama_usage` 明细并同事务累加 `spent_cny`；
   超 `budget_cny`（默认 8.0）任务置 `blocked`，`POST /api/drama/projects/{id}/unblock` 前需先调大预算。
 - **分镜 HITL**：`PATCH /api/drama/episodes/{ep_id}/shots` 乐观锁（`shots_version`），
   改动镜的图/音置 `stale`，重跑只补 stale/failed、ready 跳过。
 - **媒体访问**：分镜图/配音/视频/定妆图走 `GET /api/drama/shots/{id}/{image|audio|video}`、
-  `GET /api/drama/assets/{id}/image`；owner/admin 校验（shot→episode→project→owner），
+  `GET /api/drama/assets/{id}/image`，多状态资产另走
+  `GET /api/drama/assets/{id}/states/{state_id}/image`（W242：只读该 `state_key` 的当前版本图；
+  跨资产 404 `ASSET_STATE_NOT_FOUND`，无图 404 `ASSET_STATE_IMAGE_MISSING`，在途生成 404
+  `IMAGE_PENDING`；有 `image_key` 时走与资产级一致的归档回源/预签名，不暴露路径与 key）；owner/admin 校验（shot→episode→project→owner），
   本地文件 `FileResponse`，对象存储 key 或视频厂商 URL 走 302 直链，未生成/不存在 404，
   `Content-Disposition` 带可读中文名（如「分镜2.png」「剧名_第2镜.mp4」）。
 - **成片下载（W91/W95）**：`POST /api/drama/episodes/{ep_id}/download-ticket?variant=storyboard|full`
@@ -1216,7 +1238,8 @@ NOVEL_TTS_HOME="${NOVEL_TTS_HOME:-$HOME/.novel-tts}" \
 
 ## 灵感（每日选题情报）
 
-每天从公开网络信号（RSS / HTML 榜单 / 搜索 API）自动提炼**一条结构化选题卡**，
+每天从公开网络信号（RSS / HTML 榜单 / 搜索 API）自动提炼**结构化选题卡**（W248 起默认
+每轮 1–3 条，`INSPIRATION_ITEMS_PER_RUN=3`；同轮每个一级题材、每个故事引擎最多 1 条），
 含公共选题字段 + 可执行的小说 payload 与漫剧 payload，支持一键创建小说项目或漫剧草稿。
 
 ### 调度
@@ -1232,17 +1255,24 @@ NOVEL_TTS_HOME="${NOVEL_TTS_HOME:-$HOME/.novel-tts}" \
 
 ### 来源配置
 
-- **内置 N 条 magpie 搜索来源（N = 5 个默认查询词）**：首次启动时若
+- **内置 N 条 magpie 搜索来源（N = 默认查询词数）**：首次启动时若
   `inspiration_sources` 表为空则自动 seed（每条名称「灵感搜索 · {词}」、`query` 为对应词、
-  owner 取 seed admin）。一源一词让每个查询词有独立 `source_id`；选题**不按来源数量设门槛**
-  （单来源也能生成，多来源只是让信号覆盖更广），仅在采集/去重后 0 条信号时失败；
+  owner 取 seed admin）。W248 起运行时搜索词由**日期矩阵**决定（见下文「采集多样性」），
+  `config_json.query` 只在旧调用/单源测试里作回退；矩阵每轮只发 **3 次搜索**，优先给前
+  3 个 api 源各 1 条，其余 api 源本轮显式跳过（不会按源数 × 默认词放大调用）。选题
+  **不按来源数量设门槛**（单来源也能生成），仅在采集/去重后 0 条信号时失败；
 - **另内置 2 条 HTML 榜单来源**（实测可稳定抓取）：
   - 起点月票榜（移动端）`https://m.qidian.com/rank/yuepiao/`，移动端 User-Agent 写在来源
     headers_json；实测稳定提取 20 本书名 + 链接 + ≤300 字简介（选择器 `[class*="..."]`
-    适配 CSS Module 哈希后缀）；
+    适配 CSS Module 哈希后缀）。W248 起按日期轮转 **月票总榜 / 新书榜 / 分类榜**
+    （`/rank/yuepiao/`、`/rank/newbook/`、`/rank/yuepiao/catid{分类}/{YYYYMM}/`，
+    分类在玄幻/仙侠/都市/奇幻/武侠/科幻/悬疑/现实之间轮转），并解析名次、月票数、
+    分类、字数、作者（作者只留库内溯源，不进 LLM）；
   - 原生短剧热播榜（zongyimi）`https://www.zongyimi.com/drama/rankings/native/`，
     两步来源：先抓入口页取最新一期榜单链接（`a.rank-date-card` 第一个），再抓榜单页
-    （`ol.rank-list li.rank-row`，剧名 `div.rank-work-title h2 a`）；实测 100 部全命中；
+    （`ol.rank-list li.rank-row`，剧名 `div.rank-work-title h2 a`）；历史上实测 100 部
+    全命中。**当前（2026-12-16）源站 TCP `ConnectTimeout`（DNS 正常、未发出 HTTP），
+    代码无法修复，按退避自动降频；实际可达的启用源按 3 个计**（起点 + 2 个 api）；
 - 表已有任意来源（含手动插入的）则不重复 seed；用户可自行新增/删除来源；
 - `rss`：复用 `services/daily/collect.py` 的 RSS 解析；
 - `html`：`config_json` 指定 `item_selector` / `title_selector` / `link_selector` /
@@ -1253,9 +1283,9 @@ NOVEL_TTS_HOME="${NOVEL_TTS_HOME:-$HOME/.novel-tts}" \
 - `api`：调用**激活 LLM 厂商（magpie 网关）的 OpenAI Responses 格式 web_search**
   （`POST {base_url}/responses`，`tools:[{"type":"web_search"}]`），key/base_url/model
   复用 `PROVIDERS_CONFIG` 里激活 LLM 的配置，不再单独配置搜索 API Key；
-  `config_json` 约定 `{ "query": "...", "max_results": 20 }`，query 为空回退
-  `INSPIRATION_SEARCH_QUERIES_JSON` 全部默认词（每条一次搜索，合并去重后截
-  `max_results` 条）；
+  `config_json` 约定 `{ "query": "...", "max_results": 20 }`。W248 起正式运行由
+  `plan_queries(run_date)` 生成 3 条「{渠道} {时间窗} {题材} 热榜」并分给前 3 个 api 源；
+  `config.query` / `INSPIRATION_SEARCH_QUERIES_JSON` 只作旧入口回退，不再一轮跑全部词；
 - **抓取超时按来源类型分开**（W137）：`INSPIRATION_FETCH_TIMEOUT_SECONDS`（默认 20s）
   只用于 `html`/`rss` 榜单源；`api`（magpie web_search）走独立的
   `INSPIRATION_API_FETCH_TIMEOUT_SECONDS`（默认 **120s**）。原因：web_search 单次实测
@@ -1266,6 +1296,119 @@ NOVEL_TTS_HOME="${NOVEL_TTS_HOME:-$HOME/.novel-tts}" \
 - SSRF 防护：仅 http/https、拒绝私有/回环/链路本地 IP、重定向后重新校验、
   响应体 ≤2MB、只取文本不执行脚本（api 来源的搜索请求目标固定为 magpie 网关，
   不做 SSRF 校验；但其返回的每条结果 URL 做标题补抓时同样走 SSRF 校验）。
+
+### 采集多样性与输入端隔离（W248）
+
+**输入端隔离**：LLM 不再读逐条信号的标题/简介，只读「需求画像」。采集期把榜单页真实
+存在的元数据写进 `Signal.meta_json`，派生值全部由规则计算：
+
+| 进入 LLM 的白名单键（`to_llm_view()`） | 含义 |
+|---|---|
+| `rank_pos` / `list_size` | 名次 / 榜单条数 |
+| `votes` | 月票等票数（起点） |
+| `category_path` | 榜单分类路径 |
+| `word_count` | 字数（起点） |
+| `source_kind` | `rank`（榜单）/ `search`（搜索） |
+| `platform` | `qidian` / `zongyimi` / 搜索域名 |
+| `audience_channel` | `male_qidian` / `short_drama` / `web_search` |
+| `heat_percentile` | `1 - rank_pos/list_size` |
+| `newness` | `new`/`rising`/`established`/`unknown`（按榜单类型与字数规则） |
+| `tags` | 封闭词表爽点标签（≤24 个） |
+| `query` | api 源的本轮搜索词（市场信号） |
+
+**永不进入**：`title`、`excerpt`、`url`、作者、封面、人物名。作者只在 `meta_json` 里
+留库内溯源。渲染后的提炼 prompt 还会做**标题零泄漏扫描**（本批所有标题整体 + ≥4 字
+连续片段子串比对，命中即失败），并有「同 meta 不同 title → prompt 完全相同」回归测试。
+
+- **爽点标签**：唯一一次读标题+简介的 LLM 调用是批分类器（每批 ≤40 条），输出必须
+  落在封闭词表（逆袭/复仇/系统/年代/规则怪谈/职场/重生/穿越/打脸/装逼/无敌/种田/美食/
+  日常/悬疑/灵异/宫斗/宅斗/甜宠/虐恋/热血/升级/群像/脑洞 24 个）；任一条越界、超过 3
+  个、或直接等于本批书名/作者名 → **整批作废**返回空标签，本轮继续跑，不重试、不失败。
+- **需求格**：`题材 × 主标签 × 受众 × 渠道` 聚合，一条信号只进主标签格；打分/提炼都
+  只喂 `DemandCell.to_view()`（含条目数、来源数、平均热度分位、上新比例、票数、query），
+  没有标题可打。
+
+**采集多样性（P0 规则）**：
+
+1. 单轮目标 `INSPIRATION_TARGET_SIGNALS=60`，单源配额 `ceil(目标/参与采集的启用源数)`；
+   近 7 天某源占比 ≥40% 时再夹到 `floor(目标×0.4)`（至少 1）。
+2. 起点每日按日期在 **月票总榜 / 新书榜 / 分类榜** 轮转；分类按玄幻/仙侠/都市/奇幻/
+   武侠/科幻/悬疑/现实轮转，月份取运行月。
+3. api query 用日期矩阵：每轮 3 条 `"{渠道} {时间窗} {题材} 热榜"`；渠道 6 选 1、题材
+   （24 个一级题材）按 ordinal 轮转、时间窗按周轮转；连续 7 天 21 条 `(渠道, 题材)`
+   组合不重复，同日可复算。
+4. 入库前同 `genre_major` 近 7 天已有 ≥2 条 → 本轮降备选；`gap>85` 或手动 `force`
+   才放行；所有候选都被降则本轮明确失败。
+5. 跨天三通道去重：标题 `SequenceMatcher ≥0.85`、logline/theme `≥0.65`（零成本替代
+   embedding）、主角四要素+细分题材重合 ≥3；命中条目写 `duplicate_of_id` 指向最早条目，
+   `status` 仍为 `new`（`superseded` 只表示「被重新生成覆盖」），**保留最早、不删条**。
+6. `INSPIRATION_ITEMS_PER_RUN=3`；同轮每个一级题材、每个 `story_engine` 各 ≤1 条，
+   引擎为「其他」（标签失败兜底）时不参与引擎限流。
+
+**阈值与当前依据**：源集中度 ≤40%、7 天题材覆盖 ≥8/24 且 top1 ≤30%、7 天重复率 ≤10%、
+跨天同书名复现 ≤20%、新条目 30 天未见 cell 100%、api 矩阵周覆盖 ≥80%。zongyimi 当前
+TCP 不可达，实际可达启用源按 3 个计：按 3 源等额配额可把单源占比压到 33%，满足 40%
+上限；60 条名义目标在 4 个配置源下配额为每源 15 条（实际可达上限约 45 条），因此**不
+按 3 源继续下调 target**（下调会让配额更小并掩盖源故障），验收按实际采集条数计算比例。
+
+**指标脚本（只读）**：
+
+```bash
+cd backend
+python scripts/inspiration_diversity.py --db /root/.novel-tts/data/app.db --days 7   --as-of 2026-12-16          # 加 --json 输出机器可读结果
+```
+
+输出源集中度、各源贡献、7 天题材覆盖、7 天重复率（有 `duplicate_of_id` 时用标记率，
+历史库回退同标题 ≥0.85 近似）、跨天同书名复现、30 天未见 cell、api 矩阵周覆盖及逐项
+PASS/FAIL；脚本以 `mode=ro` 打开 SQLite，不写库、不启应用、不调用 LLM。
+
+### 原创闸门与存量语义（W250）
+
+原创闸门分两层，**低成本层每层可跑，外部检索层只挂两个入口**：
+
+1. **库内检查（毫秒级、无外部调用）**：标题规整后 `SequenceMatcher ≥0.85`；`logline`
+   或 `theme` `≥0.65`；六要素（E1 身份 / E3 冲突 / E4 世界规则 / E5 关键道具 /
+   E6 独特组合）重合 ≥3。`dedupe_key` 保留，新增 `elements_hash` 作第二索引。
+   **要素通道 ≥3 直接写 `blocked/high` 并跳过外部检索**（`error` 记
+   `library_elements_match`）；标题/文本通道只作候选证据，仍交给外部检索复核，避免
+   同名不同故事误杀。
+2. **外部检索（6 条查询 + LLM 判定）**：仅 `item → create_project` 建项目时执行；
+   `premise → inspiration_item` 的挂点因仓库暂无 `inspiration_premises` 表未接线，
+   留待该表落地。若 `is_current=1`、`elements_hash` 未变、30 天内 → 直接复用，
+   不重跑检索与判定。
+3. **判定规则**：检索可用候选 <3、检索失败、判定失败 → `unknown`；命中一作品
+   ≥3 个要素且有逐字 quote → `blocked/high`；恰好 2 个 → `review/medium`；否则
+   `passed/low`。`high` 不接受模型自报，quote 必须逐字出现在候选 ≤300 字简介中，
+   未知要素 code 丢弃；temperature 0，两次判定不一致降 `review`。**`unknown` 不放行，
+   页面文案与 `unchecked` 可辨，不显示「通过」。**
+4. **入口拦截**：`POST /api/inspirations/{id}/create` 在真正新建项目前调用闸门；
+   已有同类型项目仍走幂等分支，不重复收费。`blocked` → `ITEM_ORIGINALITY_HIGH`，
+   `review` → `ITEM_ORIGINALITY_REVIEW`，`unknown` → `ORIGINALITY_UNKNOWN`，
+   重复条目 → `ITEM_DUPLICATE`，均 409 且 body 带 `item_id/originality_status/
+   risk_level/check_id/duplicate_of_id`。项目级付费入口由
+   `ensure_project_originality` 拦截 `originality_risk=high`（`PROJECT_ORIGINALITY_HIGH`），
+   与 W246 的 `PROJECT_FROZEN` 并存，两条都拦。
+5. **证据表**：`inspiration_originality_check`（与 `inspiration_item_sources` 分离），
+   逐次追加，`is_current=1` 为最新；字段含 `gate_scope`（premise/item/project/manual）、
+   `status/risk_level/score`、`elements_hash/elements_json`、`queries_json/hits_json`、
+   `model/prompt_version/latency_ms/cost_cny/error`。命中作品标题/平台/链接/抓取时间/
+   命中要素/双方 quote 都在 `hits_json`。
+6. **存量字段**：`inspiration_items.originality_status`（`unchecked/passed/review/
+   blocked/unknown`，默认 `unchecked`）+ `duplicate_of_id`；`drama_projects.
+   originality_risk` + `originality_check_id`。项目原有 `status` 不复用为风险标记，
+   冻结仍由 `frozen_at/frozen_reason` 表达。
+7. **重新生成**：`adopted` 条目必须显式 `force=true` 且 `reason` 非空，否则
+   409 `REGENERATE_FORCE_REQUIRED`；原因写 `InspirationRun.regenerate_reason`，
+   不再静默把 `adopted` 改成 `superseded`。
+8. **开关**：`ORIGINALITY_GATE_ENABLED` 默认 `true`；测试夹具关闭以免触发真实检索，
+   线上不要关。存量标记脚本默认 dry-run，`--apply` 才写库，且只改
+   `duplicate_of_id/originality_status` 与项目两列，不删条、不改 `status`：
+
+```bash
+cd backend
+python scripts/mark_originality_risk.py --db /root/.novel-tts/data/app.db          # dry-run
+python scripts/mark_originality_risk.py --db /root/.novel-tts/data/app.db --apply  # 写库
+```
 
 ### 来源退避（403 / 429 / 超时自动降频）
 
@@ -1364,7 +1507,7 @@ until 07:32 UTC+0, not asked`——搜索后端是 gateway 侧的共享额度池
 ### 数据表（`backend/app/db/models.py`，旧库启动时自动建表/补索引）
 
 `inspiration_sources`、`inspiration_runs`、`inspiration_items`、`inspiration_item_sources`、
-`drama_projects`。相比 `docs/inspiration-ps.md` §6 的 DDL，实现时额外加了四列
+`drama_projects`。相比 `docs/inspiration-ps.md` §6 的 DDL，实现时额外加了七列
 （均为可空/带默认，纯增量，旧库启动时自动 `ALTER TABLE` 补列，存量行为空）：
 
 | 表.列 | 用途 |
@@ -1372,6 +1515,9 @@ until 07:32 UTC+0, not asked`——搜索后端是 gateway 侧的共享额度池
 | `inspiration_runs.stage_timings_json` | 各阶段耗时，供运行详情弹窗展示 |
 | `inspiration_runs.llm_model` | 本次运行使用的模型名，供灵感详情「生成信息」展示 |
 | `inspiration_runs.regenerate_from_item_id` | 「重新生成」时指向被替代的旧条目 |
+| `inspiration_runs.query_plan_json` | W248 每轮 query 矩阵（`{date, queries:[{query,channel,window,genre}]}`），供指标脚本复算周覆盖 |
+| `inspiration_items.demand_cell_id` | W248 该条目来自哪个需求格（题材×主标签×受众×渠道） |
+| `inspiration_items.duplicate_of_id` | W248 跨天三通道命中的更早条目 id；命中条目状态为 `superseded`，保留最早不删条 |
 | `inspiration_sources.last_error_kind` | 最近一次失败的机器可读类型（W143）：`timeout`/`http_429`/`no_tool_call`/`no_sources`/`provider_quota`…；失败但未分类落 `other`，**成功清空为 `''`**。手动「测试抓取」与自动采集两条路径都写它；`GET /api/inspirations/sources` 的 `last_error_kind` **优先读本列**，为空且来源当前非 `ok` 时才回退退避 JSON（兼容升级前的老数据）；列类型 `VARCHAR(32) NULL`，无默认值，旧库启动自动补列、存量行保持 NULL（不按错误文本猜类型） |
 
 ### 已知边界

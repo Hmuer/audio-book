@@ -90,3 +90,89 @@ def is_topic_duplicate(
 ) -> bool:
     """是否与近 N 天已有灵感的 dedupe_key 撞车。"""
     return dedupe_key in set(existing_keys)
+
+
+# ---------------------------------------------------------------------------
+# W248 C5：跨天去重三通道（标题 / logline·theme / 要素重合）
+# ---------------------------------------------------------------------------
+
+#: 近 N 天窗口（与「7 天题材配额」对齐）
+CROSS_DAY_DAYS = 7
+#: 标题近似阈值（沿用库内标题去重口径）
+CROSS_TITLE_RATIO = 0.85
+#: logline / theme 文本近似阈值（零成本替代 embedding）
+CROSS_TEXT_RATIO = 0.65
+#:  protagonist_json 要素重合数（四要素里 ≥3 相同才算同一故事）
+CROSS_ELEMENT_OVERLAP = 3
+
+
+def _get(obj, key, default=None):
+    if isinstance(obj, dict):
+        return obj.get(key, default)
+    return getattr(obj, key, default)
+
+
+def _protagonist_elements(item) -> set[str]:
+    """提取主角四要素 + 细分题材（规整后），用于「要素重合 ≥3」通道。"""
+    raw = _get(item, "protagonist_json") or {}
+    if isinstance(raw, str):
+        try:
+            import json as _json
+            raw = _json.loads(raw)
+        except (TypeError, ValueError):
+            raw = {}
+    elements: set[str] = set()
+    if isinstance(raw, dict):
+        for key in ("identity", "desire", "obstacle", "golden_finger"):
+            text = _norm_title(str(raw.get(key) or ""))
+            if len(text) >= 2:
+                elements.add(text)
+    minor = _norm_title(str(_get(item, "genre_minor") or ""))
+    if len(minor) >= 2:
+        elements.add(minor)
+    return elements
+
+
+def find_cross_day_duplicate(item, recent_items) -> object | None:
+    """在近 N 天已有条目里找最早的一条重复；没有则 None。
+
+    三通道任一命中即算重复：
+    1. 标题 SequenceMatcher ≥0.85；
+    2. logline 或 theme 的 SequenceMatcher ≥0.65；
+    3. 主角四要素 + 细分题材重合 ≥3。
+
+    `item` / `recent_items` 可以是 ORM 对象或 dict（测试用 dict）。
+    返回**最早**命中的那条（保留最早、不删条）。
+    """
+    title = _norm_title(str(_get(item, "title") or ""))
+    logline = _norm_title(str(_get(item, "logline") or ""))
+    theme = _norm_title(str(_get(item, "theme") or ""))
+    elements = _protagonist_elements(item)
+    best = None
+    for prev in recent_items or []:
+        if prev is item:
+            continue
+        prev_title = _norm_title(str(_get(prev, "title") or ""))
+        prev_logline = _norm_title(str(_get(prev, "logline") or ""))
+        prev_theme = _norm_title(str(_get(prev, "theme") or ""))
+        matched = False
+        if title and prev_title and difflib.SequenceMatcher(
+            None, title, prev_title
+        ).ratio() >= CROSS_TITLE_RATIO:
+            matched = True
+        if not matched and logline and prev_logline and difflib.SequenceMatcher(
+            None, logline, prev_logline
+        ).ratio() >= CROSS_TEXT_RATIO:
+            matched = True
+        if not matched and theme and prev_theme and difflib.SequenceMatcher(
+            None, theme, prev_theme
+        ).ratio() >= CROSS_TEXT_RATIO:
+            matched = True
+        if not matched and elements:
+            prev_elements = _protagonist_elements(prev)
+            if len(elements & prev_elements) >= CROSS_ELEMENT_OVERLAP:
+                matched = True
+        if matched:
+            best = prev  # 调用方按时间升序传入，首个命中即最早
+            break
+    return best

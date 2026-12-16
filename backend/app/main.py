@@ -304,6 +304,25 @@ app = FastAPI(
     redirect_slashes=True,
 )
 
+# W246：项目冻结 —— 服务层守卫抛出的 ProjectFrozen 统一映射 409 + code=PROJECT_FROZEN，
+# 覆盖任何漏显式预检的路由（例如 queue.submit / 全季文本编排在服务层抛错）。
+from .services.drama.freeze import ProjectFrozen as _ProjectFrozen  # noqa: E402
+
+
+@app.exception_handler(_ProjectFrozen)
+async def _handle_project_frozen(request: Request, exc: _ProjectFrozen):
+    from fastapi.responses import JSONResponse
+
+    return JSONResponse(
+        status_code=409,
+        content={"detail": {
+            "detail": str(exc), "code": exc.code,
+            "frozen_reason": exc.reason, "drama_id": exc.drama_id,
+            "action": exc.action,
+        }},
+    )
+
+
 # 大文件下载 / 流式传输：告诉前端反向代理（Nginx / Caddy）
 # "不要缓冲整个响应再发"。代理默认会等整个 body 写完才 flush，
 # 下载大 ZIP（可能 300MB+/整本书）时代理长时间不回客户端字节，

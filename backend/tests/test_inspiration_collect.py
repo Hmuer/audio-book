@@ -534,7 +534,7 @@ async def test_collect_sources_assigns_timeout_per_source_type(monkeypatch):
 
     seen: dict[int, float] = {}
 
-    async def _fake_fetch(client, source, *, timeout):
+    async def _fake_fetch(client, source, *, timeout, api_queries=None, day=None):
         seen[source["id"]] = timeout
         return [], None
 

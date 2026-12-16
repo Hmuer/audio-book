@@ -148,6 +148,12 @@ _DRAMA_PROJECT_NEW_COLUMNS = {
     "prompt_version": "VARCHAR(16)",
     "outline_json": "TEXT",
     "libtv_project_uuid": "VARCHAR(64)",
+    # W246 项目冻结（null = 未冻结）；旧行默认 NULL
+    "frozen_at": "DATETIME",
+    "frozen_reason": "VARCHAR(512)",
+    # W250 D：项目级原创风险 + 最近一次证据；旧行默认 NULL
+    "originality_risk": "VARCHAR(8)",
+    "originality_check_id": "INTEGER",
 }
 
 # 五层剧本结构新增列（§6.2.1）——旧库启动自动 ALTER 补列
@@ -176,6 +182,19 @@ _DRAMA_ASSET_NEW_COLUMNS = {
     "key_episodes_json": "TEXT DEFAULT '[]'",
     "voice_speed": "REAL",
     "voice_pitch": "REAL",
+}
+_INSPIRATION_ITEM_NEW_COLUMNS = {
+    # W248 A：需求格 id；W248 C5：跨天重复指向最早条目（不删条）
+    "demand_cell_id": "VARCHAR(32)",
+    "duplicate_of_id": "INTEGER",
+    # W250 D：原创闸门状态；旧行默认 unchecked（未检查 ≠ 通过）
+    "originality_status": "VARCHAR(16) NOT NULL DEFAULT 'unchecked'",
+}
+_INSPIRATION_RUN_NEW_COLUMNS = {
+    # W248 C3：query 矩阵落库，指标脚本算周覆盖
+    "query_plan_json": "TEXT DEFAULT '{}'",
+    # W250 D4：adopted 重新生成必须显式 force + 原因，原因随 run 留痕
+    "regenerate_reason": "VARCHAR(512)",
 }
 _INSPIRATION_SOURCE_NEW_COLUMNS = {
     # W143：失败类型另存一列，页面/接口不必依赖退避 JSON（手测失败不写退避）
@@ -275,6 +294,25 @@ _NEW_INDEXES: tuple[tuple[str, str, str], ...] = (
         "inspiration_item_sources",
         "CREATE INDEX IF NOT EXISTS ix_inspiration_item_sources_item "
         "ON inspiration_item_sources (item_id)",
+    ),
+    # W250：原创证据表（新表由 create_all 建；这里幂等兜底中间部署状态）
+    (
+        "ix_orig_check_item",
+        "inspiration_originality_check",
+        "CREATE INDEX IF NOT EXISTS ix_orig_check_item "
+        "ON inspiration_originality_check (item_id, is_current)",
+    ),
+    (
+        "ix_orig_check_status",
+        "inspiration_originality_check",
+        "CREATE INDEX IF NOT EXISTS ix_orig_check_status "
+        "ON inspiration_originality_check (status)",
+    ),
+    (
+        "ix_orig_check_hash",
+        "inspiration_originality_check",
+        "CREATE INDEX IF NOT EXISTS ix_orig_check_hash "
+        "ON inspiration_originality_check (item_id, elements_hash, is_current)",
     ),
     (
         "ux_drama_projects_source_insp",
@@ -755,6 +793,8 @@ def _migrate_existing_sync(conn) -> None:
                 conn.execute(text(f"ALTER TABLE drama_projects ADD COLUMN {col} {ddl}"))
 
     for _table, _columns in (
+        ("inspiration_items", _INSPIRATION_ITEM_NEW_COLUMNS),
+        ("inspiration_runs", _INSPIRATION_RUN_NEW_COLUMNS),
         ("inspiration_sources", _INSPIRATION_SOURCE_NEW_COLUMNS),
         ("drama_episodes", _DRAMA_EPISODE_NEW_COLUMNS),
         ("drama_assets", _DRAMA_ASSET_NEW_COLUMNS),

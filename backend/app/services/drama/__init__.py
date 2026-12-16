@@ -548,6 +548,10 @@ def drama_public(p: DramaProject) -> dict:
         "budget_cny": p.budget_cny,
         "spent_cny": p.spent_cny,
         "prompt_version": p.prompt_version,
+        # W246：项目冻结（null = 未冻结）；frozen_reason 供页面展示
+        "frozen_at": (p.frozen_at.isoformat(sep=" ", timespec="seconds")
+                      if getattr(p, "frozen_at", None) else None),
+        "frozen_reason": getattr(p, "frozen_reason", None),
         "created_at": p.created_at.isoformat(sep=" ", timespec="seconds") if p.created_at else None,
         "updated_at": p.updated_at.isoformat(sep=" ", timespec="seconds") if p.updated_at else None,
     }

@@ -15,6 +15,7 @@ from ...db.session import get_session_factory
 from ...core.mp3_util import mp3_duration_ms
 from . import dialogue_check, image_qa, postcheck, qa_gates
 from .archive import archive_in_background, set_episode_key
+from .freeze import ensure_project_writable
 from .util import jload
 
 logger = logging.getLogger(__name__)
@@ -520,6 +521,8 @@ async def compose_storyboard_mp4(
     """图文版合成：每镜分镜图静帧 + 该镜音频 → concat + SRT；返回产物路径。"""
     factory = get_session_factory()
     async with factory() as s:
+        # W246：冻结守卫（合成=产出新媒体）
+        await ensure_project_writable(s, drama_id, "合成出片")
         shots = (await s.execute(
             select(DramaShot).where(DramaShot.episode_id == episode_id).order_by(DramaShot.idx)
         )).scalars().all()
@@ -1186,6 +1189,8 @@ async def compose_video_mp4(
     """完整版合成：每镜优先分镜视频，缺失/损坏回退静帧；音轨按 DRAMA_COMPOSE_AUDIO_MODE。"""
     factory = get_session_factory()
     async with factory() as s:
+        # W246：冻结守卫（合成=产出新媒体）
+        await ensure_project_writable(s, drama_id, "合成出片")
         shots = (await s.execute(
             select(DramaShot).where(DramaShot.episode_id == episode_id).order_by(DramaShot.idx)
         )).scalars().all()

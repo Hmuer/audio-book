@@ -11,6 +11,7 @@ from ...core.mp3_util import concat_mp3_files, make_silent_mp3, mp3_duration_ms
 from ...db.models import DramaAsset, DramaEpisode, DramaShot
 from ...db.session import get_session_factory
 from .archive import archive_in_background, set_shot_key
+from .freeze import ensure_project_writable
 from .usage import check_budget, estimate_cost, record_usage
 from .util import jload
 
@@ -102,8 +103,11 @@ async def synthesize_shot(
     from ...ai.factory import get_tts
     from ...ai.image_context import media_gen_context
 
-    tts = get_tts()
     factory = get_session_factory()
+    # W246：冻结项目拒绝配音（在拿到 TTS provider 之前）
+    async with factory() as s:
+        await ensure_project_writable(s, drama_id, "配音生成")
+    tts = get_tts()
     perf_map = await _performance_map(drama_id)
     async with factory() as s:
         shot = await s.get(DramaShot, shot_id)
@@ -294,6 +298,8 @@ async def generate_episode_tts(
     """逐镜配音（stale/failed 优先，ready 跳过）；写回集时长与 voiced 状态。"""
     factory = get_session_factory()
     async with factory() as s:
+        # W246：冻结守卫（整集配音）
+        await ensure_project_writable(s, drama_id, "配音生成")
         shots = (await s.execute(
             select(DramaShot).where(DramaShot.episode_id == episode_id).order_by(DramaShot.idx)
         )).scalars().all()

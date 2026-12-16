@@ -198,6 +198,8 @@ def _isolate_data_dir(tmp_path, monkeypatch):
     # 用真实 httpx/magpie 打外网，并污染其它用例 monkeypatch 的 httpx.AsyncClient。
     # 需要启用调度/生成的灵感用例自行 monkeypatch 置 True。
     monkeypatch.setattr(cfgmod.settings, "INSPIRATION_ENABLED", False)
+    # 原创闸门会做真实外部检索 + LLM 判定；默认关闭，需验证拦截的用例自行置 True
+    monkeypatch.setattr(cfgmod.settings, "ORIGINALITY_GATE_ENABLED", False)
 
     # 重置 DB engine / session_factory 全局缓存，确保每个测试用独立 DB
     # （session.py 的 _engine / _session_factory 是模块级缓存，

@@ -1,4 +1,7 @@
-"""「灵感」打分 / 提炼 Prompt 模板。"""
+"""「灵感」打分 / 提炼 / 标签 Prompt 模板。
+
+W248 起提示词只喂「需求格画像」与封闭词表标签，不含任何书名/简介/链接。
+"""
 from __future__ import annotations
 
 import json
@@ -33,15 +36,78 @@ SCORE_PROMPT = """你是资深网文/漫剧主编。下面是采集到的一批�
 """
 
 
-DISTILL_SYSTEM = (
-    "你是资深网文/漫剧主编，擅长从公开榜单信号里提炼可执行的选题卡。"
-    "输出必须是严格 JSON，字段完整可执行，不得编造信号里没有的事实。"
+# ---------------------------------------------------------------------------
+# W248 A2：爽点标签批分类器（**唯一**允许读标题+简介的 LLM 调用）
+# ---------------------------------------------------------------------------
+
+TAG_SYSTEM = (
+    "你是短剧/网文爽点标注器。只从给定封闭词表里选标签，"
+    "不得输出任何书名、作者名、人物名或自造词；标签只描述爽点类型，不复述标题。"
 )
 
-DISTILL_PROMPT = """你是资深网文/漫剧主编。请根据下面一组「选题信号」（含 id、标题、摘录、来源），提炼出一条完整的灵感选题卡。
+TAG_PROMPT = """下面是同一批选题信号（id + 标题 + 简介）。请为每条选择 0–3 个**爽点标签**。
+
+封闭词表（只能从这里选，不许自造、不许改写）：
+{tag_vocab}
 
 硬性要求：
-1. 必须引用至少 1 条信号的 id 填入 source_ids（可引用多条，但不得少于 1 条），且每个关键判断都能在对应信号里找到依据；
+1. 标签必须逐字来自上面的词表；每条 0–3 个，按主要程度排序；
+2. 禁止把书名、作者名、人物名、平台名当标签；
+3. 判断只看「读者爽点/故事引擎」，不要复述标题用词；
+4. 没有明显爽点的条目返回空数组。
+
+严格只输出 JSON（不要其它文字）：
+{{"items": [{{"id": "s0_ab12cd34", "tags": ["逆袭", "系统"]}}]}}
+
+信号：
+{signals_json}
+"""
+
+
+# ---------------------------------------------------------------------------
+# W248 A4：按需求格打分（没有标题可打，只打格子）
+# ---------------------------------------------------------------------------
+
+CELL_SCORE_SYSTEM = (
+    "你是资深网文/漫剧主编，评估「题材×爽点×受众×渠道」需求格的可开发价值。"
+    "只看给出的需求画像与统计量，不得臆造具体作品或数据。"
+)
+
+CELL_SCORE_PROMPT = """你是资深网文/漫剧主编。下面是采集信号聚合出的需求格（每个格子含题材、爽点标签、
+受众、渠道、故事引擎、条目数、来源数、热度分位、上新占比、月票总和、搜索词）。
+
+请逐格给出四个 0–100 整数分与一句话理由：
+
+- heat 热度：热度分位、月票/榜单位置、来源数反映的需求强度；
+- gap 供给缺口：该格子同类供给少、需求未被满足的程度；
+- competition 竞争度：该方向已有多拥挤（越高越红海，是反向指标）；
+- feasibility 可执行性：与个人产能/画风/成本（中小体量、单人自用）的匹配度。
+
+评分标准：
+- 只依据格子里的统计量与题材/爽点语义判断，**没有书名可参考**，不要臆造作品；
+- 条目数少（≤2）、热度分位为 0（无榜单名次）的格子，heat 不超过 60；
+- 禁止编造具体数据（播放量/订阅数），格子里没有的数字不许出现在理由里。
+
+严格只输出 JSON：
+{{"items": [{{"id": "c_ab12cd34", "heat": 88, "gap": 79, "competition": 62, "feasibility": 90, "reason": "一句话理由"}}]}}
+
+需求格：
+{cells_json}
+"""
+
+
+DISTILL_SYSTEM = (
+    "你是资深网文/漫剧主编，擅长从公开榜单信号里提炼可执行的选题卡。"
+    "输入只有需求格画像（题材/爽点/受众/渠道/统计量），没有任何书名或简介；"
+    "输出必须是严格 JSON，字段完整可执行，不得编造输入里没有的事实。"
+)
+
+DISTILL_PROMPT = """你是资深网文/漫剧主编。请根据下面一个「需求格画像」（题材、爽点标签、受众、渠道、
+故事引擎、条目数、来源数、热度分位、上新占比、月票总和、搜索词），提炼出一条完整的灵感选题卡。
+
+硬性要求：
+1. 输入**没有书名/简介/链接**，你只能依据需求格画像做原创选题；source_ids 由系统回填，可留空；
+   每个关键判断必须能追溯到格子里的题材/爽点/受众/统计量，不得编造具体作品或数据；
 2. 不得编造具体数据（如"播放量 3 亿"），除非信号明确写出；
 3. 不得连续复制来源原文超过 30 字；
 4. audience 只能是 "male" 或 "female"；recommended_type 只能是 "drama" 或 "novel"；
@@ -53,14 +119,14 @@ DISTILL_PROMPT = """你是资深网文/漫剧主编。请根据下面一组「�
    - novel_payload.theme = **小说主题正文**，必须 **300–800 字**、可直接当小说正文开头的完整段落
      （人物处境 + 核心冲突 + 走向），**绝不允许写成一句话或一个短语**；
    - novel_payload.target_chapters 与 words_per_chapter **必须按题材篇幅与叙事密度推断**（长线权谋/成长/种田 100–400 章，快节奏爽文/都市 40–120 章，短篇脑洞 12–40 章；单章 1800–4000 字，节奏越快偏短），禁止沿用任何"常见默认值"；novel_payload.genre/subgenre 与题材一致、audience 与公共字段一致；
-7. drama_payload 必须**依据本次信号推断**，禁止挑"最稳妥的常见值"：
+7. drama_payload 必须**依据本次需求格画像推断**，禁止挑"最稳妥的常见值"：
    - episodes_target（5–200 的整数）：按题材叙事容量与爽点密度推——快节奏复仇/打脸体 20–60 集；长线权谋/成长/种田 60–120 集；单点奇观/设定流/悬疑单元 10–20 集；
    - duration_target_sec（30–600 的整数）：按投放平台与受众推——竖屏通勤短剧 60–120 秒；下沉爽剧 90–180 秒；横屏/剧场向 180–300 秒；
    - style：按题材与受众推——古装权谋→写实电影质感或水墨，玄幻/仙侠→2D国漫厚涂或赛璐璐，都市/职场→写实生活，悬疑/刑侦→冷调写实，言情→柔光唯美；**不要一律填 2D国漫厚涂**；
    - aspect_ratio：**固定 9:16（竖屏短剧是产品形态，不要推断、不要给别的画幅）**；
    - visual_refs：写具体可执行的画面元素（场景、光源、服化道、色彩、镜头质感），不写套话；
    - platform_advice / monetization_advice 与上述推断自洽（不要一边说横屏一边按竖屏写）；
-8. inference_notes **必填**：逐行写 episodes_target、duration_target_sec、style 的推断依据（以及 novel 的章数/单章字数），必须引用信号里的具体线索（题材、榜单名次、受众、平台、同类密度），不要写"综合判断"这类空话；画幅固定 9:16 无需推断；
+8. inference_notes **必填**：逐行写 episodes_target、duration_target_sec、style 的推断依据（以及 novel 的章数/单章字数），必须引用画像里的具体线索（题材、爽点、受众、渠道、热度分位、上新比例、来源数），不要写"综合判断"这类空话；画幅固定 9:16 无需推断；
 9. scores 含 heat/competition/gap/feasibility 四个 0–100 分与 total（total = round(0.35*heat + 0.30*gap + 0.20*(100-competition) + 0.15*feasibility)）；
 10. protagonist_json 含 identity/desire/obstacle/golden_finger 四要素。
 
@@ -69,7 +135,7 @@ DISTILL_PROMPT = """你是资深网文/漫剧主编。请根据下面一组「�
 严格只输出 JSON，不要输出任何其它文字/注释/markdown。
 
 下面 JSON 只是**格式示意**：其中 scale / 章数字数 / 风格 / 画幅 / 集数 / 时长的取值都是**占位符**
-（形如「<…>」或明显不合理的古怪值），**禁止照抄**——必须按本次信号重新推断后填真实值。
+（形如「<…>」或明显不合理的古怪值），**禁止照抄**——必须按本次需求格画像重新推断后填真实值。
 
 JSON 结构：
 {{
@@ -91,11 +157,11 @@ JSON 结构：
   "drama_payload": {{"style": "<按题材受众推断：写实电影质感/水墨/2D国漫厚涂/赛璐璐/写实生活/冷调写实>", "episodes_target": "<按叙事容量推断>", "duration_target_sec": "<按平台受众推断>", "aspect_ratio": "9:16", "visual_refs": ""}},
   "inference_notes": "episodes_target：…；duration_target_sec：…；style：…（逐项引用信号线索；画幅固定 9:16 无需推断）",
   "scores": {{"heat": 88, "competition": 62, "gap": 79, "feasibility": 90, "total": 76}},
-  "source_ids": ["s0", "s1", "s2"]
+  "source_ids": []
 }}
 
-信号列表：
-{signals_json}
+需求格画像：
+{cell_json}
 """
 
 
@@ -107,19 +173,32 @@ def render_genre_map() -> str:
 
 
 def render_score_prompt(signals: list[dict]) -> str:
-    """渲染打分 prompt。signals 为已序列化的信号字典列表。"""
+    """渲染旧逐条打分 prompt。signals 为已序列化的信号字典列表。"""
     return SCORE_PROMPT.format(signals_json=json.dumps(signals, ensure_ascii=False))
 
 
+def render_tag_prompt(signals: list[dict], tag_vocab: tuple[str, ...]) -> str:
+    """渲染爽点批分类器 prompt。signals 只允许含 id/title/excerpt。"""
+    return TAG_PROMPT.format(
+        tag_vocab="、".join(tag_vocab),
+        signals_json=json.dumps(signals, ensure_ascii=False),
+    )
+
+
+def render_cell_score_prompt(cells: list[dict]) -> str:
+    """渲染需求格打分 prompt。cells 为 `DemandCell.to_view()` 的结果。"""
+    return CELL_SCORE_PROMPT.format(cells_json=json.dumps(cells, ensure_ascii=False))
+
+
 def render_distill_prompt(
-    signals: list[dict],
+    cell: dict,
     *,
     genre_pref: str = "",
     genre_map: str = "",
 ) -> str:
-    """渲染提炼 prompt。genre_pref 为继承的题材偏好提示（可为空）。"""
+    """渲染提炼 prompt。cell 为 `DemandCell.to_view()`（无标题/摘录/链接）。"""
     return DISTILL_PROMPT.format(
         genre_map=genre_map or render_genre_map(),
         genre_pref=genre_pref,
-        signals_json=json.dumps(signals, ensure_ascii=False),
+        cell_json=json.dumps(cell, ensure_ascii=False),
     )

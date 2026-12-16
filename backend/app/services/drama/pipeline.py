@@ -23,6 +23,7 @@ from . import script as script_mod
 from . import volumes as volumes_mod
 from . import risk as risk_mod
 from . import shots as shots_mod
+from .freeze import ensure_project_writable
 from . import tts as tts_mod
 from . import video as video_mod
 from .usage import check_budget
@@ -80,6 +81,8 @@ async def run_stage(
 
     factory = get_session_factory()
     async with factory() as s:
+        # W246：冻结守卫（阶段执行的唯一服务层入口；队列/脚本直调也拦）
+        await ensure_project_writable(s, drama_id, f"阶段 {stage}")
         project = await s.get(DramaProject, drama_id)
         if project is None:
             raise RuntimeError("项目不存在")

@@ -868,6 +868,10 @@ class InspirationRun(Base):
     # PS §5.6/§7.9：运行详情弹窗需要「阶段耗时」。§6 DDL 未定义该列，
     # 这里按 additive 方式补一列（JSON：{"collect": {"elapsed_ms": 123}, ...}）。
     stage_timings_json: Mapped[str] = mapped_column(Text, default="{}")
+    # W248 C3：本轮 api query 矩阵（{"date","queries"}），供指标脚本算周覆盖
+    query_plan_json: Mapped[str] = mapped_column(Text, default="{}")
+    # W250 D4：adopted 重新生成时用户给出的显式原因（审计用）
+    regenerate_reason: Mapped[str | None] = mapped_column(String(512), nullable=True)
     # PS §5.2「生成信息」需要展示模型名：记录本次运行实际使用的 LLM 模型
     llm_model: Mapped[str | None] = mapped_column(String(128), nullable=True)
     error: Mapped[str | None] = mapped_column(Text, nullable=True)
@@ -920,6 +924,14 @@ class InspirationItem(Base):
     created_project_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
     regenerated_from_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
     dedupe_key: Mapped[str] = mapped_column(String(64))
+    # W248：来源需求格 id（输入端隔离后不再逐条送 LLM）；跨天重复指向最早条目
+    demand_cell_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    duplicate_of_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # W250：原创风险状态；unchecked|passed|review|blocked|unknown。
+    # high 风险落 blocked（枚举没有 high，风险等级放证据表 risk_level）。
+    originality_status: Mapped[str] = mapped_column(
+        String(16), default="unchecked", server_default="unchecked"
+    )
     created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow, onupdate=_utcnow)
 
@@ -950,6 +962,41 @@ class InspirationItemSource(Base):
     sort_order: Mapped[int] = mapped_column(Integer, default=0)
 
     item: Mapped[InspirationItem] = relationship(back_populates="sources")
+
+
+class InspirationOriginalityCheck(Base):
+    """W250：原创闸门证据表（追加式；每次检查一行，is_current=1 为最新）。
+
+    与 `inspiration_item_sources` 分离：后者是「灵感 → 采集信号」的来源证据，
+    没有查询/风险等级/要素引用字段，不能当原创证据表。
+    """
+    __tablename__ = "inspiration_originality_check"
+    __table_args__ = (
+        Index("ix_orig_check_item", "item_id", "is_current"),
+        Index("ix_orig_check_status", "status"),
+        Index("ix_orig_check_hash", "item_id", "elements_hash", "is_current"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    item_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("inspiration_items.id", ondelete="CASCADE")
+    )
+    # premise|item|project|manual
+    gate_scope: Mapped[str] = mapped_column(String(16), default="item")
+    checked_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
+    status: Mapped[str] = mapped_column(String(16))  # unchecked|passed|review|blocked|unknown
+    risk_level: Mapped[str] = mapped_column(String(8))  # high|medium|low|unknown
+    score: Mapped[float | None] = mapped_column(Float, nullable=True)
+    elements_hash: Mapped[str] = mapped_column(String(64), default="")
+    elements_json: Mapped[str] = mapped_column(Text, default="{}")
+    queries_json: Mapped[str] = mapped_column(Text, default="[]")
+    hits_json: Mapped[str] = mapped_column(Text, default="[]")
+    model: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    prompt_version: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    latency_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    cost_cny: Mapped[float | None] = mapped_column(Float, nullable=True)
+    error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    is_current: Mapped[bool] = mapped_column(Boolean, default=True, server_default="1")
 
 
 class DramaProject(Base):
@@ -996,6 +1043,12 @@ class DramaProject(Base):
     outline_json: Mapped[str | None] = mapped_column(Text, nullable=True)
     # LibTV 画布 UUID（参考图/视频通道；首次需要时创建并回写，幂等）
     libtv_project_uuid: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    # W246 项目冻结：非空 = 冻结（一切产生费用/新媒体产物的入口被拒；文本编辑不受影响）
+    frozen_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    frozen_reason: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    # W250 D：项目级原创风险（high 时付费入口拒绝；null = 未标记）
+    originality_risk: Mapped[str | None] = mapped_column(String(8), nullable=True)
+    originality_check_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
 
 
 # =====================================================================

@@ -16,12 +16,15 @@ import {
   type DramaAsset, type DramaEpisode, type DramaScene, type DramaVoiceOption, type DramaEpisodeDetail, type DramaProjectDetail,
   type DramaShot, type DramaShotInput, type DramaStage, type DramaStatusResp,
   type DramaTask, type DramaUsageItem, type Voice,
+  setFrozenListener,
 } from '@/lib/api';
 import { formatDateTime, relativeTime } from '@/lib/time';
 import {
   STEPS, canRunStage, dramaErrInfo, episodeStatusMeta, explainConflict, fmtMoney,
   isBudgetExhausted, isShotDialogueFailed, isShotVideoReady, projectProgressPct, projectStatusMeta, shotStatusMeta,
-  batchGenActions, cameraLabel, emotionLabel, filterIssueShots, genStateOf, issueChipMeta, parseBlockedReason,
+  FROZEN_TIP, actionDisabled, assetLevelButtonLabel, assetStateRows, batchGenActions, cameraLabel, emotionLabel, filterIssueShots, genStateOf,
+  frozenBannerText, issueChipMeta, parseBlockedReason, parseFrozen, parseStateRegen, shouldShowStateRows,
+  stateConfirmText, stateRegenErrorText, stateRowModel, unfreezeConfirmText,
   parseQaSummary, parseShotQa, qaSummaryOf, shotsReadyRatio, singleGenAction, splitSceneDesc, stageLabel,
   stepStatusText,
   stageReachedIndex, taskStatusMeta, toneChipStyle, videoStatusMeta,
@@ -409,6 +412,19 @@ export default function DramaWorkbenchPage({ id, vol, ep, stage, globalTab }: {
   const [lightboxShot, setLightboxShot] = useState<DramaShot | null>(null);
   const [promptOpenId, setPromptOpenId] = useState<number | null>(null);
   // 质检：只看有问题的镜 + 行内展开的镜
+  // 项目冻结：本地状态 + 意外 PROJECT_FROZEN 的即时兜底
+  const [frozenOverride, setFrozenOverride] = useState<{ reason: string } | null>(null);
+  useEffect(() => {
+    setFrozenListener((reason) => setFrozenOverride({ reason }));
+    return () => setFrozenListener(null);
+  }, []);
+  // 冻结状态：项目字段优先；请求意外返回 PROJECT_FROZEN 时用 override 立刻显示。
+  // 必须早于任何 tab 定义与提前 return（后面有闭包引用 frozen）。
+  const frozenState = parseFrozen(project as any);
+  const frozen = frozenState.frozen || !!frozenOverride;
+  const frozenReason = frozenState.reason || frozenOverride?.reason || '';
+  const frozenAt = frozenState.at;
+
   const [onlyIssues, setOnlyIssues] = useState(false);
   const [qaOpenId, setQaOpenId] = useState<number | null>(null);
   const [qaSummaryApi, setQaSummaryApi] = useState<ReturnType<typeof parseQaSummary>>(null);
@@ -981,6 +997,7 @@ export default function DramaWorkbenchPage({ id, vol, ep, stage, globalTab }: {
               key={a.id} asset={a} aspect={project.aspect_ratio} voices={voices}
               onContentSaved={() => { void loadAll(); }}
               onReload={() => loadProject()}
+              frozen={frozen}
               onRegen={() => setConfirm({
                 title: `${a.status === 'imaged' && a.image_path ? '重新生成' : '生成'}「${a.name}」定妆图？`,
                 desc: `${singleGenAction(a.status === 'imaged' && !!a.image_path, '定妆图', { overwrite: false }).confirm} 不影响其他资产。`,
@@ -1015,6 +1032,7 @@ export default function DramaWorkbenchPage({ id, vol, ep, stage, globalTab }: {
               key={a.id} asset={a} aspect={project.aspect_ratio} voices={voices}
               onContentSaved={() => { void loadAll(); }}
               onReload={() => loadProject()}
+              frozen={frozen}
               onRegen={() => setConfirm({
                 title: `${a.status === 'imaged' && a.image_path ? '重新生成' : '生成'}「${a.name}」场景图？`,
                 desc: `${singleGenAction(a.status === 'imaged' && !!a.image_path, '场景图', { overwrite: false }).confirm} 不影响其他资产。`,
@@ -1043,6 +1061,7 @@ export default function DramaWorkbenchPage({ id, vol, ep, stage, globalTab }: {
               key={a.id} asset={a} aspect={project.aspect_ratio} voices={[]}
               onContentSaved={() => { void loadAll(); }}
               onReload={() => loadProject()}
+              frozen={frozen}
               onRegen={() => setConfirm({
                 title: `${a.status === 'imaged' && a.image_path ? '重新生成' : '生成'}「${a.name}」定妆图？`,
                 desc: `${singleGenAction(a.status === 'imaged' && !!a.image_path, '定妆图', { overwrite: false }).confirm} 不影响其他资产。`,
@@ -1170,6 +1189,8 @@ export default function DramaWorkbenchPage({ id, vol, ep, stage, globalTab }: {
                   <PromptSummary text={resolvePromptView(s).sections.find(x => x.key === 'content')?.text ?? null} />
                   <div className="flex items-center gap-1">
                     <button type="button" className="btn-ghost flex-1 !py-0.5 !px-1.5 text-[10.5px]"
+                      disabled={actionDisabled(frozen, 'shot_image')}
+                      title={actionDisabled(frozen, 'shot_image') ? FROZEN_TIP : undefined}
                       onClick={() => regen('image', s)}>重生成此镜</button>
                     <button type="button" className="btn-ghost !py-0.5 !px-1.5 text-[10.5px]"
                       aria-expanded={promptOpenId === s.id}
@@ -1388,7 +1409,7 @@ export default function DramaWorkbenchPage({ id, vol, ep, stage, globalTab }: {
         videoActive={videoActive}
         canFull={canComposeFull}
         push={push}
-      />
+       frozen={frozen} />
 
       {/* 成本 */}
       <div className="glass-panel p-4 sm:p-5">
@@ -1468,6 +1489,34 @@ export default function DramaWorkbenchPage({ id, vol, ep, stage, globalTab }: {
           push={push} />
       )}
 
+      {/* 项目冻结红条：常驻、不折叠（未冻结时不渲染，界面与现在完全一致） */}
+      {frozen && (
+        <div className="glass-panel px-4 py-3 flex items-center gap-2.5 flex-wrap"
+          style={{ background: 'rgba(var(--status-error-bg),0.10)', borderColor: 'rgba(var(--status-error-bg),0.4)' }}
+          role="alert">
+          <span className="badge-dot shrink-0" style={{ background: 'rgb(var(--status-error-fg))' }} />
+          <span className="text-[12.5px]" style={{ color: 'rgb(var(--status-error-fg))' }}>
+            {frozenBannerText({ frozen: true, reason: frozenReason, at: frozenAt }, formatDateTime)}
+          </span>
+          <span className="flex-1" />
+          <button type="button" className="btn-ghost !py-1 !px-2.5 text-[11.5px] shrink-0"
+            onClick={() => setConfirm({
+              title: '确认解冻该项目？',
+              desc: unfreezeConfirmText(frozenReason),
+              confirmText: '解冻',
+              onConfirm: async () => {
+                setConfirm(null);
+                try {
+                  await api.dramaUnfreeze(id);
+                  setFrozenOverride(null);
+                  push('success', '已解冻', '生成入口已恢复');
+                  await loadProject();
+                } catch (e) { push('error', '解冻失败', errMsg(e)); }
+              },
+            })}>解冻</button>
+        </div>
+      )}
+
       {/* 统一内容编辑器（七类内容，契约 §A/§B） */}
       {/* 创建说明：画幅锁定 9:16 / 单集默认 120 秒（来自创建响应，非灵感推断值） */}
       {creation && (
@@ -1510,7 +1559,9 @@ export default function DramaWorkbenchPage({ id, vol, ep, stage, globalTab }: {
             本项目预算已用尽（已花费 {fmtMoney(project.spent_cny)} / {fmtMoney(project.budget_cny)}），已暂停生成。
           </span>
           <button className="btn-ghost !py-1 !px-2.5 text-[11.5px]" onClick={() => goto('#/settings')}>调整预算</button>
-          <button className="btn-ghost !py-1 !px-2.5 text-[11.5px]" onClick={unblock}>解除熔断</button>
+          <button className="btn-ghost !py-1 !px-2.5 text-[11.5px]" onClick={unblock}
+            disabled={actionDisabled(frozen, 'unblock')}
+            title={actionDisabled(frozen, 'unblock') ? FROZEN_TIP : undefined}>解除熔断</button>
         </div>
       )}
 
@@ -1778,12 +1829,13 @@ export default function DramaWorkbenchPage({ id, vol, ep, stage, globalTab }: {
     // §3.2：同一区域最多一个主按钮。次级操作用紧凑 ghost，避免并排两个 .btn-primary
     const base = variant === 'secondary' ? 'btn-ghost' : 'btn-primary';
     const size = compact || variant === 'secondary' ? '!py-1 !px-2.5 text-[11.5px]' : '';
+    const blocked = actionDisabled(frozen, 'stage');
     return (
       <button type="button"
         className={`${base} ${size} shrink-0`}
-        disabled={!s.ok || !!busyStage}
-        title={s.why}
-        onClick={() => submitStage(stage)}>
+        disabled={!s.ok || !!busyStage || blocked}
+        title={blocked ? FROZEN_TIP : s.why}
+        onClick={() => { if (!blocked) submitStage(stage); }}>
         {busyStage === stage ? '提交中…' : label}
       </button>
     );
@@ -1969,12 +2021,14 @@ function ShotEditor({ shots, assets, dirty, saving, onChange, onSave, onReset, o
 }
 
 /* ============================ 成片产物 ============================ */
-function ComposeOutputs({ ep, projectTitle, videoActive, canFull, push }: {
+function ComposeOutputs({ ep, projectTitle, videoActive, canFull, push, frozen = false }: {
   ep: DramaEpisode | null;
   projectTitle?: string;
   videoActive: boolean;
   canFull: boolean;
   push: (t: Toast['type'], title: string, desc?: string) => void;
+  /** 项目冻结：导出入口禁用 */
+  frozen?: boolean;
 }) {
   const [fullUrl, setFullUrl] = useState<string | null>(null);
   const [err, setErr] = useState('');
@@ -2073,7 +2127,9 @@ function ComposeOutputs({ ep, projectTitle, videoActive, canFull, push }: {
               ? <video src={fullUrl} controls className="w-full max-h-[320px] bg-black" style={{ borderRadius: 'var(--radius-xs)' }} />
               : <button type="button" className="btn-ghost w-full !py-1.5 text-[11.5px]" onClick={loadPreview}>加载预览</button>}
             <button type="button" className="btn-primary w-full !py-1.5 text-[11.5px]"
-              disabled={dlBusy} onClick={download}>
+              disabled={dlBusy || actionDisabled(frozen, 'download')}
+              title={actionDisabled(frozen, 'download') ? FROZEN_TIP : undefined}
+              onClick={download}>
               {dlBusy ? '准备下载…' : '下载完整版 MP4'}
             </button>
           </>
@@ -2094,7 +2150,7 @@ function ComposeOutputs({ ep, projectTitle, videoActive, canFull, push }: {
 }
 
 /* ============================ 资产卡片 ============================ */
-function AssetCard({ asset, aspect, voices, onRegen, onSaveVoice, push, noImage, onContentSaved, onReload }: {
+function AssetCard({ asset, aspect, voices, onRegen, onSaveVoice, push, noImage, onContentSaved, onReload, frozen = false }: {
   asset: DramaAsset;
   aspect: string;
   voices: Voice[];
@@ -2106,6 +2162,8 @@ function AssetCard({ asset, aspect, voices, onRegen, onSaveVoice, push, noImage,
   onContentSaved?: (resp: any) => void;
   /** 轮询用：重新拉项目数据 */
   onReload?: () => Promise<any> | void;
+  /** 项目冻结：禁用所有出图入口 */
+  frozen?: boolean;
 }) {
   const [voice, setVoice] = useState(asset.voice_id || '');
   // 单个目标手动出图：确认 → 提交 → 轮询 → 原地换图
@@ -2114,6 +2172,13 @@ function AssetCard({ asset, aspect, voices, onRegen, onSaveVoice, push, noImage,
   const [imgError, setImgError] = useState('');
   const [modelLabel, setModelLabel] = useState('');
   const startStatusRef = useRef<string>('');
+  // state 级重出图：按 state_id 记录确认 / 进行中 / 错误 / 起始指纹
+  const stateRows = assetStateRows(asset as any);
+  const showStates = shouldShowStateRows(stateRows);
+  const [stateConfirmId, setStateConfirmId] = useState<number | null>(null);
+  const [stateBusyId, setStateBusyId] = useState<number | null>(null);
+  const [stateError, setStateError] = useState<{ id: number; text: string } | null>(null);
+  const stateStartRef = useRef<Record<number, string>>({});
   const [ttsBusy, setTtsBusy] = useState(false);
   const [audioUrl, setAudioUrl] = useState<string | null>(null);
   const audioRef = useRef<string | null>(null);
@@ -2122,6 +2187,38 @@ function AssetCard({ asset, aspect, voices, onRegen, onSaveVoice, push, noImage,
 
   // 后端资产视图没有 image_status：用 status==='imaged' + image_path 判断有无图
   const hasImage = asset.status === 'imaged' && !!asset.image_path;
+
+  const submitStateRegen = async (st: { id: number; label: string; version: number; hasImage: boolean; status: string }) => {
+    setStateBusyId(st.id); setStateError(null);
+    stateStartRef.current[st.id] = `${st.version}:${st.hasImage}:${st.status}`;
+    try {
+      const resp: any = await api.dramaRegenAssetStateImage(Number(asset.id), st.id);
+      const r = parseStateRegen(resp);
+      setStateConfirmId(null);
+      push('info', r.status === 'running' ? '这一套已在生成中' : `已提交「${st.label}」出图`,
+        r.deduplicated ? '重复点击不重复扣费' : '生成中，完成后自动换图');
+    } catch (e: any) {
+      setStateError({ id: st.id, text: stateRegenErrorText((e as any)?.body, String((e as any)?.message || '提交失败')) });
+      setStateBusyId(null);
+    }
+  };
+
+  // 只轮询这一套：版本 / 有无图 / 状态变化即结束
+  useEffect(() => {
+    if (stateBusyId == null) return;
+    const st = stateRows.find(r => r.id === stateBusyId);
+    if (!st) { setStateBusyId(null); return; }
+    const now = `${st.version}:${st.hasImage}:${st.status}`;
+    if (now !== stateStartRef.current[stateBusyId]) {
+      setStateBusyId(null);
+      if (st.hasImage) push('success', `「${st.label}」已出图`);
+      else if (st.status === 'failed') setStateError({ id: st.id, text: '出图失败，原图保持不变' });
+      return;
+    }
+    const t = setTimeout(() => { void onReload?.(); }, 4000);
+    return () => clearTimeout(t);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [stateBusyId, stateRows.map(r => `${r.id}:${r.version}:${r.hasImage}:${r.status}`).join('|')]);
 
   const openImgConfirm = async () => {
     setImgError('');
@@ -2192,8 +2289,10 @@ function AssetCard({ asset, aspect, voices, onRegen, onSaveVoice, push, noImage,
       <div className="space-y-1.5">
         <div className="flex items-center gap-2 flex-wrap">
           <button type="button" className="btn-ghost !py-0.5 !px-2 text-[10.5px]"
-            disabled={imgBusy} onClick={() => void openImgConfirm()}>
-            {imgBusy ? '生成中…' : singleGenAction(hasImage, '定妆图', { overwrite: false }).label}
+            disabled={imgBusy || actionDisabled(frozen, 'asset_image')}
+            title={actionDisabled(frozen, 'asset_image') ? FROZEN_TIP : undefined}
+            onClick={() => void openImgConfirm()}>
+            {imgBusy ? '生成中…' : assetLevelButtonLabel(hasImage)}
           </button>
           {imgError && (
             <span className="text-[10.5px]" style={{ color: 'rgb(var(--status-error-fg))' }}>{imgError}</span>
@@ -2217,6 +2316,55 @@ function AssetCard({ asset, aspect, voices, onRegen, onSaveVoice, push, noImage,
           </div>
         )}
       </div>
+
+      {/* 多状态：每套一行（单状态不套多余层级） */}
+      {showStates && (
+        <div className="space-y-1.5 pt-1" style={{ borderTop: '1px solid rgb(var(--ink-300))' }}>
+          <div className="text-[10.5px] text-ink-500">按状态分别出图（每套独立版本）</div>
+          {stateRows.map(st => {
+            const m = stateRowModel(st.hasImage, stateBusyId === st.id);
+            return (
+              <div key={st.id} className="surface !p-2 space-y-1" style={{ borderRadius: 'var(--radius-sm)' }}>
+                <div className="flex items-center gap-1.5 flex-wrap text-[11px]">
+                  <span className="text-white">{st.label}</span>
+                  <span className="text-ink-500 tabular-nums">v{st.version}</span>
+                  <span className="chip !py-0 !px-1.5 text-[10px] !h-[16px] !leading-[16px] align-middle"
+                    style={{ background: 'rgb(var(--ink-200))', color: st.hasImage ? 'rgb(var(--status-success-fg))' : 'rgb(var(--ink-500))' }}>
+                    {st.hasImage ? '有图' : '无图'}
+                  </span>
+                  {st.isDefault && <span className="text-[10px] text-ink-500">默认</span>}
+                  <span className="flex-1" />
+                  {/* 缩略图：只有默认状态能复用资产图接口，其它状态接口未提供按状态取图 */}
+                  <span className="text-[10px] text-ink-500">
+                    {st.isDefault ? '' : '（接口未提供按状态取图）'}
+                  </span>
+                  <button type="button" className="btn-ghost !py-0.5 !px-2 text-[10.5px]"
+                    disabled={m.disabled || actionDisabled(frozen, 'asset_state_image')}
+                    title={actionDisabled(frozen, 'asset_state_image') ? FROZEN_TIP : undefined}
+                    onClick={() => { setStateError(null); setStateConfirmId(st.id); }}>
+                    {m.label}
+                  </button>
+                </div>
+                {stateConfirmId === st.id && (
+                  <div className="surface !p-2 space-y-1.5" style={{ borderRadius: 'var(--radius-sm)' }}>
+                    <div className="text-[11px] text-white">确认重出「{st.label}」？</div>
+                    <div className="text-[10.5px] text-ink-600">{stateConfirmText(st.label)}</div>
+                    <div className="flex items-center gap-2 justify-end">
+                      <button type="button" className="btn-ghost !py-0.5 !px-2 text-[10.5px]"
+                        onClick={() => setStateConfirmId(null)}>取消</button>
+                      <button type="button" className="btn-primary !py-0.5 !px-2.5 text-[10.5px]"
+                        onClick={() => void submitStateRegen(st)}>确认重出</button>
+                    </div>
+                  </div>
+                )}
+                {stateError?.id === st.id && (
+                  <div className="text-[10.5px]" style={{ color: 'rgb(var(--status-error-fg))' }}>{stateError.text}</div>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      )}
 
       {/* 资产原位编辑：与「设定」Tab 共用同一套块 */}
       <div className="pt-1" style={{ borderTop: '1px solid rgb(var(--ink-300))' }}>

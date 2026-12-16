@@ -27,6 +27,7 @@ from ..services.novel.create_job import create_job_row, find_by_idempotency_key
 from ..services.ownership import is_admin_user
 from ..services.inspiration import backoff as backoff_mod
 from ..services.inspiration import collect as collect_mod
+from ..services.inspiration import originality as originality_mod
 from ..services.inspiration import pipeline
 from ..services.inspiration.constants import (
     NOVEL_GENRES,
@@ -117,6 +118,13 @@ class GenerateReq(BaseModel):
     trigger: str = "manual"
 
 
+class RegenerateReq(BaseModel):
+    """W250 D4：adopted 条目重新生成必须显式 force + 原因（审计留痕）。"""
+
+    force: bool = False
+    reason: str = Field(default="", max_length=512)
+
+
 class CreateReq(BaseModel):
     target_type: str = Field(..., pattern="^(novel|drama)$")
     overrides: dict = Field(default_factory=dict)
@@ -163,6 +171,9 @@ def _item_summary(item: InspirationItem) -> dict:
         "score_total": item.score_total,
         "status": item.status,
         "recommended_type": item.recommended_type,
+        # W250：原创状态（unchecked 不等于通过）+ 重复指向（默认列表已过滤）
+        "originality_status": getattr(item, "originality_status", "unchecked"),
+        "duplicate_of_id": getattr(item, "duplicate_of_id", None),
     }
 
 
@@ -190,7 +201,17 @@ def _json_obj(raw: str | None) -> Any:
         return {}
 
 
-def _item_detail(item: InspirationItem, sources: list[dict], gen: dict | None = None) -> dict:
+def _json_any(raw: str | None, default: Any) -> Any:
+    try:
+        return json.loads(raw or "null") if raw else default
+    except (TypeError, ValueError):
+        return default
+
+
+def _item_detail(
+    item: InspirationItem, sources: list[dict], gen: dict | None = None,
+    originality: dict | None = None,
+) -> dict:
     gen = gen or {}
     return {
         "id": item.id,
@@ -236,6 +257,10 @@ def _item_detail(item: InspirationItem, sources: list[dict], gen: dict | None = 
         "trigger": gen.get("trigger"),
         "generated_at": gen.get("started_at") or _dt(item.created_at),
         "status": item.status,
+        # W250：原创闸门证据（unchecked/unknown 显式可辨，前端不得显示「通过」）
+        "originality_status": getattr(item, "originality_status", "unchecked"),
+        "originality": originality,
+        "duplicate_of_id": getattr(item, "duplicate_of_id", None),
         "created_project_type": item.created_project_type,
         "created_project_id": item.created_project_id,
         "regenerated_from_id": item.regenerated_from_id,
@@ -307,6 +332,19 @@ def _run_public(r: InspirationRun) -> dict:
 # 归属校验
 # =====================================================================
 
+async def _run_originality_gate(s, item: InspirationItem, *, scope: str = "project") -> None:
+    """W250 B5：创建项目前的后端硬拦截（high/review/unknown/重复一律 409）。"""
+    try:
+        await originality_mod.gate_item(s, item, gate_scope=scope)
+    except originality_mod.OriginalityGateError as e:
+        raise HTTPException(409, detail={
+            "detail": str(e), "code": e.code,
+            "item_id": e.item_id, "originality_status": e.originality_status,
+            "risk_level": e.risk_level, "check_id": e.check_id,
+            "duplicate_of_id": getattr(item, "duplicate_of_id", None),
+        }) from e
+
+
 async def _get_item_checked(
     session, item_id: int, user: User, *, writable: bool = False,
 ) -> InspirationItem:
@@ -354,6 +392,7 @@ async def list_inspirations(
     date_from: str | None = Query(default=None),
     date_to: str | None = Query(default=None),
     sort: str = Query(default="date", pattern="^(date|score)$"),
+    include_duplicates: bool = Query(default=False),
     user: User = Depends(get_current_user),
 ):
     factory = get_session_factory()
@@ -361,6 +400,9 @@ async def list_inspirations(
         stmt = select(InspirationItem)
         if not is_admin_user(user):
             stmt = stmt.where(InspirationItem.owner_user_id == user.id)
+        # W250 D：重复条目默认不进列表；需要排查时显式 include_duplicates=true
+        if not include_duplicates:
+            stmt = stmt.where(InspirationItem.duplicate_of_id.is_(None))
         if status:
             stmt = stmt.where(InspirationItem.status == status)
         if genre_major:
@@ -728,6 +770,23 @@ async def get_item(item_id: int, user: User = Depends(get_current_user)):
             "started_at": _dt(run.finished_at) if run is not None else None,
         }
         names = await _resolve_source_names(s, rows)
+        check = await originality_mod.latest_check(s, item.id)
+        originality = None
+        if check is not None:
+            originality = {
+                "check_id": check.id,
+                "gate_scope": check.gate_scope,
+                "checked_at": _dt(check.checked_at),
+                "status": check.status,
+                "risk_level": check.risk_level,
+                "score": check.score,
+                "model": check.model,
+                "prompt_version": check.prompt_version,
+                "elements": _json_obj(check.elements_json),
+                "queries": _json_any(check.queries_json, []),
+                "hits": _json_any(check.hits_json, []),
+                "error": check.error,
+            }
         sources = [
             {
                 "id": r.id,
@@ -743,7 +802,7 @@ async def get_item(item_id: int, user: User = Depends(get_current_user)):
             }
             for r in rows
         ]
-        return _item_detail(item, sources, gen)
+        return _item_detail(item, sources, gen, originality)
 
 
 @router.patch("/{item_id}")
@@ -793,12 +852,23 @@ async def reject_item(item_id: int, user: User = Depends(get_current_user)):
 
 
 @router.post("/{item_id}/regenerate", status_code=202)
-async def regenerate_item(item_id: int, user: User = Depends(get_current_user)):
+async def regenerate_item(
+    item_id: int, req: RegenerateReq | None = None,
+    user: User = Depends(get_current_user),
+):
+    req = req or RegenerateReq()
     factory = get_session_factory()
     async with factory() as s:
         item = await _get_item_checked(s, item_id, user, writable=True)
         if item.status not in ("new", "adopted"):
             raise HTTPException(409, "仅「待评估」或「已采用」的灵感可以重新生成")
+        reason = str(req.reason or "").strip()
+        # W250 D4：adopted 不能被静默覆盖；必须 force=True 且写原因
+        if item.status == "adopted" and (not req.force or not reason):
+            raise HTTPException(409, detail={
+                "detail": "重新生成已采用的灵感必须显式 force=true 并填写原因",
+                "code": "REGENERATE_FORCE_REQUIRED",
+            })
         genre_pref = (
             f"继承题材偏好：{item.genre_major}/{item.genre_minor}，受众 {item.audience}"
         )
@@ -807,6 +877,7 @@ async def regenerate_item(item_id: int, user: User = Depends(get_current_user)):
         started = await pipeline.start_run(
             "manual", owner_user_id=user.id,
             genre_pref=genre_pref, regenerate_from_item_id=item_id, force=True,
+            regenerate_reason=reason,
         )
     except InspirationError as e:
         raise HTTPException(409, str(e))
@@ -899,6 +970,11 @@ async def create_project(item_id: int, req: CreateReq, user: User = Depends(get_
                 f"该灵感已创建{'小说项目' if item.created_project_type == 'novel' else '漫剧草稿'}，"
                 "不能重复创建另一类型",
             )
+
+        # W250 B5：只对「真正新建」跑外部闸门；已有同类型项目走幂等回既有项目，
+        # 不对存量 adopted 再收一次费。重复/blocked/review/unknown 在此硬拒。
+        if not item.created_project_id and settings.ORIGINALITY_GATE_ENABLED:
+            await _run_originality_gate(s, item, scope="project")
 
         if req.target_type == "novel":
             payload = _json_obj(item.novel_payload_json)

@@ -17,7 +17,7 @@ import json
 import logging
 import re
 import socket
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from typing import Any
 from urllib.parse import urljoin, urlparse
 
@@ -26,6 +26,10 @@ from bs4 import BeautifulSoup
 
 from ...core.config import get_active, list_providers, settings
 from .backoff import classify_status, parse_retry_after
+from .profile import QIDIAN_CATEGORY_TO_GENRE, finalize_signal
+
+#: 起点分类名集合（用于从「作者 · 分类 · 字数」副标题里区分分类与作者）
+NOVEL_CATEGORIES = tuple(QIDIAN_CATEGORY_TO_GENRE)
 from .types import Signal, InspirationError
 
 logger = logging.getLogger(__name__)
@@ -315,6 +319,64 @@ def _charset_from_headers(resp: httpx.Response) -> str | None:
     return m.group(1) if m else None
 
 
+
+# ---------------------------------------------------------------------------
+# W248 A1：榜单元数据解析（真实字段 + 规则派生）
+# ---------------------------------------------------------------------------
+
+_QIDIAN_RANK_SEL = 'div[class*="_ranking_"]'
+_QIDIAN_VOTES_SEL = 'div[class*="_bookTitleR_"]'
+_QIDIAN_SUBTITLE_SEL = 'p[class*="_subTitle_"]'
+_RANK_TEXT_RE = re.compile(r"第\s*(\d+)\s*名|(\d+)\s*(?:名|位)")
+_HEAT_RE = re.compile(r"([0-9]+(?:\.[0-9]+)?)\s*(万|亿)?\s*(?:热度|播放量|播放|人气)")
+_METRIC_TEXT_RE = re.compile(r"([0-9]+(?:\.[0-9]+)?)\s*(万|亿)?\s*(?:月票|票|字|热度|播放)?")
+
+
+def _qidian_meta(node: Any, index: int, list_size: int) -> dict[str, Any]:
+    meta: dict[str, Any] = {}
+    rank_text = _node_text(node, _QIDIAN_RANK_SEL)
+    m = _RANK_TEXT_RE.search(rank_text) if rank_text else None
+    meta["rank_pos"] = int(next(g for g in m.groups() if g)) if m else index + 1
+    meta["list_size"] = list_size
+    votes_text = _node_text(node, _QIDIAN_VOTES_SEL)
+    if votes_text:
+        digits = re.search(r"([0-9]+(?:\.[0-9]+)?\s*(?:万|亿)?)", votes_text)
+        if digits:
+            meta["votes"] = _parse_cn_metric(digits.group(1))
+    subtitle = _node_text(node, _QIDIAN_SUBTITLE_SEL)
+    if subtitle:
+        parts = [p.strip() for p in re.split(r"[·/|]", subtitle) if p.strip()]
+        for part in parts:
+            if "字" in part:
+                meta["word_count"] = _parse_cn_metric(part)
+            elif meta.get("category_path") is None and part in NOVEL_CATEGORIES:
+                meta["category_path"] = part
+            elif not meta.get("author") and part not in NOVEL_CATEGORIES:
+                meta["author"] = part
+    return meta
+
+
+def _parse_cn_metric(raw: str) -> int | None:
+    from .profile import _parse_metric  # 单一实现，避免两套「万/亿」解析漂移
+    return _parse_metric(raw)
+
+
+def _generic_rank_meta(node: Any, config: dict[str, Any], index: int, list_size: int) -> dict[str, Any]:
+    meta: dict[str, Any] = {"list_size": list_size}
+    rank_text = _node_text(node, config.get("rank_selector") or None)
+    m = _RANK_TEXT_RE.search(rank_text) if rank_text else None
+    meta["rank_pos"] = int(next(g for g in m.groups() if g)) if m else index + 1
+    heat_text = _node_text(node, config.get("heat_selector") or None)
+    if heat_text:
+        hm = _HEAT_RE.search(heat_text)
+        if hm:
+            meta["heat"] = _parse_cn_metric(hm.group(1) + (hm.group(2) or ""))
+    category = _node_text(node, config.get("category_selector") or None)
+    if category:
+        meta["category_path"] = category[:40]
+    return meta
+
+
 def parse_html_signals(
     content: bytes | str,
     *,
@@ -341,9 +403,19 @@ def parse_html_signals(
     if not item_selector:
         raise InspirationError("html 来源缺少 item_selector 配置")
     base_url = str(config.get("base_url") or request_url or "").strip()
+    host = (urlparse(request_url or base_url).hostname or "").lower()
+    label = f"{source_name} {base_url}".lower()
+    is_qidian = "qidian.com" in host or "qidian" in label or "起点" in source_name
+    is_zongyimi = "zongyimi" in host or "zongyimi" in label
+    platform = "qidian" if is_qidian else ("zongyimi" if is_zongyimi else (host or "web"))
+    audience_channel = (
+        "male_qidian" if is_qidian else ("short_drama" if is_zongyimi else "html_rank")
+    )
+    rank_channel = "newbook" if "newbook" in (request_url or "") else ""
 
     out: list[Signal] = []
     nodes = soup.select(item_selector)
+    list_size = len(nodes)
     for i, node in enumerate(nodes):
         title = _node_text(node, config.get("title_selector") or None)
         link = _node_link(node, config.get("link_selector") or None, base_url)
@@ -354,7 +426,12 @@ def parse_html_signals(
             summary = _fallback_excerpt(node, title)
         excerpt = _truncate(summary)
         published = parse_date(_node_text(node, config.get("date_selector") or None))
-        out.append(Signal(
+        meta = (
+            _qidian_meta(node, i, list_size)
+            if is_qidian
+            else _generic_rank_meta(node, config, i, list_size)
+        )
+        sig = Signal(
             sid=_sid(link, start_idx + i),
             title=title[:256],
             url=link[:1024],
@@ -366,6 +443,14 @@ def parse_html_signals(
             published=published,
             fetched_at=fetched_at,
             credibility=_credibility("html", weight),
+            meta_json=meta,
+        )
+        out.append(finalize_signal(
+            sig,
+            platform=platform,
+            source_kind="rank",
+            audience_channel=audience_channel,
+            rank_channel=rank_channel,
         ))
     return out
 
@@ -516,14 +601,20 @@ async def _fetch_rss(
     if resp.status_code >= 400:
         raise _http_failure(resp)
     items = parse_feed_xml(_enforce_size(resp), str(source.get("name") or url))
-    return signals_from_rss_items(
+    signals = signals_from_rss_items(
         items,
         source_id=source.get("id"),
         source_name=str(source.get("name") or url),
         source_type="rss",
         weight=float(source.get("weight") or 1.0),
         fetched_at=datetime.now(UTC),
-    ), None
+    )
+    host = (urlparse(url).hostname or "").lower() or "rss"
+    for sig in signals:
+        finalize_signal(
+            sig, platform=host, source_kind="feed", audience_channel="rss",
+        )
+    return signals, None
 
 
 async def _resolve_entry_url(
@@ -563,11 +654,46 @@ async def _resolve_entry_url(
     return str(source.get("url") or "")
 
 
+#: 起点轮转：月票总榜 / 新书榜 / 分类月票榜，按日期确定性轮换
+QIDIAN_ROTATION_KINDS = ("yuepiao", "newbook", "category")
+QIDIAN_CATEGORY_IDS = ("21", "22", "4", "1", "2", "9", "10", "15")
+
+
+def rotated_rank_url(
+    url: str, *, day: date | None, config: dict[str, Any] | None = None,
+) -> str:
+    """按 hash(date) 轮转榜单 URL（当前只实现起点；其它平台原样返回）。
+
+    - 第 3 天轮一次：`/rank/yuepiao/catid{id}/{yyyymm}/`（分类月票榜）；
+    - 新书榜：`/rank/newbook/`；
+    - 其余：`/rank/yuepiao/`（总榜）。
+    可通过 config_json 的 `"rotate": false` 关闭（手测/回归用）。
+    """
+    cfg = config or {}
+    if day is None or cfg.get("rotate") is False:
+        return url
+    parsed = urlparse(url)
+    host = (parsed.hostname or "").lower()
+    if "qidian" not in host:
+        return url
+    kind = QIDIAN_ROTATION_KINDS[day.toordinal() % len(QIDIAN_ROTATION_KINDS)]
+    if kind == "newbook":
+        return "https://m.qidian.com/rank/newbook/"
+    if kind == "category":
+        catid = QIDIAN_CATEGORY_IDS[
+            (day.toordinal() // len(QIDIAN_ROTATION_KINDS)) % len(QIDIAN_CATEGORY_IDS)
+        ]
+        return f"https://m.qidian.com/rank/yuepiao/catid{catid}/{day.strftime('%Y%m')}/"
+    return "https://m.qidian.com/rank/yuepiao/"
+
+
 async def _fetch_html(
     client: httpx.AsyncClient, source: dict[str, Any], *, timeout: float,
+    day: date | None = None,
 ) -> tuple[list[Signal], None]:
     config = _parse_config(source)
     url = await _resolve_entry_url(client, source, config, timeout=timeout)
+    url = rotated_rank_url(url, day=day, config=config)
     headers = _source_headers(source)
     resp = await _safe_get(client, url, headers=headers, timeout=timeout)
     if resp.status_code >= 400:
@@ -697,6 +823,7 @@ async def _call_web_search(
 
 async def _fetch_api(
     client: httpx.AsyncClient, source: dict[str, Any], *, timeout: float,
+    queries: list[str] | None = None,
 ) -> tuple[list[Signal], None]:
     search = _resolve_search_llm()
     if search is None:
@@ -705,9 +832,15 @@ async def _fetch_api(
         return [], None
     config = _parse_config(source)
     query = str(config.get("query") or "").strip()
-    # query 为空 → 跑全部默认查询词（每个词一次搜索，结果合并去重）
-    queries = [query] if query else _default_search_queries()
-    if not queries:
+    # W248 C3：调用方传 query 矩阵优先；其次 config.query；最后跑全部默认词
+    planned = [q.strip() for q in (queries or []) if q and q.strip()]
+    if queries is not None and not planned:
+        # W248 C3：调用方明确分配了空 query 列表 = 本轮矩阵未轮到该源，跳过不搜
+        logger.info("[inspiration] api 来源 %s 本轮未分配 query，跳过", source.get("name"))
+        return [], None
+    if not planned:
+        planned = [query] if query else _default_search_queries()
+    if not planned:
         return [], None
     max_results = max(1, int(config.get("max_results") or 20))
     fetched_at = datetime.now(UTC)
@@ -717,11 +850,12 @@ async def _fetch_api(
 
     # 逐词搜索：单个词失败记日志跳过，继续其它词；合并去重后统一截 max_results
     urls: list[str] = []
+    url_query: dict[str, str] = {}
     seen: set[str] = set()
     failures: list[InspirationError] = []
     calls = 0
     gateway_hint = ""
-    for q in queries:
+    for q in planned:
         try:
             payload = await _call_web_search(client, search, q, timeout=timeout)
         except InspirationError as e:
@@ -735,6 +869,7 @@ async def _fetch_api(
             if u not in seen:
                 seen.add(u)
                 urls.append(u)
+                url_query[u] = q
     if not urls:
         if failures:
             first = failures[0]
@@ -766,7 +901,7 @@ async def _fetch_api(
     enriched = await _enrich_urls(client, urls)
     out: list[Signal] = []
     for i, (url, title, excerpt) in enumerate(enriched):
-        out.append(Signal(
+        sig = Signal(
             sid=_sid(url, i),
             title=(title or url)[:256],
             url=url[:1024],
@@ -778,6 +913,15 @@ async def _fetch_api(
             published=None,
             fetched_at=fetched_at,
             credibility=_credibility("api", weight),
+            meta_json={"query": url_query.get(url, planned[0])},
+        )
+        host = (urlparse(url).hostname or "").lower() or "web"
+        out.append(finalize_signal(
+            sig,
+            platform=host,
+            source_kind="search",
+            audience_channel="web_search",
+            query=url_query.get(url, planned[0]),
         ))
     return out, None
 
@@ -818,10 +962,15 @@ async def collect_sources(
     now: datetime | None = None,
     max_signals: int | None = None,
     statuses: dict[int, dict[str, Any]] | None = None,
+    api_queries: dict[int, list[str]] | None = None,
+    source_quotas: dict[int, int] | None = None,
+    run_date: date | None = None,
 ) -> tuple[list[Signal], list[dict[str, Any]]]:
     """并发采集所有启用来源；逐源容错。返回 (signals, errors)。
 
-    - 时间窗口过滤（无发布时间的条目保留）；单来源最多 50 条；全量上限截断；
+    - 时间窗口过滤（无发布时间的条目保留）；
+    - 单来源配额：`source_quotas[source_id]`（W248 C1），未传时保持旧上限 50；
+    - `api_queries`：api 源按 query 矩阵搜索（W248 C3）；`run_date`：榜单轮转日期；
     - `statuses`（可选）按 source_id 回填 {ok, error, count}，供调用方回写
       `inspiration_sources.last_status/last_error/last_fetch_at`；
     - signals 已按发布时间倒序。
@@ -843,6 +992,8 @@ async def collect_sources(
                     timeout=source_fetch_timeout(
                         src, base_timeout=base_timeout,
                     ),
+                    api_queries=(api_queries or {}).get(int(src.get("id") or 0)),
+                    day=run_date,
                 )
                 for src in enabled
             ],
@@ -892,12 +1043,15 @@ async def collect_sources(
                 s.published = now
         kept.append(s)
 
-    # 单来源最多 50 条
+    # 单来源配额（默认旧上限 50；W248 由调用方按 ceil(目标/启用源数) 传入）
+    quotas = {int(k): int(v) for k, v in (source_quotas or {}).items()}
+    default_quota = 50
     per_source: dict[str, int] = {}
     capped: list[Signal] = []
     for s in kept:
         key = str(s.source_id)
-        if per_source.get(key, 0) >= 50:
+        quota = quotas.get(int(s.source_id or 0), default_quota)
+        if per_source.get(key, 0) >= quota:
             continue
         per_source[key] = per_source.get(key, 0) + 1
         capped.append(s)
@@ -911,6 +1065,8 @@ async def collect_sources(
 
 async def _fetch_one(
     client: httpx.AsyncClient, source: dict[str, Any], *, timeout: float,
+    api_queries: list[str] | None = None,
+    day: date | None = None,
 ) -> tuple[list[Signal], dict[str, Any] | None]:
     """按来源类型分派；异常统一转 error，不阻断整次运行。"""
     source_type = str(source.get("source_type") or "rss").strip().lower()
@@ -919,9 +1075,9 @@ async def _fetch_one(
         if source_type == "rss":
             return await _fetch_rss(client, source, timeout=timeout)
         if source_type == "html":
-            return await _fetch_html(client, source, timeout=timeout)
+            return await _fetch_html(client, source, timeout=timeout, day=day)
         if source_type == "api":
-            return await _fetch_api(client, source, timeout=timeout)
+            return await _fetch_api(client, source, timeout=timeout, queries=api_queries)
         return [], {
             "source": name, "error": f"未知来源类型 {source_type}",
             "kind": "config", "retry_after": None,

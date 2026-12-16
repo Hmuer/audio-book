@@ -29,6 +29,7 @@ from .archive import archive_in_background, set_shot_key
 from .usage import check_budget, estimate_generation_cost
 from .generation_accounting import next_attempt, record_media_generation
 from . import dialogue_check, precheck
+from .freeze import ensure_project_writable
 from .util import jload, sha256_short
 
 logger = logging.getLogger(__name__)
@@ -824,6 +825,9 @@ async def _retry_video_for_dialogue(
         )
     _, retry_bill = await _video_model_and_bill(shot)
     prompt = build_video_prompt(shot, assets=assets) + hint
+    # W246：冻结后不得再发起任何上游提交（台词重试同样算）
+    async with get_session_factory()() as _guard_s:
+        await ensure_project_writable(_guard_s, drama_id, "视频重试提交")
     try:
         task_id = await provider.submit(
             prompt, image_path=frame, seconds=int(shot.duration_sec or 5),
@@ -983,6 +987,9 @@ async def _generate_one_shot(
             await _set_video_status(
                 shot.id, "pending", error=None, chain_from_shot_id=chain_from,
             )
+            # W246：冻结后不得再发起任何上游提交（含整集跑到一半被冻结、轮询后的重提交）
+            async with get_session_factory()() as _guard_s:
+                await ensure_project_writable(_guard_s, drama_id, "视频提交")
             # W207：真正提交前定下本次 attempt；提交失败/轮询失败/成功都用它记账
             live_attempt = await _next_video_attempt()
             _, submit_bill = await _video_model_and_bill(shot)
@@ -1165,6 +1172,9 @@ async def generate_episode_video(
     from ...ai.factory import get_video
     from ...ai.image_context import media_gen_context
 
+    # W246：冻结守卫（整集视频）
+    async with get_session_factory()() as _guard_s:
+        await ensure_project_writable(_guard_s, drama_id, "视频生成")
     await _probe_libtv_login_if_needed()
     with media_gen_context(drama_id=drama_id, request_key=f"episode_{episode_id[:8]}", kind="video"):
         provider = get_video()
@@ -1288,6 +1298,9 @@ async def generate_shot_video(
     from ...ai.factory import get_video
     from ...ai.image_context import media_gen_context
 
+    # W246：冻结守卫（单镜视频补跑）
+    async with get_session_factory()() as _guard_s:
+        await ensure_project_writable(_guard_s, drama_id, "视频生成")
     await _probe_libtv_login_if_needed()
     with media_gen_context(drama_id=drama_id, request_key=f"shot_{shot_id}", kind="video"):
         provider = get_video()
