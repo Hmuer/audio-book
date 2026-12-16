@@ -4,6 +4,7 @@
  * 逻辑与 frontend/src/lib/drama.ts 同源（内联镜像）。
  */
 import { deepStrictEqual, ok, strictEqual } from 'node:assert';
+import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 
 const ORIGINALITY_META = {
@@ -54,21 +55,31 @@ function splitDuplicates(items) {
   };
 }
 const ORIGINALITY_ELEMENT_LABEL = {
-  costume: '服化', setting: '场景', prop: '关键道具', identity: '身份',
-  desire: '欲望', conflict: '冲突', world_rule: '世界规则', combo: '独特组合',
+  // 真实后端键（originality.py OriginalityElements）
+  title_core: '标题内核', protagonist_identity: '主角身份', core_conflict: '核心冲突',
+  world_rule: '世界规则', key_prop: '关键道具', unique_combination: '独特组合',
+  proper_nouns: '专有名词', era: '时代背景',
+  // 旧键（历史证据行）
+  costume: '服化', setting: '场景', identity: '身份', desire: '欲望', conflict: '冲突',
+  prop: '道具', combo: '独特组合',
 };
 const COMPLEX_TEXT = '（结构复杂，无法展开）';
+const EMPTY_VALUE_TEXT = '（未提供）';
+const NO_QUERIES_TEXT = '未执行外部检索：本次检查没有检索式';
 function isPlain(v) { return v == null || ['string', 'number', 'boolean'].includes(typeof v); }
+function plainText(v) { const s = String(v ?? '').trim(); return s ? s : EMPTY_VALUE_TEXT; }
 function oneLevelText(v) {
-  if (isPlain(v)) return String(v ?? '');
+  if (isPlain(v)) return plainText(v);
   if (Array.isArray(v)) {
-    if (v.every(isPlain)) return v.map(x => String(x ?? '')).join('、');
+    if (v.length === 0) return EMPTY_VALUE_TEXT;
+    if (v.every(isPlain)) return v.map(plainText).join('、');
     return COMPLEX_TEXT;
   }
   if (typeof v === 'object') {
     const entries = Object.entries(v);
+    if (entries.length === 0) return EMPTY_VALUE_TEXT;
     if (entries.every(([, val]) => isPlain(val))) {
-      return entries.map(([k, val]) => `${ORIGINALITY_ELEMENT_LABEL[k] || k}：${String(val ?? '')}`).join('；');
+      return entries.map(([k, val]) => `${ORIGINALITY_ELEMENT_LABEL[k] || k}：${plainText(val)}`).join('；');
     }
     return COMPLEX_TEXT;
   }
@@ -80,7 +91,7 @@ function formatElements(elements) {
 }
 function formatQueries(queries) {
   const arr = Array.isArray(queries) ? queries : (queries == null ? [] : [queries]);
-  return arr.map(q => oneLevelText(q)).filter(t => t !== '');
+  return arr.map(q => oneLevelText(q)).filter(t => t !== '' && t !== EMPTY_VALUE_TEXT);
 }
 function createGate(status) {
   const key = String(status ?? '').trim();
@@ -503,4 +514,79 @@ test('R6：未知 code → 不命中固定文案，原样给出真实 code 与�
 
   strictEqual(parseCreateFailure(null).hit, false);
   strictEqual(parseCreateFailure({}).code, '');
+});
+
+// ================= W276 R7 真实数据缺陷修复 =================
+
+const REAL_ELEMENT_KEYS = {
+  title_core: '标题内核', protagonist_identity: '主角身份', core_conflict: '核心冲突',
+  world_rule: '世界规则', key_prop: '关键道具', unique_combination: '独特组合',
+  proper_nouns: '专有名词', era: '时代背景',
+};
+const LEGACY_ELEMENT_KEYS = {
+  costume: '服化', setting: '场景', identity: '身份', desire: '欲望', conflict: '冲突',
+  prop: '道具', combo: '独特组合',
+};
+
+test('R7：命中要素键名覆盖真实后端 8 键 + 旧 7 键，全部是中文标签', () => {
+  for (const [k, label] of Object.entries({ ...REAL_ELEMENT_KEYS, ...LEGACY_ELEMENT_KEYS })) {
+    strictEqual(ORIGINALITY_ELEMENT_LABEL[k], label, k);
+  }
+  // 真实形状的一行数据：8 行全部中文标签，没有任何英文键名
+  const lines = formatElements({
+    title_core: '千秋契·玉符万年', protagonist_identity: '底层散修少年齐衍', core_conflict: '时空错位',
+    world_rule: '玉符可跨万年对话', key_prop: '通讯玉符', unique_combination: '修仙 + 跨时空通讯',
+    proper_nouns: ['慕真人', '齐衍'], era: '架空修仙',
+  });
+  strictEqual(lines.length, 8);
+  deepStrictEqual(lines.map(l => l.label), Object.values(REAL_ELEMENT_KEYS));
+  for (const l of lines) ok(!/^[A-Za-z_]+$/.test(l.label), `标签不能是英文键名：${l.label}`);
+  // 数组用「、」连接
+  strictEqual(lines[6].value, '慕真人、齐衍');
+  // 未知键仍原样显示键名（不加引号、不加大括号）
+  deepStrictEqual(formatElements({ weird_key: '原样值' }), [{ label: 'weird_key', value: '原样值' }]);
+});
+
+test('R7：空值 / 空数组 / 空对象 / 纯空白 → 「（未提供）」，不出现「键：」后面空白', () => {
+  const lines = formatElements({
+    proper_nouns: [], era: '', title_core: '   ', key_prop: null, world_rule: {}, core_conflict: ['', '  '],
+  });
+  for (const l of lines) {
+    ok(l.value.length > 0, `${l.label} 的值不能为空`);
+    ok(!`${l.label}：${l.value}`.endsWith('：'), `${l.label}：后面不能空白`);
+  }
+  strictEqual(lines[0].value, EMPTY_VALUE_TEXT);
+  strictEqual(lines[1].value, EMPTY_VALUE_TEXT);
+  strictEqual(lines[2].value, EMPTY_VALUE_TEXT);
+  strictEqual(lines[3].value, EMPTY_VALUE_TEXT);
+  strictEqual(lines[4].value, EMPTY_VALUE_TEXT);
+  strictEqual(lines[5].value, `${EMPTY_VALUE_TEXT}、${EMPTY_VALUE_TEXT}`);
+  // 嵌套对象里的空值同样不空白
+  strictEqual(formatElements({ combo: { costume: '青衫', setting: '' } })[0].value, `服化：青衫；场景：${EMPTY_VALUE_TEXT}`);
+  // 检索式里的空条目直接丢掉
+  deepStrictEqual(formatQueries(['', null, '  ', '有效检索式']), ['有效检索式']);
+  // 没有检索式时抽屉里要明说
+  ok(NO_QUERIES_TEXT.includes('未执行外部检索') && NO_QUERIES_TEXT.includes('没有检索式'), NO_QUERIES_TEXT);
+});
+
+test('R7：详情页原创徽标必须用 drama 的 toneChipStyle（防止再次引错）', () => {
+  // 语义层：blocked 的 tone 是 bad；drama 的 toneChipStyle 有 bad → 红，inspiration 的没有，会落到 muted（灰）
+  strictEqual(originalityMeta('blocked').tone, 'bad');
+  const dramaLib = readFileSync(new URL('../src/lib/drama.ts', import.meta.url), 'utf8');
+  ok(/if \(tone === 'bad'\) return \{ background: 'rgba\(var\(--status-error-bg\),0\.12\)'/.test(dramaLib),
+    'drama.toneChipStyle 必须有 bad → status-error');
+  const inspLib = readFileSync(new URL('../src/lib/inspiration.ts', import.meta.url), 'utf8');
+  const inspFn = inspLib.slice(inspLib.indexOf('export function toneChipStyle'), inspLib.indexOf('export function toneChipStyle') + 700);
+  ok(!inspFn.includes("'bad'"), 'inspiration.toneChipStyle 没有 bad（这正是详情页变灰的原因）');
+
+  // 源码层：详情页只允许用 dramaTone 渲染原创徽标；其它 chip 仍用 inspiration 的 toneChipStyle
+  const src = readFileSync(new URL('../src/components/InspirationDetailPage.tsx', import.meta.url), 'utf8');
+  ok(/toneChipStyle as dramaTone/.test(src), '必须从 @/lib/drama 引入 toneChipStyle as dramaTone');
+  ok(/dramaTone\(oMeta\.tone/.test(src), '原创徽标必须用 dramaTone(oMeta.tone)');
+  ok(!/[^a-zA-Z]toneChipStyle\(oMeta\.tone/.test(src), '不得用 inspiration 的 toneChipStyle 渲染原创徽标');
+  ok(/toneChipStyle\(meta\.tone\)/.test(src), 'StatusChip 仍用 inspiration 的 toneChipStyle（不要连带改坏）');
+  ok(/toneChipStyle\(cred\.tone\)/.test(src), '来源可信度仍用 inspiration 的 toneChipStyle（不要连带改坏）');
+  // 列表页同样用 drama 的
+  const listSrc = readFileSync(new URL('../src/components/InspirationPage.tsx', import.meta.url), 'utf8');
+  ok(/toneChipStyle as dramaTone/.test(listSrc) && /dramaTone\(m\.tone/.test(listSrc), '列表页用 dramaTone');
 });

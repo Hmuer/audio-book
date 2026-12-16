@@ -92,3 +92,123 @@ export function parseInspirationRoute(
   // /drama 路由由 lib/drama.parseDramaRoute 接管（AI 漫剧模块）
   return null;
 }
+
+/* ---------- W278：顶栏灵感计数（stats 接口 + 降级 + 失败态） ---------- */
+
+export interface InspirationCounts {
+  total: number;
+  /** 待评估 */
+  fresh: number;
+  /** 已采用 */
+  adopted: number;
+  /** 被合并的重复项数（只有 stats 接口给；列表降级时为 null） */
+  duplicates: number | null;
+  source: 'stats' | 'list';
+}
+
+/** 降级拉列表时的页大小：后端上限 100（原来写 500 会被 422，顶栏计数直接不显示） */
+export const COUNTS_FALLBACK_PAGE_SIZE = 100;
+/** stats 接口未上线时的控制台提示（测试也断言这句原文） */
+export const COUNTS_FALLBACK_WARN = 'stats 接口未就绪，计数退化为前 100 条';
+/** 计数失败时胶囊的 title：失败要看得见，不能让顶栏悄悄消失 */
+export const COUNTS_FAILED_TITLE = '灵感计数加载失败，可刷新页面重试';
+/** 同一份计数在导航之间至少复用这么久：30 秒内不重复打接口（事件触发时强制刷新） */
+export const COUNTS_TTL_MS = 30_000;
+
+/**
+ * stats 接口是否尚未上线 → 调用方退回列表方式。
+ * - 404 / 405：路由不存在 / 方法不对；
+ * - 422 且错误体是 path/item_id 解析失败：stats 路由还没注册时，路径会落到 `/{item_id}`（int），
+ *   FastAPI 返回的就是这种形状（生产实测如此，不是 404）。只认这一种 422，别把 stats 自己的校验错误也当未就绪。
+ */
+export function isStatsUnavailable(status: unknown, body?: any): boolean {
+  const n = Number(status);
+  if (n === 404 || n === 405) return true;
+  if (n === 422 && Array.isArray(body?.detail)) {
+    return body.detail.some((d: any) => Array.isArray(d?.loc) && d.loc[0] === 'path' && d.loc[1] === 'item_id');
+  }
+  return false;
+}
+
+function countNum(v: unknown): number {
+  const n = Number(v);
+  return Number.isFinite(n) ? n : 0;
+}
+
+/** GET /api/inspirations/stats → 顶栏计数 */
+export function countsFromStats(
+  s: { total?: unknown; pending?: unknown; adopted?: unknown; duplicate_count?: unknown } | null | undefined,
+): InspirationCounts {
+  return {
+    total: countNum(s?.total),
+    fresh: countNum(s?.pending),
+    adopted: countNum(s?.adopted),
+    duplicates: countNum(s?.duplicate_count),
+    source: 'stats',
+  };
+}
+
+/** 降级：列表响应 → 顶栏计数（只覆盖前 COUNTS_FALLBACK_PAGE_SIZE 条） */
+export function countsFromList(
+  d: { items?: any[]; total?: unknown } | null | undefined,
+): InspirationCounts {
+  const items = Array.isArray(d?.items) ? d!.items! : [];
+  return {
+    total: d?.total == null ? items.length : countNum(d.total),
+    fresh: items.filter(it => it?.status === 'new').length,
+    adopted: items.filter(it => it?.status === 'adopted').length,
+    duplicates: null,
+    source: 'list',
+  };
+}
+
+export interface CountsCapsule { label: string; value: string; tone: 'brand' | 'cold' | 'ok' }
+
+export interface CountsCapsuleOptions {
+  /** 三个胶囊的标签：总数 / 中间 / 末尾。默认灵感那组 */
+  labels?: [string, string, string];
+  failedTitle?: string;
+  loadingTitle?: string;
+  /** title 末尾的补充说明；不传则按 source 生成（stats：重复项数；list：降级说明） */
+  tail?: string;
+}
+
+/** 顶栏三个胶囊 + title：失败时三个都显示「—」并说明原因；没拿到时只显示总数位（与原行为一致） */
+export function countsCapsules(
+  counts: InspirationCounts | null,
+  failed: boolean,
+  opts: CountsCapsuleOptions = {},
+): { chips: CountsCapsule[]; title: string } {
+  const labels = opts.labels ?? ['灵感', '待评估', '已采用'];
+  const failedTitle = opts.failedTitle ?? COUNTS_FAILED_TITLE;
+  if (failed) {
+    return {
+      chips: [
+        { label: labels[0], value: '—', tone: 'brand' },
+        { label: labels[1], value: '—', tone: 'cold' },
+        { label: labels[2], value: '—', tone: 'ok' },
+      ],
+      title: failedTitle,
+    };
+  }
+  if (!counts) {
+    return { chips: [{ label: labels[0], value: '00', tone: 'brand' }], title: opts.loadingTitle ?? '灵感计数加载中' };
+  }
+  const pad = (n: number) => String(n).padStart(2, '0');
+  const tail = opts.tail ?? (counts.source === 'stats'
+    ? ` · 被合并的重复项 ${counts.duplicates ?? 0}`
+    : ` · 降级：按前 ${COUNTS_FALLBACK_PAGE_SIZE} 条统计`);
+  // 没有数据时只显示总数，不显示 0 的细分胶囊（design-language §1.2）
+  const sub: CountsCapsule[] = [
+    { label: labels[1], value: pad(counts.fresh), tone: 'cold' },
+    { label: labels[2], value: pad(counts.adopted), tone: 'ok' },
+  ];
+  const chips: CountsCapsule[] = [
+    { label: labels[0], value: pad(counts.total), tone: 'brand' },
+    ...(counts.total > 0 ? sub : []),
+  ];
+  return {
+    chips,
+    title: `${labels[0]} ${counts.total} · ${labels[1]} ${counts.fresh} · ${labels[2]} ${counts.adopted}${tail}`,
+  };
+}

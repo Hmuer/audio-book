@@ -1075,6 +1075,8 @@ export const api = {
     if (params.include_duplicates) qs.set('include_duplicates', 'true');
     return _fetch<InspirationListResp>(`/api/inspirations?${qs.toString()}`);
   },
+  /** W278：顶栏计数专用只读接口（后端未上线时 404/405，调用方降级到列表前 100 条） */
+  inspirationStats: () => _fetch<InspirationStatsResp>('/api/inspirations/stats'),
   // 当前生成状态（含运行中 run 的阶段/进度、熔断信息）
   inspirationStatus: () => _fetch<InspirationStatusResp>('/api/inspirations/status'),
   // 手动生成：202 立即返回；已有运行在跑时 409
@@ -2106,6 +2108,14 @@ export interface InspirationListResp {
   total: number;
   page: number;
   page_size: number;
+}
+
+/** W278：GET /api/inspirations/stats —— total 不含重复项；pending 待评估；adopted 已采用；duplicate_count 被合并的重复项 */
+export interface InspirationStatsResp {
+  total: number;
+  pending: number;
+  adopted: number;
+  duplicate_count: number;
 }
 
 /** GET /api/inspirations/status：模块级运行/熔断状态 */

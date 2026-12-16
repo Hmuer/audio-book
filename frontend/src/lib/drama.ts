@@ -1763,29 +1763,52 @@ export function parseOriginalityDetail(raw: any): OriginalityDetail {
 
 /* ---------- W254 R1：创建门禁 / 命中要素与检索式格式化 / 徽标不换行 ---------- */
 
-/** 命中要素键 → 中文标签；未知键原样显示键名（不加引号、不加花括号） */
+/**
+ * 命中要素键 → 中文标签；未知键原样显示键名（不加引号、不加花括号）。
+ * - 真实后端键（`originality.py` 的 `OriginalityElements`）：
+ *   title_core / protagonist_identity / core_conflict / world_rule / key_prop / unique_combination / proper_nouns / era
+ * - 旧键（库里已有的历史证据行）保留兼容：
+ *   costume / setting / identity / desire / conflict / prop / combo
+ */
 export const ORIGINALITY_ELEMENT_LABEL: Record<string, string> = {
-  costume: '服化', setting: '场景', prop: '关键道具', identity: '身份',
-  desire: '欲望', conflict: '冲突', world_rule: '世界规则', combo: '独特组合',
+  // 真实后端键
+  title_core: '标题内核', protagonist_identity: '主角身份', core_conflict: '核心冲突',
+  world_rule: '世界规则', key_prop: '关键道具', unique_combination: '独特组合',
+  proper_nouns: '专有名词', era: '时代背景',
+  // 旧键（历史证据行）
+  costume: '服化', setting: '场景', identity: '身份', desire: '欲望', conflict: '冲突',
+  prop: '道具', combo: '独特组合',
 };
 
 const COMPLEX_TEXT = '（结构复杂，无法展开）';
+/** 值为空 / 空数组 / 空对象 / 纯空白时的占位，绝不出现「键：」后面空白 */
+export const EMPTY_VALUE_TEXT = '（未提供）';
+/** 没有任何检索式时抽屉里要说清楚（人工标记本来就没跑检索），不能让「检索式」区块凭空消失 */
+export const NO_QUERIES_TEXT = '未执行外部检索：本次检查没有检索式';
 
 function isPlain(v: unknown): boolean {
   return v == null || typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean';
 }
 
-/** 一层展开：对象/数组里只展开一层，仍嵌套就返回「（结构复杂，无法展开）」 */
+/** 标量 → 文本；空值与纯空白统一成「（未提供）」 */
+function plainText(v: unknown): string {
+  const s = String(v ?? '').trim();
+  return s ? s : EMPTY_VALUE_TEXT;
+}
+
+/** 一层展开：对象/数组里只展开一层，仍嵌套就返回「（结构复杂，无法展开）」；空值给占位 */
 function oneLevelText(v: unknown): string {
-  if (isPlain(v)) return String(v ?? '');
+  if (isPlain(v)) return plainText(v);
   if (Array.isArray(v)) {
-    if (v.every(isPlain)) return v.map(x => String(x ?? '')).join('、');
+    if (v.length === 0) return EMPTY_VALUE_TEXT;
+    if (v.every(isPlain)) return v.map(plainText).join('、');
     return COMPLEX_TEXT;
   }
   if (typeof v === 'object') {
     const entries = Object.entries(v as Record<string, unknown>);
+    if (entries.length === 0) return EMPTY_VALUE_TEXT;
     if (entries.every(([, val]) => isPlain(val))) {
-      return entries.map(([k, val]) => `${ORIGINALITY_ELEMENT_LABEL[k] || k}：${String(val ?? '')}`).join('；');
+      return entries.map(([k, val]) => `${ORIGINALITY_ELEMENT_LABEL[k] || k}：${plainText(val)}`).join('；');
     }
     return COMPLEX_TEXT;
   }
@@ -1803,10 +1826,10 @@ export function formatElements(elements: Record<string, any> | null | undefined)
   }));
 }
 
-/** 检索式 → 每条一行纯文本（去掉方括号与引号） */
+/** 检索式 → 每条一行纯文本（去掉方括号与引号）；空条目直接丢掉 */
 export function formatQueries(queries: any): string[] {
   const arr = Array.isArray(queries) ? queries : (queries == null ? [] : [queries]);
-  return arr.map(q => oneLevelText(q)).filter(t => t !== '');
+  return arr.map(q => oneLevelText(q)).filter(t => t !== '' && t !== EMPTY_VALUE_TEXT);
 }
 
 /**

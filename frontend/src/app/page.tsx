@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { useAuth } from '@/components/AuthContext';
 import AppSidebar from '@/components/AppSidebar';
 import ProjectListPage from '@/components/ProjectListPage';
@@ -15,7 +15,10 @@ import DramaPage from '@/components/DramaPage';
 import DramaWorkbenchPage from '@/components/DramaWorkbenchPage';
 import LoginPage from '@/components/LoginPage';
 import { api, errToLog, Voice, ProjectListItem, QueueSnapshot } from '@/lib/api';
-import { parseInspirationRoute } from '@/lib/inspiration';
+import {
+  COUNTS_FALLBACK_PAGE_SIZE, COUNTS_FALLBACK_WARN, COUNTS_TTL_MS, countsCapsules, countsFromList,
+  countsFromStats, isStatsUnavailable, parseInspirationRoute, type InspirationCounts,
+} from '@/lib/inspiration';
 import { parseDramaRoute } from '@/lib/drama';
 import { voiceProvider } from '@/lib/voiceUtils';
 
@@ -135,42 +138,81 @@ export default function HomePage() {
     return () => { alive = false; clearInterval(id); };
   }, [user]);
 
-  // 灵感计数同步给顶栏状态胶囊（总数 / 待评估 / 已采用）；
-  // 详情页创建、淘汰、运行结束时会派发 app:inspiration-refreshed 主动刷新
-  const [inspCounts, setInspCounts] = useState<{ total: number; fresh: number; adopted: number } | null>(null);
+  // 灵感计数同步给顶栏状态胶囊（总数 / 待评估 / 已采用）
+  // W278：改用 stats 接口，不再拉列表来数；404/405（后端未上线）退回列表前 100 条并 warn；
+  // 其它失败显示「—」+ title，不让顶栏悄悄消失。
+  // 去重 / 节流：同一时刻只有一个在途请求；30 秒内重复导航不再打接口；app:inspiration-refreshed 事件强制刷新。
+  const [inspCounts, setInspCounts] = useState<InspirationCounts | null>(null);
+  const [inspCountsFailed, setInspCountsFailed] = useState(false);
+  const countsRef = useRef<{ at: number; inflight: Promise<void> | null; queued: boolean }>(
+    { at: 0, inflight: null, queued: false },
+  );
+
+  const loadInspCounts = useCallback((force = false) => {
+    const st = countsRef.current;
+    if (st.inflight) {
+      // 在途：复用同一个请求；若是事件强制刷新，排一次后续刷新，不丢这次变更
+      if (force) st.queued = true;
+      return st.inflight;
+    }
+    if (!force && st.at && Date.now() - st.at < COUNTS_TTL_MS) return;
+    const run = async (): Promise<boolean> => {
+      try {
+        setInspCounts(countsFromStats(await api.inspirationStats()));
+        setInspCountsFailed(false);
+        return true;
+      } catch (e) {
+        if (!isStatsUnavailable((e as any)?.status, (e as any)?.body)) {
+          setInspCountsFailed(true);
+          console.error('inspiration(header) 计数加载失败:', errToLog(e));
+          return false;
+        }
+        console.warn(COUNTS_FALLBACK_WARN);
+        try {
+          const d = await api.inspirationList({ page: 1, page_size: COUNTS_FALLBACK_PAGE_SIZE });
+          setInspCounts(countsFromList(d));
+          setInspCountsFailed(false);
+          return true;
+        } catch (e2) {
+          setInspCountsFailed(true);
+          console.error('inspiration(header) 计数加载失败:', errToLog(e2));
+          return false;
+        }
+      }
+    };
+    const p = run()
+      .then(ok => { st.at = ok ? Date.now() : 0; })   // 失败不节流：下次导航就重试
+      .finally(() => {
+        st.inflight = null;
+        if (st.queued) { st.queued = false; loadInspCounts(true); }
+      });
+    st.inflight = p;
+    return p;
+  }, []);
+
   useEffect(() => {
     const r = routeInfo.route;
     const onInspRoute = r.name === 'inspiration-list' || r.name === 'inspiration-detail';
-    if (!user || !onInspRoute) return;
-    let alive = true;
-    const loadCounts = () => api.inspirationList({ page: 1, page_size: 500 })
-      .then(d => {
-        if (!alive) return;
-        const items = d.items || [];
-        setInspCounts({
-          total: Number(d.total ?? items.length),
-          fresh: items.filter((it: any) => it.status === 'new').length,
-          adopted: items.filter((it: any) => it.status === 'adopted').length,
-        });
-      })
-      .catch(e => console.error('inspiration(header) 加载失败:', errToLog(e)));
-    loadCounts();
-    window.addEventListener('app:inspiration-refreshed', loadCounts);
-    return () => {
-      alive = false;
-      window.removeEventListener('app:inspiration-refreshed', loadCounts);
-    };
+    if (!user) { countsRef.current.at = 0; return; }   // 换人登录后必须重新取
+    if (!onInspRoute) return;
+    loadInspCounts();
+    const onRefreshed = () => { loadInspCounts(true); };
+    window.addEventListener('app:inspiration-refreshed', onRefreshed);
+    return () => window.removeEventListener('app:inspiration-refreshed', onRefreshed);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [user, routeInfo.route.name]);
+  }, [user, routeInfo.route.name, loadInspCounts]);
 
   // 漫剧计数同步给顶栏状态胶囊（作品 / 进行中 / 已合成）
+  // W279：失败时胶囊显示「—」+ title，不再让顶栏悄悄消失
   const [dramaCounts, setDramaCounts] = useState<{ total: number; running: number; done: number } | null>(null);
+  const [dramaCountsFailed, setDramaCountsFailed] = useState(false);
   useEffect(() => {
     const r = routeInfo.route;
     const onDramaRoute = r.name === 'drama-list' || r.name === 'drama-workbench';
     if (!user || !onDramaRoute) return;
     let alive = true;
-    const loadDrama = () => api.dramaList({ page: 1, page_size: 500 })
+    // 后端列表上限 100；漫剧项目增速慢，远期若要准确总数需改后端 stats 接口
+    const loadDrama = () => api.dramaList({ page: 1, page_size: 100 })
       .then(d => {
         if (!alive) return;
         const items = d.items || [];
@@ -179,8 +221,13 @@ export default function HomePage() {
           running: items.filter(p => p.status === 'in_production' || p.status === 'blocked').length,
           done: items.filter(p => p.status === 'ready' || p.status === 'exported').length,
         });
+        setDramaCountsFailed(false);
       })
-      .catch(e => console.error('drama(header) 加载失败:', errToLog(e)));
+      .catch(e => {
+        if (!alive) return;
+        setDramaCountsFailed(true);
+        console.error('drama(header) 计数加载失败:', errToLog(e));
+      });
     loadDrama();
     window.addEventListener('app:drama-refreshed', loadDrama);
     return () => {
@@ -225,6 +272,27 @@ export default function HomePage() {
 
   const R = routeInfo.route;
 
+  // 灵感顶栏胶囊（三个计数 + title；失败时显示「—」并说明原因）
+  const inspCapsules = (R.name === 'inspiration-list' || R.name === 'inspiration-detail')
+    ? countsCapsules(inspCounts, inspCountsFailed)
+    : null;
+  // 漫剧顶栏胶囊（同一套：失败显示「—」+ title）
+  const dramaCapsules = (R.name === 'drama-list' || R.name === 'drama-workbench')
+    ? countsCapsules(
+        dramaCounts
+          ? { total: dramaCounts.total, fresh: dramaCounts.running, adopted: dramaCounts.done, duplicates: null, source: 'list' }
+          : null,
+        dramaCountsFailed,
+        {
+          labels: ['作品', '进行中', '已合成'],
+          failedTitle: '漫剧计数加载失败，可刷新页面重试',
+          loadingTitle: '漫剧计数加载中',
+          tail: ' · 按前 100 条统计',
+        },
+      )
+    : null;
+  const statusTitle = inspCapsules?.title ?? dramaCapsules?.title;
+
   // 顶栏状态胶囊（Edtech：实时资源计数 · 收敛字距）
   const statusCapsules = (() => {
     if (R.name === 'ab-list' || R.name === 'ab-detail') {
@@ -262,25 +330,10 @@ export default function HomePage() {
       ];
     }
     if (R.name === 'inspiration-list' || R.name === 'inspiration-detail') {
-      const total = inspCounts?.total ?? 0;
-      // 没有数据时只显示总数，不显示 0 的细分胶囊（design-language §1.2）
-      return [
-        { label: '灵感',   value: String(total).padStart(2, '0'), tone: 'brand' as const },
-        ...(total > 0 ? [
-          { label: '待评估', value: String(inspCounts?.fresh ?? 0).padStart(2, '0'), tone: 'cold' as const },
-          { label: '已采用', value: String(inspCounts?.adopted ?? 0).padStart(2, '0'), tone: 'ok' as const },
-        ] : []),
-      ];
+      return inspCapsules!.chips;
     }
     if (R.name === 'drama-list' || R.name === 'drama-workbench') {
-      const total = dramaCounts?.total ?? 0;
-      return [
-        { label: '作品',   value: String(total).padStart(2, '0'), tone: 'brand' as const },
-        ...(total > 0 ? [
-          { label: '进行中', value: String(dramaCounts?.running ?? 0).padStart(2, '0'), tone: 'cold' as const },
-          { label: '已合成', value: String(dramaCounts?.done ?? 0).padStart(2, '0'), tone: 'ok' as const },
-        ] : []),
-      ];
+      return dramaCapsules!.chips;
     }
     if (R.name === 'voices') {
       const activeProvider = voices[0] ? voiceProvider(voices[0]) : null;
@@ -321,7 +374,8 @@ export default function HomePage() {
               {R.name === 'drama-workbench' && 'AI漫剧 · 工作台'}
             </div>
             {/* 状态胶囊组 */}
-            <div className="hidden sm:flex items-center gap-1.5 pl-3 ml-1 border-l border-ink-300/60">
+            <div className="hidden sm:flex items-center gap-1.5 pl-3 ml-1 border-l border-ink-300/60"
+              title={statusTitle}>
               {statusCapsules.map((c, i) => (
                 <StatusCapsule key={i} {...c} />
               ))}

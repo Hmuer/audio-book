@@ -10,11 +10,12 @@ import {
 } from '@/lib/inspiration';
 import { NOVEL_GENRES, subsOf } from '@/lib/novelGenres';
 import {
-  FORCE_REASON_MAX, PROJECT_CREATE_FAILED_TEXT, REVIEW_CONFIRM_DESC, REVIEW_CONFIRM_TITLE,
-  REVIEW_REASON_PLACEHOLDER, createGate, describeCreation, duplicateLabel, forceReasonCheck,
-  forceReasonErrorText, formatElements, formatQueries, gateSyncNotice, originalityChipClass,
-  originalityMeta, parseCreateFailure, parseOriginalityDetail, parseOriginalityError,
-  reasonHintState, shouldSyncAfterGate, showsReviewConfirm, stashCreationResult,
+  FORCE_REASON_MAX, NO_QUERIES_TEXT, PROJECT_CREATE_FAILED_TEXT, REVIEW_CONFIRM_DESC,
+  REVIEW_CONFIRM_TITLE, REVIEW_REASON_PLACEHOLDER, createGate, describeCreation, duplicateLabel,
+  forceReasonCheck, forceReasonErrorText, formatElements, formatQueries, gateSyncNotice,
+  originalityChipClass, originalityMeta, parseCreateFailure, parseOriginalityDetail,
+  parseOriginalityError, reasonHintState, shouldSyncAfterGate, showsReviewConfirm,
+  stashCreationResult, toneChipStyle as dramaTone,
 } from '@/lib/drama';
 import CreateNovelDialog from '@/components/CreateNovelDialog';
 
@@ -443,8 +444,12 @@ export default function InspirationDetailPage({ id }: { id: string }) {
   // 原创风险：徽标 / 抽屉数据 / 是否禁止建项目
   const originalityStatus = String((d as any)?.originality_status || 'unchecked');
   const oMeta = originalityMeta(originalityStatus);
-  const oStyle = toneChipStyle(oMeta.tone as any);
+  // 原创徽标必须用 drama 的 toneChipStyle（它才有 bad → 红）；本文件其它 chip 仍用 inspiration 的那个。
+  // 混用会让 blocked 徽标渲染成灰色（真实数据截图查出来的缺陷，见 verify/w254 报告 R7）。
+  const oStyle = dramaTone(oMeta.tone as any);
   const oDetail = parseOriginalityDetail((d as any)?.originality);
+  // 检索式按「格式化后还剩几行」判断：有原始数据但全是空条目时也算没有，不能渲染一个空区块
+  const queryLines = formatQueries(oDetail.queries);
   const gate = createGate(originalityStatus);
   const createBlocked = gate.disabled;
   const dupLabel = duplicateLabel(d as any);
@@ -633,15 +638,18 @@ export default function InspirationDetailPage({ id }: { id: string }) {
                   </ul>
                 </div>
               )}
-              {oDetail.queries.length > 0 && (
+              {queryLines.length > 0 ? (
                 <div className="space-y-1">
                   <div className="text-[11.5px] text-white">检索式</div>
                   <ul className="space-y-0.5 text-[11.5px] text-ink-600">
-                    {formatQueries(oDetail.queries).map((q, i) => (
+                    {queryLines.map((q, i) => (
                       <li key={i} className="break-words">{q}</li>
                     ))}
                   </ul>
                 </div>
+              ) : (
+                // 没有检索式（人工标记本来就没跑检索）要明说，不能让区块凭空消失
+                <div className="text-[11.5px] text-ink-500">{NO_QUERIES_TEXT}</div>
               )}
             </>
           )}

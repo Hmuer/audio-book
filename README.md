@@ -1611,6 +1611,7 @@ until 07:32 UTC+0, not asked`——搜索后端是 gateway 侧的共享额度池
 | 接口 | 说明 |
 |---|---|
 | `GET /api/inspirations` | 灵感库列表（分页/筛选/排序） |
+| `GET /api/inspirations/stats` | 灵感计数（顶栏胶囊用；口径见下「灵感计数口径」） |
 | `GET /api/inspirations/status` | 当前状态（是否运行/熔断/下次运行时间） |
 | `POST /api/inspirations/generate` | 手动立即生成 |
 | `GET /api/inspirations/{id}` | 灵感详情（含来源证据） |
@@ -1624,6 +1625,23 @@ until 07:32 UTC+0, not asked`——搜索后端是 gateway 侧的共享额度池
 | `POST /api/drama/projects`、`GET /api/drama/projects/{id}` | 漫剧草稿创建/查询 |
 
 所有 `INSPIRATION_*` 配置项在「系统 → 设置 → 灵感」分组中管理。
+
+#### 灵感计数口径（`GET /api/inspirations/stats`，W277）
+
+只读聚合：一次请求跑 4 个 `COUNT`，**不拉行、不拉列表**；权限与 `GET /api/inspirations`
+同源（普通用户按 `owner_user_id` 隔离，admin 统计全部）。返回
+`{"total", "pending", "adopted", "duplicate_count"}`。
+
+| 字段 | 口径 | 与列表接口的关系 |
+|---|---|---|
+| `total` | 当前用户、`duplicate_of_id IS NULL` 的条数（状态不限） | 等于 `GET /api/inspirations` 不带参数时的 `total` |
+| `pending` | 「待评估」：`status='new'` 且 `duplicate_of_id IS NULL` | 等于列表页筛选「待评估」（`?status=new`、`include_duplicates` 默认 false）的 `total` |
+| `adopted` | `status='adopted'`，**含被合并的重复项** | 列表默认视图不含重复项，故该值**可能大于**列表里可见的「已采用」行数 |
+| `duplicate_count` | `duplicate_of_id IS NOT NULL` 的条数 | 对应列表 `include_duplicates=true` 相对默认视图多出的行数 |
+
+`adopted` 含重复项是明确取舍：一条灵感若已被合并但状态是 `adopted`，仍应计入「已采用」，
+不能被合并口径吞掉。`pending` 则相反——它必须与列表页「待评估」筛选**逐条一致**，所以重复项不计。
+`backend/tests/test_inspiration_stats.py` 锁住以上四条，外加跨用户零泄漏、空库返回 200 全 0。
 
 ### 数据表（`backend/app/db/models.py`，旧库启动时自动建表/补索引）
 

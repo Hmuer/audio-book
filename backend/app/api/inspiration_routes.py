@@ -485,6 +485,53 @@ async def list_inspirations(
     }
 
 
+@router.get("/stats")
+async def inspiration_stats(user: User = Depends(get_current_user)):
+    """灵感计数（W277）：给顶栏计数胶囊用，避免前端拉全量列表来数。
+
+    口径与 `GET /api/inspirations` 保持一致（测试锁住）：
+    - total：当前用户、不含被合并重复项（duplicate_of_id IS NULL）的条数，
+      等于列表接口不带参数时的 total；
+    - pending：列表页筛选「待评估」的条数，即 status='new' 且 duplicate_of_id IS NULL
+      （列表页只发 status=new、include_duplicates 默认 false，故重复项不计）；
+    - adopted：status='adopted' 的条数，含被合并的重复项（已采纳就是已采纳）；
+    - duplicate_count：duplicate_of_id IS NOT NULL 的条数（不受含不含重复项开关影响）。
+    权限与列表同源：普通用户只统计 owner_user_id 为自己的行，admin 统计全部。
+    只做 COUNT 聚合，不把行拉进内存。
+    """
+    factory = get_session_factory()
+    owner_conds = () if is_admin_user(user) else (InspirationItem.owner_user_id == user.id,)
+    canonical = InspirationItem.duplicate_of_id.is_(None)
+
+    def _count(*conds):
+        return select(func.count()).select_from(InspirationItem).where(*conds)
+
+    async with factory() as s:
+        total = (await s.execute(_count(*owner_conds, canonical))).scalar_one()
+        pending = (
+            await s.execute(
+                _count(*owner_conds, canonical, InspirationItem.status == "new")
+            )
+        ).scalar_one()
+        adopted = (
+            await s.execute(
+                _count(*owner_conds, InspirationItem.status == "adopted")
+            )
+        ).scalar_one()
+        duplicate_count = (
+            await s.execute(
+                _count(*owner_conds, InspirationItem.duplicate_of_id.is_not(None))
+            )
+        ).scalar_one()
+
+    return {
+        "total": int(total),
+        "pending": int(pending),
+        "adopted": int(adopted),
+        "duplicate_count": int(duplicate_count),
+    }
+
+
 def _next_run_at() -> str:
     tz = resolve_timezone(settings.INSPIRATION_TIMEZONE)
     now = datetime.now(tz)

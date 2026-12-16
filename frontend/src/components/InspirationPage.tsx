@@ -338,7 +338,9 @@ function LibraryTab({ reloadSignal, push, onGenerate, canGenerate }: {
         include_duplicates: showDuplicates,
       });
       setData(d);
-      notifyInspirationRefreshed();
+      // W278：这里不再广播 app:inspiration-refreshed。列表加载完成 ≠ 数据变了，
+      // 每次挂载/筛选都广播会让顶栏每次导航都重打一遍计数。真实变更各有自己的广播：
+      // 一次生成刚结束（上面 prevRunning 分支）与详情页的创建/淘汰/重新生成/保存/状态同步。
     } catch (e) {
       setError(errMsg(e));
     } finally { setLoading(false); }
