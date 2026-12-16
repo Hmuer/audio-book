@@ -128,6 +128,10 @@ class RegenerateReq(BaseModel):
 class CreateReq(BaseModel):
     target_type: str = Field(..., pattern="^(novel|drama)$")
     overrides: dict = Field(default_factory=dict)
+    # W258：review（待人工确认）分支的显式放行。没有 force 时维持默认安全（409）；
+    # force 只能越过 review，不能越过 blocked / unknown。
+    force: bool = False
+    force_reason: str = ""
 
 
 class PatchItemReq(BaseModel):
@@ -332,10 +336,49 @@ def _run_public(r: InspirationRun) -> dict:
 # 归属校验
 # =====================================================================
 
-async def _run_originality_gate(s, item: InspirationItem, *, scope: str = "project") -> None:
-    """W250 B5：创建项目前的后端硬拦截（high/review/unknown/重复一律 409）。"""
+ORIGINALITY_FORCE_REASON_MAX = 200
+
+
+def _validated_force_reason(req: CreateReq) -> str:
+    """W258：force 必须带非空理由（≤200 字），否则 422，不静默放行。"""
+    reason = str(req.force_reason or "").strip()
+    if not reason:
+        raise HTTPException(422, detail={
+            "detail": "人工放行原创 review 必须填写 reason（force_reason 不能为空）",
+            "code": "ORIGINALITY_FORCE_REASON_REQUIRED",
+        })
+    if len(reason) > ORIGINALITY_FORCE_REASON_MAX:
+        raise HTTPException(422, detail={
+            "detail": f"force_reason 过长（{len(reason)} 字，上限 "
+                      f"{ORIGINALITY_FORCE_REASON_MAX} 字）",
+            "code": "ORIGINALITY_FORCE_REASON_TOO_LONG",
+        })
+    return reason
+
+
+def _review_override(check, force: bool) -> tuple[bool, int | None]:
+    """W258：本次是否为「review 人工放行」；返回 (是否放行, check_id 或 None)。"""
+    if not force or check is None:
+        return False, None
+    if str(getattr(check, "status", "") or "") != "review":
+        return False, None
+    check_id = int(getattr(check, "id", 0) or 0) or None
+    return True, check_id
+
+
+async def _run_originality_gate(
+    s, item: InspirationItem, *, scope: str = "project",
+    allow_review: bool = False, override_reason: str = "",
+):
+    """W250 B5 / W258：创建项目前的后端硬拦截。
+
+    high/unknown/重复永远 409；review 仅当显式 allow_review + 理由时放行并返回 check。
+    """
     try:
-        await originality_mod.gate_item(s, item, gate_scope=scope)
+        return await originality_mod.gate_item(
+            s, item, gate_scope=scope, allow_review=allow_review,
+            override_reason=override_reason,
+        )
     except originality_mod.OriginalityGateError as e:
         raise HTTPException(409, detail={
             "detail": str(e), "code": e.code,
@@ -971,10 +1014,16 @@ async def create_project(item_id: int, req: CreateReq, user: User = Depends(get_
                 "不能重复创建另一类型",
             )
 
+        # W258：force 必须带理由（空/空白/超长 → 422），在跑闸门之前校验
+        force_reason = _validated_force_reason(req) if req.force else ""
         # W250 B5：只对「真正新建」跑外部闸门；已有同类型项目走幂等回既有项目，
-        # 不对存量 adopted 再收一次费。重复/blocked/review/unknown 在此硬拒。
+        # 不对存量 adopted 再收一次费。重复/blocked/unknown 在此硬拒；review 需显式 force。
+        originality_check = None
         if not item.created_project_id and settings.ORIGINALITY_GATE_ENABLED:
-            await _run_originality_gate(s, item, scope="project")
+            originality_check = await _run_originality_gate(
+                s, item, scope="project",
+                allow_review=req.force, override_reason=force_reason,
+            )
 
         if req.target_type == "novel":
             payload = _json_obj(item.novel_payload_json)
@@ -1022,6 +1071,13 @@ async def create_project(item_id: int, req: CreateReq, user: User = Depends(get_
             item.created_project_type = "novel"
             item.created_project_id = job.job_id
             await s.commit()
+            overrode, override_check_id = _review_override(originality_check, req.force)
+            if overrode:
+                logger.warning(
+                    "[originality] originality_force_override project_id=%s check_id=%s "
+                    "reason=%s target=novel",
+                    job.job_id, override_check_id, force_reason,
+                )
             return {
                 "project_type": "novel",
                 "project_id": job.job_id,
@@ -1078,7 +1134,19 @@ async def create_project(item_id: int, req: CreateReq, user: User = Depends(get_
         item.status = "adopted"
         item.created_project_type = "drama"
         item.created_project_id = project.id
+        overrode, override_check_id = _review_override(originality_check, req.force)
+        if overrode:
+            # W258：人工放行留痕到项目（不新增列）：risk=review + 当时的 check id
+            project.originality_risk = "review"
+            if override_check_id is not None:
+                project.originality_check_id = override_check_id
         await s.commit()
+        if overrode:
+            logger.warning(
+                "[originality] originality_force_override project_id=%s check_id=%s "
+                "reason=%s target=drama",
+                project.id, override_check_id, force_reason,
+            )
         # 接上 current-state.md 指出的断点：创建成功后自动按 resume 幂等提交 season_text
         await _ensure_season_text(project.id, item.owner_user_id or user.id)
         return {

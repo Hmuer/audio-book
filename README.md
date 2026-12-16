@@ -1362,6 +1362,58 @@ python scripts/inspiration_diversity.py --db /root/.novel-tts/data/app.db --days
 历史库回退同标题 ≥0.85 近似）、跨天同书名复现、30 天未见 cell、api 矩阵周覆盖及逐项
 PASS/FAIL；脚本以 `mode=ro` 打开 SQLite，不写库、不启应用、不调用 LLM。
 
+### 历史榜单快照（W255）
+
+每日榜单只在当天存在，**今天不采就永久缺失**。W255 增加独立的原始快照层，只存
+「当天抓到的结构化字段」，不算业务指标、不画需求地图、不进生成提示词：
+
+- `inspiration_snapshots`：每源每日每条一行；唯一键 `(source_key, snapshot_date,
+  item_key)`，重复采集只更新名次/热度/字段，不新增行。默认 `item_key =
+  sha256(platform + ':' + normalized_url)[:16]`（去 fragment、utm、默认端口，query 排序）；
+  爱奇艺优先 `iqiyi:{aid}`，无 aid 才退化 URL hash。`source_key` 是自由字符串，不做
+  枚举/CHECK；每源 `fields_json` 允许不同 schema。
+- `inspiration_snapshot_runs`：每源每日一行状态（`ok / empty / failed`），失败或 0 行也留痕；
+  没有用假 `item_key` 占位，避免污染快照唯一键。
+- 只存解析后的白名单字段 JSON（`title/summary/url/author/category/heat/votes/...`）+
+  响应体 `raw_hash`，**不存整页 HTML**，避免存储成本和版权风险。
+- `title/summary/author` 仅库内溯源；测试断言提示词构造函数不读取本表，
+  `to_llm_view()` 白名单不可绕过。
+
+默认采集 7 个源、串行且源间 ≥1.2s：起点月票总榜 / 新书榜 / 分类月票（catid21，月份取
+批次日期）、红果热播 AI 短剧榜、百度实时热搜、爱奇艺漫剧榜（4 子榜）、爱奇艺短剧榜
+（12 子榜，热搜为空壳）。源由 `snapshots.SOURCE_BLUEPRINTS` 注册表生成，新增源只加
+一条 `SourceBlueprint`；子榜 id 每天从 `.rtab__sub__link` 现取，**禁止硬编码**。
+爱奇艺标题取 `rvi__tit1` 的 `title` 属性（`get_text` 会带名次），指标必须
+`metric_name + metric_raw + metric_value` 成对存；题材榜按 `rvi__type1` 的类型词
+二次过滤并记录 `fields.boards`；`cover_host` 只留封面 host，不存完整 URL/二进制，
+不存 `rvi__des2` 正文。爱奇艺 4+12=16 次/日，加原有 5 源共 21 次/日；比探测建议的
+单日 ≤15 多 1 次，完整性优先，定时化时需运维确认。短剧侧实际过滤后 584 条（探测
+基线 636 与本实现按题材过滤后的口径不完全相同，不能直接当验收值）。
+
+红果页面**没有日期字段**，快照写 `published=null`；`episode_links` 只是分集容器里
+观测到的链接数，不是集数（页面没有「集/话/更新」单位，实测 24 个链接也不能当 24 集）。
+百度首条无排名 hero 不入库。magpie 搜索源是「按 query 生成的结果」而非稳定日榜，不进入
+快照；番茄/晋江分页不完整，也不进 MVP。
+
+```bash
+cd backend
+# 默认 dry-run：真实抓取，只打印将写入行数，不写库
+python scripts/collect_snapshots.py --db /tmp/app-copy.db
+# 只采一个源、指定批次日期、输出机器可读摘要
+python scripts/collect_snapshots.py --db /tmp/app-copy.db --source iqiyi_short --date 2026-12-17 --json
+# 写库：只允许在 /tmp 副本上执行
+python scripts/collect_snapshots.py --db /tmp/app-copy.db --apply
+```
+
+`--date` 只标记抓取批次和起点分类榜月份，**不能回填历史页**；历史只能从开始采集那天
+累积。403/429 不重试，单源失败不阻塞其它源，全部源失败 exit 2。单源失败/空源不写入
+快照行，只写 `inspiration_snapshot_runs` 状态。保留期建议原始快照 180 天；本单未实现
+清理任务，定时化也未接 systemd，由运维后续决定。
+
+zongyimi 复诊（2026-12-16）：http/https、带/不带 UA、域名与解析 IP 直连各 2 次，
+10 次全部 TCP 连接超时（10s，无 HTTP 状态码）。结论为当前不可用，疑似站点下线或网络层
+封锁，本机无法区分；不纳入默认快照源。
+
 ### 原创闸门与存量语义（W250）
 
 原创闸门分两层，**低成本层每层可跑，外部检索层只挂两个入口**：
@@ -1388,6 +1440,12 @@ PASS/FAIL；脚本以 `mode=ro` 打开 SQLite，不写库、不启应用、不�
    risk_level/check_id/duplicate_of_id`。项目级付费入口由
    `ensure_project_originality` 拦截 `originality_risk=high`（`PROJECT_ORIGINALITY_HIGH`），
    与 W246 的 `PROJECT_FROZEN` 并存，两条都拦。
+   **W258 人工放行**：`review` 不是死路——建项目请求可带 `force=true` +
+   `force_reason`（必填、非空、≤200 字，否则 422 `ORIGINALITY_FORCE_REASON_REQUIRED` /
+   `_TOO_LONG`）。`force` 只能越过 `review`，对 `blocked` / `unknown` / 重复条目**仍然 409**
+   （不能越过 high）；放行后项目写 `originality_risk=review` + `originality_check_id`，
+   并记 `originality_force_override` 日志（project_id / check_id / reason），不静默放行。
+   注意：直连 `POST /api/drama/projects` 目前不过原创闸门，闸门入口只有灵感建项目这一条。
 5. **证据表**：`inspiration_originality_check`（与 `inspiration_item_sources` 分离），
    逐次追加，`is_current=1` 为最新；字段含 `gate_scope`（premise/item/project/manual）、
    `status/risk_level/score`、`elements_hash/elements_json`、`queries_json/hits_json`、
@@ -1507,7 +1565,8 @@ until 07:32 UTC+0, not asked`——搜索后端是 gateway 侧的共享额度池
 ### 数据表（`backend/app/db/models.py`，旧库启动时自动建表/补索引）
 
 `inspiration_sources`、`inspiration_runs`、`inspiration_items`、`inspiration_item_sources`、
-`drama_projects`。相比 `docs/inspiration-ps.md` §6 的 DDL，实现时额外加了七列
+`drama_projects`，以及 W255 的 `inspiration_snapshots`、`inspiration_snapshot_runs`。
+相比 `docs/inspiration-ps.md` §6 的 DDL，实现时额外加了七列
 （均为可空/带默认，纯增量，旧库启动时自动 `ALTER TABLE` 补列，存量行为空）：
 
 | 表.列 | 用途 |
@@ -1517,7 +1576,7 @@ until 07:32 UTC+0, not asked`——搜索后端是 gateway 侧的共享额度池
 | `inspiration_runs.regenerate_from_item_id` | 「重新生成」时指向被替代的旧条目 |
 | `inspiration_runs.query_plan_json` | W248 每轮 query 矩阵（`{date, queries:[{query,channel,window,genre}]}`），供指标脚本复算周覆盖 |
 | `inspiration_items.demand_cell_id` | W248 该条目来自哪个需求格（题材×主标签×受众×渠道） |
-| `inspiration_items.duplicate_of_id` | W248 跨天三通道命中的更早条目 id；命中条目状态为 `superseded`，保留最早不删条 |
+| `inspiration_items.duplicate_of_id` | W248 跨天三通道命中的更早条目 id；保留最早、不删条，`status` 仍为 `new`（`superseded` 只表示被重新生成覆盖） |
 | `inspiration_sources.last_error_kind` | 最近一次失败的机器可读类型（W143）：`timeout`/`http_429`/`no_tool_call`/`no_sources`/`provider_quota`…；失败但未分类落 `other`，**成功清空为 `''`**。手动「测试抓取」与自动采集两条路径都写它；`GET /api/inspirations/sources` 的 `last_error_kind` **优先读本列**，为空且来源当前非 `ok` 时才回退退避 JSON（兼容升级前的老数据）；列类型 `VARCHAR(32) NULL`，无默认值，旧库启动自动补列、存量行保持 NULL（不按错误文本猜类型） |
 
 ### 已知边界

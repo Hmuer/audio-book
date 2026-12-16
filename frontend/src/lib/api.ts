@@ -290,14 +290,19 @@ async function _inspirationCreate(
   }
   if (!res.ok) {
     let msg = `HTTP ${res.status}`;
+    let body: any = null;
     try {
       const j: any = await res.json();
+      body = j;
       const d = j?.detail;
       if (typeof d === 'string') msg += `: ${d}`;
       else if (d && typeof d === 'object' && typeof d.message === 'string') msg += `: ${d.message}`;
       else if (d) msg += `: ${JSON.stringify(d)}`;
     } catch { /* ignore */ }
-    throw new Error(msg);
+    const err = new Error(msg) as Error & { status?: number; body?: any };
+    err.status = res.status;
+    err.body = body;
+    throw err;
   }
   return (await res.json()) as InspirationCreateResp;
 }
@@ -1035,6 +1040,7 @@ export const api = {
   inspirationList: (params: {
     page?: number; page_size?: number; status?: string; genre_major?: string;
     q?: string; date_from?: string; date_to?: string; sort?: string;
+    include_duplicates?: boolean;
   } = {}) => {
     const qs = new URLSearchParams();
     qs.set('page', String(params.page ?? 1));
@@ -1045,6 +1051,8 @@ export const api = {
     if (params.date_from) qs.set('date_from', params.date_from);
     if (params.date_to) qs.set('date_to', params.date_to);
     if (params.sort) qs.set('sort', params.sort);
+    // 默认后端过滤重复项（duplicate_of_id IS NULL）；排查时显式带上
+    if (params.include_duplicates) qs.set('include_duplicates', 'true');
     return _fetch<InspirationListResp>(`/api/inspirations?${qs.toString()}`);
   },
   // 当前生成状态（含运行中 run 的阶段/进度、熔断信息）
@@ -2061,6 +2069,9 @@ export interface InspirationListItem {
   score_total: number;
   status: InspirationStatus;
   recommended_type?: InspirationRecommendedType;
+  /** W250：unchecked 不等于通过；重复项默认不在列表里 */
+  originality_status?: string;
+  duplicate_of_id?: number | null;
 }
 
 export interface InspirationListResp {

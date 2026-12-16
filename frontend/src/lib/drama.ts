@@ -1648,6 +1648,195 @@ export function defaultCandidateId(items: ShotCandidate[]): number | null {
   return (ok || items[items.length - 1]).id;
 }
 
+/* ============================ 灵感原创风险（W250 / W254） ============================ */
+
+/**
+ * originality_status 合法值：unchecked / passed / review / blocked / unknown。
+ * 没有 high 这个值——high 结论落成 blocked。unknown 与 unchecked 必须可辨，都不能显示成「通过」。
+ */
+export const ORIGINALITY_META: Record<string, { label: string; tone: Tone }> = {
+  blocked: { label: '原创风险', tone: 'bad' },
+  review: { label: '需人工确认', tone: 'warn' },
+  unknown: { label: '未完成检查', tone: 'muted' },
+  unchecked: { label: '未检查', tone: 'muted' },
+  passed: { label: '通过', tone: 'ok' },
+};
+
+export function originalityMeta(status: unknown): { label: string; tone: Tone; known: boolean } {
+  const key = String(status ?? '').trim();
+  const hit = ORIGINALITY_META[key];
+  if (hit) return { ...hit, known: true };
+  // 未知取值：原样显示并标注，不臆测成「通过」
+  return { label: key ? `${key}（unknown）` : '未知', tone: 'muted', known: false };
+}
+
+/** blocked / unknown 禁止建项目；review 需二次确认；passed / unchecked 可直接建 */
+export function canCreateFromOriginality(status: unknown): boolean {
+  const key = String(status ?? '').trim();
+  return key !== 'blocked' && key !== 'unknown';
+}
+
+export function needsOriginalityConfirm(status: unknown): boolean {
+  return String(status ?? '').trim() === 'review';
+}
+
+export const ORIGINALITY_BLOCK_TIP = '项目已因原创风险阻止创建';
+
+export function reviewConfirmText(): string {
+  return '该条目需人工确认原创风险，仍要创建？';
+}
+
+/** 409 兜底：解析后端错误体（detail 里带 code / originality_status / risk_level） */
+export function parseOriginalityError(body: any): {
+  blocked: boolean; code: string; reason: string; status: string; riskLevel: string;
+} {
+  if (!body || typeof body !== 'object') {
+    return { blocked: false, code: '', reason: '', status: '', riskLevel: '' };
+  }
+  const nested = (body.detail && typeof body.detail === 'object') ? body.detail : null;
+  const payload = nested || body;
+  const code = String(payload.code || body.code || '');
+  const isOriginality = code.startsWith('ITEM_ORIGINALITY')
+    || code === 'ORIGINALITY_UNKNOWN'
+    || code === 'ITEM_DUPLICATE';
+  return {
+    blocked: isOriginality,
+    code,
+    reason: String((typeof body.detail === 'string' ? body.detail : '') || payload.detail || ''),
+    status: String(payload.originality_status || ''),
+    riskLevel: String(payload.risk_level || ''),
+  };
+}
+
+/** 重复项标记：与 #N 重复（N = canonical 条目 id） */
+export function duplicateLabel(item: Record<string, any> | null | undefined): string {
+  const id = (item || {}).duplicate_of_id;
+  return id == null || id === '' ? '' : `与 #${id} 重复`;
+}
+
+/** 拆成 canonical 与被合并的重复项 */
+export function splitDuplicates<T extends Record<string, any>>(
+  items: T[] | null | undefined,
+): { canonical: T[]; duplicates: T[] } {
+  const arr = Array.isArray(items) ? items : [];
+  return {
+    canonical: arr.filter(i => i?.duplicate_of_id == null || i?.duplicate_of_id === ''),
+    duplicates: arr.filter(i => i?.duplicate_of_id != null && i?.duplicate_of_id !== ''),
+  };
+}
+
+/** 风险详情：后端返回什么显示什么；没有证据时提示未执行外部检索 */
+export interface OriginalityDetail {
+  present: boolean;
+  status: string;
+  riskLevel: string;
+  score: string;
+  model: string;
+  promptVersion: string;
+  checkedAt: string;
+  error: string;
+  elements: Record<string, any>;
+  queries: any[];
+  hits: any[];
+  hasEvidence: boolean;
+}
+
+export function parseOriginalityDetail(raw: any): OriginalityDetail {
+  const o = (raw && typeof raw === 'object') ? raw : null;
+  const elements = (o?.elements && typeof o.elements === 'object') ? o.elements : {};
+  const queries = Array.isArray(o?.queries) ? o.queries : [];
+  const hits = Array.isArray(o?.hits) ? o.hits : [];
+  const score = o?.score;
+  return {
+    present: !!o,
+    status: String(o?.status || ''),
+    riskLevel: String(o?.risk_level || ''),
+    score: score == null ? '' : String(score),
+    model: String(o?.model || ''),
+    promptVersion: String(o?.prompt_version || ''),
+    checkedAt: String(o?.checked_at || ''),
+    error: String(o?.error || ''),
+    elements, queries, hits,
+    hasEvidence: hits.length > 0 || queries.length > 0 || Object.keys(elements).length > 0,
+  };
+}
+
+/* ---------- W254 R1：创建门禁 / 命中要素与检索式格式化 / 徽标不换行 ---------- */
+
+/** 命中要素键 → 中文标签；未知键原样显示键名（不加引号、不加花括号） */
+export const ORIGINALITY_ELEMENT_LABEL: Record<string, string> = {
+  costume: '服化', setting: '场景', prop: '关键道具', identity: '身份',
+  desire: '欲望', conflict: '冲突', world_rule: '世界规则', combo: '独特组合',
+};
+
+const COMPLEX_TEXT = '（结构复杂，无法展开）';
+
+function isPlain(v: unknown): boolean {
+  return v == null || typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean';
+}
+
+/** 一层展开：对象/数组里只展开一层，仍嵌套就返回「（结构复杂，无法展开）」 */
+function oneLevelText(v: unknown): string {
+  if (isPlain(v)) return String(v ?? '');
+  if (Array.isArray(v)) {
+    if (v.every(isPlain)) return v.map(x => String(x ?? '')).join('、');
+    return COMPLEX_TEXT;
+  }
+  if (typeof v === 'object') {
+    const entries = Object.entries(v as Record<string, unknown>);
+    if (entries.every(([, val]) => isPlain(val))) {
+      return entries.map(([k, val]) => `${ORIGINALITY_ELEMENT_LABEL[k] || k}：${String(val ?? '')}`).join('；');
+    }
+    return COMPLEX_TEXT;
+  }
+  return COMPLEX_TEXT;
+}
+
+export interface ElementLine { label: string; value: string }
+
+/** 命中要素 → 中文标签键值列表（每行一条，值走正常文本） */
+export function formatElements(elements: Record<string, any> | null | undefined): ElementLine[] {
+  const obj = (elements && typeof elements === 'object' && !Array.isArray(elements)) ? elements : {};
+  return Object.entries(obj).map(([k, v]) => ({
+    label: ORIGINALITY_ELEMENT_LABEL[k] || k,
+    value: oneLevelText(v),
+  }));
+}
+
+/** 检索式 → 每条一行纯文本（去掉方括号与引号） */
+export function formatQueries(queries: any): string[] {
+  const arr = Array.isArray(queries) ? queries : (queries == null ? [] : [queries]);
+  return arr.map(q => oneLevelText(q)).filter(t => t !== '');
+}
+
+/**
+ * 创建门禁（两类按钮一致）：
+ * blocked / unknown / unchecked → 禁用，提示一致；
+ * review → 禁用，提示「确认入口待后端上线」（不弹注定失败的确认框）；
+ * passed → 可用。
+ */
+export function createGate(status: unknown): { disabled: boolean; tip: string } {
+  const key = String(status ?? '').trim();
+  if (key === 'passed') return { disabled: false, tip: '' };
+  // unchecked = 没查过，不是有问题：闸门只在建项目那一刻跑，点创建时当场查。
+  // 每天新生成的灵感必然是 unchecked，禁掉等于主线堵死，所以放开并说明后果。
+  if (key === 'unchecked') {
+    return { disabled: false, tip: '首次创建时会自动做原创检查，未通过将被拦截' };
+  }
+  if (key === 'blocked') return { disabled: true, tip: '项目已因原创风险阻止创建' };
+  if (key === 'unknown') return { disabled: true, tip: '原创检查未能完成，请先重跑检查' };
+  if (key === 'review') {
+    return { disabled: true, tip: '需人工确认原创风险，确认入口待后端上线' };
+  }
+  // 其它未知取值：fail-closed
+  return { disabled: true, tip: '项目已因原创风险阻止创建' };
+}
+
+/** 徽标类名：必须不换行（文字溢出胶囊是硬缺陷） */
+export function originalityChipClass(): string {
+  return 'chip !py-0.5 !px-1.5 text-[10.5px] whitespace-nowrap shrink-0';
+}
+
 /* ============================ 项目冻结（W246） ============================ */
 
 export interface FrozenState {

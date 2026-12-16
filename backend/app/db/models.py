@@ -999,6 +999,70 @@ class InspirationOriginalityCheck(Base):
     is_current: Mapped[bool] = mapped_column(Boolean, default=True, server_default="1")
 
 
+class InspirationSnapshot(Base):
+    """W255：每日榜单快照的**单条结构化记录**（历史只能从采集日开始累积）。
+
+    与 `inspiration_items` 完全分离：这里只做「原始榜单的日切片」，
+    不进任何生成/提炼提示词。title/summary/author 仅作库内溯源，
+    由测试保证 prompt 模块不读取本表；不存整页 HTML，只存解析后字段。
+    """
+    __tablename__ = "inspiration_snapshots"
+    __table_args__ = (
+        # 同源同日同条目幂等：重复采集只更新 rank/热度，不新增行。
+        UniqueConstraint(
+            "source_key", "snapshot_date", "item_key",
+            name="ux_inspiration_snapshots_item",
+        ),
+        Index("ix_inspiration_snapshots_date_source", "snapshot_date", "source_key"),
+        Index("ix_inspiration_snapshots_item_date", "item_key", "snapshot_date"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    source_key: Mapped[str] = mapped_column(String(64))
+    snapshot_date: Mapped[date] = mapped_column(Date)
+    # 默认 sha256(platform + ":" + normalized_url)[:16]；爱奇艺用 iqiyi:{aid}。
+    item_key: Mapped[str] = mapped_column(String(32))
+    platform: Mapped[str] = mapped_column(String(32))
+    rank_pos: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    list_size: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # 解析后的白名单字段（title/summary/url/author/category/heat/votes/...）；
+    # 不是整页 HTML，也不是可直接进提示词的信号。
+    fields_json: Mapped[str] = mapped_column(Text, default="{}")
+    raw_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    http_status: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    fetched_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
+    status: Mapped[str] = mapped_column(String(16), default="ok")
+    latency_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    parse_version: Mapped[str] = mapped_column(String(16), default="snap-v1")
+
+
+class InspirationSnapshotRun(Base):
+    """W255：每个 source_key × snapshot_date 的采集状态（成功/空/失败都留痕）。
+
+    单独建表的原因：源失败或 0 行时没有 item 可写，不能用假 item_key
+    污染 `inspiration_snapshots` 的唯一键。这个表只记录运行事实，不含榜单正文。
+    """
+    __tablename__ = "inspiration_snapshot_runs"
+    __table_args__ = (
+        UniqueConstraint(
+            "source_key", "snapshot_date",
+            name="ux_inspiration_snapshot_runs_source_date",
+        ),
+        Index("ix_inspiration_snapshot_runs_date", "snapshot_date", "status"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    source_key: Mapped[str] = mapped_column(String(64))
+    snapshot_date: Mapped[date] = mapped_column(Date)
+    status: Mapped[str] = mapped_column(String(16))  # ok | empty | failed
+    item_count: Mapped[int] = mapped_column(Integer, default=0)
+    http_status: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    error: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    latency_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    fetched_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
+    parse_version: Mapped[str] = mapped_column(String(16), default="snap-v1")
+
+
 class DramaProject(Base):
     """漫剧草稿项目（最小契约，供灵感一键创建）。"""
     __tablename__ = "drama_projects"

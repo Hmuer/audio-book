@@ -9,7 +9,11 @@ import {
   toneChipStyle, triggerLabel,
 } from '@/lib/inspiration';
 import { NOVEL_GENRES, subsOf } from '@/lib/novelGenres';
-import { describeCreation, stashCreationResult } from '@/lib/drama';
+import {
+  createGate, describeCreation, duplicateLabel, formatElements, formatQueries,
+  originalityChipClass, originalityMeta, parseOriginalityDetail, parseOriginalityError,
+  stashCreationResult,
+} from '@/lib/drama';
 import CreateNovelDialog from '@/components/CreateNovelDialog';
 
 /* ============================================================
@@ -154,13 +158,18 @@ const PROTAGONIST_FIELDS: [string, string][] = [
    未创建：小说=primary、漫剧=ghost，均可用；
    已创建：对应按钮变为「已创建小说/漫剧」，点击跳转原项目，不再重复创建；
    后端限制一条灵感只能建一个项目，另一种点击会 409 → 调用方给可读提示。 */
-function CreateActions({ createdType, createdRedirect, createBusy, compact, onCreate }: {
+function CreateActions({ createdType, createdRedirect, createBusy, compact, onCreate, blocked = false, blockTip, infoTip }: {
   createdType: string | null;
   createdRedirect: string;
   createBusy: 'novel' | 'drama' | null;
   /** 吸底栏用紧凑尺寸 */
   compact?: boolean;
   onCreate: (target: 'novel' | 'drama') => void;
+  /** 原创风险 blocked / unknown / review：禁用并说明原因 */
+  blocked?: boolean;
+  blockTip?: string;
+  /** 可点但需要说明（如 unchecked：创建时会自动检查） */
+  infoTip?: string;
 }) {
   const novelCreated = createdType === 'novel';
   const dramaCreated = createdType === 'drama';
@@ -169,12 +178,14 @@ function CreateActions({ createdType, createdRedirect, createBusy, compact, onCr
   const novelLabel = novelCreated ? '已创建小说' : (createBusy === 'novel' ? '创建中…' : '一键创建小说');
   const dramaLabel = dramaCreated ? '已创建漫剧' : (createBusy === 'drama' ? '创建中…' : '一键创建漫剧');
   const titleFor = (created: boolean, target: string) =>
-    created ? '点击查看已创建的项目' : `创建${target === 'novel' ? '小说' : '漫剧草稿'}项目`;
+    created ? '点击查看已创建的项目'
+      : (blocked ? (blockTip || '项目已因原创风险阻止创建')
+        : (infoTip || `创建${target === 'novel' ? '小说' : '漫剧草稿'}项目`));
 
   const novelBtn = (
     <button type="button"
       className={`${novelCreated ? 'btn-ghost' : 'btn-primary'} ${widthCls}`}
-      disabled={createBusy === 'novel'}
+      disabled={createBusy === 'novel' || (blocked && !novelCreated)}
       title={titleFor(novelCreated, 'novel')}
       onClick={() => (novelCreated && createdRedirect) ? goto(createdRedirect) : onCreate('novel')}>
       {novelLabel}
@@ -183,7 +194,7 @@ function CreateActions({ createdType, createdRedirect, createBusy, compact, onCr
   const dramaBtn = (
     <button type="button"
       className={`btn-ghost ${widthCls}`}
-      disabled={createBusy === 'drama'}
+      disabled={createBusy === 'drama' || (blocked && !dramaCreated)}
       title={titleFor(dramaCreated, 'drama')}
       onClick={() => (dramaCreated && createdRedirect) ? goto(createdRedirect) : onCreate('drama')}>
       {dramaLabel}
@@ -215,6 +226,9 @@ export default function InspirationDetailPage({ id }: { id: string }) {
   const [error, setError] = useState('');
   const [editing, setEditing] = useState(false);
   const [createBusy, setCreateBusy] = useState<'novel' | 'drama' | null>(null);
+  // 原创风险：详情抽屉 + 创建被拒时的就地红条
+  const [riskOpen, setRiskOpen] = useState(false);
+  const [gateError, setGateError] = useState<{ code: string; reason: string; status: string } | null>(null);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   // 一键创建 422 + missing_fields → 「补全后创建」弹窗（复用 CreateNovelDialog）
   const [prefill, setPrefill] = useState<null | { missingFields: string[]; message: string }>(null);
@@ -241,6 +255,7 @@ export default function InspirationDetailPage({ id }: { id: string }) {
   const doCreate = useCallback(async (target: 'novel' | 'drama') => {
     setMobileMenuOpen(false);
     if (createBusy) return;
+    setGateError(null);
     setCreateBusy(target);
     try {
       const r = await api.inspirationCreate(id, { target_type: target });
@@ -266,6 +281,13 @@ export default function InspirationDetailPage({ id }: { id: string }) {
           push('error', '创建漫剧草稿失败', e.message);
         }
       } else {
+        // 原创闸门 409：就地红条显示 code 与原因（不只弹 toast）
+        const parsed = parseOriginalityError((e as any)?.body);
+        if (parsed.blocked) {
+          setGateError({ code: parsed.code, reason: parsed.reason, status: parsed.status });
+          push('error', '创建被原创闸门拒绝', parsed.reason || parsed.code);
+          return;
+        }
         // 409：一条灵感只能创建一个项目，另一种类型再创建会被后端拒绝 → 给出可读提示
         const raw = String((errToLog(e) as any)?.message || e || '');
         if (/\b409\b/.test(raw.split(':')[0] || '')) {
@@ -350,6 +372,15 @@ export default function InspirationDetailPage({ id }: { id: string }) {
   if (scale.chapters || scale.words_per_chapter) scaleLines.push(`小说：${scale.chapters ?? '—'} 章 × 每章 ${scale.words_per_chapter ?? '—'} 字`);
   if (scale.episodes || scale.duration_sec) scaleLines.push(`漫剧：${scale.episodes ?? '—'} 集 × 单集 ${scale.duration_sec ?? '—'} 秒`);
 
+  // 原创风险：徽标 / 抽屉数据 / 是否禁止建项目
+  const originalityStatus = String((d as any)?.originality_status || 'unchecked');
+  const oMeta = originalityMeta(originalityStatus);
+  const oStyle = toneChipStyle(oMeta.tone as any);
+  const oDetail = parseOriginalityDetail((d as any)?.originality);
+  const gate = createGate(originalityStatus);
+  const createBlocked = gate.disabled;
+  const dupLabel = duplicateLabel(d as any);
+
   /* 一键创建：桌面右栏（纵向全宽）与移动吸底（紧凑横排）共用同一状态 */
   const createActions = (
     <CreateActions
@@ -357,6 +388,9 @@ export default function InspirationDetailPage({ id }: { id: string }) {
       createdRedirect={createdRedirect}
       createBusy={createBusy}
       onCreate={doCreate}
+      blocked={createBlocked}
+      blockTip={gate.tip}
+      infoTip={gate.disabled ? undefined : gate.tip}
     />
   );
   const createActionsCompact = (
@@ -366,12 +400,106 @@ export default function InspirationDetailPage({ id }: { id: string }) {
       createBusy={createBusy}
       compact
       onCreate={doCreate}
+      blocked={createBlocked}
+      blockTip={gate.tip}
+      infoTip={gate.disabled ? undefined : gate.tip}
     />
   );
 
   return (
     <div className="space-y-5 pb-16 lg:pb-0">
       {view}
+
+      {/* 原创闸门 409：就地红条（code + 原因） */}
+      {gateError && (
+        <div className="glass-panel px-4 py-3 flex items-start gap-2.5"
+          style={{ background: 'rgba(var(--status-error-bg),0.10)', borderColor: 'rgba(var(--status-error-bg),0.4)' }}
+          role="alert">
+          <span className="badge-dot shrink-0 mt-1" style={{ background: 'rgb(var(--status-error-fg))' }} />
+          <div className="min-w-0 text-[12.5px]" style={{ color: 'rgb(var(--status-error-fg))' }}>
+            <div>创建被原创闸门拒绝{gateError.code ? `（${gateError.code}）` : ''}</div>
+            <div className="text-[11.5px] mt-0.5 break-words">{gateError.reason || '未提供原因'}</div>
+          </div>
+        </div>
+      )}
+
+      {/* 原创风险徽标（点击展开详情）+ 重复标记 */}
+      <div className="flex items-center gap-2 flex-wrap">
+        <button type="button" className={originalityChipClass()} style={{ background: oStyle.background, color: oStyle.color }}
+          aria-expanded={riskOpen} onClick={() => setRiskOpen(v => !v)}
+          title="查看原创风险详情">
+          <span className="badge-dot" style={{ backgroundColor: oStyle.color }} />
+          {oMeta.label}
+        </button>
+        {dupLabel && <span className="chip-soft chip !py-0.5">{dupLabel}</span>}
+        <span className="text-[11px] text-ink-500">{riskOpen ? '收起详情' : '查看详情'}</span>
+      </div>
+
+      {riskOpen && (
+        <div className="glass-panel p-4 space-y-2.5">
+          <div className="text-[12.5px] font-semibold text-white">原创风险详情</div>
+          <div className="flex items-center gap-3 flex-wrap text-[11px] text-ink-500">
+            <span>判定：{oDetail.status || originalityStatus}</span>
+            {oDetail.riskLevel && <span>风险等级：{oDetail.riskLevel}</span>}
+            {oDetail.score && <span>分数：{oDetail.score}</span>}
+            <span>抓取时间：{oDetail.checkedAt ? formatDateTime(oDetail.checkedAt) : '—'}</span>
+            <span>模型：{oDetail.model || '—'}</span>
+            <span>模板版本：{oDetail.promptVersion || '—'}</span>
+          </div>
+          {oDetail.error && (
+            <div className="text-[11.5px]" style={{ color: 'rgb(var(--status-error-fg))' }}>{oDetail.error}</div>
+          )}
+          {!oDetail.hasEvidence ? (
+            <div className="text-[12px] text-ink-500">未执行外部检索</div>
+          ) : (
+            <>
+              {oDetail.hits.length > 0 && (
+                <div className="space-y-1.5">
+                  <div className="text-[11.5px] text-white">命中作品</div>
+                  {oDetail.hits.map((h: any, i: number) => (
+                    <div key={i} className="surface !p-2.5 space-y-1 text-[11.5px]" style={{ borderRadius: 'var(--radius-sm)' }}>
+                      <div className="text-white">{String(h?.title || h?.name || '（无标题）')}</div>
+                      <div className="text-ink-500">
+                        平台：{String(h?.platform || h?.source || '—')}
+                        {h?.url ? <> · <a className="underline underline-offset-2" href={String(h.url)} target="_blank" rel="noreferrer">{String(h.url)}</a></> : null}
+                      </div>
+                      {(h?.quote || h?.our_quote || h?.their_quote) && (
+                        <div className="space-y-0.5 text-ink-600">
+                          {h?.our_quote && <div>我方：{String(h.our_quote)}</div>}
+                          {h?.their_quote && <div>对方：{String(h.their_quote)}</div>}
+                          {h?.quote && !h?.our_quote && !h?.their_quote && <div>{String(h.quote)}</div>}
+                        </div>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              )}
+              {Object.keys(oDetail.elements).length > 0 && (
+                <div className="space-y-1">
+                  <div className="text-[11.5px] text-white">命中要素</div>
+                  <ul className="space-y-0.5 text-[11.5px] text-ink-600">
+                    {formatElements(oDetail.elements).map((el, i) => (
+                      <li key={i} className="break-words">
+                        <span className="text-ink-500">{el.label}：</span>{el.value}
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+              {oDetail.queries.length > 0 && (
+                <div className="space-y-1">
+                  <div className="text-[11.5px] text-white">检索式</div>
+                  <ul className="space-y-0.5 text-[11.5px] text-ink-600">
+                    {formatQueries(oDetail.queries).map((q, i) => (
+                      <li key={i} className="break-words">{q}</li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+            </>
+          )}
+        </div>
+      )}
 
       {/* 顶部：返回 + 标题 + 状态 + 综合推荐 */}
       <div className="animate-fade-in">

@@ -430,7 +430,7 @@ async def test_create_project_blocked_returns_code(
     monkeypatch.setattr(cfgmod.settings, "ORIGINALITY_GATE_ENABLED", True)
     item = await _seed_item(db_session, status="new", dedupe_key="blocked")
 
-    async def _blocked_gate(session, obj, *, gate_scope="project"):
+    async def _blocked_gate(session, obj, *, gate_scope="project", **kw):
         raise o.OriginalityGateError(obj.id, "blocked", risk="high", check_id=7)
 
     monkeypatch.setattr(o, "gate_item", _blocked_gate)
@@ -456,7 +456,7 @@ async def test_create_project_unknown_is_not_passed(
     monkeypatch.setattr(cfgmod.settings, "ORIGINALITY_GATE_ENABLED", True)
     item = await _seed_item(db_session, dedupe_key="unknown")
 
-    async def _unknown_gate(session, obj, *, gate_scope="project"):
+    async def _unknown_gate(session, obj, *, gate_scope="project", **kw):
         raise o.OriginalityGateError(obj.id, "unknown")
 
     monkeypatch.setattr(o, "gate_item", _unknown_gate)

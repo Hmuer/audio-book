@@ -955,10 +955,18 @@ async def check_item_originality(
 
 async def gate_item(
     s, item: Any, *, gate_scope: str = "item", force: bool = False,
+    allow_review: bool = False, override_reason: str = "",
     llm: Any | None = None, searcher: Callable[..., Any] | None = None,
     model: str = "",
 ):
-    """item → project 前置闸门：重复/blocked/review/unknown 一律抛错。"""
+    """item → project 前置闸门：重复/blocked/unknown 一律抛错；review 默认也抛。
+
+    W258 分级语义：
+    - blocked（高）→ 永远拒绝，`allow_review` 不能越过；
+    - review → 默认拒绝；仅当调用方显式 `allow_review=True` 且给了非空
+      `override_reason`（≤200 字，由 API 层校验）才放行，并返回 check 供调用方留痕；
+    - unknown → 永远拒绝（检查没完成不等于通过）。
+    """
     if getattr(item, "duplicate_of_id", None):
         raise OriginalityGateError(
             int(item.id), "blocked", code="ITEM_DUPLICATE",
@@ -969,6 +977,9 @@ async def gate_item(
         searcher=searcher, model=model,
     )
     status = str(getattr(check, "status", "") or "")
+    if status == "review" and allow_review and str(override_reason or "").strip():
+        # W258：人工确认后的显式放行（调用方负责把决定写进项目并记日志）
+        return check
     if status in ("blocked", "review", "unknown"):
         raise OriginalityGateError(
             int(item.id), status, risk=str(getattr(check, "risk_level", "") or ""),
