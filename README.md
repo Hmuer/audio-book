@@ -1499,6 +1499,15 @@ acrawler 挑战页（`byted_acrawler`/`__ac_signature`/`__ac_nonce` + reload）�
    `_TOO_LONG`）。`force` 只能越过 `review`，对 `blocked` / `unknown` / 重复条目**仍然 409**
    （不能越过 high）；放行后项目写 `originality_risk=review` + `originality_check_id`，
    并记 `originality_force_override` 日志（project_id / check_id / reason），不静默放行。
+   **W272 人工结论优先，自动重检只升不降**：证据为人工来源（`model` 以 `-manual`
+   结尾 / `gate_scope=manual` / `hits_json` 带 `manual:true`，证据表暂无 `source` 列）
+   且 `blocked/high` → 直接 409 `ITEM_ORIGINALITY_HIGH`，**不重跑实时检查、不写新证据**，
+   `force` 无效；人工 `review/passed` 是下限，机器更弱时只追加 `is_current=0` 追溯行
+   （`error` 以 `shadow:` 开头），有效状态与 `is_current` 仍是人工那条，force 按人工
+   `review` 判定；机器检出更高风险时按高的处理（fail-closed）。闸门通过后的写入包在
+   同一事务里，中途失败回滚并返回 500 `PROJECT_CREATE_FAILED`（不留半截行）。
+   `scripts/mark_originality_risk.py` 写人工证据用 `model="w250-manual"` 并带
+   `source="manual"` 标记。
    注意：直连 `POST /api/drama/projects` 目前不过原创闸门，闸门入口只有灵感建项目这一条。
 5. **证据表**：`inspiration_originality_check`（与 `inspiration_item_sources` 分离），
    逐次追加，`is_current=1` 为最新；字段含 `gate_scope`（premise/item/project/manual）、

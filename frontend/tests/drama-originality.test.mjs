@@ -126,6 +126,22 @@ function gateSyncNotice(synced, status) {
   return showsReviewConfirm(status) ? GATE_SYNC_REVIEW_TIP : '';
 }
 
+// ---------- W273 R6：建项目中途失败（后端已回滚）的统一错误体（与 lib/drama.ts 同源镜像） ----------
+const PROJECT_CREATE_FAILED_CODE = 'PROJECT_CREATE_FAILED';
+const PROJECT_CREATE_FAILED_TEXT = '创建失败，未写入任何数据（已回滚），请重试或联系维护';
+function parseCreateFailure(body) {
+  const nested = (body?.detail && typeof body.detail === 'object') ? body.detail : null;
+  const code = String(nested?.code || body?.code || '');
+  const reason = String(
+    (typeof body?.detail === 'string' ? body.detail : '')
+    || (typeof nested?.detail === 'string' ? nested.detail : '')
+    || (typeof nested?.message === 'string' ? nested.message : '')
+    || ''
+  );
+  if (code === PROJECT_CREATE_FAILED_CODE) return { hit: true, code, text: PROJECT_CREATE_FAILED_TEXT, reason };
+  return { hit: false, code, text: '', reason };
+}
+
 function parseOriginalityDetail(raw) {
   const o = (raw && typeof raw === 'object') ? raw : null;
   const elements = (o?.elements && typeof o.elements === 'object') ? o.elements : {};
@@ -447,4 +463,44 @@ test('R5：刷新失败必须明说「状态可能已变化，请刷新页面」
   // 同步成功且已 blocked / unknown：徽标与禁用按钮自己说明，不再多嘴
   strictEqual(gateSyncNotice(true, 'blocked'), '');
   strictEqual(gateSyncNotice(true, 'unknown'), '');
+});
+
+// ================= W273 R6 建项目失败错误体 =================
+
+test('R6：PROJECT_CREATE_FAILED → 固定中文文案，不得带原创风险字样', () => {
+  // 后端真实形状（W272）：HTTP 500 + {detail: {detail, code}}
+  const real = parseCreateFailure({
+    detail: { detail: '创建项目失败，未写入任何数据（可重试）', code: 'PROJECT_CREATE_FAILED' },
+  });
+  strictEqual(real.hit, true);
+  strictEqual(real.code, 'PROJECT_CREATE_FAILED');
+  strictEqual(real.text, PROJECT_CREATE_FAILED_TEXT);
+  ok(real.text.includes('已回滚') && real.text.includes('联系维护'), real.text);
+  ok(!real.text.includes('原创') && !real.text.includes('风险'), '建项目失败与原创风险语义不同，文案不许混');
+  // 任务描述里的形状 {detail: {code, message}} 同样命中
+  const alt = parseCreateFailure({ detail: { code: 'PROJECT_CREATE_FAILED', message: '创建项目失败' } });
+  strictEqual(alt.hit, true);
+  strictEqual(alt.text, PROJECT_CREATE_FAILED_TEXT);
+});
+
+test('R6：未知 code → 不命中固定文案，原样给出真实 code 与原文原因；无 code 不误判', () => {
+  const unknown = parseCreateFailure({ detail: { code: 'SOMETHING_NEW', message: '数据库连接超时' } });
+  strictEqual(unknown.hit, false, '未知 code 不得套用固定文案');
+  strictEqual(unknown.code, 'SOMETHING_NEW');
+  strictEqual(unknown.reason, '数据库连接超时');
+  strictEqual(unknown.text, '');
+
+  // 原创闸门的 code 归原创分支处理，这里不命中（也不吞 code）
+  const gate = parseCreateFailure({ detail: { detail: '原创风险高', code: 'ITEM_ORIGINALITY_HIGH' } });
+  strictEqual(gate.hit, false);
+  strictEqual(gate.code, 'ITEM_ORIGINALITY_HIGH');
+
+  // 裸字符串 detail 的 409（重复创建 / 已淘汰）：没有 code，不能误判成建项目失败
+  const bare = parseCreateFailure({ detail: '该灵感已创建小说项目，不能重复创建另一类型' });
+  strictEqual(bare.hit, false);
+  strictEqual(bare.code, '');
+  strictEqual(bare.reason, '该灵感已创建小说项目，不能重复创建另一类型');
+
+  strictEqual(parseCreateFailure(null).hit, false);
+  strictEqual(parseCreateFailure({}).code, '');
 });

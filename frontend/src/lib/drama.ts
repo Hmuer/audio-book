@@ -1912,6 +1912,37 @@ export function gateSyncNotice(synced: boolean, status: unknown): string {
   return showsReviewConfirm(status) ? GATE_SYNC_REVIEW_TIP : '';
 }
 
+/* ---------- W273：建项目中途失败（后端已回滚）的统一错误体 ---------- */
+
+/**
+ * 后端真实形状（W272，`inspiration_routes.py`）：HTTP 500 +
+ * `{"detail": {"detail": "创建项目失败，未写入任何数据（可重试）", "code": "PROJECT_CREATE_FAILED"}}`。
+ * 这是「闸门已过、写库失败并回滚」，与原创风险完全无关，文案不许混。
+ */
+export const PROJECT_CREATE_FAILED_CODE = 'PROJECT_CREATE_FAILED';
+export const PROJECT_CREATE_FAILED_TEXT = '创建失败，未写入任何数据（已回滚），请重试或联系维护';
+
+/**
+ * 建项目失败（非原创闸门）的错误体解析：
+ * - `PROJECT_CREATE_FAILED` → hit=true，给固定中文文案；
+ * - 其它 code → hit=false，调用方显示「真实 code + 原文原因」，不吞 code、不臆造文案；
+ * - 没有 code（如裸字符串 detail 的 409）→ code/reason 为空，调用方按 status 走原有分支。
+ */
+export function parseCreateFailure(body: any): { hit: boolean; code: string; text: string; reason: string } {
+  const nested = (body?.detail && typeof body.detail === 'object') ? body.detail : null;
+  const code = String(nested?.code || body?.code || '');
+  const reason = String(
+    (typeof body?.detail === 'string' ? body.detail : '')
+    || (typeof nested?.detail === 'string' ? nested.detail : '')
+    || (typeof nested?.message === 'string' ? nested.message : '')
+    || ''
+  );
+  if (code === PROJECT_CREATE_FAILED_CODE) {
+    return { hit: true, code, text: PROJECT_CREATE_FAILED_TEXT, reason };
+  }
+  return { hit: false, code, text: '', reason };
+}
+
 /** 徽标类名：必须不换行（文字溢出胶囊是硬缺陷） */
 export function originalityChipClass(): string {
   return 'chip !py-0.5 !px-1.5 text-[10.5px] whitespace-nowrap shrink-0';

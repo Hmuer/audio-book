@@ -193,8 +193,10 @@ async def test_create_novel_commits_project_and_item_atomically(_isolate_data_di
 
     monkeypatch.setattr(inspiration_routes, "create_job_row", _boom)
     async with _client(admin_token) as c:
-        with pytest.raises(RuntimeError):
-            await c.post(f"/api/inspirations/{item_id}/create", json={"target_type": "novel"})
+        r = await c.post(f"/api/inspirations/{item_id}/create", json={"target_type": "novel"})
+    # W272：写入失败统一回滚 + 结构化 500（不再把裸异常抛给客户端）
+    assert r.status_code == 500, r.text
+    assert r.json()["detail"]["code"] == "PROJECT_CREATE_FAILED"
 
     from backend.app.db.session import get_session_factory
     async with get_session_factory()() as s:

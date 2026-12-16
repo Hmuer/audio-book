@@ -10,11 +10,11 @@ import {
 } from '@/lib/inspiration';
 import { NOVEL_GENRES, subsOf } from '@/lib/novelGenres';
 import {
-  FORCE_REASON_MAX, REVIEW_CONFIRM_DESC, REVIEW_CONFIRM_TITLE, REVIEW_REASON_PLACEHOLDER,
-  createGate, describeCreation, duplicateLabel, forceReasonCheck, forceReasonErrorText,
-  formatElements, formatQueries, gateSyncNotice, originalityChipClass, originalityMeta,
-  parseOriginalityDetail, parseOriginalityError, reasonHintState, shouldSyncAfterGate,
-  showsReviewConfirm, stashCreationResult,
+  FORCE_REASON_MAX, PROJECT_CREATE_FAILED_TEXT, REVIEW_CONFIRM_DESC, REVIEW_CONFIRM_TITLE,
+  REVIEW_REASON_PLACEHOLDER, createGate, describeCreation, duplicateLabel, forceReasonCheck,
+  forceReasonErrorText, formatElements, formatQueries, gateSyncNotice, originalityChipClass,
+  originalityMeta, parseCreateFailure, parseOriginalityDetail, parseOriginalityError,
+  reasonHintState, shouldSyncAfterGate, showsReviewConfirm, stashCreationResult,
 } from '@/lib/drama';
 import CreateNovelDialog from '@/components/CreateNovelDialog';
 
@@ -230,7 +230,8 @@ export default function InspirationDetailPage({ id }: { id: string }) {
   const [createBusy, setCreateBusy] = useState<'novel' | 'drama' | null>(null);
   // 原创风险：详情抽屉 + 创建被拒时的就地红条
   const [riskOpen, setRiskOpen] = useState(false);
-  const [gateError, setGateError] = useState<{ code: string; reason: string; status: string; note?: string } | null>(null);
+  // 就地红条：originality = 原创闸门拒绝；create = 建项目失败（已回滚，与原创风险无关，标题与文案不许混）
+  const [gateError, setGateError] = useState<{ kind: 'originality' | 'create'; code: string; reason: string; note?: string } | null>(null);
   // review 人工确认（原位确认区，不弹窗；理由不持久化）
   const [forceTarget, setForceTarget] = useState<'novel' | 'drama' | null>(null);
   const [forceReason, setForceReason] = useState('');
@@ -320,7 +321,7 @@ export default function InspirationDetailPage({ id }: { id: string }) {
         const fr = forceReasonErrorText((e as any).body);
         if (fr.hit) {
           // 后端 422 兜底：理由为空 / 超长（确认区保持打开，理由提示转红）
-          setGateError({ code: fr.code, reason: fr.text, status: 'review' });
+          setGateError({ kind: 'originality', code: fr.code, reason: fr.text });
           setReasonTouched(true);
           return;
         }
@@ -334,7 +335,7 @@ export default function InspirationDetailPage({ id }: { id: string }) {
         // 原创闸门 409：就地红条显示 code 与原因（不只弹 toast）
         const parsed = parseOriginalityError((e as any)?.body);
         if (parsed.blocked) {
-          setGateError({ code: parsed.code, reason: parsed.reason, status: parsed.status, note: '' });
+          setGateError({ kind: 'originality', code: parsed.code, reason: parsed.reason, note: '' });
           push('error', '创建被原创闸门拒绝', parsed.reason || parsed.code);
           if (shouldSyncAfterGate(parsed.code)) {
             // R5：闸门已把真实状态落库 → 重新拉详情刷新徽标与门禁（每个 409 只同步一次）
@@ -343,14 +344,26 @@ export default function InspirationDetailPage({ id }: { id: string }) {
           }
           return;
         }
-        // 409：一条灵感只能创建一个项目，另一种类型再创建会被后端拒绝 → 给出可读提示
-        const raw = String((errToLog(e) as any)?.message || e || '');
-        if (/\b409\b/.test(raw.split(':')[0] || '')) {
-          const detail = raw.replace(/^HTTP \d+:\s*/, '') || '该灵感已创建过项目';
-          push('error', '无法重复创建项目', `${detail}。一条灵感只能创建一个项目；可点击「已创建${target === 'novel' ? '小说' : '漫剧'}」按钮旁的另一状态查看已有项目。`);
-        } else {
-          push('error', target === 'novel' ? '创建小说项目失败' : '创建漫剧草稿失败', errMsg(e));
+        // W273：闸门已过、建项目中途失败（后端已回滚）→ 就地红条 + 固定中文文案；与原创风险无关，文案不许混
+        const failure = parseCreateFailure((e as any)?.body);
+        if (failure.hit) {
+          setGateError({ kind: 'create', code: failure.code, reason: failure.text });
+          push('error', '创建项目失败', failure.text);
+          return;
         }
+        // 409：一条灵感只能创建一个项目（或已淘汰/已替代）→ 可读提示。按 status 判断，不靠文案里的「HTTP 409」
+        if (Number((e as any)?.status) === 409) {
+          const detail = errMsg(e) || '该灵感已创建过项目';
+          push('error', '无法重复创建项目', `${detail}。一条灵感只能创建一个项目；可点击「已创建${target === 'novel' ? '小说' : '漫剧'}」按钮旁的另一状态查看已有项目。`);
+          return;
+        }
+        // 其它带 code 的失败：显示真实 code + 原文原因（不吞 code、不臆造文案）
+        if (failure.code) {
+          setGateError({ kind: 'create', code: failure.code, reason: failure.reason || '未提供原因' });
+          push('error', '创建项目失败', `${failure.code}${failure.reason ? `：${failure.reason}` : ''}`);
+          return;
+        }
+        push('error', target === 'novel' ? '创建小说项目失败' : '创建漫剧草稿失败', errMsg(e));
       }
     } finally { setCreateBusy(null); }
   }, [id, createBusy, push, load, syncAfterGate]);
@@ -442,14 +455,14 @@ export default function InspirationDetailPage({ id }: { id: string }) {
   // R5：初始只有灰色提示；点过一次提交 / 失焦且为空之后才转红；理由合格则不显示
   const reasonHint = reasonHintState(reasonCheck.ok, reasonTouched);
 
-  // 409 红条：渲染在操作栏顶部（反馈离操作最近，不藏在页面顶部）
+  // 就地红条：渲染在操作栏顶部（反馈离操作最近，不藏在页面顶部）
   const gateErrorBar = gateError ? (
     <div className="rounded-lg px-3 py-2.5 flex items-start gap-2"
       style={{ background: 'rgba(var(--status-error-bg),0.10)', border: '1px solid rgba(var(--status-error-bg),0.4)' }}
       role="alert">
       <span className="badge-dot shrink-0 mt-1" style={{ background: 'rgb(var(--status-error-fg))' }} />
       <div className="min-w-0 text-[12px]" style={{ color: 'rgb(var(--status-error-fg))' }}>
-        <div>创建被原创闸门拒绝{gateError.code ? `（${gateError.code}）` : ''}</div>
+        <div>{gateError.kind === 'create' ? '创建项目失败' : '创建被原创闸门拒绝'}{gateError.code ? `（${gateError.code}）` : ''}</div>
         <div className="text-[11px] mt-0.5 break-words">{gateError.reason || '未提供原因'}</div>
         {/* R5：同步结果——刷新失败要明说；仍是 review 则给下一步 */}
         {gateError.note && (
@@ -905,7 +918,15 @@ export default function InspirationDetailPage({ id }: { id: string }) {
             audience: values.audience, target_chapters: values.target_chapters,
             words_per_chapter: values.words_per_chapter,
           };
-          const r = await api.inspirationCreate(id, { target_type: 'novel', overrides });
+          let r;
+          try {
+            r = await api.inspirationCreate(id, { target_type: 'novel', overrides });
+          } catch (e) {
+            // W273：建项目中途失败（后端已回滚）→ 弹窗里显示固定中文文案；其它错误原样上抛
+            const failure = parseCreateFailure((e as any)?.body);
+            if (failure.hit) throw new Error(`${failure.text}（${failure.code}）`);
+            throw e;
+          }
           push('success', '小说项目已创建', r.project_id ? `项目 ${r.project_id}` : undefined);
           notifyInspirationRefreshed();
           if (r.redirect) goto(r.redirect);

@@ -310,12 +310,18 @@ async function _inspirationCreate(
       body = j;
       const d = j?.detail;
       if (typeof d === 'string') msg += `: ${d}`;
-      else if (d && typeof d === 'object' && typeof d.message === 'string') msg += `: ${d.message}`;
-      else if (d) msg += `: ${JSON.stringify(d)}`;
+      else if (d && typeof d === 'object') {
+        // W273：统一错误体 {detail: {code, message | detail}} —— 优先可读文案，不把 JSON 甩给用户
+        const text = typeof d.message === 'string' ? d.message
+          : (typeof d.detail === 'string' ? d.detail : '');
+        msg += text ? `: ${text}` : `: ${JSON.stringify(d)}`;
+      }
     } catch { /* ignore */ }
-    const err = new Error(msg) as Error & { status?: number; body?: any };
+    const err = new Error(msg) as Error & { status?: number; body?: any; code?: string };
     err.status = res.status;
     err.body = body;
+    // 真实 code（detail.code 或顶层 code），调用方按 code 判断，不靠文案猜
+    err.code = String((body?.detail && typeof body.detail === 'object' ? body.detail.code : body?.code) || '');
     throw err;
   }
   return (await res.json()) as InspirationCreateResp;

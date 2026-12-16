@@ -478,3 +478,299 @@ async def test_default_originality_fields(db_session):
     await db_session.commit()
     assert project.originality_risk is None
     assert project.originality_check_id is None
+
+
+# ---------------------------------------------------------------------------
+# W272：人工结论不可被自动重检降级（P0 事故复现）
+# ---------------------------------------------------------------------------
+
+def _manual_check(
+    item_id: int, *, status: str = "blocked", risk: str = "high",
+    is_current: bool = True, gate_scope: str = "item",
+) -> InspirationOriginalityCheck:
+    """构造一条人工证据，标记与生产一致：model=w250-manual + hits 里 manual=true。"""
+    return InspirationOriginalityCheck(
+        item_id=item_id, gate_scope=gate_scope, checked_at=_now(),
+        status=status, risk_level=risk, score=3.0, elements_hash="manual-hash",
+        elements_json=json.dumps({"title_core": "人工要素"}, ensure_ascii=False),
+        queries_json="[]",
+        hits_json=json.dumps([{
+            "manual": True, "title": "已知同源作品", "platform": "起点",
+            "url": "https://x/manual", "matched_elements": ["E1", "E3", "E4"],
+            "risk": "high", "reason": "人工标记（W250 架构核查）",
+        }], ensure_ascii=False),
+        model="w250-manual", prompt_version="w250", latency_ms=0,
+        error="架构全量核查（W250）人工结论", is_current=is_current,
+    )
+
+
+class _CleanLLM:
+    """与任何命中都不相关的一次实时检查：抽要素正常，不触发判定（结果 passed/low）。"""
+
+    async def chat_structured(self, prompt, output_schema, **_kw):
+        from backend.app.services.inspiration import originality as o
+        if output_schema is o.OriginalityElements:
+            return o.OriginalityElements(
+                title_core="独一无二的核心乙", protagonist_identity="无关身份乙",
+                core_conflict="无关冲突乙", world_rule="无关规则乙",
+                key_prop="无关道具乙", unique_combination="无关组合乙",
+            )
+        raise AssertionError("clean 场景不应调用判定 LLM")
+
+
+class _CleanSearcher:
+    """候选全不相干 -> decide_status 返回 passed/low（模拟「重检洗白」）。"""
+
+    def __init__(self):
+        self.calls = 0
+
+    async def __call__(self, queries):
+        from backend.app.services.inspiration import originality as o
+        self.calls += 1
+        cands = [
+            o.Candidate(url=f"https://clean/{i}", title=f"无关作品{i}",
+                        platform="起点", excerpt="完全无关的剧情描述。",
+                        fetched_at=_now())
+            for i in (1, 2, 3)
+        ]
+        return o.SearchResult(
+            candidates=cands,
+            queries=[{"layer": "L1", "query": f"q{i}", "ok": True, "result_count": 3}
+                     for i in range(6)],
+        )
+
+
+async def _fresh_checks(item_id: int):
+    from backend.app.db.session import get_session_factory
+    async with get_session_factory()() as s:
+        return (await s.execute(
+            select(InspirationOriginalityCheck).where(
+                InspirationOriginalityCheck.item_id == item_id
+            ).order_by(InspirationOriginalityCheck.id)
+        )).scalars().all()
+
+
+async def _fresh_item(item_id: int):
+    from backend.app.db.session import get_session_factory
+    async with get_session_factory()() as s:
+        return await s.get(InspirationItem, item_id)
+
+
+@pytest.mark.asyncio
+async def test_manual_blocked_is_not_downgraded_by_live_check(db_session):
+    """事故本体：人工 blocked/high + 一次实时重检 passed -> 仍 409，人工证据不被 supersede。"""
+    from backend.app.services.inspiration import originality as o
+
+    item = await _seed_item(db_session, title="对门暗战", dedupe_key="w272-a",
+                            originality_status="blocked")
+    manual = _manual_check(item.id)
+    db_session.add(manual)
+    await db_session.commit()
+    await db_session.refresh(manual)
+
+    searcher = _CleanSearcher()
+    with pytest.raises(o.OriginalityGateError) as exc:
+        await o.gate_item(db_session, item, gate_scope="project",
+                          llm=_CleanLLM(), searcher=searcher)
+    assert exc.value.code == "ITEM_ORIGINALITY_HIGH"
+    assert exc.value.originality_status == "blocked"
+    assert exc.value.risk_level == "high"
+    assert exc.value.check_id == manual.id
+    # 人工结论优先 -> 不重跑实时检查、不写新证据
+    assert searcher.calls == 0
+    rows = await _fresh_checks(item.id)
+    assert len(rows) == 1 and rows[0].id == manual.id and rows[0].is_current
+    assert (await _fresh_item(item.id)).originality_status == "blocked"
+
+
+@pytest.mark.asyncio
+async def test_manual_blocked_force_still_409(db_session):
+    """force 只能越过 review；人工 blocked 的 force 必须 409 且一行都不变。"""
+    from backend.app.services.inspiration import originality as o
+
+    item = await _seed_item(db_session, title="对门暗战二", dedupe_key="w272-b",
+                            originality_status="blocked")
+    manual = _manual_check(item.id)
+    db_session.add(manual)
+    await db_session.commit()
+    searcher = _CleanSearcher()
+    with pytest.raises(o.OriginalityGateError) as exc:
+        await o.gate_item(db_session, item, gate_scope="project",
+                          allow_review=True, override_reason="人工确认，强行建项目",
+                          llm=_CleanLLM(), searcher=searcher)
+    assert exc.value.code == "ITEM_ORIGINALITY_HIGH"
+    assert searcher.calls == 0
+    rows = await _fresh_checks(item.id)
+    assert len(rows) == 1 and rows[0].is_current
+
+
+@pytest.mark.asyncio
+async def test_manual_review_stays_review_when_live_passes(db_session):
+    """人工 review + 机器 passed -> 保持 review（可 force 放行），人工证据仍是 current。"""
+    from backend.app.services.inspiration import originality as o
+
+    item = await _seed_item(db_session, title="待确认作品", dedupe_key="w272-c",
+                            originality_status="review")
+    manual = _manual_check(item.id, status="review", risk="medium")
+    db_session.add(manual)
+    await db_session.commit()
+
+    check = await o.gate_item(
+        db_session, item, gate_scope="project", allow_review=True,
+        override_reason="已人工复核，确认可以建项目",
+        llm=_CleanLLM(), searcher=_CleanSearcher(),
+    )
+    assert check.status == "review"
+    assert check.id == manual.id
+    assert item.originality_status == "review"
+    rows = await _fresh_checks(item.id)
+    cur = [r for r in rows if r.is_current]
+    shadow = [r for r in rows if not r.is_current]
+    assert len(cur) == 1 and cur[0].id == manual.id
+    # 机器结论只作为追溯（is_current=0），不参与有效状态
+    assert len(shadow) == 1 and shadow[0].status == "passed"
+    assert "不降级" in (shadow[0].error or "")
+
+
+@pytest.mark.asyncio
+async def test_manual_review_without_force_409(db_session):
+    from backend.app.services.inspiration import originality as o
+
+    item = await _seed_item(db_session, title="待确认作品二", dedupe_key="w272-d",
+                            originality_status="review")
+    db_session.add(_manual_check(item.id, status="review", risk="medium"))
+    await db_session.commit()
+    with pytest.raises(o.OriginalityGateError) as exc:
+        await o.gate_item(db_session, item, gate_scope="project",
+                          llm=_CleanLLM(), searcher=_CleanSearcher())
+    assert exc.value.code == "ITEM_ORIGINALITY_REVIEW"
+
+
+@pytest.mark.asyncio
+async def test_manual_passed_is_raised_by_live_high(db_session):
+    """反向：人工 passed + 机器 high -> 按高的处理（fail-closed）。"""
+    from backend.app.services.inspiration import originality as o
+
+    item = await _seed_item(db_session, title="人工放行过", dedupe_key="w272-e",
+                            originality_status="passed")
+    db_session.add(_manual_check(item.id, status="passed", risk="low"))
+    await db_session.commit()
+
+    with pytest.raises(o.OriginalityGateError) as exc:
+        await o.gate_item(db_session, item, gate_scope="project",
+                          llm=_FakeLLM(), searcher=_FakeSearcher())
+    assert exc.value.code == "ITEM_ORIGINALITY_HIGH"
+    rows = await _fresh_checks(item.id)
+    cur = [r for r in rows if r.is_current]
+    assert len(cur) == 1 and cur[0].status == "blocked"
+    assert cur[0].model != "w250-manual"
+    assert (await _fresh_item(item.id)).originality_status == "blocked"
+
+
+@pytest.mark.asyncio
+async def test_manual_blocked_repairs_downgraded_evidence(db_session):
+    """事故后的脏数据：人工 blocked 被一条 passed 覆盖成 current -> 闸门要恢复人工结论。"""
+    from backend.app.services.inspiration import originality as o
+
+    item = await _seed_item(db_session, title="已被洗白", dedupe_key="w272-f",
+                            originality_status="passed")
+    manual = _manual_check(item.id, is_current=False)
+    live = InspirationOriginalityCheck(
+        item_id=item.id, gate_scope="project", checked_at=_now(),
+        status="passed", risk_level="low", score=0.0, elements_hash="live-hash",
+        elements_json="{}", queries_json="[]", hits_json="[]",
+        model="deepseek-chat", is_current=True,
+    )
+    db_session.add_all([manual, live])
+    await db_session.commit()
+
+    with pytest.raises(o.OriginalityGateError) as exc:
+        await o.gate_item(db_session, item, gate_scope="project",
+                          llm=_CleanLLM(), searcher=_CleanSearcher())
+    assert exc.value.code == "ITEM_ORIGINALITY_HIGH"
+    rows = await _fresh_checks(item.id)
+    cur = [r for r in rows if r.is_current]
+    assert len(cur) == 1 and cur[0].id == manual.id
+    assert (await _fresh_item(item.id)).originality_status == "blocked"
+
+
+@pytest.mark.asyncio
+async def test_create_project_manual_blocked_not_washed(
+    _isolate_data_dir, admin_token, db_session, monkeypatch,
+):
+    """W272 事故端到端：POST /create（带 force+理由）不得洗白人工 blocked。"""
+    from backend.app.api import inspiration_routes as routes
+    from backend.app.core import config as cfgmod
+    from backend.app.db.models import CreationJob
+    from backend.app.services.inspiration import originality as o
+
+    monkeypatch.setattr(cfgmod.settings, "ORIGINALITY_GATE_ENABLED", True)
+    item = await _seed_item(db_session, title="对门暗战", dedupe_key="w272-api",
+                            originality_status="blocked")
+    manual = _manual_check(item.id)
+    db_session.add(manual)
+    await db_session.commit()
+    await db_session.refresh(manual)
+
+    searcher = _CleanSearcher()
+
+    async def _fake_search(queries):
+        return await searcher(queries)
+
+    monkeypatch.setattr(o, "search_candidates", _fake_search)
+    monkeypatch.setattr(o, "get_llm", lambda: _CleanLLM())
+
+    async with _client(admin_token) as c:
+        r = await c.post(
+            f"/api/inspirations/{item.id}/create",
+            json={"target_type": "drama", "force": True,
+                  "force_reason": "客户催，先建项目"},
+        )
+    assert r.status_code == 409
+    assert r.json()["detail"]["code"] == "ITEM_ORIGINALITY_HIGH"
+    # 实时重检一次都没跑：人工 high 直接短路
+    assert searcher.calls == 0
+    rows = await _fresh_checks(item.id)
+    assert len(rows) == 1 and rows[0].is_current and rows[0].id == manual.id
+    fresh = await _fresh_item(item.id)
+    assert fresh.status == "new"
+    assert fresh.created_project_id is None and fresh.created_project_type is None
+    from backend.app.db.session import get_session_factory
+    async with get_session_factory()() as s:
+        assert (await s.execute(select(DramaProject))).scalars().all() == []
+        assert (await s.execute(select(CreationJob))).scalars().all() == []
+
+
+@pytest.mark.asyncio
+async def test_create_project_write_failure_leaves_no_partial_rows(
+    _isolate_data_dir, admin_token, db_session, monkeypatch,
+):
+    """闸门通过后建项目中途失败：item 状态 / created_project_* / creation_jobs 均不落库。"""
+    from backend.app.api import inspiration_routes as routes
+    from backend.app.core import config as cfgmod
+    from backend.app.db.models import CreationJob
+    from backend.app.services.inspiration import originality as o
+
+    monkeypatch.setattr(cfgmod.settings, "ORIGINALITY_GATE_ENABLED", True)
+    item = await _seed_item(db_session, title="干净作品", dedupe_key="w272-atomic")
+
+    monkeypatch.setattr(o, "search_candidates", _CleanSearcher())
+    monkeypatch.setattr(o, "get_llm", lambda: _CleanLLM())
+
+    async def _boom(*_a, **_kw):
+        raise RuntimeError("project write exploded")
+
+    monkeypatch.setattr(routes, "create_drama_project", _boom)
+
+    async with _client(admin_token) as c:
+        r = await c.post(f"/api/inspirations/{item.id}/create",
+                         json={"target_type": "drama"})
+    assert r.status_code == 500
+    assert r.json()["detail"]["code"] == "PROJECT_CREATE_FAILED"
+    fresh = await _fresh_item(item.id)
+    assert fresh.status == "new"
+    assert fresh.created_project_id is None and fresh.created_project_type is None
+    from backend.app.db.session import get_session_factory
+    async with get_session_factory()() as s:
+        assert (await s.execute(select(DramaProject))).scalars().all() == []
+        assert (await s.execute(select(CreationJob))).scalars().all() == []

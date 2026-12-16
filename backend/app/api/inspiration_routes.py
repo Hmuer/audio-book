@@ -1001,6 +1001,11 @@ async def _ensure_season_text(drama_id: str, owner_user_id: int | None) -> dict 
 
 @router.post("/{item_id}/create")
 async def create_project(item_id: int, req: CreateReq, user: User = Depends(get_current_user)):
+    """灵感 → 项目。
+
+    W272：闸门在**任何创建写入之前**判定；人工 high 直接 409（force 无效）；
+    闸门通过后的写入包在单事务里，中途失败回滚并返回 PROJECT_CREATE_FAILED。
+    """
     factory = get_session_factory()
     async with factory() as s:
         item = await _get_item_checked(s, item_id, user, writable=True)
@@ -1052,25 +1057,35 @@ async def create_project(item_id: int, req: CreateReq, user: User = Depends(get_
                     "project_id": existing.job_id,
                     "redirect": f"#/novel/{existing.job_id}",
                 }
-            job = create_job_row(
-                s,
-                user_id=item.owner_user_id,
-                theme=str(data["theme"]),
-                notes=str(data["notes"]),
-                genre=str(data["genre"]),
-                subgenre=str(data["subgenre"]),
-                audience=str(data["audience"]),
-                target_chapters=int(data["target_chapters"]),
-                words_per_chapter=int(data["words_per_chapter"]),
-                mode="collab",
-                goal="audiobook",
-                title=item.title,
-                idempotency_key=key,
-            )
-            item.status = "adopted"
-            item.created_project_type = "novel"
-            item.created_project_id = job.job_id
-            await s.commit()
+            try:
+                job = create_job_row(
+                    s,
+                    user_id=item.owner_user_id,
+                    theme=str(data["theme"]),
+                    notes=str(data["notes"]),
+                    genre=str(data["genre"]),
+                    subgenre=str(data["subgenre"]),
+                    audience=str(data["audience"]),
+                    target_chapters=int(data["target_chapters"]),
+                    words_per_chapter=int(data["words_per_chapter"]),
+                    mode="collab",
+                    goal="audiobook",
+                    title=item.title,
+                    idempotency_key=key,
+                )
+                item.status = "adopted"
+                item.created_project_type = "novel"
+                item.created_project_id = job.job_id
+                await s.commit()
+            except Exception as e:  # noqa: BLE001
+                # W272：建项目后半段失败不得留下半截行（item 状态 / created_project_*）
+                await s.rollback()
+                # item 已随 rollback 过期，不要再读 item.* 属性（会触发同步 IO）
+                logger.exception("[inspiration] 灵感建小说项目失败 item=%s", item_id)
+                raise HTTPException(500, detail={
+                    "detail": "创建项目失败，未写入任何数据（可重试）",
+                    "code": "PROJECT_CREATE_FAILED",
+                }) from e
             overrode, override_check_id = _review_override(originality_check, req.force)
             if overrode:
                 logger.warning(
@@ -1114,33 +1129,43 @@ async def create_project(item_id: int, req: CreateReq, user: User = Depends(get_
         # W118：overrides（「补全后创建」弹窗里填的时长/集数/风格）必须并入，
         # 并与灵感推断值一起过同一套产品规则（画幅固定 9:16、时长 clamp 到 30–120）。
         fields = _drama_creation_fields(payload, req.overrides or {})
-        project, _existed = await create_drama_project(
-            s,
-            owner_user_id=item.owner_user_id,
-            title=item.title,
-            logline=item.logline,
-            audience=item.audience,
-            genre_major=item.genre_major,
-            genre_minor=item.genre_minor,
-            theme=item.theme,
-            hook=item.hook,
-            protagonist_json=item.protagonist_json,
-            style=fields["style"],
-            episodes_target=fields["episodes_target"],
-            duration_target_sec=fields["duration_target_sec"],
-            aspect_ratio=fields["aspect_ratio"],
-            source_inspiration_id=item.id,
-        )
-        item.status = "adopted"
-        item.created_project_type = "drama"
-        item.created_project_id = project.id
-        overrode, override_check_id = _review_override(originality_check, req.force)
-        if overrode:
-            # W258：人工放行留痕到项目（不新增列）：risk=review + 当时的 check id
-            project.originality_risk = "review"
-            if override_check_id is not None:
-                project.originality_check_id = override_check_id
-        await s.commit()
+        try:
+            project, _existed = await create_drama_project(
+                s,
+                owner_user_id=item.owner_user_id,
+                title=item.title,
+                logline=item.logline,
+                audience=item.audience,
+                genre_major=item.genre_major,
+                genre_minor=item.genre_minor,
+                theme=item.theme,
+                hook=item.hook,
+                protagonist_json=item.protagonist_json,
+                style=fields["style"],
+                episodes_target=fields["episodes_target"],
+                duration_target_sec=fields["duration_target_sec"],
+                aspect_ratio=fields["aspect_ratio"],
+                source_inspiration_id=item.id,
+            )
+            item.status = "adopted"
+            item.created_project_type = "drama"
+            item.created_project_id = project.id
+            overrode, override_check_id = _review_override(originality_check, req.force)
+            if overrode:
+                # W258：人工放行留痕到项目（不新增列）：risk=review + 当时的 check id
+                project.originality_risk = "review"
+                if override_check_id is not None:
+                    project.originality_check_id = override_check_id
+            await s.commit()
+        except Exception as e:  # noqa: BLE001
+            # W272：闸门通过后建项目中途失败 → 回滚，不留「adopted 但没项目」的中间态
+            await s.rollback()
+            # item 已随 rollback 过期，不要再读 item.* 属性（会触发同步 IO）
+            logger.exception("[inspiration] 灵感建漫剧项目失败 item=%s", item_id)
+            raise HTTPException(500, detail={
+                "detail": "创建项目失败，未写入任何数据（可重试）",
+                "code": "PROJECT_CREATE_FAILED",
+            }) from e
         if overrode:
             logger.warning(
                 "[originality] originality_force_override project_id=%s check_id=%s "

@@ -493,10 +493,12 @@ function DailyList() {
       void refreshList(true);
     } catch (e) {
       const msg = errorText(e);
-      // 409 有两种：已有任务在跑 / 连续失败已熔断 —— 按 detail 文案区分提示
+      // 409 有两种：已有任务在跑 / 连续失败已熔断 —— 后端两条都是裸字符串 detail、没有 code，
+      // 只能按文案区分语义；「是不是 409」按 status 判断，不靠文案里的「HTTP 409」
+      const status = Number((e as any)?.status) || 0;
       if (/熔断|circuit/i.test(msg)) {
         setRunError('生成已熔断，请先点「重置熔断」再试');
-      } else if (/HTTP\s*409|运行中|生成中|running/i.test(msg)) {
+      } else if (status === 409 || /运行中|生成中|running/i.test(msg)) {
         setRunError('正在生成中，请稍候再试');
       } else {
         setRunError(msg);

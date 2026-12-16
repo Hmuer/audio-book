@@ -781,12 +781,134 @@ def check_reusable(check: Any, current_hash: str, *, now: datetime | None = None
     return now - checked <= timedelta(days=days)
 
 
+# ---------------------------------------------------------------------------
+# W272：人工结论优先级 + 只升不降
+# ---------------------------------------------------------------------------
+#: 证据表没有 source 列（W272 不加 schema）。沿用三条既有可辨识标记，
+#: 任一成立即视为人工结论：① model="w250-manual"（mark_originality_risk.py 写入）；
+#: ② gate_scope="manual"（人工直写证据的约定）；③ hits_json 任一行 manual=true。
+MANUAL_MODEL = "w250-manual"
+
+#: 状态强弱序：自动重检只允许往上走。unknown 排在 review 之后（没检查完成不放行），
+#: blocked 最高（人工/库内要素命中都是硬结论）。
+STATUS_SEVERITY = {"passed": 0, "review": 1, "unknown": 2, "blocked": 3}
+
+
+def status_severity(status: Any) -> int:
+    """状态强弱；无法识别一律按 unknown（fail-closed）。"""
+    return STATUS_SEVERITY.get(str(status or "").strip(),
+                               STATUS_SEVERITY["unknown"])
+
+
+def is_manual_check(check: Any) -> bool:
+    """这条证据是否人工来源（来源标记见 MANUAL_MODEL 注释）。"""
+    if check is None:
+        return False
+    model = str(getattr(check, "model", "") or "").strip().lower()
+    if model == MANUAL_MODEL or model.endswith("-manual"):
+        return True
+    if str(getattr(check, "gate_scope", "") or "").strip() == "manual":
+        return True
+    try:
+        hits = json.loads(str(getattr(check, "hits_json", "") or "[]"))
+    except (TypeError, ValueError):
+        return False
+    return isinstance(hits, list) and any(
+        isinstance(h, dict) and bool(h.get("manual")) for h in hits
+    )
+
+
+async def latest_manual_check(s, item_id: int):
+    """最近一条人工证据（**不要求 is_current**）。
+
+    W272：人工结论是下限，不因曾被机器证据误覆盖而失效。按 id 倒序扫最近 200 条，
+    人工标记基本都在最前面（每条 item 的检查次数是几十量级）。
+    """
+    from ...db.models import InspirationOriginalityCheck
+    res = await s.execute(
+        select(InspirationOriginalityCheck)
+        .where(InspirationOriginalityCheck.item_id == int(item_id))
+        .order_by(InspirationOriginalityCheck.id.desc())
+        .limit(200)
+    )
+    for row in res.scalars().all():
+        if is_manual_check(row):
+            return row
+    return None
+
+
+async def restore_manual_verdict(s, item: Any, manual: Any) -> None:
+    """事故脏数据修复：人工结论被自动证据覆盖成 not current 时恢复人工为唯一 current。"""
+    from ...db.models import InspirationOriginalityCheck
+    changed = False
+    if not bool(getattr(manual, "is_current", False)):
+        rows = (await s.execute(
+            select(InspirationOriginalityCheck).where(
+                InspirationOriginalityCheck.item_id == int(item.id),
+                InspirationOriginalityCheck.is_current.is_(True),
+            )
+        )).scalars().all()
+        for row in rows:
+            row.is_current = False
+            changed = True
+        manual.is_current = True
+        changed = True
+    want = str(getattr(manual, "status", "") or "")
+    if str(getattr(item, "originality_status", "") or "") != want:
+        item.originality_status = want
+        item.updated_at = _now()
+        changed = True
+    if changed:
+        await s.commit()
+
+
 async def _persist_check(
     s, item: Any, *, gate_scope: str, status: str, risk: str, score: float,
     elements: OriginalityElements, hash_value: str, queries: list[dict],
     hits: list[dict], model: str, latency_ms: int, error: str = "",
+    floor_status: str = "", floor_check_id: int | None = None,
 ):
+    """落一条证据。
+
+    W272 floor：本次结论弱于下限（人工结论/同要素的既有结论）时，**不改有效状态**，
+    只追加一条 is_current=0 的追溯行，并返回下限那条证据——闸门按有效状态判定。
+    """
     from ...db.models import InspirationOriginalityCheck
+    floor_row = None
+    if floor_status and floor_check_id:
+        floor_row = await s.get(InspirationOriginalityCheck, int(floor_check_id))
+    shadow = bool(floor_row is not None and floor_status) and (
+        status_severity(status) <= status_severity(floor_status)
+    )
+    if shadow:
+        row = InspirationOriginalityCheck(
+            item_id=int(item.id), gate_scope=gate_scope, checked_at=_now(),
+            status=status, risk_level=risk, score=score, elements_hash=hash_value,
+            elements_json=_jdump(elements.model_dump()),
+            queries_json=_jdump(queries), hits_json=_jdump(hits),
+            model=model or None, prompt_version=PROMPT_VERSION,
+            latency_ms=int(latency_ms), cost_cny=None,
+            error=(f"shadow: live={status}/{risk}，人工结论={floor_status} 优先，"
+                   f"自动重检不降级；" + (error or ""))[:1000],
+            is_current=False,
+        )
+        s.add(row)
+        if not bool(getattr(floor_row, "is_current", False)):
+            # 事故脏数据：下限那条曾被人误覆盖成 not current → 一并恢复
+            current_rows = (await s.execute(
+                select(InspirationOriginalityCheck).where(
+                    InspirationOriginalityCheck.item_id == int(item.id),
+                    InspirationOriginalityCheck.is_current.is_(True),
+                )
+            )).scalars().all()
+            for cur in current_rows:
+                cur.is_current = False
+            floor_row.is_current = True
+        item.originality_status = floor_status
+        item.updated_at = _now()
+        await s.flush()
+        await s.commit()
+        return floor_row
     # 同一 item 只保留一条 current
     old = await s.execute(
         select(InspirationOriginalityCheck).where(
@@ -794,8 +916,8 @@ async def _persist_check(
             InspirationOriginalityCheck.is_current.is_(True),
         )
     )
-    for row in old.scalars().all():
-        row.is_current = False
+    for old_row in old.scalars().all():
+        old_row.is_current = False
     row = InspirationOriginalityCheck(
         item_id=int(item.id), gate_scope=gate_scope, checked_at=_now(),
         status=status, risk_level=risk, score=score,
@@ -856,16 +978,25 @@ async def check_item_originality(
     s, item: Any, *, gate_scope: str = "item", force: bool = False,
     llm: Any | None = None, searcher: Callable[..., Any] | None = None,
     model: str = "", now: datetime | None = None,
+    floor_status: str = "", floor_check_id: int | None = None,
 ):
-    """跑一次原创闸门：复用 -> 库内 -> 外部检索 -> LLM 判定 -> 证据落库。"""
+    """跑一次原创闸门：复用 -> 库内 -> 外部检索 -> LLM 判定 -> 证据落库。
+
+    W272 `floor_status`：本次结论不得低于该状态（人工结论 / 同要素既有结论），
+    低于时只写 is_current=0 的追溯证据，有效状态与返回的 check 保持下限那条。
+    """
     t0 = time.monotonic()
     elements, extract_err = await extract_elements(item, llm=llm, model=model)
     hash_value = elements_hash(elements)
     if not force:
         current = await latest_check(s, int(item.id))
         if check_reusable(current, hash_value, now=now):
-            item.originality_status = current.status
-            return current
+            # W272：复用也不能复用出「比人工结论更弱」的状态
+            if not floor_status or status_severity(current.status) >= status_severity(
+                floor_status
+            ):
+                item.originality_status = current.status
+                return current
     if extract_err:
         # 抽取失败不拿本地残缺要素下结论：unknown，不放行
         return await _persist_check(
@@ -873,6 +1004,7 @@ async def check_item_originality(
             score=0.0, elements=elements, hash_value=hash_value,
             queries=[], hits=[], model=model,
             latency_ms=int((time.monotonic() - t0) * 1000), error=extract_err,
+            floor_status=floor_status, floor_check_id=floor_check_id,
         )
     # 零成本库内检查（B1）：要素重合 ≥3 直接判重，不发起外部检索。
     # 标题/文本通道只作为候选证据，仍交给外部检索+LLM 复核（避免同名不同故事误杀）。
@@ -885,6 +1017,7 @@ async def check_item_originality(
             hits=library_hits, model=model,
             latency_ms=int((time.monotonic() - t0) * 1000),
             error="library_elements_match：库内要素重合 ≥3，未调用外部检索",
+            floor_status=floor_status, floor_check_id=floor_check_id,
         )
 
     queries = build_queries(elements, item)
@@ -950,6 +1083,7 @@ async def check_item_originality(
         elements=elements, hash_value=hash_value, queries=sr.queries, hits=hits,
         model=model, latency_ms=int((time.monotonic() - t0) * 1000),
         error="；".join(sr.errors + ([judge_err] if judge_err else []))[:1000],
+        floor_status=floor_status, floor_check_id=floor_check_id,
     )
 
 
@@ -966,15 +1100,33 @@ async def gate_item(
     - review → 默认拒绝；仅当调用方显式 `allow_review=True` 且给了非空
       `override_reason`（≤200 字，由 API 层校验）才放行，并返回 check 供调用方留痕；
     - unknown → 永远拒绝（检查没完成不等于通过）。
+
+    W272（P0 事故修复）：
+    - 人工证据（is_manual_check）是**下限**：人工 blocked/high 直接 409，
+      **不重跑实时检查、不写新证据**，force 也不能越过；
+    - 自动重检只能把风险升上去，不能把人工/既有结论降下来（降级只写追溯行）；
+    - force 判定在「最终有效状态」上：有效状态不是 review 时 force 一律无效。
     """
     if getattr(item, "duplicate_of_id", None):
         raise OriginalityGateError(
             int(item.id), "blocked", code="ITEM_DUPLICATE",
             message=f"该灵感是重复条目，请使用 canonical 条目 {item.duplicate_of_id}",
         )
+    manual = await latest_manual_check(s, int(item.id))
+    if manual is not None and status_severity(manual.status) >= STATUS_SEVERITY["blocked"]:
+        # 人工 high：人工结论优先于机器，一次实时重检都不能改变它
+        await restore_manual_verdict(s, item, manual)
+        raise OriginalityGateError(
+            int(item.id), str(manual.status),
+            risk=str(getattr(manual, "risk_level", "") or "high"),
+            check_id=int(getattr(manual, "id", 0) or 0) or None,
+            message="人工已判定原创风险高：人工结论优先，自动重检不能降级，force 无效",
+        )
     check = await check_item_originality(
         s, item, gate_scope=gate_scope, force=force, llm=llm,
         searcher=searcher, model=model,
+        floor_status=str(manual.status) if manual is not None else "",
+        floor_check_id=int(manual.id) if manual is not None else None,
     )
     status = str(getattr(check, "status", "") or "")
     if status == "review" and allow_review and str(override_reason or "").strip():

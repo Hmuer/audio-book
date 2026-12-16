@@ -30,6 +30,7 @@ if str(ROOT) not in sys.path:
 
 from app.services.inspiration.originality import (  # noqa: E402
     ELEMENT_CODES,
+    MANUAL_MODEL,
     elements_hash,
     element_overlap,
     find_library_matches,
@@ -40,7 +41,7 @@ from app.services.inspiration.originality import (  # noqa: E402
     title_similarity,
 )
 
-REVIEW_MODEL = "w250-manual"
+REVIEW_MODEL = MANUAL_MODEL  # W272：人工证据来源标记，gate 依此判人工优先
 REVIEW_PROMPT = "w250"
 ALLOWED_ITEM_COLS = {"duplicate_of_id", "originality_status", "updated_at"}
 ALLOWED_PROJECT_COLS = {"originality_risk", "originality_check_id", "updated_at"}
@@ -196,6 +197,8 @@ def build_evidence(item: dict) -> dict:
     if src:
         hits.append({
             "manual": True,
+            # W272：人工证据的来源标记（不靠新列）；gate 以 manual/model 判优先级
+            "source": "manual",
             "title": src.get("title") or "",
             "platform": _norm_platform(src.get("url") or ""),
             "url": src.get("url") or "",
