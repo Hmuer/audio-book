@@ -194,7 +194,8 @@ def test_g1_unknown_on_asr_environment_error():
     g = qg.gate_g1_subtitle_drift(alignments=[], asr_error="WhisperModel 加载失败")
     assert g["level"] == qg.LEVEL_UNKNOWN
     assert g["error_kind"] == qg.ERROR_ASR_ENVIRONMENT
-    assert qg.overall_from_gates([g])["blocking"] is False
+    # W304：overall 改为三态；G1 的 unknown 只让状态变 unknown，不是 blocked
+    assert qg.overall_from_gates([g])["status"] == "unknown"
 
 
 def test_g1_unknown_when_nothing_comparable():
@@ -322,8 +323,8 @@ def test_g3_unknown_when_probe_missing():
     g = qg.gate_g3_av_spec(probe=None)
     assert g["level"] == qg.LEVEL_UNKNOWN
     assert g["error_kind"] == qg.ERROR_PROBE_UNAVAILABLE
-    # 契约：G3 unknown 必须 blocking=true
-    assert qg.overall_from_gates([g])["blocking"] is True
+    # 契约：G3 unknown 必须按 blocking 处理（W304：status=blocked）
+    assert qg.overall_from_gates([g])["status"] == "blocked"
 
 
 def test_g3_unknown_when_durations_unparsable():
@@ -416,21 +417,23 @@ def test_g5_unknown_without_probe():
 
 def test_overall_none_ratio_when_no_denominator():
     g = qg.gate_g1_subtitle_drift(alignments=[])
-    assert qg.overall_from_gates([g])["comparable_ratio"] is None
+    # W304：comparable_ratio 移到报告顶层，不再放在 overall 里
+    assert qg.report_comparable_ratio([g]) is None
+    assert "comparable_ratio" not in qg.overall_from_gates([g])
 
 
 def test_overall_flags_unknown_but_not_blocking_for_g1():
     g1 = qg.gate_g1_subtitle_drift(alignments=[], asr_error="boom")
     g3 = qg.gate_g3_av_spec(probe=_probe())
     overall = qg.overall_from_gates([g1, g3])
-    assert overall["unknown"] is True
-    assert overall["blocking"] is False
+    assert overall["status"] == "unknown"
+    assert overall["missing_items"] == []
 
 
 def test_overall_blocking_from_g3_alone():
     g3 = qg.gate_g3_av_spec(probe=_probe(audio_seconds=100.0))
     overall = qg.overall_from_gates([g3])
-    assert overall["blocking"] is True
+    assert overall["status"] == "blocked"
 
 
 def test_overall_ratio_is_cue_weighted_not_averaged():
@@ -477,3 +480,42 @@ def test_g2_does_not_flag_pure_dialogue_segment():
     g = qg.gate_g2_scene_desc_misread(
         segments=segs, line_texts=["帮帮忙，我请你吃关东煮。"], scene_desc=desc)
     assert g["level"] == qg.LEVEL_OK
+
+
+# ------------------------------------------------- W304：三态 + 缺件优先 --
+
+def test_overall_defective_wins_over_missing():
+    """产品口径：判定顺序「先坏后缺」——有 defective/阻断就是 blocked，不是 incomplete。"""
+    g3 = qg.gate_g3_av_spec(probe=_probe(audio_seconds=100.0))
+    assert qg.overall_from_gates([g3])["status"] == "blocked"
+    overall = qg.overall_from_gates(
+        [g3], missing_items=[{"kind": "shot_video", "expected": 8, "actual": 6}],
+    )
+    assert overall["status"] == "blocked"
+    # 只有缺件（无阻断）才是 incomplete
+    only_missing = qg.overall_from_gates(
+        [], items=[{"kind": "subtitle", "state": "missing"}],
+    )
+    assert only_missing["status"] == "incomplete"
+    # defective 单项即使没有闸门也是 blocked
+    defective = qg.overall_from_gates(
+        [], items=[{"kind": "final_video", "state": "defective"}],
+    )
+    assert defective["status"] == "blocked"
+    # unverifiable（无法确认）不是 pass
+    unver = qg.overall_from_gates(
+        [], items=[{"kind": "archive", "state": "unverifiable"}],
+    )
+    assert unver["status"] == "incomplete"
+    assert unver["missing_items"][0]["kind"] == "archive"
+
+
+def test_overall_pass_and_legacy_status_mapping():
+    good = qg.gate_g3_av_spec(probe=_probe())
+    assert qg.overall_from_gates([good])["status"] == "pass"
+    # 旧报告（W304 之前）仍能映射，不得当 pass 放行未知
+    assert qg.overall_status({"blocking": True, "unknown": False}) == "blocked"
+    assert qg.overall_status({"blocking": False, "unknown": True}) == "unknown"
+    assert qg.overall_status({"blocking": False, "unknown": False}) == "pass"
+    assert qg.overall_status({}) == "unknown"
+    assert qg.overall_status(None) == "unknown"

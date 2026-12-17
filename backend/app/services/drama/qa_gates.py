@@ -42,6 +42,9 @@ __all__ = [
     "gate_g5_frames_freeze",
     "parse_freezedetect",
     "overall_from_gates",
+    "overall_status",
+    "report_comparable_ratio",
+    "OVERALL_STATUSES",
     "comparable_ratio_of",
     "gate_status",
 ]
@@ -663,24 +666,76 @@ def comparable_ratio_of(gate: Mapping[str, Any]) -> float | None:
     return float(ratio)
 
 
-def overall_from_gates(gates: Sequence[Mapping[str, Any]]) -> dict:
-    """汇总 `overall{blocking, unknown, comparable_ratio}`（contracts.md §3.2/§3.4）。
+#: W304：`overall.status` 四态（三态优先于一切：「没做完」与「做坏了」分开）
+OVERALL_STATUSES = ("incomplete", "blocked", "unknown", "pass")
 
-    - blocking：任一**实际执行**闸门 level=block；另有**契约写死的例外**——
-      G3 为 unknown（探测不可用）时 blocking 必须为 true，因为音画时长无从证明；
-      G1 为 unknown 时 blocking 一律 false（不允许凭 unknown 成立 L0）；
-    - unknown：任一闸门 unknown 即 true（不会被翻成 ok）；
-    - comparable_ratio：只认 G1，按 cue 数加权，无分母为 None；不平均各镜百分比。
+
+def overall_status(overall: Mapping[str, Any] | None) -> str:
+    """从 `overall` 取状态；兼容 W304 之前落库的旧报告 `{blocking, unknown, comparable_ratio}`。
+
+    旧报告的 `blocking/unknown` 仍可映射；没有 `status` 时按同样优先级推导。
+    彻底缺失（None/空）→ `unknown`（不得当 pass 放行）。
     """
+    if not isinstance(overall, Mapping) or not overall:
+        return "unknown"
+    status = str(overall.get("status") or "")
+    if status in OVERALL_STATUSES:
+        return status
+    if bool(overall.get("blocking")):
+        return "blocked"
+    if bool(overall.get("unknown")):
+        return "unknown"
+    if "blocking" in overall or "unknown" in overall:
+        return "pass"
+    return "unknown"
+
+
+def report_comparable_ratio(gates: Sequence[Mapping[str, Any]]) -> float | None:
+    """报告顶层 `comparable_ratio`：只认 G1，按 cue 数加权，无分母为 None。"""
+    ratio = None
+    for g in gates:
+        if g.get("applicable", True) and g.get("id") == "G1":
+            ratio = comparable_ratio_of(g)
+    return ratio
+
+
+def overall_from_gates(
+    gates: Sequence[Mapping[str, Any]],
+    *,
+    missing_items: Sequence[Mapping[str, Any]] | None = None,
+    items: Sequence[Mapping[str, Any]] | None = None,
+) -> dict:
+    """汇总 `overall{status, missing_items}`（W304；产品口径见 incomplete-spec-20261217）。
+
+    **判定顺序「先坏后缺」**（2026-12-17 产品定稿）：
+    - `blocked`：任一**实际执行**的闸门 level=block（G3 unknown 按契约同 blocked），
+      **或**必备件里有 `defective`（文件在但坏了/解不开）；
+    - `incomplete`：没有 blocked，但有 `missing` 或缺 `unverifiable`（无法确认 ≠ pass）；
+    - `pass`：无缺件、无阻断、无 unknown；
+    - `unknown`：仅在没有任何项、且闸门全是 unknown 时（保留给「什么都没检」的场景）。
+    旧调用只传 `missing_items`（无 state）→ 按 `missing` 处理。
+    `comparable_ratio` 在报告顶层（`report_comparable_ratio`），不在 overall 里。
+    """
+    rows: list[dict] = []
+    for src in (items, missing_items):
+        for x in (src or []):
+            row = dict(x)
+            row.setdefault("state", "missing")
+            rows.append(row)
     actual = [g for g in gates if g.get("applicable", True)]
     blocking = any(g.get("level") == LEVEL_BLOCK for g in actual)
     unknown = any(g.get("level") == LEVEL_UNKNOWN for g in actual)
     for g in actual:
         if g.get("level") == LEVEL_UNKNOWN and _UNKNOWN_BLOCKS.get(str(g.get("id"))):
             blocking = True
-    ratio = None
-    for g in actual:
-        if g.get("id") == "G1":
-            ratio = comparable_ratio_of(g)
-    return {"blocking": bool(blocking), "unknown": bool(unknown),
-            "comparable_ratio": ratio}
+    defective = any(str(r.get("state")) == "defective" for r in rows)
+    lacking = [r for r in rows if str(r.get("state")) in ("missing", "unverifiable")]
+    if blocking or defective:
+        status = "blocked"
+    elif lacking:
+        status = "incomplete"
+    elif unknown and not rows:
+        status = "unknown"
+    else:
+        status = "pass"
+    return {"status": status, "missing_items": lacking}

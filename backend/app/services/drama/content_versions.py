@@ -27,6 +27,8 @@ from typing import Any
 from sqlalchemy import func, select, text
 from sqlalchemy.exc import IntegrityError, OperationalError
 
+from . import scenes as scenes_mod
+
 logger = logging.getLogger(__name__)
 
 #: 七类可编辑内容（与契约 A.2 枚举一致）
@@ -426,8 +428,9 @@ async def read_business_content(s, drama_id: str, target_type: str,
         ep = await s.get(DramaEpisode, target_id)
         if ep is None:
             raise ContentNotFound("集不存在")
+        # W304：scenes_json 可能是 v2 包装（scenes + snapshot），版本内容只存 scenes 数组
         return {"script": jload(ep.script_json, {}) or {},
-                "scenes": jload(ep.scenes_json, []) or []}
+                "scenes": scenes_mod.load_scenes(ep.scenes_json)}
 
     if target_type == "shot_prompts":
         from ...db.models import DramaShot
@@ -675,7 +678,9 @@ async def write_business_content(s, drama_id: str, target_type: str,
         if not isinstance(scenes, list) or not scenes:
             raise ContentInvalid("episode_script.scenes 至少要 1 项")
         ep.script_json = jdump(content.get("script") or {})
-        ep.scenes_json = jdump(scenes)
+        # W304：回滚/人工改剧本后旧的生成时快照不再适用（不重建、不保留），
+        # 写成无快照的 v2 包装 → 对账跳过（宁可不判，不误判）
+        ep.scenes_json = scenes_mod.dump_scenes(scenes, None)
         ep.updated_at = _utcnow()
         # 契约 A.4：人工改剧本 → continuity_stale
         await _mark_continuity_stale(s, episode_id=target_id, drama_id=drama_id)

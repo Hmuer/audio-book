@@ -252,15 +252,45 @@ async def test_download_episode_falls_back_to_compose_key(_isolate_data_dir, adm
     from backend.app.api import drama_routes
 
     project, _shot_id, ep_id = await _seed("d_arch_dl")
+    from backend.tests.media_fixtures import seed_ready_episode
+
+    async with get_session_factory()() as _s:
+        await seed_ready_episode(_s, drama_id=project.id, ep_id=ep_id,
+                                 count=1, images=True, videos=False, dialogue=False)
     key = f"drama/{project.id}/compose/ep{ep_id[:8]}_storyboard.mp4"
+    # W304：远端模式判缺件看 key + 对象存在；下载还必须有当前报告且 pass
+    from backend.app.core import config as _cfgmod
+    from backend.app.db.models import DramaGenerationTask
+    import json as _json
+
+    monkeypatch.setattr(_cfgmod.settings, "STORAGE_BACKEND", "s3")
     async with get_session_factory()() as s:
         ep = await s.get(DramaEpisode, ep_id)
         ep.compose_key = key
+        s.add(DramaGenerationTask(
+            id="drama_task_arch_dl", drama_id=project.id, episode_id=ep_id,
+            stage="compose", status="success",
+            progress_json=_json.dumps({"qa_report": {
+                "schema_version": "drama-qa/v1", "report_id": "qa_arch_dl",
+                "episode_id": ep_id, "compose_key": key,
+                "overall": {"status": "pass", "missing_items": []},
+                "gates": [], "comparable_ratio": None,
+            }}),
+            created_at=_now(), updated_at=_now(),
+        ))
         await s.commit()
 
-    fake = _FakeStorage(payload=b"MP4FROMCOS")
+    class _RemoteFake(_FakeStorage):
+        async def exists(self, k: str) -> bool:
+            # 成片与旁挂字幕都在对象存储里
+            return k in (key, key[:-4] + ".srt")
+
+    fake = _RemoteFake(payload=b"MP4FROMCOS")
+    from backend.app.services import storage as storage_mod
+
     monkeypatch.setattr(drama_routes, "get_storage", lambda: fake)
     monkeypatch.setattr(archive_mod, "get_storage", lambda: fake)
+    monkeypatch.setattr(storage_mod, "get_storage", lambda: fake)
     async with _client(admin_token) as c:
         r = await c.get(f"/api/drama/episodes/{ep_id}/download?variant=storyboard")
         assert r.status_code == 200, r.text

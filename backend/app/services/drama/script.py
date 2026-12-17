@@ -31,6 +31,7 @@ from .schemas import ScriptResult, script_max_shots, validate_script_result
 from .llm_budget import chat_structured_for_stage
 from .usage import check_budget, estimate_cost, record_usage
 from .util import jdump, jload
+from . import scenes as scenes_mod
 
 logger = logging.getLogger(__name__)
 
@@ -1366,7 +1367,8 @@ async def persist_script(
                 "synopsis": "agent",
             },
         })
-        episode.scenes_json = jdump([x.model_dump() for x in result.scenes])
+        # W304：scenes_json 从本包起写成 v2 包装（scenes + 生成时快照），快照在下方算完 rows
+        # 后随 scenes 一起落库（见 `scenes_mod.dump_scenes`）。
         episode.status = "scripted"
         episode.text_status = "scripted"
         episode.error = None
@@ -1395,6 +1397,23 @@ async def persist_script(
         char_names = [a.name for a in character_rows]
         char_ids = {int(a.id) for a in character_rows}
         rows = shots_for_persist(result, character_ids=char_ids)
+        # W304：生成时分镜数快照（每场声明镜数 + 期望镜数 + 版本）随 scenes_json 落盘；
+        # 之后对账只读这份快照，不再从当前脚本重算。零迁移：存 JSON 内部字段。
+        declared_by_scene: dict[str, int] = {}
+        for spec in rows:
+            key = str(getattr(spec, "scene_no", "") or "") or "unspecified"
+            declared_by_scene[key] = declared_by_scene.get(key, 0) + 1
+        snapshot = scenes_mod.build_snapshot(
+            expected_shots=_shot_count(
+                int(result.target_duration_sec or 0),
+                max(1, int(settings.DRAMA_SHOT_SECONDS)),
+                max(6, int(settings.DRAMA_MAX_SHOTS_PER_EPISODE)),
+            ),
+            declared_by_scene=declared_by_scene,
+        )
+        episode.scenes_json = scenes_mod.dump_scenes(
+            [x.model_dump() for x in result.scenes], snapshot,
+        )
         g0_issues = precheck.check_after_llm(
             result, idx=int(result.idx or 0),
             target_duration_sec=int(result.target_duration_sec or 0),

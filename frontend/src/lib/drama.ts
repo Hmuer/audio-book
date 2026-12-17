@@ -54,6 +54,8 @@ export const EPISODE_STATUS: Record<string, { label: string; tone: Tone }> = {
   composed: { label: '已合成', tone: 'ok' },
   exported: { label: '已导出', tone: 'ok' },
   failed: { label: '失败', tone: 'bad' },
+  // W305：质检三态里的 incomplete 会经 status 字段透出；没这条会直接显示英文 `incomplete`
+  incomplete: { label: '未完成（缺件）', tone: 'warn' },
 };
 export function episodeStatusMeta(s?: string | null): { label: string; tone: Tone } {
   return EPISODE_STATUS[String(s || '')] ?? { label: s || '—', tone: 'muted' };
@@ -2763,6 +2765,357 @@ export function invalidationPanel(inv: InvalidationView | null): {
     options: INVALIDATION_DECISIONS,
   };
 }
+
+/* ============================================================
+   W305：成片三态（完备性 × 质量）
+   ------------------------------------------------------------
+   两层语义必须分开，别把「做坏了」说成「没做完」：
+   1. 完备性对账（镜数/文件/字幕/音轨齐不齐）→ 只决定 `incomplete`（未齐件）；
+   2. 质量检查（单镜质检、成片后检）→ 只决定 `blocked`（有阻断）。
+   真实样本：78 手部崩坏、84 账本缺失 = **有阻断**，不是未齐件（图片/视频/音频全 ready）。
+   ============================================================ */
+
+export type QcStatus = 'incomplete' | 'blocked' | 'unknown' | 'pass';
+
+/** 四态 → 中文文案 + 语义色 + 一句话解释（页面直接显示，绝不出现英文枚举） */
+export const QC_STATUS_META: Record<QcStatus, { label: string; tone: Tone; hint: string }> = {
+  incomplete: { label: '未齐件', tone: 'warn', hint: '未完成（缺件）：必备件不齐，先补齐再谈质量' },
+  blocked: { label: '有阻断', tone: 'bad', hint: '质量检查不通过（如画面不合格），不可放行' },
+  pass: { label: '通过', tone: 'ok', hint: '无缺件、无阻断' },
+  unknown: { label: '未知', tone: 'muted', hint: '质检没跑成或没有报告，不得当成通过' },
+};
+
+/** 下载闸门：只有 pass 放行（incomplete / blocked / unknown 一律禁止） */
+export const QC_DOWNLOAD_BLOCKED: Record<QcStatus, string> = {
+  incomplete: '成片缺件（见下方缺件清单），未通过完备性检查，禁止下载',
+  blocked: '质检有阻断（画面不合格等），请先修复后再下载',
+  unknown: '没有当前质检报告或质检未得出结论，无法确认成片完整，禁止下载',
+  pass: '',
+};
+
+export const QC_UNKNOWN_STATUS_TEXT = '后端返回了未登记的三态取值';
+
+export function qcStatusMeta(status?: string | null): {
+  key: QcStatus;
+  label: string;
+  tone: Tone;
+  hint: string;
+  /** 后端给了未登记的取值（不静默当 pass，也不显示英文） */
+  unknownEnum?: string;
+} {
+  const key = String(status ?? '').trim();
+  const hit = QC_STATUS_META[key as QcStatus];
+  if (hit) return { key: key as QcStatus, ...hit };
+  if (!key) return { key: 'unknown', ...QC_STATUS_META.unknown };
+  return { key: 'unknown', ...QC_STATUS_META.unknown, unknownEnum: key, hint: `${QC_UNKNOWN_STATUS_TEXT}（${key}）` };
+}
+
+/**
+ * 从 `GET /qa-report` 的响应推导三态。
+ * 与后端 `qa_gates.overall_status` 同口径：先读 `overall.status`，旧报告退回 `blocking/unknown`；
+ * 彻底缺失 → unknown（不得当 pass 放行）。
+ */
+export function qcStatusOfReport(
+  resp: { status?: string; report?: Record<string, any> | null } | null | undefined,
+): QcStatus {
+  if (!resp || resp.status !== 'ok' || !resp.report) return 'unknown';
+  const overall: any = (resp.report as any).overall;
+  if (!overall || typeof overall !== 'object') return 'unknown';
+  const st = String(overall.status || '');
+  if (st === 'incomplete' || st === 'blocked' || st === 'unknown' || st === 'pass') return st;
+  // 旧报告（W304 之前）：{blocking, unknown, comparable_ratio}
+  if (overall.blocking) return 'blocked';
+  if (overall.unknown) return 'unknown';
+  if ('blocking' in overall || 'unknown' in overall) return 'pass';
+  return 'unknown';
+}
+
+/** 三态是否允许下载（只有 pass） */
+export function canDownloadByQc(qc: QcStatus): boolean {
+  return qc === 'pass';
+}
+
+/* ---------------- 缺件清单 ---------------- */
+
+/** 缺件 kind → 中文（后端也会给 label，这里只兜底） */
+export const MISSING_KIND_LABEL: Record<string, string> = {
+  compose_video: '成片视频',
+  subtitles: '字幕',
+  shot_parse: '分镜解析结果',
+  shot_video: '每镜视频段',
+};
+
+/** 缺件 kind → 该去哪一集内阶段补（深链目标） */
+export const MISSING_KIND_STAGE: Record<string, EpisodeTabKey | null> = {
+  compose_video: 'compose',
+  subtitles: 'compose',
+  shot_parse: 'shots',
+  shot_video: 'video',
+};
+
+export interface MissingItem {
+  kind: string;
+  label: string;
+  expected: number | null;
+  actual: number | null;
+  sourceOfTruth: string;
+  message: string;
+  level: string;
+}
+
+export function parseMissingItems(list: unknown): MissingItem[] {
+  const arr = Array.isArray(list) ? list : [];
+  return arr
+    .filter((x: any) => !!x && typeof x === 'object')
+    .map((x: any) => {
+      const kind = String(x.kind ?? '').trim();
+      return {
+        kind,
+        label: String(x.label || MISSING_KIND_LABEL[kind] || kind || '未知缺件'),
+        expected: Number.isFinite(Number(x.expected)) ? Number(x.expected) : null,
+        actual: Number.isFinite(Number(x.actual)) ? Number(x.actual) : null,
+        sourceOfTruth: String(x.source_of_truth || ''),
+        message: String(x.message || ''),
+        level: String(x.level || ''),
+      };
+    });
+}
+
+/** 缺件项的「应有 / 实际」文案（缺数字就明说，不编） */
+export function missingCountText(m: MissingItem): string {
+  const e = m.expected == null ? '—' : String(m.expected);
+  const a = m.actual == null ? '—' : String(m.actual);
+  return `应有 ${e} / 实际 ${a}`;
+}
+
+/* ---------------- 分镜表对账 ---------------- */
+
+/** 生成时快照里的「应有镜数」；没有快照 → null（不能凭空判） */
+export function expectedShotsOf(
+  snapshot: { declared_shots?: number | null; expected_shots?: number | null } | null | undefined,
+): number | null {
+  if (!snapshot || typeof snapshot !== 'object') return null;
+  const d = Number(snapshot.declared_shots);
+  if (Number.isFinite(d) && d > 0) return Math.floor(d);
+  const e = Number(snapshot.expected_shots);
+  if (Number.isFinite(e) && e > 0) return Math.floor(e);
+  return null;
+}
+
+export type ShotParseState =
+  /** 真的没生成过（连场次都没有）→ 可以说「还没有分镜，请先生成剧本」 */
+  | { kind: 'not_generated' }
+  /** 剧本/场次/快照在，但解析出 0 条 → 数据事故，必须报出来 */
+  | { kind: 'parsed_zero'; expected: number | null; scenes: number }
+  /** 解析不全 → 应有 N / 解析到 M */
+  | { kind: 'partial'; expected: number; actual: number; missing: number }
+  /** 对齐（含没有快照时无法判定的情况） */
+  | { kind: 'ok'; expected: number | null; actual: number };
+
+/**
+ * 分镜表对账。关键：**「有剧本但解析出 0 条」不能和「真的没生成」长得一样**。
+ * - 有生成时快照声明 N 镜、落库 0 镜 → parsed_zero（后端判 L0）；
+ * - 无快照（旧数据）但有分场正文且 0 镜 → parsed_zero（明确的数据事故）；
+ * - 都没有 → not_generated。
+ */
+export function shotParseState(
+  shotCount: number,
+  snapshot: { declared_shots?: number | null; expected_shots?: number | null } | null | undefined,
+  sceneCount: number,
+): ShotParseState {
+  const actual = Number.isFinite(Number(shotCount)) ? Math.max(0, Math.floor(Number(shotCount))) : 0;
+  const scenes = Number.isFinite(Number(sceneCount)) ? Math.max(0, Math.floor(Number(sceneCount))) : 0;
+  const expected = expectedShotsOf(snapshot);
+  if (actual === 0) {
+    if (expected != null && expected > 0) return { kind: 'parsed_zero', expected, scenes };
+    if (scenes > 0) return { kind: 'parsed_zero', expected: null, scenes };
+    return { kind: 'not_generated' };
+  }
+  if (expected != null && actual < expected) {
+    return { kind: 'partial', expected, actual, missing: expected - actual };
+  }
+  return { kind: 'ok', expected, actual };
+}
+
+/** 解析 0 条的红条文案（区分于「还没有分镜」） */
+export function parsedZeroText(state: { expected: number | null; scenes: number }): string {
+  if (state.expected != null) {
+    return `分镜已生成但解析出 0 条分镜：生成时声明 ${state.expected} 镜，落库 0 镜。请重解析`;
+  }
+  return `分镜已生成但解析出 0 条分镜：有 ${state.scenes} 场正文，落库 0 镜。请重解析`;
+}
+
+/** 对账红条文案（应有 N / 解析到 M） */
+export function shotMismatchText(expected: number, actual: number): string {
+  return `分镜表对账不一致：应有 ${expected} 镜 / 解析到 ${actual} 镜（缺 ${expected - actual} 镜）`;
+}
+
+/* ============================================================
+   W308（R17）：终检结果 → 页面三态 + 「历史未检」+ 下载出路
+   ------------------------------------------------------------
+   数据源是 `GET /episodes/{id}/inspection`（与下载闸门同一个 inspect_episode），
+   不是旧的 qa_report：闸门看 items 的逐项 state，看整体 status 会与真实放行结果错位。
+   ============================================================ */
+
+/** 终检状态（后端只给这三个） */
+export type InspectionStatus = 'blocked' | 'incomplete' | 'pass';
+
+/** 页面三态 + 「历史未检」副态：legacy 时主态仍是 pass（闸门放行），但绝不能说「通过」 */
+export interface InspectionView {
+  status: InspectionStatus;
+  /** 旧片缺报告/清单 → 放行但标「历史未检」 */
+  legacy: boolean;
+  qc: QcStatus;
+  label: string;
+  tone: Tone;
+  hint: string;
+  /** 是否允许下载（与后端 _raise_if_qa_blocked 一致：只有 pass 放行，legacy 也是 pass） */
+  canDownload: boolean;
+  /** 缺件/无法确认项（不含 defective） */
+  blockers: InspectionMissingItem[];
+  /** 阻断项（state=defective） */
+  defects: InspectionMissingItem[];
+  checkedAt: string;
+}
+
+export interface InspectionMissingItem {
+  kind: string;
+  label: string;
+  state: 'missing' | 'defective' | 'unverifiable' | string;
+  message: string;
+  sourceOfTruth: string;
+  /** 为什么这一项重要（页面给人话，不复制后端字段） */
+  why: string;
+  /** 下一步（后端给了 action 就用，否则按 kind 兜底） */
+  next: string;
+}
+
+/** 缺件 kind → 人话解释「为什么重要」 */
+export const INSPECTION_WHY: Record<string, string> = {
+  script: '没有剧本正文，成片无从追溯，无法确认内容是否对应选题',
+  shot_parse: '分镜没落库，成片与分镜表对不上，验收时无法逐镜核对',
+  shot_image: '分镜图缺失，画面内容没有可复核的底稿',
+  shot_video: '每镜视频不齐，成片可能是黑帧或占位画面',
+  audio_track: '音轨缺失或损坏，成片会静音',
+  subtitle: '字幕缺失或为空，成片无法交付给平台',
+  final_video: '成片文件不存在或无法解码，下载出来也是坏文件',
+  qa_report: '没有质检报告，无法确认画面质量，暂不放行',
+  archive: '成片未归档，对象存储里没有可下载的副本',
+};
+
+/** 缺件 kind → 下一步（去哪补 / 找谁） */
+export const INSPECTION_NEXT: Record<string, string> = {
+  script: '回「剧本」阶段重新生成本集剧本',
+  shot_parse: '回「分镜」阶段重新解析分镜（别重跑整集）',
+  shot_image: '回「分镜」阶段补生成缺图的分镜',
+  shot_video: '回「视频」阶段补跑缺视频的镜',
+  audio_track: '回「配音」阶段重配缺音轨的镜',
+  subtitle: '重新合成完整版以生成字幕',
+  final_video: '重新合成完整版',
+  qa_report: '重新合成可补跑质检；若仍不放行，请联系维护补跑质检',
+  archive: '联系维护处理归档（对象存储写入失败）',
+};
+
+/** state → 中文（不把内部枚举甩给用户） */
+export const INSPECTION_STATE_LABEL: Record<string, string> = {
+  missing: '缺失',
+  defective: '损坏/不合格',
+  unverifiable: '无法确认',
+  legacy: '历史未检',
+  present: '齐全',
+  not_applicable: '不适用',
+};
+
+/** 该项是否「要补」：required 且不是 present / not_applicable / legacy */
+export function isBlockingItem(item: { required?: boolean; state?: string } | null | undefined): boolean {
+  if (!item || item.required === false) return false;
+  const st = String(item.state || '');
+  return st === 'missing' || st === 'defective' || st === 'unverifiable';
+}
+
+export function inspectionMissingItems(items: unknown): InspectionMissingItem[] {
+  const arr = Array.isArray(items) ? items : [];
+  return arr
+    .filter((x: any) => isBlockingItem(x))
+    .map((x: any) => {
+      const kind = String(x.kind || '');
+      return {
+        kind,
+        label: String(x.label || kind || '未知必备件'),
+        state: String(x.state || ''),
+        message: String(x.message || ''),
+        sourceOfTruth: String(x.source_of_truth || ''),
+        why: INSPECTION_WHY[kind] || '该必备件不齐，成片无法确认可交付',
+        next: String(x.action || INSPECTION_NEXT[kind] || '请联系维护处理'),
+      };
+    });
+}
+
+/**
+ * 终检结果 → 页面视图。
+ * - blocked / incomplete → 不放行；
+ * - pass + legacy → **放行**，但主标签不说「通过」，改「通过（历史未检）」+ 灰蓝色；
+ * - pass → 通过；
+ * - 结果缺失（接口失败 / 未拿到）→ 按 incomplete 保守处理（不放行）。
+ */
+export function inspectionView(insp: {
+  status?: string; legacy?: boolean; items?: unknown; checked_at?: string;
+} | null | undefined): InspectionView {
+  const status = String(insp?.status || '') as InspectionStatus;
+  const known = status === 'blocked' || status === 'incomplete' || status === 'pass';
+  const legacy = insp?.legacy === true;
+  // ⚠ 两层分开存：blockers 只放「缺件/无法确认」，defects 只放「阻断」。
+  // 混在一起会把 blocked 说成「成片缺件」——正是 78/84 那类被误标的毛病。
+  const all = inspectionMissingItems(insp?.items);
+  const defects = all.filter(b => b.state === 'defective');
+  const blockers = all.filter(b => b.state !== 'defective');
+  const checkedAt = String(insp?.checked_at || '');
+  if (!known) {
+    return {
+      status: 'incomplete', legacy: false, qc: 'incomplete',
+      label: '未齐件', tone: 'warn',
+      hint: '没有拿到终检结果（接口失败或尚未核验），按「未齐件」处理，暂不放行',
+      canDownload: false, blockers: [], defects: [], checkedAt,
+    };
+  }
+  if (status === 'blocked') {
+    return {
+      status: 'blocked', legacy, qc: 'blocked',
+      label: '有阻断', tone: 'bad',
+      hint: '质检发现客观缺陷（画面损坏/不合格），修好之前不放行',
+      canDownload: false, blockers, defects, checkedAt,
+    };
+  }
+  if (status === 'incomplete') {
+    return {
+      status: 'incomplete', legacy, qc: 'incomplete',
+      label: '未齐件', tone: 'warn',
+      hint: '必备件不齐或无法确认，补齐之前不放行',
+      canDownload: false, blockers, defects, checkedAt,
+    };
+  }
+  // pass
+  if (legacy) {
+    return {
+      status: 'pass', legacy: true, qc: 'pass',
+      label: '通过（历史未检）', tone: 'neutral',
+      hint: '旧片没有质检报告/清单，按历史口径放行；这不等于质检通过，画面质量未经核验',
+      canDownload: true, blockers, defects, checkedAt,
+    };
+  }
+  return {
+    status: 'pass', legacy: false, qc: 'pass',
+    label: '通过', tone: 'ok',
+    hint: '必备件齐全、质检无阻断',
+    canDownload: true, blockers, defects, checkedAt,
+  };
+}
+
+/** 「重新核验」能不能真的解决问题：只有它不生成报告，得如实说明 */
+export const REINSPECT_LABEL = '重新核验';
+export const REINSPECT_HINT = '重新核验只重新检查现有产物，不会生成质检报告；缺件仍会缺件';
+export const REINSPECT_DONE = '已重新核验，结果已刷新';
+export const NO_REINSPECT_API_TEXT = '请联系维护补跑质检';
 
 export function sourceLabelOf(source: string): { label: string; tone: Tone } {
   if (source === 'human') return { label: '人工', tone: 'cold' };

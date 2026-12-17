@@ -1,5 +1,7 @@
 // Thin fetch wrappers. In static export mode we call backend same origin (/api).
 
+import type { DemandMapResp } from './demandMap';
+
 const BASE = '';
 const TOKEN_KEY = 'novel_tts_token';
 const TOKEN_EXP_KEY = 'novel_tts_token_exp';
@@ -1162,6 +1164,12 @@ export const api = {
   },
   /** W278：顶栏计数专用只读接口（后端未上线时 404/405，调用方降级到列表前 100 条） */
   inspirationStats: () => _fetch<InspirationStatsResp>('/api/inspirations/stats'),
+  /**
+   * W303：需求地图（候选空槽）。契约形状见 lib/demandMap.ts 顶部注释。
+   * 后端未上线时返回 404，调用方据此降级为「接口未就绪」，绝不能拿本地估算顶上。
+   */
+  demandMap: (days = 7) =>
+    _fetch<DemandMapResp>(`/api/demand-map?days=${encodeURIComponent(String(days))}`),
   /** W290：显式重查原创（unknown / unchecked）；409 / 429 按 status 与 Retry-After 处理。W291：150 秒超时 + 可取消 */
   inspirationRecheck: (id: number | string, opts?: { signal?: AbortSignal; timeoutMs?: number }) => _inspirationRecheck(id, opts),
   // 当前生成状态（含运行中 run 的阶段/进度、熔断信息）
@@ -1335,6 +1343,27 @@ export const api = {
     if (!url) throw new Error('下载票据响应缺少 url');
     return url;
   },
+  /**
+   * W304 旧接口：当前成片的 qa_report（历史无报告返回 `{status:'missing', report:null}`，不是 404）。
+   * ⚠ 下载闸门不用它，用 `dramaInspection`（同一份 `completeness.inspect_episode` 结果）。
+   */
+  dramaQaReport: (epId: string) =>
+    _fetch<{ status: 'ok' | 'missing'; report: Record<string, any> | null }>(
+      `/api/drama/episodes/${encodeURIComponent(epId)}/qa-report`),
+  /**
+   * W304：单集终检（9 项必备件逐项状态）——**与下载闸门同源**（`completeness.inspect_episode`）。
+   * `status`: blocked（任一 defective）| incomplete（任一 missing / unverifiable）| pass；
+   * `legacy: true` = 旧片缺 qa_report/manifest → 闸门放行并标「历史未检」（不等于通过）；
+   * `items[]`: {kind,label,required,state,reason,message,source_of_truth,evidence,action}
+   */
+  dramaInspection: (epId: string, variant?: 'full' | 'storyboard') =>
+    _fetch<DramaInspection>(
+      `/api/drama/episodes/${encodeURIComponent(epId)}/inspection${variant ? `?variant=${variant}` : ''}`),
+  /** W304：主动重检（后端注明「免费、无副作用」，结果与 GET inspection 相同；**不会生成报告**） */
+  dramaInspect: (epId: string, variant?: 'full' | 'storyboard') =>
+    _fetch<DramaInspection>(
+      `/api/drama/episodes/${encodeURIComponent(epId)}/inspect${variant ? `?variant=${variant}` : ''}`,
+      { method: 'POST' }),
   // 成片内联预览：同一个 download 接口取字节转 Blob URL，交给 <video> 播放
   dramaPreviewUrl: (epId: string, variant: 'storyboard' | 'full') =>
     fetchMediaObjectUrl(`/api/drama/episodes/${encodeURIComponent(epId)}/download?variant=${variant}`),
@@ -2239,7 +2268,9 @@ export type DramaStage = 'outline' | 'script' | 'assets' | 'shots' | 'tts' | 'vi
 export type DramaProjectStatus = 'draft' | 'in_production' | 'ready' | 'exported' | 'blocked';
 export type DramaEpisodeStatus =
   | 'draft' | 'scripted' | 'assets_ready' | 'shots_ready' | 'voiced'
-  | 'video_ready' | 'composed' | 'exported' | 'failed';
+  | 'video_ready' | 'composed' | 'exported' | 'failed'
+  /* W305：质检三态里的 incomplete（缺件）——后端 qa_state.status 会透出，兜底映射必须给中文 */
+  | 'incomplete';
 export type DramaVideoStatus = 'pending_model' | 'partial' | 'ready' | 'skipped';
 export type DramaShotStatus = 'pending' | 'ready' | 'failed' | 'stale';
 
@@ -2309,6 +2340,16 @@ export interface DramaEpisodeBrief {
   stalled_at_episode?: string | null;
   /** 没有失败为 null；失败时含 phase / reason / since */
   failure?: { phase?: string | null; reason?: string | null; since?: string | null } | null;
+  /**
+   * W304：三态完备性（incomplete | blocked | unknown | pass）+ 缺件清单。
+   * 缺件清单项：{kind, label?, expected, actual, source_of_truth, level?, message?}
+   */
+  qa_state?: {
+    status?: string | null;
+    missing_items?: Array<Record<string, any>> | null;
+    report_id?: string | null;
+    has_report?: boolean | null;
+  } | null;
   /** running/paused/partial_failed 时必填；not_started/ready 可空 */
   cursor?: {
     phase?: string | null;
@@ -2336,6 +2377,11 @@ export interface DramaEpisode {
   script_json?: Record<string, any> | null;
   /** ⑤ 分场正文（scene_no / scene_asset_id / time / characters / content） */
   scenes_json?: DramaScene[] | null;
+  /**
+   * W304：分镜生成时的快照（declared_shots / expected_shots）——「应有 N 镜」的真值来源。
+   * 只读；缺失（旧数据）时不能凭空判「应有」。
+   */
+  scenes_snapshot?: { declared_shots?: number | null; expected_shots?: number | null; [k: string]: any } | null;
 }
 
 /** ⑤ 分场正文单场 */
@@ -2352,6 +2398,39 @@ export interface DramaLine {
   speaker_asset_id: number;
   text: string;
   emotion?: string;
+}
+
+/** 终检单项：state 六值（present / missing / defective / unverifiable / not_applicable / legacy） */
+export type DramaInspectionState =
+  | 'present' | 'missing' | 'defective' | 'unverifiable' | 'not_applicable' | 'legacy';
+
+export interface DramaInspectionItem {
+  kind: string;
+  label: string;
+  required: boolean;
+  state: DramaInspectionState | string;
+  reason: string;
+  message: string;
+  source_of_truth: string;
+  evidence: Record<string, any>;
+  /** 后端可回填的下一步动作文案（当前多为空，前端按 kind 兜底） */
+  action?: string;
+}
+
+/** GET /episodes/{id}/inspection（与下载闸门同源） */
+export interface DramaInspection {
+  episode_id: string;
+  variant: 'full' | 'storyboard';
+  status: 'blocked' | 'incomplete' | 'pass';
+  counts: Record<string, number>;
+  items: DramaInspectionItem[];
+  warnings: Array<Record<string, any>>;
+  /** 旧片缺 qa_report/manifest → 闸门放行，响应头标「历史未检」 */
+  legacy: boolean;
+  checked_at: string;
+  checker_version?: string;
+  storage?: string;
+  audio_mode?: string;
 }
 
 export interface DramaShot {

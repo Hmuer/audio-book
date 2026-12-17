@@ -65,6 +65,8 @@ def episode_brief(ep, ctx: "EpisodeBriefContext | None" = None) -> dict:
         "failure": _failure_view(ctx),
         "cursor": _cursor_view(ctx),
         "comparable_ratio": _comparable_ratio(ep, ctx),
+        # W304：三态完备性（incomplete/blocked/unknown/pass）+ 缺件清单；页面红条与列表标记用
+        "qa_state": _qa_state(ep, ctx),
     }
     return brief
 
@@ -94,6 +96,8 @@ class EpisodeBriefContext:
     qa_report: dict[str, dict] = field(default_factory=dict)
     volume_seq: dict[str, int] = field(default_factory=dict)
     project_status: str | None = None
+    #: W304：`{episode_id: 实际落库分镜行数}`，用于分镜解析对账（只读生成时快照）
+    shot_count: dict[str, int] = field(default_factory=dict)
 
 
 def _volume_index_of(ep, ctx: EpisodeBriefContext | None) -> int | None:
@@ -158,6 +162,65 @@ _MEDIA_TASK_STATE = {
 }
 
 
+def _qa_state(ep, ctx: EpisodeBriefContext | None) -> dict:
+    """W304：本集三态完备性（`incomplete|blocked|unknown|pass`）+ 缺件清单。
+
+    - 报告存在 → 取报告 `overall.status`；旧报告（无 status）由 `overall_status` 映射；
+    - 实时分镜解析对账（只看生成时快照 + 当前分镜行数）：发现问题 → `incomplete`
+      （缺件优先于 blocked）；不缺时保留报告状态；
+    - 没有报告 → `unknown`（不得当 pass）。
+    """
+    from . import completeness, qa_gates
+
+    qa = ctx.qa_report.get(ep.id) if ctx is not None else None
+    report_status: str | None = None
+    report_missing: list = []
+    report_id = None
+    if isinstance(qa, dict):
+        report_status = qa_gates.overall_status(qa.get("overall"))
+        overall = qa.get("overall") if isinstance(qa.get("overall"), dict) else {}
+        items = overall.get("missing_items")
+        if isinstance(items, list):
+            report_missing = [x for x in items if isinstance(x, dict)]
+        report_id = qa.get("report_id")
+    shot_count = None
+    if ctx is not None:
+        shot_count = int(ctx.shot_count.get(ep.id, 0) or 0)
+        # W304：未进入生产的纯壳集不标 incomplete（页面显示未开始），避免项目列表全红
+        if not completeness.episode_started(
+            scenes_json=getattr(ep, "scenes_json", None), shot_count=shot_count,
+            compose_key=getattr(ep, "compose_key", None),
+            status=getattr(ep, "status", None),
+        ):
+            return {"status": "unknown", "started": False, "missing_items": [],
+                    "report_id": None, "has_report": report_status is not None}
+    # 合并：实时对账项按 kind 覆盖报告里的同类项（分镜被删/改后不应继续报旧值）
+    merged: dict[str, dict] = {str(x.get("kind")): x for x in report_missing}
+    if shot_count is not None:
+        live = completeness.parse_missing_item(
+            getattr(ep, "scenes_json", None), shot_count,
+        )
+        if live is not None:
+            merged[str(live.get("kind"))] = live
+    missing = list(merged.values())
+    # 产品口径「先坏后缺」：报告 blocked（有阻断）优先于缺件
+    if report_status == "blocked":
+        status = "blocked"
+    elif report_status == "incomplete" or missing:
+        status = "incomplete"
+    elif report_status in ("pass", "unknown"):
+        status = report_status
+    else:
+        status = "unknown"
+    return {
+        "status": status,
+        "started": True,
+        "missing_items": missing,
+        "report_id": report_id,
+        "has_report": report_status is not None,
+    }
+
+
 def _media_state(ep, ctx: EpisodeBriefContext | None) -> str:
     """契约 §4 `media_state`；未知不是 ready。
 
@@ -170,7 +233,11 @@ def _media_state(ep, ctx: EpisodeBriefContext | None) -> str:
     - 其余（文本阶段/草稿）→ not_started。
     """
     qa = ctx.qa_report.get(ep.id) if ctx is not None else None
-    if isinstance(qa, dict) and bool((qa.get("overall") or {}).get("blocking")):
+    # W304：三态投影。缺件（incomplete）优先于 blocked；旧报告走 overall_status 兼容。
+    qa_status = _qa_state(ep, ctx).get("status") if ctx is not None else None
+    if qa_status == "incomplete":
+        return "incomplete"
+    if qa_status == "blocked":
         return "blocked"
     if ctx is not None and ctx.project_status == "blocked":
         return "blocked"
@@ -250,7 +317,10 @@ def _comparable_ratio(ep, ctx: EpisodeBriefContext | None) -> float | None:
     qa = ctx.qa_report.get(ep.id) if ctx is not None else None
     if not isinstance(qa, dict):
         return None
-    ratio = (qa.get("overall") or {}).get("comparable_ratio")
+    # W304：comparable_ratio 移到报告顶层；旧报告仍在 overall 里
+    ratio = qa.get("comparable_ratio")
+    if ratio is None:
+        ratio = (qa.get("overall") or {}).get("comparable_ratio")
     try:
         return None if ratio is None else float(ratio)
     except (TypeError, ValueError):
@@ -298,6 +368,18 @@ async def load_episode_brief_context(
         if str(task.status or "") == "queued" and task.episode_id in ctx.media_stage:
             continue
         ctx.media_stage[task.episode_id] = str(task.stage or "")
+
+    # W304：每集实际落库分镜行数（分镜解析对账用；只读计数，不加载行）
+    from ...db.models import DramaShot
+    from sqlalchemy import func as _func
+
+    shot_rows = (await session.execute(
+        select(DramaShot.episode_id, _func.count()).where(
+            DramaShot.drama_id == drama_id
+        ).group_by(DramaShot.episode_id)
+    )).all()
+    for _ep_id, _cnt in shot_rows:
+        ctx.shot_count[str(_ep_id)] = int(_cnt or 0)
 
     # 3) 当前 QA 报告：只认 compose_key 与集当前成片一致的报告（旧片不追溯）
     episodes = (await session.execute(

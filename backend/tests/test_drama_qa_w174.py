@@ -69,7 +69,9 @@ async def test_build_qa_report_g3_ok_block_and_unknown(monkeypatch):
     g3 = next(g for g in report["gates"] if g["id"] == "G3")
     assert g3["level"] == "ok"
     assert g3["metric"] == "av_duration_delta_seconds"
-    assert report["overall"]["blocking"] is False
+    # W304：overall = {status, missing_items}；comparable_ratio 在顶层
+    assert report["overall"]["status"] == "pass"
+    assert report["overall"]["missing_items"] == []
     assert report["comparable_ratio"] is None
 
     monkeypatch.setattr(postcheck, "probe_av_spec",
@@ -77,7 +79,7 @@ async def test_build_qa_report_g3_ok_block_and_unknown(monkeypatch):
     blocked = postcheck.build_qa_report(
         video="/tmp/none.mp4", episode_id="ep1", compose_key="k/ep.mp4",
     )
-    assert blocked["overall"]["blocking"] is True
+    assert blocked["overall"]["status"] == "blocked"
 
     monkeypatch.setattr(postcheck, "probe_av_spec", lambda _p: None)
     unknown = postcheck.build_qa_report(
@@ -86,7 +88,8 @@ async def test_build_qa_report_g3_ok_block_and_unknown(monkeypatch):
     g3 = next(g for g in unknown["gates"] if g["id"] == "G3")
     assert g3["level"] == "unknown"
     assert g3["error_kind"]
-    assert unknown["overall"]["blocking"] is True, "G3 unknown 契约写死 blocking"
+    # G3 unknown 按契约写死 blocking → W304 的三态里是 blocked
+    assert unknown["overall"]["status"] == "blocked"
 
 
 @pytest.mark.asyncio
@@ -100,7 +103,7 @@ async def test_g1_warn_never_blocks(monkeypatch):
     )
     g1 = next(g for g in report["gates"] if g["id"] == "G1")
     assert g1["level"] in ("warn", "unknown")
-    assert report["overall"]["blocking"] is False, "P0 的 G1 只 L1，绝不 block"
+    assert report["overall"]["status"] in ("pass", "unknown"), "P0 的 G1 只 L1，绝不 block"
 
 
 @pytest.mark.asyncio
@@ -151,8 +154,18 @@ async def test_write_sidecar_and_attach_to_compose_task(
 async def test_download_gate_only_blocks_current_blocking_report(
     _isolate_data_dir, db_session, admin_token,
 ):
-    key = "drama/d_qa/compose/ep_qa_full.mp4"
-    ep = await _seed(db_session, compose_key=key)
+    from backend.tests.media_fixtures import seed_ready_episode, write_local_compose
+
+    ep = await _seed(db_session, compose_key=None)
+    # W304：完整版下载要求分镜/每镜视频/成片/字幕都可核验
+    await seed_ready_episode(db_session, drama_id="d_qa", ep_id=ep.id, count=1,
+                             images=True, videos=True, dialogue=False)
+    write_local_compose("d_qa", ep.id, "full")
+    key = f"drama/d_qa/compose/ep{ep.id[:8]}_full.mp4"
+    async with get_session_factory()() as s:
+        row = await s.get(DramaEpisode, ep.id)
+        row.compose_key = key
+        await s.commit()
     report = {
         "schema_version": "drama-qa/v1", "report_id": "qa_block", "episode_id": ep.id,
         "created_at": "2026-12-15T00:00:00Z",
@@ -160,7 +173,7 @@ async def test_download_gate_only_blocks_current_blocking_report(
         "gates": [{"id": "G3", "level": "block", "metric": "av_duration_delta_seconds",
                    "measured": {"reasons": ["av_delta_block"]},
                    "error_kind": None, "threshold": {}, "evidence_path": "x"}],
-        "overall": {"blocking": True, "unknown": False, "comparable_ratio": None},
+        "overall": {"status": "blocked", "missing_items": []},
     }
     task = DramaGenerationTask(
         id="drama_task_qa2", drama_id=ep.drama_id, episode_id=ep.id,
@@ -177,8 +190,9 @@ async def test_download_gate_only_blocks_current_blocking_report(
         assert r.status_code == 409, r.text
         detail = r.json()["detail"]
         assert detail["code"] == "DRAMA_QA_BLOCKED"
-        assert detail["report_id"] == "qa_block"
-        assert "av_delta_block" in detail["message"]
+        assert detail["status"] == "blocked"
+        assert any(x["kind"] == "qa_report" and x["state"] == "defective"
+                   for x in detail["items"])
 
         # 只读接口：当前报告存在
         r2 = await c.get(f"/api/drama/episodes/{ep.id}/qa-report")
@@ -186,10 +200,11 @@ async def test_download_gate_only_blocks_current_blocking_report(
         assert r2.json()["status"] == "ok"
         assert r2.json()["report"]["report_id"] == "qa_block"
 
-        # 换成新 compose_key：旧阻断报告不得误拦新成片
+        # 换成新 compose_key：旧阻断报告不得误拦新成片；本集在切点前（2026-12-17 创建），
+        # 无报告按 legacy「历史未检」放行（切点后的新片才会判 incomplete）
         async with get_session_factory()() as s:
             row = await s.get(DramaEpisode, ep.id)
-            row.compose_key = "drama/d_qa/compose/newer_full.mp4"
+            row.compose_key = f"drama/d_qa/compose/ep{ep.id[:8]}_full_v2.mp4"
             await s.commit()
         r3 = await c.post(f"/api/drama/episodes/{ep.id}/download-ticket",
                           params={"variant": "full"})
@@ -199,11 +214,31 @@ async def test_download_gate_only_blocks_current_blocking_report(
 
 
 @pytest.mark.asyncio
-async def test_download_without_report_passes(_isolate_data_dir, db_session, admin_token):
+async def test_download_without_report_new_episode_is_incomplete(
+    _isolate_data_dir, db_session, admin_token, monkeypatch,
+):
+    """W304：新片没有 qa_report → incomplete；历史未检只适用于切点前的旧片。"""
+    from backend.tests.media_fixtures import seed_ready_episode, write_local_compose
+
     ep = await _seed(db_session, compose_key=None)
+    await seed_ready_episode(db_session, drama_id="d_qa", ep_id=ep.id, count=1,
+                             images=True, videos=True, dialogue=False)
+    write_local_compose("d_qa", ep.id, "full")
+    # 切点之后的新片：没有 qa_report 必须判 incomplete（切点前旧片才走 legacy）。
+    # 当前时钟还在 2026-12-17，把切点前移到 2026-12-17 00:00 让本用例确定性地落在「切点后」。
+    from backend.app.services.drama import completeness as _completeness
+    from datetime import datetime as _dt
+
+    monkeypatch.setattr(_completeness, "LEGACY_CUTOFF", _dt(2026, 12, 17, tzinfo=UTC))
+    async with get_session_factory()() as s:
+        row = await s.get(DramaEpisode, ep.id)
+        row.created_at = datetime(2026, 12, 19)
+        row.updated_at = datetime(2026, 12, 19)
+        await s.commit()
     async with _client(admin_token) as c:
         r = await c.post(f"/api/drama/episodes/{ep.id}/download-ticket",
                          params={"variant": "full"})
-        assert r.status_code == 200, "历史无报告必须放行（旧片不追溯）"
+        assert r.status_code == 409, r.text
+        assert r.json()["detail"]["code"] == "DRAMA_QA_INCOMPLETE"
         r2 = await c.get(f"/api/drama/episodes/{ep.id}/qa-report")
         assert r2.status_code == 200 and r2.json()["status"] == "missing"

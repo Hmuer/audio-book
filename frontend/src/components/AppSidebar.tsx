@@ -30,6 +30,8 @@ type Module = {
 // 「灵感」是创作起点（选题 → 小说/漫剧），放在 AI小说创作 之前。
 const MODULES: Module[] = [
   { key: 'inspiration', label: '灵感',       icon: 'sparkles', href: '#/inspiration' },
+  // W303：需求地图挂在灵感之后（同一决策链：先看哪里缺，再生成选题）
+  { key: 'demand-map',  label: '需求地图',   icon: 'map',      href: '#/demand-map' },
   { key: 'novel',      label: 'AI小说创作', icon: 'pen',     href: '#/novel' },
   { key: 'audiobooks', label: 'AI有声书',   icon: 'speaker', href: '#/audiobooks' },
   { key: 'comic',      label: 'AI漫剧',     icon: 'palette', href: '#/drama' },
@@ -48,7 +50,7 @@ const SETTINGS_ITEM: MenuItem = {
 // 所有拥有独立菜单项的路径（去掉 # 前缀）。
 // 用于消歧：currentPath 精确命中其中某项时，仅有那一项激活。
 const EXACT_NAV_PATHS: Set<string> = new Set<string>(
-  [SETTINGS_ITEM.href, VOICES_ITEM.href, '#/daily', '#/audiobooks', '#/novel', '#/inspiration', '#/drama']
+  [SETTINGS_ITEM.href, VOICES_ITEM.href, '#/daily', '#/audiobooks', '#/novel', '#/inspiration', '#/drama', '#/demand-map']
     .map(h => h.replace(/^#/, ''))
 );
 
@@ -461,6 +463,9 @@ function MenuIcon({ name, size = 16, className = '' }: { name: string; size?: nu
       return (<svg {...common}><circle cx="13.5" cy="6.5" r="1.5"/><circle cx="17.5" cy="10.5" r="1.5"/><circle cx="8.5" cy="7.5" r="1.5"/><circle cx="6.5" cy="12.5" r="1.5"/><path d="M12 22a10 10 0 110-20 8 8 0 015.3 14A4 4 0 0015 22h-3z"/></svg>);
     case 'cog':
       return (<svg {...common}><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 00.3 1.8l.1.1a2 2 0 11-2.8 2.8l-.1-.1a1.7 1.7 0 00-1.8-.3 1.7 1.7 0 00-1 1.5V21a2 2 0 01-4 0v-.1A1.7 1.7 0 009 19.4a1.7 1.7 0 00-1.8.3l-.1.1a2 2 0 11-2.8-2.8l.1-.1a1.7 1.7 0 00.3-1.8 1.7 1.7 0 00-1.5-1H3a2 2 0 010-4h.1A1.7 1.7 0 004.6 9a1.7 1.7 0 00-.3-1.8l-.1-.1a2 2 0 112.8-2.8l.1.1a1.7 1.7 0 001.8.3H9a1.7 1.7 0 001-1.5V3a2 2 0 014 0v.1a1.7 1.7 0 001 1.5 1.7 1.7 0 001.8-.3l.1-.1a2 2 0 112.8 2.8l-.1.1a1.7 1.7 0 00-.3 1.8V9a1.7 1.7 0 001.5 1H21a2 2 0 010 4h-.1a1.7 1.7 0 00-1.5 1z"/></svg>);
+    case 'map':
+      // 需求地图：九宫格热力（外框 + 四格色块，线性无 emoji）
+      return (<svg {...common}><rect x="3.5" y="3.5" width="17" height="17" rx="2"/><rect x="7" y="7" width="4" height="4" fill="currentColor" stroke="none"/><rect x="13" y="7" width="4" height="4" fill="currentColor" stroke="none" opacity="0.55"/><rect x="7" y="13" width="4" height="4" fill="currentColor" stroke="none" opacity="0.55"/><rect x="13" y="13" width="4" height="4" fill="currentColor" stroke="none" opacity="0.25"/></svg>);
     case 'lock':
       return (<svg {...common}><rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 018 0v4"/></svg>);
     case 'logout':

@@ -450,7 +450,7 @@ def _qa_scene_descs(shots) -> list[str]:
 async def _write_qa_report(
     *, drama_id: str, episode_id: str, out: Path, pairs: list, meta: list,
     cue_bases: dict, shots: list, shot_segments: dict | None = None,
-    alignment: dict | None = None,
+    alignment: dict | None = None, variant: str = "full",
 ) -> dict | None:
     """W174-B/W175：G1+G2+G3+G5 报告 → sidecar + compose 任务 progress。
 
@@ -459,6 +459,30 @@ async def _write_qa_report(
     """
     qa_key = f"drama/{drama_id}/compose/{out.name}"
     try:
+        # W304：缺件清单（三态优先于一切）。只看本集字段 + 本地产物/远端对象，不读当前脚本。
+        from ...db.models import DramaEpisode
+        from ...db.session import get_session_factory
+        from . import completeness, scenes as scenes_mod
+
+        async with get_session_factory()() as _s:
+            _ep = await _s.get(DramaEpisode, episode_id)
+            _scenes_raw = getattr(_ep, "scenes_json", None) if _ep is not None else None
+            _compose_key = getattr(_ep, "compose_key", None) if _ep is not None else None
+        _snapshot = scenes_mod.load_snapshot(_scenes_raw) or None
+        _ep_stub = type("_EpStub", (), {
+            "id": episode_id, "scenes_json": _scenes_raw,
+            "compose_key": _compose_key,
+            "script_json": getattr(_ep, "script_json", None) if _ep is not None else None,
+            "created_at": getattr(_ep, "created_at", None) if _ep is not None else None,
+            "updated_at": getattr(_ep, "updated_at", None) if _ep is not None else None,
+        })()
+        # W304：完整核验（9 项必备件，按产品口径「先坏后缺」）；合成时 qa_report 记为 present
+        inspection = await completeness.inspect_episode(
+            drama_id=drama_id, episode=_ep_stub, shots=shots, variant=variant,
+            composing=True,
+        )
+        missing_items = [x for x in inspection["items"]
+                         if x["state"] in ("missing", "unverifiable")]
         qa_cues, qa_segments, qa_shot_bases, qa_asr_error = await _qa_gate_inputs(
             pairs, meta, cue_bases, shot_segments=shot_segments,
         )
@@ -477,6 +501,8 @@ async def _write_qa_report(
             line_texts=_qa_line_texts(shots), scene_descs=_qa_scene_descs(shots),
             g5=True, frame_stats=frame_stats, freeze_spans=freeze_spans,
             g5_error=freeze_error,
+            missing_items=missing_items, shots_snapshot=_snapshot,
+            inspection=inspection,
         )
         postcheck.write_qa_report(out, report)
         # W184：对齐摘要与 qa_report 同一事务写进 compose 任务进度（合并式，不覆盖）
@@ -599,6 +625,7 @@ async def compose_storyboard_mp4(
         drama_id=drama_id, episode_id=episode_id, out=out, pairs=pairs,
         meta=meta, cue_bases=cue_bases, shots=shots,
         shot_segments=align_info.get("segments"), alignment=align_info,
+        variant=variant,
     )
 
     _finalize_compose(out, drama_id, episode_id, variant, aspect_ratio, shots,
@@ -1333,6 +1360,7 @@ async def compose_video_mp4(
         drama_id=drama_id, episode_id=episode_id, out=out, pairs=pairs,
         meta=meta, cue_bases=cue_bases, shots=shots,
         shot_segments=align_info.get("segments"), alignment=align_info,
+        variant=variant,
     )
 
     _finalize_compose(out, drama_id, episode_id, variant, aspect_ratio, shots,

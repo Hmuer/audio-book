@@ -12,7 +12,11 @@
 
 1. 「一键创建漫剧」不再是只建壳：建完项目会**自动**按 `resume` 提交一次 `season_text`，把全季大纲/卷纲/集纲/每集剧本跑完（`backend/app/api/inspiration_routes.py:865-885`、`:1003-1007`）。
 2. `season_text` 是**独立任务类型**，不是九阶段之一；它的进度存在 `progress_json.season_text` 里的游标对象，重启后按数据库产物**跳读**，已提交单元不重跑（`backend/app/services/drama/season_text.py:460-503`）。
-3. 下载闸门只看**当前成片**对应的 `qa_report.overall.blocking`；没有报告就放行（`backend/app/api/drama_routes.py:1203-1250`）。
+3. 终检三态（W304，产品口径 `docs/drama-quality/incomplete-spec-20261217.md`）：`pass / incomplete / blocked`，
+   **判定顺序「先坏后缺」**；必备件 9 项（剧本/分镜解析/分镜图/每镜视频/音轨/成片/字幕/质检报告/归档对账），
+   按 variant 与音频模式决定适用性。下载闸门：`blocked` / `incomplete` → 409；`pass` 放行，
+   旧片缺 qa_report/manifest 记 `legacy`（历史未检）→ **放行**并带 `X-Drama-Inspection` / `X-Drama-Legacy` 响应头。
+   核验入口 `GET/POST /api/drama/episodes/{id}/inspection`；实现 `backend/app/services/drama/completeness.py`。
 
 **速查**
 
@@ -231,19 +235,37 @@ $PY "$R" state                                   # 重启后：status=success、
 
 `level` 四态：`ok / warn / block / unknown`（`qa_gates.py:52-55`）。unknown 必须带 `error_kind`，且 `measured=null`（`:119-133` 强制校验）。
 
-**`overall` 的聚合规则（写死，`qa_gates.py:666-686`）**
+**`overall` 的聚合规则（W304 起：`{status, missing_items}`，`qa_gates.py:702-740`）**
 
-- `blocking` = 任一**实际执行**的闸门 `level=block`；**例外：G3 为 unknown 时 `blocking=true`**（音画时长无从证明）；
-- G1/G2/G5 的 unknown **一律不阻断**（`_UNKNOWN_BLOCKS`，`:58-60`）；
-- `unknown` = 任一闸门 unknown；
-- `comparable_ratio` **只认 G1**，按 cue 数加权，无分母为 `null`（不写 0）。
+`status` 三态（产品口径 2026-12-17 定稿），**判定顺序「先坏后缺」**：
+
+| 优先级 | status | 条件 |
+|---|---|---|
+| 1 | `blocked` | 任一适用必备件 `defective`（文件在但坏了/解不开）**或**闸门 `level=block`（G3 unknown 按 blocked） |
+| 2 | `incomplete` | 无 defective，但有 `missing`（缺件）或 `unverifiable`（无法确认，原因 `verify_error`） |
+| 3 | `pass` | 适用项全部 present，或 `not_applicable` / `legacy`（历史未检不判缺件） |
+
+- 必备件 9 项（`completeness.KIND_LABELS`）：`script / shot_parse / shot_image / shot_video / audio_track /
+  final_video / subtitle / qa_report / archive`；单项状态 `present | missing | defective | unverifiable |
+  not_applicable | legacy`，每项形状 `{kind, label, required, state, reason, message, source_of_truth, evidence, action}`。
+- 适用性由 variant 与音频模式推导：`shot_video` 仅 full；full 不要求 `shot_image`；无台词时 `subtitle/audio_track`
+  为 `not_applicable`；`video_only + storyboard` 的 `audio_track` 不适用；`archive` 仅 s3。
+- **存储模式分叉**：本地模式（`local`）看**文件可解码**（ffprobe）——`key` 为空**不是**缺件；s3 看
+  `key + 本地缓存 + manifest` 对账（DB key 空 = `archive` 的 `not_archived`；对象缺失/大小不符 → incomplete；
+  HEAD 失败 → `unverifiable`）。**`image_qa_json` 为空不会卡下载**（它不是必备件）。
+- **老片**：切点（`completeness.LEGACY_CUTOFF`，暂按 2026-12-17 00:00 UTC，待运维定）前完成的成片缺
+  `qa_report`/`archive` manifest 判 `legacy`，不判 incomplete；下载放行并标「历史未检」。
+- `comparable_ratio` 在**报告顶层**（只认 G1，按 cue 数加权）；`overall` 只含 `{status, missing_items}`。
+  旧报告（W304 之前 `{blocking, unknown, comparable_ratio}`）读取走 `overall_status()` 兼容映射。
+- **分镜解析 0 条**：`shot_parse` 为 `missing`（有剧本没拆出分镜）→ incomplete；
+  声明镜数 > 落库数是**告警**（`warnings`），不判缺件（只读生成时快照，不读当前脚本）。
 
 ### 3.2 L1 与 L0 的区别
 
 | | L1（P0 现网） | L0（未启用） |
 |---|---|---|
 | 触发 | 单 cue 偏差 > **1.5s** | 单 cue 偏差 > **3.0s** 且 `comparable_ratio ≥ 0.8` |
-| 后果 | 记 `warn`，`overall.blocking=false`，**放行** | 记 `block`，`overall.blocking=true` |
+| 后果 | 记 `warn`，`overall.status` 保持 pass/unknown，**放行** | 记 `block`，`overall.status=blocked`（无缺件时） |
 | 开关 | 默认（`allow_block=False`） | `gate_g1_subtitle_drift(allow_block=True)` 显式开启（`qa_gates.py:343-349`） |
 | 现状 | 已接线、观测中 | **未启用**；`build_qa_report` 不传 `allow_block`（`postcheck.py:621-625`） |
 
@@ -269,6 +291,9 @@ $PY "$R" state                                   # 重启后：status=success、
   "compose_key": "drama/<drama_id>/compose/<name>.mp4",
   "media_sha256": "9a1f…",
   "comparable_ratio": 0.8,
+  "shots_snapshot": {"expected_shots": 8, "declared_shots": 8,
+                     "declared_by_scene": {"1-1": 3, "1-2": 5},
+                     "scripts_version": "p0-none", "shot_profile_version": "p0-none"},
   "gates": [ { "id": "G1", "level": "warn", "metric": "shot_monotonic_v1",
                "threshold": {"warn_ms":1500,"block_ms":3000,"block_min_comparable_ratio":0.8},
                "measured": {"eligible_cue_count":5,"comparable_cue_count":4,
@@ -276,7 +301,19 @@ $PY "$R" state                                   # 重启后：status=success、
                             "p95_deviation_ms":1800,"warn_cue_count":1,
                             "block_cue_count":0,"unmatched_cue_count":1,"comparable_ratio":0.8},
                "evidence_path": "…/ep.qa.json", "error_kind": null } ],
-  "overall": { "blocking": false, "unknown": false, "comparable_ratio": 0.8 }
+  "overall": { "status": "pass", "missing_items": [] }
+}
+```
+
+缺件时（例）：
+
+```json
+"overall": {
+  "status": "incomplete",
+  "missing_items": [
+    {"kind": "shot_video", "label": "每镜视频段", "expected": 8, "actual": 6,
+     "source_of_truth": "完整版每镜视频段（本地：video_path 文件存在且状态 ready；远端：video_key/manifest + 对象存在）"}
+  ]
 }
 ```
 
@@ -325,10 +362,14 @@ $PY "$R" state                                   # 重启后：status=success、
 取 ep.compose_key（当前成片）
   → 在 stage='compose' 的任务里倒序找 progress_json.qa_report
   → 只认 report.compose_key == ep.compose_key 的那份（旧片报告不追溯）
-  → 该报告 overall.blocking == true ? 409 : 放行
+  → inspect_episode(variant, report)：9 项必备件「先坏后缺」
+  → blocked（defective / QA blocking）→ 409 DRAMA_QA_BLOCKED
+  → incomplete（缺件 / 无法确认）→ 409 DRAMA_QA_INCOMPLETE
+  → pass → 放行（有 legacy 项 → 响应头 X-Drama-Legacy: 1，写「历史未检」）
 ```
 
-实现：`_current_qa_report()`（`drama_routes.py:1203-1226`）、`_raise_if_qa_blocked()`（`:1242-1250`）。
+实现：`_current_qa_report()`（`drama_routes.py:1602`）、`_inspect_for_download()`（`:1641`）、
+`_raise_if_qa_blocked()`（`:1653`）、`_apply_inspection_header()`（`:1689`）。
 
 **两条下载路径都检查**：
 
@@ -365,11 +406,15 @@ curl -s -X POST -b cookie.txt \
 
 | 情况 | 结果 | 依据 |
 |---|---|---|
-| 无 `ep.compose_key` | 放行（历史未合成） | `drama_routes.py:1208-1210` |
-| 有 `compose_key` 但库里没有对应报告 | 放行，显示「历史未检」 | `:1224` |
-| 报告 `compose_key` 与当前成片不一致 | 视为无报告，放行 | `:1222-1224` |
-| 当前报告 `overall.blocking=false` | 放行 | `:1245-1247` |
-| 当前报告 `overall.blocking=true` | **409 `DRAMA_QA_BLOCKED`** | 同上 |
+| 有任何适用项 `defective`（成片损坏 / 行坏 / QA blocking） | **409 `DRAMA_QA_BLOCKED`**（带 `items`） | `drama_routes.py:1653` |
+| 缺件（`missing`/`unverifiable`） | **409 `DRAMA_QA_INCOMPLETE`**（带 `items`/`missing_items`） | 同上 |
+| `pass` + `legacy`（切点前旧片缺 qa_report/manifest） | **放行**，响应头 `X-Drama-Legacy: 1`（历史未检） | `:1689` |
+| `pass` | 放行（`X-Drama-Inspection: pass`） | `:1689` |
+
+**页面提示出口（仅页面，不发 webhook）**：`episode_brief` 带 `qa_state`（`{status, missing_items, report_id, has_report}`）与
+`media_state`（`incomplete`/`blocked` 等）；单集完整清单走 `GET /api/drama/episodes/{id}/inspection`
+（`POST .../inspect` 免费重检）；项目列表与详情带 `qa_flags`（`{incomplete, blocked, unknown, pass, attention}`），
+`attention=true` 即有 incomplete/blocked 的集 → 项目列表红点 / 项目页红条。
 
 ---
 

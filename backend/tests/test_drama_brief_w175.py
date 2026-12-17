@@ -433,8 +433,9 @@ def test_build_qa_report_includes_g2_and_g5(monkeypatch):
     assert g2["level"] == "ok", g2
     g5 = next(g for g in report["gates"] if g["id"] == "G5")
     assert g5["level"] == "ok"
-    assert report["overall"]["blocking"] is False
-    assert report["overall"]["unknown"] is False
+    # W304：overall 变为 {status, missing_items}
+    assert report["overall"]["status"] == "pass"
+    assert report["overall"]["missing_items"] == []
 
 
 def test_g2_warn_and_g5_unknown_never_block(monkeypatch):
@@ -455,8 +456,8 @@ def test_g2_warn_and_g5_unknown_never_block(monkeypatch):
     g5 = next(g for g in report["gates"] if g["id"] == "G5")
     assert g2["level"] == "warn"
     assert g5["level"] == "unknown"
-    assert report["overall"]["blocking"] is False, "G2/G5 只 L1 观测，绝不阻断"
-    assert report["overall"]["unknown"] is True
+    # W304：G2/G5 只 L1 观测，绝不 blocked；G5 unknown → status=unknown
+    assert report["overall"]["status"] == "unknown"
 
 
 def test_qa_line_inputs_from_shots():
@@ -489,7 +490,7 @@ def test_detect_freezes_closes_tail_span(monkeypatch):
     )
     g5 = next(g for g in report["gates"] if g["id"] == "G5")
     assert g5["level"] == "warn"
-    assert report["overall"]["blocking"] is False, "G5 只观测（L1），不阻断"
+    assert report["overall"]["status"] == "pass", "G5 只观测（L1），不阻断"
 
 
 def test_report_gates_are_contract_clean(monkeypatch):
@@ -509,8 +510,7 @@ def test_report_gates_are_contract_clean(monkeypatch):
                              "evidence_path", "error_kind"}
     g1 = next(g for g in report["gates"] if g["id"] == "G1")
     assert g1["level"] == "unknown" and g1["error_kind"] == "low_comparability"
-    assert report["overall"]["unknown"] is True
-    assert report["overall"]["blocking"] is False, "G1 低可比只放行，不阻断"
+    assert report["overall"]["status"] == "unknown", "G1 低可比只记 unknown，不 blocked"
 
 
 def test_report_drops_g1_when_no_eligible_cue(monkeypatch):
@@ -522,4 +522,4 @@ def test_report_drops_g1_when_no_eligible_cue(monkeypatch):
     )
     assert "G1" not in [g["id"] for g in report["gates"]]
     assert report["comparable_ratio"] is None, "无 eligible cue 必须是 null，不得写 0"
-    assert report["overall"]["blocking"] is False
+    assert report["overall"]["status"] == "pass"

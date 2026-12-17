@@ -37,6 +37,8 @@ from ..db.models import (
 from ..db.session import get_session_factory
 from ..services import drama as drama_service
 from ..services.drama import archive as drama_archive
+from ..services.drama import completeness
+from ..services.drama import scenes as scenes_mod
 from ..services.drama import queue as drama_queue
 from ..services.drama import volumes as volumes_service
 from ..services.drama.shots import shot_blocked_fields
@@ -128,6 +130,11 @@ def _json_or_none(raw: str | None):
         return None
 
 
+_EMPTY_QA_FLAGS = {
+    "incomplete": 0, "blocked": 0, "unknown": 0, "pass": 0, "attention": False,
+}
+
+
 def _episode_public(ep: DramaEpisode) -> dict:
     return {
         "id": ep.id, "idx": ep.idx, "title": ep.title, "status": ep.status,
@@ -135,7 +142,10 @@ def _episode_public(ep: DramaEpisode) -> dict:
         "shots_version": ep.shots_version, "error": ep.error,
         "synopsis": ep.synopsis, "prev_summary": ep.prev_summary,
         "script_json": _json_or_none(ep.script_json),
-        "scenes_json": _json_or_none(ep.scenes_json),
+        # W304：scenes_json 落库为 v2 包装（scenes + 生成时快照）；API 仍返回数组给前端，
+        # 快照另用 scenes_snapshot 透出（只读）
+        "scenes_json": scenes_mod.load_scenes(ep.scenes_json) or None,
+        "scenes_snapshot": scenes_mod.load_snapshot(ep.scenes_json) or None,
         # 三层大纲 / 千集结构（W66，附加字段）
         "volume_id": getattr(ep, "volume_id", None),
         "logline": getattr(ep, "logline", None),
@@ -315,10 +325,13 @@ async def list_projects(
                 ).group_by(DramaEpisode.drama_id)
             )).all()
             done_map = {r[0]: r[1] for r in done_rows}
+            # W304：项目列表标记（三态完备性；页面列表红点用）
+            qa_flags_map = await completeness.project_qa_flags(s, ids)
     items = []
     for r in rows:
         pub = drama_service.drama_public(r)
         pub["episodes_done"] = done_map.get(r.id, 0)
+        pub["qa_flags"] = qa_flags_map.get(r.id, _EMPTY_QA_FLAGS)
         items.append(pub)
     return {"items": items, "total": total, "page": page, "page_size": page_size}
 
@@ -539,6 +552,9 @@ async def get_project(drama_id: str, user: User = Depends(get_current_user)):
             _asset_public(a, states_by_asset.get(int(a.id))) for a in assets
         ]
         pub["episodes_done"] = sum(1 for e in episodes if e.status in ("composed", "exported"))
+        # W304：项目页红条（三态计数 + attention）
+        pub["qa_flags"] = (await completeness.project_qa_flags(s, [drama_id])).get(
+            drama_id, _EMPTY_QA_FLAGS)
         pub["queue"] = [
             {"task_id": t.id, "stage": t.stage, "status": t.status, "episode_id": t.episode_id}
             for t in running
@@ -758,6 +774,45 @@ async def get_episode_qa_summary(ep_id: str, user: User = Depends(get_current_us
             counts[category] = len(shot_ids)
         return {"episode_id": ep_id, "episode_idx": ep.idx,
                 "items": items, "counts": counts}
+
+
+@router.get("/episodes/{ep_id}/inspection")
+async def get_episode_inspection(
+    ep_id: str, variant: str | None = Query(default=None, pattern="^(full|storyboard)$"),
+    user: User = Depends(get_current_user),
+):
+    """W304：单集终检（完整 9 项必备件 + 单项状态；只读，状态由系统计算）。
+
+    产品口径 `incomplete-spec-20261217`：pass/incomplete/blocked，先坏后缺；
+    没有任何入口能直接把状态写成 pass。`variant` 缺省按本集已有视频推导。
+    """
+    factory = get_session_factory()
+    async with factory() as s:
+        ep = await _get_episode_checked(s, ep_id, user)
+        shots = (await s.execute(
+            select(DramaShot).where(DramaShot.episode_id == ep_id).order_by(DramaShot.idx)
+        )).scalars().all()
+        report = await _current_qa_report(s, ep)
+    chosen = variant
+    if not chosen:
+        ready = any(
+            str(getattr(x, "video_status", "") or "") in ("ready", "dialogue_warn")
+            and (getattr(x, "video_path", None) or getattr(x, "video_key", None))
+            for x in shots
+        )
+        chosen = "full" if ready else "storyboard"
+    return await completeness.inspect_episode(
+        drama_id=ep.drama_id, episode=ep, shots=shots, variant=chosen, report=report,
+    )
+
+
+@router.post("/episodes/{ep_id}/inspect")
+async def inspect_episode_endpoint(
+    ep_id: str, variant: str | None = Query(default=None, pattern="^(full|storyboard)$"),
+    user: User = Depends(get_current_user),
+):
+    """W304：主动重检（免费、无副作用；结果与 GET inspection 相同）。"""
+    return await get_episode_inspection(ep_id, variant, user)
 
 
 @router.get("/projects/{drama_id}/assets")
@@ -1622,12 +1677,64 @@ def _qa_blocked_detail(report: dict) -> dict:
     }
 
 
-async def _raise_if_qa_blocked(session, ep: DramaEpisode) -> dict | None:
-    """当前报告 overall.blocking=true → 409；无报告/旧报告放行（旧片不追溯）。"""
+async def _inspect_for_download(session, ep: DramaEpisode, variant: str) -> dict:
+    """W304：下载前完整核验（9 项必备件，产品口径「先坏后缺」；只读）。"""
+    shots = (await session.execute(
+        select(DramaShot).where(DramaShot.episode_id == ep.id).order_by(DramaShot.idx)
+    )).scalars().all()
     report = await _current_qa_report(session, ep)
-    if report is not None and bool((report.get("overall") or {}).get("blocking")):
-        raise HTTPException(status_code=409, detail=_qa_blocked_detail(report))
-    return report
+    return await completeness.inspect_episode(
+        drama_id=ep.drama_id, episode=ep, shots=shots, variant=variant,
+        report=report,
+    )
+
+
+async def _raise_if_qa_blocked(session, ep: DramaEpisode, variant: str = "storyboard") -> dict:
+    """W304 下载闸门：三态（pass/incomplete/blocked）+ 缺件清单。
+
+    产品口径（incomplete-spec-20261217）：
+    - `blocked`（有 defective / QA blocking）→ 409 `DRAMA_QA_BLOCKED`；
+    - `incomplete`（缺件 / 无法确认）→ 409 `DRAMA_QA_INCOMPLETE`（带 items）；
+    - `pass` + 有 `legacy` 项（旧片缺 qa_report/manifest）→ **放行**，响应头标「历史未检」；
+    - `pass` → 放行。**没有任何入口能把状态改成 pass**。
+    """
+    inspection = await _inspect_for_download(session, ep, variant)
+    status = str(inspection.get("status") or "incomplete")
+    items = list(inspection.get("items") or [])
+    defective = [x for x in items if x.get("state") == "defective"]
+    lacking = [x for x in items if x.get("state") in ("missing", "unverifiable")]
+    if status == "blocked":
+        reasons = "；".join(str(x.get("message") or x.get("kind")) for x in defective[:5])
+        raise HTTPException(status_code=409, detail={
+            "code": "DRAMA_QA_BLOCKED",
+            "status": "blocked",
+            "items": defective,
+            "checker_version": inspection.get("checker_version"),
+            "message": "成片有阻断项，禁止下载：" + (reasons or "客观缺陷"),
+        })
+    if status == "incomplete":
+        labels = "、".join(str(x.get("label") or x.get("kind")) for x in lacking)
+        raise HTTPException(status_code=409, detail={
+            "code": "DRAMA_QA_INCOMPLETE",
+            "status": "incomplete",
+            "items": lacking,
+            "missing_items": lacking,
+            "checker_version": inspection.get("checker_version"),
+            "message": f"成片未齐件（{labels or '必备件缺失'}），禁止下载",
+        })
+    return inspection
+
+
+def _apply_inspection_header(response, inspection: dict):
+    """下载响应标三态/历史未检（前端/用户可见；不改响应体）。"""
+    try:
+        response.headers["X-Drama-Inspection"] = str(inspection.get("status") or "")
+        if bool(inspection.get("legacy")):
+            # 响应头只能 latin-1：用标记值，页面文案由前端映射「历史未检」
+            response.headers["X-Drama-Legacy"] = "1"
+    except Exception:  # noqa: BLE001  响应头失败不影响下载
+        pass
+    return response
 
 
 @router.post("/episodes/{ep_id}/download-ticket")
@@ -1636,15 +1743,15 @@ async def create_download_ticket(
     user: User = Depends(get_current_user),
 ):
     """短时效下载票据（60s）：给浏览器 <a href> 原生下载用，可流式/带进度。"""
+    if variant not in _DOWNLOAD_VARIANTS:
+        raise HTTPException(422, "variant 不支持")
     factory = get_session_factory()
     async with factory() as s:
         ep = await _get_episode_checked(s, ep_id, user)
         await _get_checked(s, ep.drama_id, user)
         # W246：冻结项目不得导出成片
         await _ensure_writable(s, ep.drama_id, "导出成片")
-        await _raise_if_qa_blocked(s, ep)
-    if variant not in _DOWNLOAD_VARIANTS:
-        raise HTTPException(422, "variant 不支持")
+        await _raise_if_qa_blocked(s, ep, variant)
     ticket = _make_download_ticket(ep_id, variant)
     return {
         "url": f"/api/drama/episodes/{ep_id}/download?variant={variant}&ticket={ticket}",
@@ -1791,14 +1898,16 @@ async def download_episode(
                 raise HTTPException(404, "漫剧项目不存在")
             # W246：冻结项目不得导出成片（ticket 路径同样拦）
             await _ensure_writable(s, ep.drama_id, "导出成片")
+            inspection = await _raise_if_qa_blocked(s, ep, variant)
         else:
             user = await get_current_user(creds=creds, token=token)
             ep = await _get_episode_checked(s, ep_id, user)
             project = await _get_checked(s, ep.drama_id, user)
             # W246：冻结项目不得导出成片
             await _ensure_writable(s, ep.drama_id, "导出成片")
-        await _raise_if_qa_blocked(s, ep)
-    return await _download_response(ep, project, variant)
+            inspection = await _raise_if_qa_blocked(s, ep, variant)
+    response = await _download_response(ep, project, variant)
+    return _apply_inspection_header(response, inspection)
 
 
 @router.post("/projects/{drama_id}/cleanup-local")

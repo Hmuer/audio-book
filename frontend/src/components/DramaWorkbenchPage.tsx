@@ -15,7 +15,7 @@ import {
   api, errToLog, getToken,
   type DramaAsset, type DramaEpisode, type DramaScene, type DramaVoiceOption, type DramaEpisodeDetail, type DramaProjectDetail,
   type DramaShot, type DramaShotInput, type DramaStage, type DramaStatusResp,
-  type DramaTask, type DramaUsageItem, type Voice,
+  type DramaTask, type DramaUsageItem, type Voice, type DramaInspection,
   setFrozenListener,
 } from '@/lib/api';
 import { formatDateTime, relativeTime } from '@/lib/time';
@@ -32,6 +32,13 @@ import {
   GLOBAL_TABS, EPISODE_TABS, WORKSPACES, buildWorkbenchHash, resolvePromptView,
   takeCreationResult, type CreationSummary,
   type GlobalTabKey, type EpisodeTabKey, type WorkspaceKey,
+  // W305：成片三态 + 分镜表对账
+  QC_DOWNLOAD_BLOCKED, QC_STATUS_META, canDownloadByQc, expectedShotsOf, missingCountText,
+  parseMissingItems, parsedZeroText, qcStatusMeta, qcStatusOfReport, shotMismatchText, shotParseState,
+  type MissingItem, type QcStatus, type ShotParseState,
+  // W308（R17）：终检结果 → 三态 + 历史未检 + 重新核验出路
+  INSPECTION_STATE_LABEL, NO_REINSPECT_API_TEXT, REINSPECT_DONE, REINSPECT_HINT, REINSPECT_LABEL,
+  inspectionView, type InspectionView,
 } from '@/lib/drama';
 
 /* ============================================================
@@ -441,6 +448,49 @@ export default function DramaWorkbenchPage({ id, vol, ep, stage, globalTab }: {
     return () => { on = false; };
   }, [epId, qaReloadKey]);
 
+  // W308：终检结果（与下载闸门同源：GET /episodes/{id}/inspection）。
+  // 不再用旧的 qa-report——闸门看 items 逐项 state，只看 overall.status 会与真实放行结果错位。
+  const [inspection, setInspection] = useState<DramaInspection | null>(null);
+  const [inspecting, setInspecting] = useState(false);
+  const [inspError, setInspError] = useState('');
+  const loadInspection = useCallback(async (targetEpId: string) => {
+    if (!targetEpId) { setInspection(null); return null; }
+    try {
+      const r = await api.dramaInspection(targetEpId);
+      setInspection(r);
+      setInspError('');
+      return r;
+    } catch (e) {
+      setInspection(null);
+      setInspError(errMsg(e));
+      return null;
+    }
+  }, []);
+  useEffect(() => {
+    let on = true;
+    if (!epId) { setInspection(null); return; }
+    api.dramaInspection(epId)
+      .then(r => { if (on) { setInspection(r); setInspError(''); } })
+      .catch(e => { if (on) { setInspection(null); setInspError(errMsg(e)); } });
+    return () => { on = false; };
+  }, [epId, epDetail?.status, epDetail?.video_status, qaReloadKey]);
+  const inspView: InspectionView = inspectionView(inspection);
+  /** 重新核验：走后端已有的 POST /inspect（免费、无副作用；不会生成报告） */
+  const doReinspect = useCallback(async () => {
+    if (!epId || inspecting) return;
+    setInspecting(true);
+    try {
+      const r = await api.dramaInspect(epId);
+      setInspection(r);
+      setInspError('');
+      push('info', REINSPECT_DONE, r?.legacy ? '该集为历史未检，仍按放行处理' : undefined);
+    } catch (e) {
+      push('error', '重新核验失败', errMsg(e));
+    } finally {
+      setInspecting(false);
+    }
+  }, [epId, inspecting, push]);
+
   // 出图候选 / blocked 放行面板：当前打开的镜
   const [candidateShot, setCandidateShot] = useState<DramaShot | null>(null);
   // 创建结果说明（画幅锁定 / 时长默认）：详情页创建后暂存，跳转过来读一次即清
@@ -451,6 +501,14 @@ export default function DramaWorkbenchPage({ id, vol, ep, stage, globalTab }: {
   const [shotsVersion, setShotsVersion] = useState(0);
   const [shotsDirty, setShotsDirty] = useState(false);
   const [savingShots, setSavingShots] = useState(false);
+
+  // W305：分镜表对账（应有的镜数只认生成时快照，不读当前脚本）
+  const sceneRows = Array.isArray(epDetail?.scenes_json) ? epDetail!.scenes_json! : [];
+  const shotParse: ShotParseState = shotParseState(
+    epDetail?.shots?.length ?? 0,
+    epDetail?.scenes_snapshot,
+    sceneRows.length,
+  );
 
   const outline = project?.outline_json || null;
   const outlineRunning = useMemo(
@@ -1135,7 +1193,8 @@ export default function DramaWorkbenchPage({ id, vol, ep, stage, globalTab }: {
           </div>
         )}
         {!imageActive && <WarnLine text="请先在「系统 → 设置」激活图片模型，否则无法生成分镜图。" />}
-        {shots.length === 0 && <div className="py-8 text-center text-[12.5px] text-ink-500">还没有分镜，请先生成剧本</div>}
+        {/* W305：空态与「解析不全」都要看到对账结论；镜数>0 时显示红条 / 对齐行 */}
+        <ShotParseNotice state={shotParse} />
       </div>
 
       {shots.length > 0 && (
@@ -1294,9 +1353,11 @@ export default function DramaWorkbenchPage({ id, vol, ep, stage, globalTab }: {
       </div>
 
       {shots.length === 0 ? (
-        <div className="glass-panel py-10 text-center text-[12.5px] text-ink-500">还没有分镜，请先生成剧本与分镜图</div>
+        <ShotParseNotice state={shotParse} />
       ) : (
-        <div className="space-y-2">
+        <div className="space-y-2" data-parse-scope="tts">
+          {/* W305：镜数有但少于声明时，红条要在列表上方（不是只替换空态） */}
+          <ShotParseNotice state={shotParse} />
           {shots.map(s => (
             <div key={s.id} className="glass-panel px-3.5 py-2.5 flex items-center gap-3 flex-wrap">
               <span className="text-[11px] text-ink-500 tabular-nums w-8">#{s.idx}</span>
@@ -1345,9 +1406,11 @@ export default function DramaWorkbenchPage({ id, vol, ep, stage, globalTab }: {
       </div>
 
       {shots.length === 0 ? (
-        <div className="glass-panel py-10 text-center text-[12.5px] text-ink-500">还没有分镜</div>
+        <ShotParseNotice state={shotParse} />
       ) : (
-        <div className="space-y-2">
+        <div className="space-y-2" data-parse-scope="video">
+          {/* W305：镜数有但少于声明时，红条要在列表上方 */}
+          <ShotParseNotice state={shotParse} />
           {shots.map(s => (
             <div key={s.id} className="glass-panel px-3.5 py-2.5 flex items-center gap-3 flex-wrap">
               <span className="text-[11px] text-ink-500 tabular-nums w-8">#{s.idx}</span>
@@ -1375,6 +1438,15 @@ export default function DramaWorkbenchPage({ id, vol, ep, stage, globalTab }: {
 
   const tabCompose = (
     <div className="space-y-4">
+      {/* W305/W308：成片终检横幅（数据源与下载闸门同源；带「重新核验」出路） */}
+      {inspError && (
+        <div className="text-[11px]" style={{ color: 'rgb(var(--status-warn-fg))' }}>
+          终检结果读取失败：{inspError}（按「未齐件」处理，暂不放行）
+        </div>
+      )}
+      <QcBanner view={inspView} inspecting={inspecting} onReinspect={() => void doReinspect()}
+        onJumpStage={(st) => { setTab(st); syncHash({ vol: volSeq, ep: currentEp?.idx, stage: st }); }} />
+
       <div className="glass-panel p-4 sm:p-5">
         <div className="flex items-start justify-between gap-3 flex-wrap">
           <div className="min-w-0">
@@ -1409,7 +1481,9 @@ export default function DramaWorkbenchPage({ id, vol, ep, stage, globalTab }: {
         videoActive={videoActive}
         canFull={canComposeFull}
         push={push}
-       frozen={frozen} />
+        frozen={frozen}
+        view={inspView}
+        onJumpStage={(st) => { setTab(st); syncHash({ vol: volSeq, ep: currentEp?.idx, stage: st }); }} />
 
       {/* 成本 */}
       <div className="glass-panel p-4 sm:p-5">
@@ -2014,14 +2088,173 @@ function ShotEditor({ shots, assets, dirty, saving, onChange, onSave, onReset, o
             </div>
           );
         })}
-        {shots.length === 0 && <div className="px-4 py-8 text-center text-[12px] text-ink-500">暂无分镜</div>}
+        {shots.length === 0 && <div className="px-4 py-8 text-center text-[12px] text-ink-500">暂无分镜行</div>}
+      </div>
+    </div>
+  );
+}
+
+/* ============================ W305/W308：成片三态横幅 ============================ */
+/** 缺件 kind → 深链所在的集内阶段 */
+function stageOfMissing(kind: string): EpisodeTabKey | null {
+  if (kind === 'shot_parse') return 'shots';
+  if (kind === 'script') return 'script';
+  if (kind === 'shot_image' || kind === 'shot_video') return kind === 'shot_video' ? 'video' : 'shots';
+  if (kind === 'audio_track') return 'tts';
+  if (kind === 'subtitle' || kind === 'final_video' || kind === 'qa_report') return 'compose';
+  return null;
+}
+
+/**
+ * 成片三态横幅。
+ * ⚠ 完备性（缺件）与质量（阻断）是两层语义：78/84 是「有阻断（画面不合格）」，不是「未齐件」。
+ * ⚠ 「历史未检」= 闸门放行但没做过质检，绝不能显示成「通过」。
+ */
+function QcBanner({ view, onJumpStage, onReinspect, inspecting }: {
+  view: InspectionView;
+  onJumpStage: (stage: EpisodeTabKey) => void;
+  onReinspect: () => void;
+  inspecting: boolean;
+}) {
+  const style = toneChipStyle(view.tone);
+  const [open, setOpen] = useState(true);
+  const needsFix = view.blockers.length > 0 || view.defects.length > 0;
+  // 主列表：阻断优先展示 defective，未齐件展示其余
+  const rows = view.status === 'blocked' ? view.defects : view.blockers;
+  return (
+    <div className="rounded-lg overflow-hidden" data-qc={view.qc} data-inspection-status={view.status}
+      data-legacy={view.legacy ? '1' : '0'}
+      style={{ background: style.background, border: '1px solid rgba(var(--ink-400),0.45)' }}>
+      <div className="px-3.5 py-2.5 flex items-start gap-2.5 flex-wrap">
+        <span className="badge-dot shrink-0 mt-1.5" style={{ background: style.color }} />
+        <div className="min-w-0 flex-1">
+          <div className="flex items-center gap-2 flex-wrap">
+            <span className="text-[12.5px] font-semibold" style={{ color: style.color }}>成片终检：{view.label}</span>
+            {view.legacy && <Chip label="历史未检" tone="muted" />}
+            {view.checkedAt && (
+              <span className="text-[10.5px] text-ink-500 tabular-nums">核验于 {view.checkedAt}</span>
+            )}
+          </div>
+          <div className="text-[11px] text-ink-600 leading-5 mt-0.5">{view.hint}</div>
+          {/* 不能下载时说清三件事：缺什么 / 为什么重要 / 怎么办 */}
+          {!view.canDownload && (
+            <div className="mt-1.5 space-y-1 text-[11px]">
+              <div style={{ color: 'rgb(var(--status-error-fg))' }}>
+                {view.status === 'blocked'
+                  ? `问题是什么：${view.defects.map(b => b.label).join('、') || '质检发现客观缺陷'}`
+                  : needsFix
+                    ? `缺的是什么：${view.blockers.map(b => b.label).join('、')}`
+                    : '缺少终检结果，无法确认成片完整'}
+              </div>
+              <div className="text-ink-600">
+                {view.status === 'blocked'
+                  ? '为什么重要：质检发现客观缺陷，放行会把不合格画面当成品交付'
+                  : '为什么重要：这些必备件不齐，放行可能把缺件/坏文件当成品交付'}
+              </div>
+              <div className="text-ink-600">怎么办：按下表逐项补齐；补完点「{REINSPECT_LABEL}」刷新核验结果</div>
+            </div>
+          )}
+          {view.canDownload && view.legacy && (
+            <div className="text-[11px] mt-1 text-ink-600">
+              按历史口径已放行；这不等于质检通过——该集没有质检报告，画面质量未经核验
+            </div>
+          )}
+        </div>
+        <div className="flex items-center gap-2 shrink-0">
+          <button type="button" className="btn-ghost !py-1 !px-2 text-[11px]"
+            disabled={inspecting}
+            title={REINSPECT_HINT}
+            onClick={onReinspect}>
+            {inspecting ? '核验中…' : REINSPECT_LABEL}
+          </button>
+          {rows.length > 0 && (
+            <button type="button" className="btn-ghost !py-1 !px-2 text-[11px]"
+              aria-expanded={open} onClick={() => setOpen(v => !v)}>
+              {open ? '收起明细' : `明细（${rows.length}）`}
+            </button>
+          )}
+        </div>
+      </div>
+
+      {open && rows.length > 0 && (
+        <div className="px-3.5 pb-3 space-y-1.5" data-missing-list="1">
+          <div className="text-[11px] text-ink-500">逐项对账（「为什么」「怎么办」已写成人话，真值来源供复核）</div>
+          {rows.map((m, i) => {
+            const stage = stageOfMissing(m.kind);
+            return (
+              <div key={`${m.kind}-${i}`} className="px-3 py-2 flex items-start gap-2.5 flex-wrap"
+                data-item-kind={m.kind} data-item-state={m.state}
+                style={{ background: 'rgb(var(--ink-200))', borderRadius: 'var(--radius-sm)', border: '1px solid rgb(var(--ink-300))' }}>
+                <div className="min-w-0 flex-1">
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <span className="text-[12px] font-medium text-ink-800">{m.label}</span>
+                    <span className="chip-soft chip !py-0.5 text-[10.5px]">
+                      {INSPECTION_STATE_LABEL[m.state] || m.state}
+                    </span>
+                  </div>
+                  {m.message && <div className="text-[11px] text-ink-600 mt-1 break-words">{m.message}</div>}
+                  <div className="text-[11px] text-ink-600 mt-0.5 break-words">为什么：{m.why}</div>
+                  <div className="text-[11px] text-ink-600 mt-0.5 break-words">怎么办：{m.next}</div>
+                  {m.sourceOfTruth && (
+                    <div className="text-[10.5px] text-ink-500 mt-0.5 break-words">真值来源：{m.sourceOfTruth}</div>
+                  )}
+                </div>
+                {stage && (
+                  <button type="button" className="btn-ghost !py-1 !px-2 text-[11px] shrink-0"
+                    onClick={() => onJumpStage(stage)}>去「{stageLabel(stage)}」处理</button>
+                )}
+              </div>
+            );
+          })}
+          <div className="text-[10.5px] text-ink-500">{REINSPECT_HINT}；若补齐后仍不放行，{NO_REINSPECT_API_TEXT}</div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+/**
+ * 分镜表对账红条。
+ * 关键：`parsed_zero`（剧本有了但解析出 0 条）绝不能和 `not_generated`（还没生成）长得一样。
+ */
+function ShotParseNotice({ state }: { state: ShotParseState }) {
+  if (state.kind === 'ok') {
+    if (state.expected == null) return null;
+    return (
+      <div className="text-[11px] text-ink-500" data-parse="ok">
+        分镜表对账：应有 {state.expected} 镜 / 解析到 {state.actual} 镜 · 一致
+      </div>
+    );
+  }
+  if (state.kind === 'not_generated') {
+    return (
+      <div className="glass-panel py-10 text-center text-[12.5px] text-ink-500" data-parse="not-generated">
+        还没有分镜，请先生成剧本
+      </div>
+    );
+  }
+  const text = state.kind === 'parsed_zero'
+    ? parsedZeroText({ expected: state.expected, scenes: state.scenes })
+    : shotMismatchText(state.expected, state.actual);
+  return (
+    <div className="rounded-lg px-3.5 py-2.5 flex items-start gap-2.5" data-parse={state.kind}
+      style={{ background: 'rgba(var(--status-error-bg),0.10)', border: '1px solid rgba(var(--status-error-bg),0.4)' }}
+      role="alert">
+      <span className="badge-dot shrink-0 mt-1.5" style={{ background: 'rgb(var(--status-error-fg))' }} />
+      <div className="min-w-0 text-[12px]" style={{ color: 'rgb(var(--status-error-fg))' }}>
+        <div className="font-medium">{text}</div>
+        {state.kind === 'parsed_zero' && (
+          <div className="text-[11px] mt-0.5" style={{ color: 'rgb(var(--ink-600))' }}>
+            这不是「还没生成」：剧本在场、分镜行没落库，属数据事故。重新解析分镜可修复，别重跑整集。
+          </div>
+        )}
       </div>
     </div>
   );
 }
 
 /* ============================ 成片产物 ============================ */
-function ComposeOutputs({ ep, projectTitle, videoActive, canFull, push, frozen = false }: {
+function ComposeOutputs({ ep, projectTitle, videoActive, canFull, push, frozen = false, view, onJumpStage }: {
   ep: DramaEpisode | null;
   projectTitle?: string;
   videoActive: boolean;
@@ -2029,6 +2262,9 @@ function ComposeOutputs({ ep, projectTitle, videoActive, canFull, push, frozen =
   push: (t: Toast['type'], title: string, desc?: string) => void;
   /** 项目冻结：导出入口禁用 */
   frozen?: boolean;
+  /** W308：终检视图（与下载闸门同源）；canDownload 为 false 时禁用 */
+  view: InspectionView;
+  onJumpStage: (stage: EpisodeTabKey) => void;
 }) {
   const [fullUrl, setFullUrl] = useState<string | null>(null);
   const [err, setErr] = useState('');
@@ -2109,6 +2345,14 @@ function ComposeOutputs({ ep, projectTitle, videoActive, canFull, push, frozen =
 
   // 完整版可用 = 已激活视频模型且本集已推进到视频就绪及以后
   const available = videoActive && canFull;
+  // W308：终检闸门（与后端 _raise_if_qa_blocked 同源：只有 pass 放行，legacy 也是 pass）
+  const qcBlocked = !view.canDownload;
+  // 两层分开说：阻断说阻断，缺件说缺件（不许把「有阻断」写成「成片缺件」）
+  const qcBlockReason = view.status === 'blocked'
+    ? `质检有阻断（${view.defects.map(b => b.label).join('、') || '客观缺陷'}），请先修复后再下载`
+    : (view.blockers.length
+      ? `成片缺件（${view.blockers.map(b => b.label).join('、')}），未通过完备性检查，禁止下载`
+      : '没有拿到终检结果，无法确认成片完整，禁止下载');
 
   return (
     <div className="glass-panel p-4 sm:p-5 space-y-3">
@@ -2125,13 +2369,50 @@ function ComposeOutputs({ ep, projectTitle, videoActive, canFull, push, frozen =
           <>
             {fullUrl
               ? <video src={fullUrl} controls className="w-full max-h-[320px] bg-black" style={{ borderRadius: 'var(--radius-xs)' }} />
-              : <button type="button" className="btn-ghost w-full !py-1.5 text-[11.5px]" onClick={loadPreview}>加载预览</button>}
+              : <button type="button" className="btn-ghost w-full !py-1.5 text-[11.5px]"
+                  disabled={qcBlocked}
+                  title={qcBlocked ? qcBlockReason : undefined}
+                  onClick={loadPreview}>加载预览</button>}
             <button type="button" className="btn-primary w-full !py-1.5 text-[11.5px]"
-              disabled={dlBusy || actionDisabled(frozen, 'download')}
-              title={actionDisabled(frozen, 'download') ? FROZEN_TIP : undefined}
+              disabled={dlBusy || actionDisabled(frozen, 'download') || qcBlocked}
+              title={actionDisabled(frozen, 'download') ? FROZEN_TIP : qcBlocked ? qcBlockReason : undefined}
               onClick={download}>
               {dlBusy ? '准备下载…' : '下载完整版 MP4'}
             </button>
+            {/* W308：禁用原因就地说清（缺什么 / 为什么重要 / 怎么办），不只弹 toast */}
+            {qcBlocked && (
+              <div className="rounded-lg px-3 py-2 space-y-1" data-download-blocked={view.qc}
+                style={{ background: 'rgba(var(--status-error-bg),0.10)', border: '1px solid rgba(var(--status-error-bg),0.35)' }}>
+                <div className="text-[11.5px]" style={{ color: 'rgb(var(--status-error-fg))' }}>
+                  未放行下载：{qcBlockReason}
+                </div>
+                <div className="text-[10.5px] text-ink-600 break-words">
+                  为什么重要：{view.status === 'blocked'
+                    ? '放行会把质检不合格的画面当成品交付'
+                    : '放行可能把缺件或坏文件当成品交付'}
+                </div>
+                <div className="text-[10.5px] text-ink-600 break-words">
+                  怎么办：逐项补齐后点上方「{REINSPECT_LABEL}」刷新核验；仍不放行则{NO_REINSPECT_API_TEXT}
+                </div>
+                <div className="flex items-center gap-2 flex-wrap">
+                  {(view.defects.length > 0 || view.blockers.length > 0) && (() => {
+                    const first = (view.defects[0] || view.blockers[0]);
+                    const stage = stageOfMissing(first.kind) || 'compose';
+                    return (
+                      <button type="button" className="btn-ghost !py-0.5 !px-2 text-[10.5px]"
+                        onClick={() => onJumpStage(stage)}>
+                        去「{stageLabel(stage)}」处理
+                      </button>
+                    );
+                  })()}
+                  {view.status === 'blocked' && (
+                    <button type="button" className="btn-ghost !py-0.5 !px-2 text-[10.5px]" onClick={() => onJumpStage('shots')}>
+                      去看质检结论
+                    </button>
+                  )}
+                </div>
+              </div>
+            )}
           </>
         ) : (
           /* 视频未配置 / 未生成：明确说明，不静默隐藏 */

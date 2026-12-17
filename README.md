@@ -1064,6 +1064,20 @@ NOVEL_TTS_HOME="${NOVEL_TTS_HOME:-$HOME/.novel-tts}" \
   在起后台任务前同步早拦。**不拦**：文本编辑、内容版本/回滚、提示词 override、只读查看、统计、
   质检报告；冻结是停止投入，不是锁死整理。批量冻结脚本：
   `/opt/audio-book/scripts/freeze_projects.py --ids a,b --reason "..."`（默认 dry-run，`--apply` 才写）。
+- **终检三态（W304）**：`completeness.inspect_episode` 按必备件核验单集，输出
+  `pass / incomplete / blocked`（产品口径见 `docs/drama-quality/incomplete-spec-20261217.md`），
+  **判定顺序「先坏后缺」**：任一适用项 `defective`（文件在但坏了 / QA blocking）→ `blocked`；
+  否则 `missing` / `unverifiable` → `incomplete`；适用项齐 → `pass`。必备件 9 项：
+  `script / shot_parse / shot_image / shot_video / audio_track / final_video / subtitle /
+  qa_report / archive`（按 variant 与音频模式推导适用性；无台词时字幕/音轨不适用；图文版不要求镜视频）。
+  存储分叉：本地模式看文件可解码（`key` 为空不是缺件）、s3 看 key + 缓存 + manifest 对账；
+  旧片（切点前）缺 qa_report/manifest 判 `legacy`（历史未检），下载放行并带 `X-Drama-Legacy: 1`。
+  入口：`GET/POST /api/drama/episodes/{id}/inspection`（只读计算，**没有任何接口能把状态直接写成 pass**）；
+  项目列表/详情带 `qa_flags`，集视图带 `qa_state`。下载闸门 `blocked`/`incomplete` → 409，
+  `pass`（含 legacy）放行；`image_qa_json` 为空不影响下载。
+  分镜生成时把声明镜数快照写进 `scenes_json`（`{"schema": "drama-scenes/v2", "scenes": [...],
+  "snapshot": {...}}`，零迁移），对账只读快照、不读当前脚本；API 仍返回 `scenes_json` 数组，
+  另加只读 `scenes_snapshot`。
 - **删除项目的级联（W241）**：`DELETE /api/drama/projects/{id}` 显式删除项目拥有的全部从属表
   （SQLite 未开 FK，DDL 的 `ON DELETE CASCADE` 不生效）：`drama_episodes / drama_volumes /
   drama_shots / drama_assets / drama_asset_states / drama_shot_candidates / drama_facts /
@@ -1520,6 +1534,61 @@ taxonomy 实测 81，差 4 无法复现，不影响本单）的估算：85×5=42
 分钟；若按探测口径翻到 800 封顶（85×34≈2,890 次）约 91 分钟，且仍只是「每题材
 ≤800 的切片 topN」，不是题材总量。
 
+
+### 需求地图统计接口（W302）：题材×形式的「热度 / 换手 / 新面孔」
+
+`GET /api/demand-map?days=7`（登录态、只读；`days` 1–30，默认 7，越界 422）。
+一次查询返回三个形式（`manju` 漫剧 / `short_drama` 短剧 / `novel` 小说）的题材格子，
+供页面直接渲染；**没有数据就是 `null`，不填 0、不估算**，原因写在 `quality.note`。
+
+响应顶层：`generated_at`、`window{days,from,to}`、
+`sufficiency{days_available,days_required_for_turnover:2,ready}`、
+`forms[{form,label,sources,cells}]`、固定的 `unavailable` 四项与 `legend` 两条。
+每个 cell：`genre_l1`、`genre_l2`、
+`metrics{top_n,turnover_top_n,new_faces,heat_median,rank_churn,samples,days}`、
+`quality{approx,note}`、`items`。`items` 是该格子**最新有数据日**按排名升序的最多 20 条
+真实条目 `{title,platform,url,rank,heat,date}`；没有就空数组，不编造。`title` 只做只读
+展示，**不得进入任何生成提示词**（与历史快照的输入端隔离红线一致）。
+同一份明细同时以 `entries` 别名返回（内容与 `items` 完全相同），兼容当前前端已实现的
+扩展点读取；前端切到 `items` 后别名可删。
+空库（窗口内 0 条可用记录）→ `forms: []`，不是 500。
+
+**指标算法（写死在 `backend/app/services/demand_map.py` 顶部与这里）**：
+
+- `turnover_top_n` = 相邻两日「前 N 名（N=20）」集合的**对称差 / 2N**。
+  多源同一个 cell 时**按源各算一条再取算术平均**，绝不跨源重新排名次。
+- `new_faces` = 今日 topN 中，该源该格子在历史（最多近 7 个有数据日）从未出现的条目数。
+  历史不足 2 天 → `null`；历史 2–6 天按实际天数缩窗并在 note 写明。
+- `rank_churn` = 两日都在 topN 的条目平均绝对名次变动（按源再平均）；无共同条目 → null。
+- `heat_median` = 该 cell 最新有数据日、去重条目热度中位数。热度口径按源：
+  红果/爱奇艺 `heat`/`metric_name='实时热度'`、起点 `votes`；同 cell 混合多源时 note
+  标注「热度口径跨源不可比」。
+- `samples` = 窗口内该 cell 去重条目数；`days` = 该 cell 有数据的日期数。
+- `sufficiency.days_available` = 所用源在窗口内有数据的日期并集；`ready = >=2`。
+  只有 1 天时三类「跨日」指标一律 null，页面显示「数据不足」。
+
+**数据来源与排除**：`manju=iqiyi_anime`；`short_drama=iqiyi_short + hongguo_hot_ai`；
+`novel=qidian_yuepiao + qidian_newbook + qidian_category:catid21`。
+`baidu_hot`（不是内容榜单）与 `hongguo_sitemap_new`（无排名/题材）**不参与**。
+一次 SQL 取窗口内全部行后内存聚合，无 N+1；真实库 875 行实测 119.8ms（<500ms）。
+
+**题材归类（只认 `backend/app/resources/taxonomy-map.csv`，按 mtime 失效的进程内缓存）**：
+
+- 爱奇艺：`board_filter > genre_tags > list_name(去「榜」)`，按 `short/` 或 `anime/`
+  命名空间查字典；红果热播：`genre`（缺失取 `category` 首段）走 `ai-drama/`。
+- 字典 v0.1 里 L1（番茄主分类 + bridge）与 L2（番茄主题）是**两个正交维度**，没有父子
+  关系。因此命中 L1 → `genre_l1=节点名, genre_l2=""`；命中 L2 →
+  `genre_l1="L2 主题"`（**分组标签，不是题材**）、`genre_l2=节点名`；映射不上 →
+  `genre_l1="未归类"`。不硬造父级。
+- 起点分类不在 v0.1 字典三源范围（`taxonomy.md` §3.5「新增源只加行」），所以
+  `novel` 今天全部落「未归类」；这是**字典覆盖缺口**，不是数据缺失。补字典需要按
+  §3.5 增加 qidian 行，本单未做。
+- CSV 不可读/解析失败 → 本次全部按「未归类」处理并 warning，**不抛 500**。
+
+**当前数据现状与页面预期**：截至 2026-12-17 只有 1 天快照（875 行），所以
+`turnover_top_n` / `new_faces` / `rank_churn` 全为 null，页面应显示「数据不足」；
+第二天 05:15 采集后自动变为真实值。红果「题材×体裁」路径切片（W300）的
+`hongguo_cat_new` 是「疑似上新」条目流，不含名次，暂不并入本接口。
 
 ### 原创闸门与存量语义（W250）
 

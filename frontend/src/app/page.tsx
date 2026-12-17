@@ -11,6 +11,7 @@ import DailyPage from '@/components/DailyPage';
 import NovelPage from '@/components/NovelPage';
 import InspirationPage from '@/components/InspirationPage';
 import InspirationDetailPage from '@/components/InspirationDetailPage';
+import DemandMapPage from '@/components/DemandMapPage';
 import DramaPage from '@/components/DramaPage';
 import DramaWorkbenchPage from '@/components/DramaWorkbenchPage';
 import LoginPage from '@/components/LoginPage';
@@ -35,6 +36,7 @@ type Route =
   | { name: 'novel-detail'; id: string } // #/novel/:id          小说创作工作台
   | { name: 'inspiration-list' }         // #/inspiration        灵感库（三 Tab）
   | { name: 'inspiration-detail'; id: string } // #/inspiration/:id 灵感详情
+  | { name: 'demand-map' }               // #/demand-map         需求地图（候选空槽）
   | { name: 'drama-list' }              // #/drama              AI 漫剧作品库
   | { name: 'drama-workbench'; id: string; vol?: number; ep?: number; stage?: string; globalTab?: string } // #/drama/:id[/vol/:vol/ep/:idx[/:stage]] 或 /global/:tab
   | { name: 'unknown' };                 // fallback
@@ -70,6 +72,9 @@ function parseHash(): { route: Route; path: string } {
     return { route: { name: 'ab-list' }, path: '/audiobooks' };
   if (h === '/voices')            return { route: { name: 'voices' }, path: '/voices' };
   if (h === '/settings')          return { route: { name: 'settings' }, path: '/settings' };
+  // 需求地图（候选空槽）：灵感决策链的入口，与既有页面互不影响
+  if (h === '/demand-map' || h === '/demand-map/')
+    return { route: { name: 'demand-map' }, path: '/demand-map' };
   // AI 小说创作：#/novel 列表 / #/novel/:id 工作台
   if (h === '/novel' || h === '/novel/') return { route: { name: 'novel-list' }, path: '/novel' };
   const mNovel = h.match(/^\/novel\/([^/]+)$/);
@@ -370,6 +375,7 @@ export default function HomePage() {
               {R.name === 'novel-detail' && 'AI 小说创作 · 工作台'}
               {R.name === 'inspiration-list' && '灵感 · 灵感库'}
               {R.name === 'inspiration-detail' && '灵感 · 灵感详情'}
+              {R.name === 'demand-map' && '灵感 · 需求地图'}
               {R.name === 'drama-list' && 'AI漫剧 · 我的作品库'}
               {R.name === 'drama-workbench' && 'AI漫剧 · 工作台'}
             </div>
@@ -403,6 +409,7 @@ export default function HomePage() {
           {R.name === 'novel-detail' && <NovelPage jobId={R.id} />}
           {R.name === 'inspiration-list' && <InspirationPage />}
           {R.name === 'inspiration-detail' && <InspirationDetailPage id={R.id} />}
+          {R.name === 'demand-map' && <DemandMapPage />}
           {R.name === 'drama-list' && <DramaPage />}
           {R.name === 'drama-workbench' && (
             <DramaWorkbenchPage id={R.id} vol={R.vol} ep={R.ep} stage={R.stage} globalTab={R.globalTab} />

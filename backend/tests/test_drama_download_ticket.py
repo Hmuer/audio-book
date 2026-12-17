@@ -17,17 +17,29 @@ def _now():
 
 
 async def _seed(db_session, ep_id="ep_ticket1", pid="d_ticket"):
+    """W304 起下载闸门要求：本地成片可解码 + 字幕 + 当前报告 pass，否则 409。"""
+    from backend.tests.media_fixtures import attach_report, passing_report, write_local_compose
+
+    key = f"drama/{pid}/compose/ep{ep_id[:8]}_storyboard.mp4"
     db_session.add(DramaProject(id=pid, owner_user_id=1, title="下载票据",
                                 status="composed", created_at=_now(), updated_at=_now()))
     db_session.add(DramaEpisode(id=ep_id, owner_user_id=1, drama_id=pid, idx=1,
-                                title="第1集", status="composed",
+                                title="第1集", status="composed", compose_key=key,
                                 video_status="ready", created_at=_now(), updated_at=_now()))
     await db_session.commit()
-    base = Path(settings.DATA_DIR) / "drama" / pid / "compose"
-    base.mkdir(parents=True, exist_ok=True)
-    (base / f"ep{ep_id[:8]}_storyboard.mp4").write_bytes(b"FAKE-MP4")
-    (base / f"ep{ep_id[:8]}_full.mp4").write_bytes(b"FAKE-MP4-FULL")
+    from backend.tests.media_fixtures import seed_ready_episode
+
+    await seed_ready_episode(db_session, drama_id=pid, ep_id=ep_id, count=1,
+                             images=True, videos=False, dialogue=False)
+    write_local_compose(pid, ep_id, "storyboard")
+    write_local_compose(pid, ep_id, "full")
+    await attach_report(db_session, ep_id, passing_report(ep_id, key), drama_id=pid)
     return pid
+
+
+def _compose_bytes(pid: str, ep_id: str, variant: str) -> bytes:
+    return (Path(settings.DATA_DIR) / "drama" / pid / "compose"
+            / f"ep{ep_id[:8]}_{variant}.mp4").read_bytes()
 
 
 def _client(token=None):
@@ -49,8 +61,8 @@ async def test_ticket_download_without_bearer(_isolate_data_dir, db_session, adm
     # 浏览器 <a href> 场景：无 Authorization，仅 ticket
     async with _client() as c:
         r = await c.get(url)
-        assert r.status_code == 200
-        assert r.content == b"FAKE-MP4"
+        assert r.status_code == 200, r.text
+        assert r.content == _compose_bytes("d_ticket", "ep_ticket1", "storyboard")
 
 
 @pytest.mark.asyncio
@@ -58,7 +70,8 @@ async def test_bearer_path_unchanged(_isolate_data_dir, db_session, admin_token)
     await _seed(db_session)
     async with _client(admin_token) as c:
         r = await c.get("/api/drama/episodes/ep_ticket1/download?variant=storyboard")
-        assert r.status_code == 200 and r.content == b"FAKE-MP4"
+        assert r.status_code == 200, r.text
+        assert r.content == _compose_bytes("d_ticket", "ep_ticket1", "storyboard")
 
 
 @pytest.mark.asyncio
@@ -170,7 +183,8 @@ async def test_presign_failure_falls_back_to_local_200(_isolate_data_dir, db_ses
     monkeypatch.setattr(drama_routes, "get_storage", lambda: fake)
     async with _client(admin_token) as c:
         r = await c.get(f"/api/drama/episodes/{ep_id}/download?variant=storyboard")
-    assert r.status_code == 200 and r.content == b"FAKE-MP4"
+    assert r.status_code == 200, r.text
+    assert r.content == _compose_bytes(pid, ep_id, "storyboard")
 
 
 @pytest.mark.asyncio
@@ -184,10 +198,16 @@ async def test_compose_key_of_other_variant_not_signed(_isolate_data_dir, db_ses
     ep = await db_session.get(DramaEpisode, ep_id)
     ep.compose_key = f"drama/{pid}/compose/ep{ep_id[:8]}_full.mp4"
     await db_session.commit()
+    # W304：报告必须与当前 compose_key 一致；本地 storyboard/full 成片与字幕都真实存在
+    from backend.tests.media_fixtures import attach_report, passing_report
+
+    await attach_report(db_session, ep_id, passing_report(ep_id, ep.compose_key),
+                        drama_id=pid)
 
     fake = _RemoteStorage(exists=False)
     monkeypatch.setattr(drama_routes, "get_storage", lambda: fake)
     async with _client(admin_token) as c:
         r = await c.get(f"/api/drama/episodes/{ep_id}/download?variant=storyboard")
-    assert r.status_code == 200 and r.content == b"FAKE-MP4"
+    assert r.status_code == 200, r.text
+    assert r.content == _compose_bytes("d_ticket", "ep_ticket1", "storyboard")
     assert all("_full.mp4" not in c["key"] for c in fake.sign_calls)

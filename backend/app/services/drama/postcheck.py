@@ -591,11 +591,19 @@ def build_qa_report(
     frame_stats: dict | None = None,
     freeze_spans: list[dict] | None = None,
     g5_error: str | None = None,
+    missing_items: list[dict] | None = None,
+    shots_snapshot: dict | None = None,
+    inspection: dict | None = None,
 ) -> dict:
     """组装 `drama-qa/v1` 报告：G1（字幕对齐）+ G2（误念）+ G3（音画规格）+ G5（帧/静帧）。
 
     只写实际执行的闸门；G1/G2/G5 的 unknown 永不 block（P0 只 L1 观测），G3 的
-    unknown 由 `overall_from_gates` 按契约写死为 blocking。
+    unknown 由 `overall_from_gates` 按契约写死为 blocked。
+
+    W304：`overall` 改为 `{status, missing_items}` 三态（产品口径：**先坏后缺**）；
+    `inspection` 为完整核验结果（9 项必备件 + 单项状态），一并写进 sidecar 留证；
+    `missing_items` 由 `completeness.collect_missing_items` 产出（成片/字幕/分镜解析/每镜视频段）；
+    `comparable_ratio` 移到报告顶层。`shots_snapshot` 为生成时声明镜数快照（只为留证，便于事后对账）。
     """
     from . import qa_gates
 
@@ -642,7 +650,10 @@ def build_qa_report(
             probe=None if g5_error else frame_stats,
             freeze_spans=freeze_spans, evidence_path=evidence,
         ))
-    overall = qa_gates.overall_from_gates(gates)
+    items = (inspection or {}).get("items") if isinstance(inspection, dict) else None
+    overall = qa_gates.overall_from_gates(
+        gates, missing_items=missing_items, items=items,
+    )
     import uuid
 
     return {
@@ -652,7 +663,9 @@ def build_qa_report(
         "created_at": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "compose_key": compose_key,
         "media_sha256": _sha256_file(Path(video)),
-        "comparable_ratio": overall.get("comparable_ratio"),
+        "comparable_ratio": qa_gates.report_comparable_ratio(gates),
+        "shots_snapshot": shots_snapshot or None,
+        "inspection": inspection or None,
         "gates": gates,
         "overall": overall,
     }

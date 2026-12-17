@@ -28,6 +28,7 @@ from . import asset_states
 from . import image_qa
 from . import scene_gate
 from . import precheck
+from . import scenes as scenes_mod
 from .freeze import ensure_project_writable
 from .util import aspect_size, fit_image_to, jdump, jload, sha256_short, stable_hash
 
@@ -811,7 +812,8 @@ def _scene_context(shot: DramaShot, episode, assets: dict[int, DramaAsset]):
         int(a.id): str(a.name or "") for a in (assets or {}).values()
         if getattr(a, "kind", "") == "character"
     }
-    blocks = (jload(getattr(episode, "scenes_json", "") or "[]", [])
+    # W304：scenes_json 可能是 v2 包装（scenes + snapshot）
+    blocks = (scenes_mod.load_scenes(getattr(episode, "scenes_json", ""))
               if episode is not None else [])
     scene_chars: set[int] | None = None
     if isinstance(blocks, list):
