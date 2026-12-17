@@ -49,8 +49,9 @@ logger = logging.getLogger(__name__)
 
 #: 判定器/抽取器版本（证据表 prompt_version）
 PROMPT_VERSION = "orig-v1"
-#: 证据复用窗口（天）
-REUSE_DAYS = 30
+#: 证据复用窗口（小时）。W283：生成后自动检查已落库的结论，建项目时直接复用；
+#: 窗口从 30 天收紧到 24 小时——要素或模板版本变了、或超过一天才重新检索判定。
+REUSE_HOURS = 24
 #: 库内三通道阈值
 TITLE_RATIO = 0.85
 TEXT_RATIO = 0.65
@@ -769,16 +770,24 @@ async def latest_check(s, item_id: int):
 
 
 def check_reusable(check: Any, current_hash: str, *, now: datetime | None = None,
-                   days: int = REUSE_DAYS) -> bool:
+                   hours: int = REUSE_HOURS) -> bool:
+    """当前证据是否可复用：同一要素版本 + 同一判定模板 + 有效期内。
+
+    W283：必须同时满足 `elements_hash` 未变、`prompt_version` 等于当前
+    `PROMPT_VERSION`（换了判定模板就要重判）、且在 `hours` 小时内。任一字段缺失
+    （老证据 / 人工证据）都不复用，fail-safe 走重检。
+    """
     if check is None or not getattr(check, "is_current", False):
         return False
     if str(getattr(check, "elements_hash", "") or "") != current_hash:
+        return False
+    if str(getattr(check, "prompt_version", "") or "") != PROMPT_VERSION:
         return False
     checked = getattr(check, "checked_at", None)
     if checked is None:
         return False
     now = now or _now()
-    return now - checked <= timedelta(days=days)
+    return now - checked <= timedelta(hours=hours)
 
 
 # ---------------------------------------------------------------------------
@@ -988,15 +997,35 @@ async def check_item_originality(
     t0 = time.monotonic()
     elements, extract_err = await extract_elements(item, llm=llm, model=model)
     hash_value = elements_hash(elements)
-    if not force:
-        current = await latest_check(s, int(item.id))
-        if check_reusable(current, hash_value, now=now):
-            # W272：复用也不能复用出「比人工结论更弱」的状态
-            if not floor_status or status_severity(current.status) >= status_severity(
-                floor_status
-            ):
-                item.originality_status = current.status
-                return current
+    # W283：不论 force，有效期内同要素/同模板的结论一律复用，不再发外部检索。
+    # 生成后自动检查（gate_scope=auto）已把「生成时一次」的结论落库，建项目时直接
+    # 复用它，避免同一条目一天内被查两次。`force` 只保留 API 兼容语义（原来它顺带
+    # 表示「强制重查」，该行为随本单收掉；结论过期/要素变化/换模板仍会重跑）。
+    current = await latest_check(s, int(item.id))
+    if check_reusable(current, hash_value, now=now):
+        # W272：复用也不能复用出「比人工结论更弱」的状态
+        if not floor_status or status_severity(current.status) >= status_severity(
+            floor_status
+        ):
+            checked_at = getattr(current, "checked_at", None)
+            age_hours = (
+                ((now or _now()) - checked_at).total_seconds() / 3600.0
+                if checked_at is not None else -1.0
+            )
+            logger.info(
+                "[inspiration] originality_reuse item=%s check_id=%s status=%s "
+                "age_hours=%.1f hash=%s scope=%s",
+                int(item.id), int(getattr(current, "id", 0) or 0),
+                current.status, age_hours, hash_value[:8], gate_scope,
+            )
+            item.originality_status = current.status
+            return current
+        logger.info(
+            "[inspiration] originality_reuse_skipped_floor item=%s check_id=%s "
+            "live=%s floor=%s",
+            int(item.id), int(getattr(current, "id", 0) or 0),
+            current.status, floor_status,
+        )
     if extract_err:
         # 抽取失败不拿本地残缺要素下结论：unknown，不放行
         return await _persist_check(

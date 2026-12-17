@@ -200,6 +200,8 @@ def _isolate_data_dir(tmp_path, monkeypatch):
     monkeypatch.setattr(cfgmod.settings, "INSPIRATION_ENABLED", False)
     # 原创闸门会做真实外部检索 + LLM 判定；默认关闭，需验证拦截的用例自行置 True
     monkeypatch.setattr(cfgmod.settings, "ORIGINALITY_GATE_ENABLED", False)
+    # W283：生成后自动原创检查同样会打真实检索；测试默认关闭，需要验证的用例自行置 True
+    monkeypatch.setattr(cfgmod.settings, "INSPIRATION_AUTO_ORIGINALITY_CHECK", False)
 
     # 重置 DB engine / session_factory 全局缓存，确保每个测试用独立 DB
     # （session.py 的 _engine / _session_factory 是模块级缓存，

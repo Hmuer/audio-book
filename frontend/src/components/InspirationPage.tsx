@@ -8,7 +8,7 @@ import {
   INSPIRATION_STATUS, RUN_STATUS, STAGE_LABEL,
   sourceTypeLabel, stageLabel, toneChipStyle, triggerLabel,
 } from '@/lib/inspiration';
-import { duplicateLabel, originalityChipClass, originalityMeta, toneChipStyle as dramaTone } from '@/lib/drama';
+import { originalityChipClass, originalityMeta, toneChipStyle as dramaTone } from '@/lib/drama';
 import { NOVEL_GENRES } from '@/lib/novelGenres';
 
 /* ============================================================
@@ -312,8 +312,7 @@ function LibraryTab({ reloadSignal, push, onGenerate, canGenerate }: {
   });
   const [qInput, setQInput] = useState('');
   const [page, setPage] = useState(1);
-  // 重复折叠：默认只看 canonical；开关打开后带上被合并的条目
-  const [showDuplicates, setShowDuplicates] = useState(false);
+  // W284：重复项始终折叠（用户认为不需要开关）。后端 include_duplicates 参数保留，前端不再暴露。
   const [data, setData] = useState<InspirationListResp | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
@@ -335,7 +334,7 @@ function LibraryTab({ reloadSignal, push, onGenerate, canGenerate }: {
         date_to: filters.date_to || undefined,
         // §5.1 要求支持「综合推荐」降序；§7.1 未定义参数名，作为可选扩展传给后端
         sort: filters.sort === 'score_desc' ? 'score_total' : undefined,
-        include_duplicates: showDuplicates,
+        // 不传 include_duplicates → 后端默认只给 canonical（重复项折叠）
       });
       setData(d);
       // W278：这里不再广播 app:inspiration-refreshed。列表加载完成 ≠ 数据变了，
@@ -344,7 +343,7 @@ function LibraryTab({ reloadSignal, push, onGenerate, canGenerate }: {
     } catch (e) {
       setError(errMsg(e));
     } finally { setLoading(false); }
-  }, [page, filters, showDuplicates]);
+  }, [page, filters]);
 
   useEffect(() => { load(); }, [load, reloadSignal]);
 
@@ -417,15 +416,6 @@ function LibraryTab({ reloadSignal, push, onGenerate, canGenerate }: {
         ) : (
           <>
             <div className="overflow-x-auto">
-              <div className="flex items-center gap-2 px-4 py-2 text-[11.5px] text-ink-600">
-                <label className="flex items-center gap-1.5 cursor-pointer">
-                  <input type="checkbox" checked={showDuplicates} onChange={e => setShowDuplicates(e.target.checked)} />
-                  显示被合并的条目
-                </label>
-                {showDuplicates && (
-                  <span className="text-ink-500">重复项标「与 #N 重复」，点击可跳到原条目</span>
-                )}
-              </div>
               <table className="w-full text-[13px]">
                 <thead>
                   <tr className="text-left text-ink-500 border-b border-ink-300/70">
@@ -469,18 +459,6 @@ function LibraryTab({ reloadSignal, push, onGenerate, canGenerate }: {
                                   <span className="badge-dot" style={{ backgroundColor: st.color }} />
                                   {m.label}
                                 </span>
-                              );
-                            })()}
-                            {(() => {
-                              const dl = duplicateLabel(it as any);
-                              if (!dl) return null;
-                              const canonicalId = (it as any).duplicate_of_id;
-                              return (
-                                <button type="button" className="chip-soft chip !py-0.5 !px-1.5 text-[10.5px] whitespace-nowrap shrink-0"
-                                  title={`跳到被合并的条目 #${canonicalId}`}
-                                  onClick={e => { e.stopPropagation(); goto(`#/inspiration/${canonicalId}`); }}>
-                                  {dl}
-                                </button>
                               );
                             })()}
                           </div>

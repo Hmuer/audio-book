@@ -11,11 +11,12 @@ import {
 import { NOVEL_GENRES, subsOf } from '@/lib/novelGenres';
 import {
   FORCE_REASON_MAX, NO_QUERIES_TEXT, PROJECT_CREATE_FAILED_TEXT, REVIEW_CONFIRM_DESC,
-  REVIEW_CONFIRM_TITLE, REVIEW_REASON_PLACEHOLDER, createGate, describeCreation, duplicateLabel,
-  forceReasonCheck, forceReasonErrorText, formatElements, formatQueries, gateSyncNotice,
-  originalityChipClass, originalityMeta, parseCreateFailure, parseOriginalityDetail,
-  parseOriginalityError, reasonHintState, shouldSyncAfterGate, showsReviewConfirm,
-  stashCreationResult, toneChipStyle as dramaTone,
+  REVIEW_CONFIRM_TITLE, REVIEW_REASON_PLACEHOLDER, SCORE_GAP_TIP, SCORE_MODEL_NOTE,
+  createActionClass, createGate, describeCreation, duplicateLabel, forceReasonCheck,
+  forceReasonErrorText, formatElements, formatQueries, gateSyncNotice, originalityChipClass,
+  originalityMeta, parseCreateFailure, parseOriginalityDetail, parseOriginalityError,
+  reasonHintState, shouldSyncAfterGate, showsReviewConfirm, stashCreationResult,
+  toneChipStyle as dramaTone,
 } from '@/lib/drama';
 import CreateNovelDialog from '@/components/CreateNovelDialog';
 
@@ -158,7 +159,7 @@ const PROTAGONIST_FIELDS: [string, string][] = [
 ];
 
 /* -------- 一键创建：两个独立按钮（小说 / 漫剧），状态互不影响 --------
-   未创建：小说=primary、漫剧=ghost，均可用；
+   未创建：两个按钮同一样式（W284：平级的两条路，不用主/次层级区分）；
    已创建：对应按钮变为「已创建小说/漫剧」，点击跳转原项目，不再重复创建；
    后端限制一条灵感只能建一个项目，另一种点击会 409 → 调用方给可读提示。 */
 function CreateActions({ createdType, createdRedirect, createBusy, compact, onCreate, blocked = false, blockTip, infoTip }: {
@@ -176,8 +177,6 @@ function CreateActions({ createdType, createdRedirect, createBusy, compact, onCr
 }) {
   const novelCreated = createdType === 'novel';
   const dramaCreated = createdType === 'drama';
-  // 竖排（桌面右栏）：w-full 与「编辑/重新生成/淘汰」同宽；紧凑（吸底栏）：flex-1 平分一行
-  const widthCls = compact ? 'flex-1 min-w-0 !py-1.5 !px-2 text-[12px]' : 'w-full';
   const novelLabel = novelCreated ? '已创建小说' : (createBusy === 'novel' ? '创建中…' : '一键创建小说');
   const dramaLabel = dramaCreated ? '已创建漫剧' : (createBusy === 'drama' ? '创建中…' : '一键创建漫剧');
   const titleFor = (created: boolean, target: string) =>
@@ -185,9 +184,10 @@ function CreateActions({ createdType, createdRedirect, createBusy, compact, onCr
       : (blocked ? (blockTip || '项目已因原创风险阻止创建')
         : (infoTip || `创建${target === 'novel' ? '小说' : '漫剧草稿'}项目`));
 
+  // 类名只由「是否已创建 / 是否紧凑」决定，与目标无关 → 两个按钮同状态下必然同一样式
   const novelBtn = (
     <button type="button"
-      className={`${novelCreated ? 'btn-ghost' : 'btn-primary'} ${widthCls}`}
+      className={createActionClass(novelCreated, !!compact)}
       disabled={createBusy === 'novel' || (blocked && !novelCreated)}
       title={titleFor(novelCreated, 'novel')}
       onClick={() => (novelCreated && createdRedirect) ? goto(createdRedirect) : onCreate('novel')}>
@@ -196,7 +196,7 @@ function CreateActions({ createdType, createdRedirect, createBusy, compact, onCr
   );
   const dramaBtn = (
     <button type="button"
-      className={`btn-ghost ${widthCls}`}
+      className={createActionClass(dramaCreated, !!compact)}
       disabled={createBusy === 'drama' || (blocked && !dramaCreated)}
       title={titleFor(dramaCreated, 'drama')}
       onClick={() => (dramaCreated && createdRedirect) ? goto(createdRedirect) : onCreate('drama')}>
@@ -802,13 +802,14 @@ export default function InspirationDetailPage({ id }: { id: string }) {
               })}>淘汰</button>
           </div>
 
-          {/* 评分卡：竞争度按全站约定以「蓝海度」正向展示 */}
+          {/* 评分卡：竞争度按全站约定以「蓝海度」正向展示；四项都是模型判断，必须标明 */}
           <SectionPanel title="评分与理由">
             <div className="flex items-end gap-3 mb-3">
               <span className="headline-lg text-[30px] tabular-nums leading-none">{scoreTotal}</span>
               <span className="text-[11px] text-ink-500 pb-0.5">综合推荐分（0–100）</span>
             </div>
             <Bar percent={scoreTotal} />
+            <div className="text-[11px] text-ink-500 mt-2">{SCORE_MODEL_NOTE}</div>
             {d.score_reason && <div className="text-[12.5px] text-ink-600 leading-6 mt-2.5">{d.score_reason}</div>}
             <div className="mt-4 space-y-3">
               {([
@@ -819,7 +820,11 @@ export default function InspirationDetailPage({ id }: { id: string }) {
               ] as [string, number][]).map(([label, v]) => (
                 <div key={label}>
                   <div className="flex items-center justify-between text-[11.5px] mb-1">
-                    <span className="text-ink-600">{label === '蓝海度' ? <>蓝海度 <HelpTip title="蓝海度是什么">竞争度是反向指标（越高越红海）。蓝海度 = 100 − 竞争度，越高越好；全站统一以蓝海度展示，不直接显示竞争度原始分。</HelpTip></> : label}</span>
+                    <span className="text-ink-600">
+                      {label === '蓝海度' ? <>蓝海度 <HelpTip title="蓝海度是什么">竞争度是反向指标（越高越红海）。蓝海度 = 100 − 竞争度，越高越好；全站统一以蓝海度展示，不直接显示竞争度原始分。</HelpTip></>
+                        : label === '供给缺口' ? <>供给缺口 <HelpTip title="供给缺口是什么">{SCORE_GAP_TIP}</HelpTip></>
+                        : label}
+                    </span>
                     <span className="text-ink-700 tabular-nums">{v}</span>
                   </div>
                   <Bar percent={v} />

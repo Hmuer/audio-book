@@ -590,3 +590,53 @@ test('R7：详情页原创徽标必须用 drama 的 toneChipStyle（防止再次
   const listSrc = readFileSync(new URL('../src/components/InspirationPage.tsx', import.meta.url), 'utf8');
   ok(/toneChipStyle as dramaTone/.test(listSrc) && /dramaTone\(m\.tone/.test(listSrc), '列表页用 dramaTone');
 });
+
+// ================= W284 R10 操作栏一致性与开关移除 =================
+
+// --- mirror of lib/drama.ts createActionClass ---
+function createActionClass(created, compact) {
+  const width = compact ? 'flex-1 min-w-0 !py-1.5 !px-2 text-[12px]' : 'w-full';
+  return `${created ? 'btn-ghost' : 'btn-primary'} ${width}`;
+}
+const SCORE_MODEL_NOTE = '以上为模型判断，非统计口径';
+const SCORE_GAP_TIP = '当前是模型估计，真正的供给量统计尚未上线。';
+
+test('R10：两个创建按钮同一样式——类名只由「是否已创建 / 是否紧凑」决定，与小说/漫剧无关', () => {
+  // 同状态（都可用 / 都禁用）→ 两个按钮拿到完全相同的类名
+  strictEqual(createActionClass(false, false), createActionClass(false, false));
+  ok(createActionClass(false, false).includes('btn-primary') && createActionClass(false, false).includes('w-full'));
+  // 吸底紧凑：同宽（flex-1）、同高（同 padding）
+  ok(createActionClass(false, true).includes('flex-1') && createActionClass(false, true).includes('!py-1.5'));
+  // 已创建（查看已有项目）保持 ghost
+  ok(createActionClass(true, false).includes('btn-ghost') && !createActionClass(true, false).includes('btn-primary'));
+  // 源码层：两个按钮都用 createActionClass，且 CreateActions 里不再有按目标区分的类名
+  const src = readFileSync(new URL('../src/components/InspirationDetailPage.tsx', import.meta.url), 'utf8');
+  const s = src.indexOf('function CreateActions');
+  const block = src.slice(s, src.indexOf('/* ============================ 详情页主体', s));
+  ok(/className=\{createActionClass\(novelCreated, !!compact\)\}/.test(block), '小说按钮必须用 createActionClass');
+  ok(/className=\{createActionClass\(dramaCreated, !!compact\)\}/.test(block), '漫剧按钮必须用 createActionClass');
+  ok(!/btn-primary/.test(block.replace(/createActionClass\([^)]*\)/g, '')), 'CreateActions 里不得再写死 btn-primary / btn-ghost 区分');
+  // 次级操作保持原样
+  ok(/className="btn-ghost w-full" onClick=\{\(\) => setEditing\(true\)\}/.test(src), '「编辑」保持 ghost');
+});
+
+test('R10：「显示被合并的条目」开关已移除，重复项仍默认折叠', () => {
+  const src = readFileSync(new URL('../src/components/InspirationPage.tsx', import.meta.url), 'utf8');
+  ok(!src.includes('显示被合并的条目'), '开关文案不得存在');
+  ok(!/showDuplicates/.test(src), '开关状态不得存在');
+  ok(!/include_duplicates\s*:/.test(src), '列表页不得再传 include_duplicates（默认只给 canonical）');
+  ok(!/duplicateLabel/.test(src), '「与 #N 重复」标记不得存在');
+  // 后端参数保留：api 层仍有 include_duplicates
+  const api = readFileSync(new URL('../src/lib/api.ts', import.meta.url), 'utf8');
+  ok(/include_duplicates\?: boolean/.test(api), '接口参数保留');
+});
+
+test('R10：评分卡标注「模型判断」+ 供给缺口 HelpTip，分数不删', () => {
+  strictEqual(SCORE_MODEL_NOTE, '以上为模型判断，非统计口径');
+  ok(SCORE_GAP_TIP.includes('模型估计') && SCORE_GAP_TIP.includes('尚未上线'), SCORE_GAP_TIP);
+  const src = readFileSync(new URL('../src/components/InspirationDetailPage.tsx', import.meta.url), 'utf8');
+  ok(/\{SCORE_MODEL_NOTE\}/.test(src), '评分卡必须显示标注');
+  ok(/label === '供给缺口' \? <>供给缺口 <HelpTip title="供给缺口是什么">\{SCORE_GAP_TIP\}<\/HelpTip><\//.test(src), '供给缺口必须有 HelpTip');
+  // 四项分数都还在
+  for (const k of ['score_heat', 'score_competition', 'score_gap', 'score_feasibility']) ok(src.includes(k), k);
+});

@@ -1856,6 +1856,23 @@ export function createGate(status: unknown): { disabled: boolean; tip: string } 
   return { disabled: true, tip: '项目已因原创风险阻止创建' };
 }
 
+/* ---------- W284：两条创建路径平级（按钮同一样式）+ 评分卡标注 ---------- */
+
+/**
+ * 创建按钮的类名：只取决于「是否已创建」和「是否吸底紧凑」，与小说 / 漫剧无关。
+ * 两条创建路径是平级的 —— 同状态下两个按钮必须同一样式（同高同宽，禁用态也一致），
+ * 不用主 / 次按钮层级区分它们。已创建的那个是「查看已有项目」，保持 ghost。
+ */
+export function createActionClass(created: boolean, compact: boolean): string {
+  const width = compact ? 'flex-1 min-w-0 !py-1.5 !px-2 text-[12px]' : 'w-full';
+  return `${created ? 'btn-ghost' : 'btn-primary'} ${width}`;
+}
+
+/** 评分卡标注：四项分数都是模型判断（后端 prompts.py 让 LLM 打分），不是统计口径 */
+export const SCORE_MODEL_NOTE = '以上为模型判断，非统计口径';
+/** 供给缺口说明：真正的供给量统计尚未上线 */
+export const SCORE_GAP_TIP = '当前是模型估计，真正的供给量统计尚未上线。';
+
 /* ---------- W266：review 人工确认（原位确认区 + 必填理由） ---------- */
 
 export const FORCE_REASON_MAX = 200;

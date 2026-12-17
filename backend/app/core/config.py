@@ -480,6 +480,9 @@ class Settings(BaseSettings):
     INSPIRATION_ENABLED: bool = True  # 总开关；关闭后不自动运行，手动也禁用
     # W250 原创闸门总开关（默认开；关掉后 create_project 不做原创拦截，仅测试/应急用）
     ORIGINALITY_GATE_ENABLED: bool = True
+    # W283 生成后自动原创检查（默认开）：每日生成 finalize 后后台逐条检查新条目，
+    # 结论直接写 originality_status；关闭则退回「建项目时才查」。受上面的总闸约束。
+    INSPIRATION_AUTO_ORIGINALITY_CHECK: bool = True
     INSPIRATION_DAILY_TIME: str = "05:00"  # 每日运行时间 HH:MM（非法回退 05:00 并告警）
     INSPIRATION_TIMEZONE: str = "Asia/Shanghai"  # 调度时区（非法回退 Asia/Shanghai 并告警）
     INSPIRATION_ITEMS_PER_RUN: int = 3  # 每次生成条数（同轮每题材/每引擎最多 1 条）

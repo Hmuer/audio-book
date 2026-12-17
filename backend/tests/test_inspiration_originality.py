@@ -81,15 +81,23 @@ def test_check_reusable_conditions():
     now = _now()
     check = InspirationOriginalityCheck(
         item_id=1, status="passed", elements_hash="h1", is_current=True,
-        checked_at=now - timedelta(days=10), gate_scope="item",
+        checked_at=now - timedelta(hours=1), gate_scope="item",
+        prompt_version=o.PROMPT_VERSION,
     )
     assert o.check_reusable(check, "h1", now=now)
     assert not o.check_reusable(check, "h2", now=now)
+    # W283：换了判定模板（prompt_version 不同/缺失）就不复用
+    check.prompt_version = "orig-v0"
+    assert not o.check_reusable(check, "h1", now=now)
+    check.prompt_version = o.PROMPT_VERSION
     check.is_current = False
     assert not o.check_reusable(check, "h1", now=now)
     check.is_current = True
-    check.checked_at = now - timedelta(days=40)
+    # W283：复用窗口 24 小时，超过一天要重查
+    check.checked_at = now - timedelta(hours=25)
     assert not o.check_reusable(check, "h1", now=now)
+    check.checked_at = now - timedelta(hours=23)
+    assert o.check_reusable(check, "h1", now=now)
 
 
 def test_high_requires_three_verbatim_quotes():

@@ -1478,10 +1478,11 @@ acrawler 挑战页（`byted_acrawler`/`__ac_signature`/`__ac_nonce` + reload）�
    **要素通道 ≥3 直接写 `blocked/high` 并跳过外部检索**（`error` 记
    `library_elements_match`）；标题/文本通道只作候选证据，仍交给外部检索复核，避免
    同名不同故事误杀。
-2. **外部检索（6 条查询 + LLM 判定）**：仅 `item → create_project` 建项目时执行；
-   `premise → inspiration_item` 的挂点因仓库暂无 `inspiration_premises` 表未接线，
-   留待该表落地。若 `is_current=1`、`elements_hash` 未变、30 天内 → 直接复用，
-   不重跑检索与判定。
+2. **外部检索（6 条查询 + LLM 判定）**：两个时机——生成完成后的后台自动检查（见第 9 条）
+   与 `item → create_project` 建项目闸门；`premise → inspiration_item` 的挂点因仓库暂无
+   `inspiration_premises` 表未接线，留待该表落地。若 `is_current=1`、`elements_hash` 未变、
+   `prompt_version` 与当前模板相同、且在 **24 小时**内 → 直接复用（日志一行
+   `originality_reuse`），不重跑检索与判定；要素或模板版本变了、或超过 24 小时才重查。
 3. **判定规则**：检索可用候选 <3、检索失败、判定失败 → `unknown`；命中一作品
    ≥3 个要素且有逐字 quote → `blocked/high`；恰好 2 个 → `review/medium`；否则
    `passed/low`。`high` 不接受模型自报，quote 必须逐字出现在候选 ≤300 字简介中，
@@ -1522,7 +1523,9 @@ acrawler 挑战页（`byted_acrawler`/`__ac_signature`/`__ac_nonce` + reload）�
    409 `REGENERATE_FORCE_REQUIRED`；原因写 `InspirationRun.regenerate_reason`，
    不再静默把 `adopted` 改成 `superseded`。
 8. **开关**：`ORIGINALITY_GATE_ENABLED` 默认 `true`；测试夹具关闭以免触发真实检索，
-   线上不要关。存量标记脚本默认 dry-run，`--apply` 才写库，且只改
+   线上不要关。`INSPIRATION_AUTO_ORIGINALITY_CHECK` 默认 `true`，控制「生成后自动检查」，
+   关闭后退回「建项目时才查」；它同时受 `ORIGINALITY_GATE_ENABLED` 总闸约束。
+   存量标记脚本默认 dry-run，`--apply` 才写库，且只改
    `duplicate_of_id/originality_status` 与项目两列，不删条、不改 `status`：
 
 ```bash
@@ -1530,6 +1533,17 @@ cd backend
 python scripts/mark_originality_risk.py --db /root/.novel-tts/data/app.db          # dry-run
 python scripts/mark_originality_risk.py --db /root/.novel-tts/data/app.db --apply  # 写库
 ```
+
+9. **生成后自动检查（W283）**：每日生成流程在 `progress.finish`（run 置 success）之后，
+   把本轮新条目交给后台任务逐条串行检查：只查 `duplicate_of_id IS NULL` 且仍为
+   `unchecked` 的可见条目，每条一次 6 查询检索（现有并发 3，约 100 秒/条），条目之间
+   间隔 2 秒；**不 await、不阻塞生成 run 的 finalize**。结论直接写
+   `inspiration_items.originality_status`（`passed/review/blocked/unknown`），证据
+   `gate_scope="auto"`。已有任意人工证据（`-manual`）的条目整条跳过，状态不动（W272
+   人工结论优先）。检索/判定异常写 `unknown` 并记 `error`，**绝不停在 `unchecked`**；
+   进程重启会丢掉在跑的后台任务，对应条目停在 `unchecked`，建项目闸门仍会实时检查，
+   不会漏拦。成本量级：每天 3 条 × 6 次检索（并发 3，约 2 波）≈ 5–6 分钟后台时间，
+   不占用户等待。
 
 ### 来源退避（403 / 429 / 超时自动降频）
 

@@ -34,6 +34,7 @@ from ...db.models import (
     InspirationSource,
 )
 from ...db.session import get_session_factory
+from . import auto_originality
 from . import backoff as backoff_mod
 from . import collect as collect_mod
 from . import dedupe as dedupe_mod
@@ -848,6 +849,9 @@ async def run_pipeline(
         message=f"[done] 完成 item_id={item_id}（可见 {len(accepted)} 条）",
         item_id=item_id, finished_at=_utcnow(), error=None, progress=100,
     )
+    # W283：finalize 之后把本轮新条目交给后台原创检查（只 create_task，不 await）。
+    # 检索很贵（约 100 秒/条）且失败会写 unknown，绝不能让生成 run 等它。
+    auto_originality.schedule_run(run_id)
     logger.info(
         "[inspiration] 运行成功 run_id=%s item_id=%s items=%s",
         run_id, item_id, len(entries),
