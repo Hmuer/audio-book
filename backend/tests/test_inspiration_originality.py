@@ -771,8 +771,11 @@ async def test_create_project_write_failure_leaves_no_partial_rows(
     monkeypatch.setattr(routes, "create_drama_project", _boom)
 
     async with _client(admin_token) as c:
-        r = await c.post(f"/api/inspirations/{item.id}/create",
-                         json={"target_type": "drama"})
+        r = await c.post(f"/api/inspirations/{item.id}/create", json={
+            "target_type": "drama",
+            # W295：机器 passed 需人工确认；本用例只验证「闸门通过后写入失败」的原子性
+            "force": True, "force_reason": "测试：仅验证建项目写入原子性",
+        })
     assert r.status_code == 500
     assert r.json()["detail"]["code"] == "PROJECT_CREATE_FAILED"
     fresh = await _fresh_item(item.id)

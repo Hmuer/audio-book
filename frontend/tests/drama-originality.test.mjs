@@ -30,8 +30,8 @@ function toneChipStyle(tone) {
 }
 const PASSED_TOOLTIP = '机器仅在检索结果中比对，未发现重合不代表内容原创；正式使用前建议人工确认。';
 function originalityCoverage(d) {
-  const basis = Array.from(new Set((d.hits || []).map(h => String(h?.basis || '').trim()).filter(Boolean)));
-  const parts = [`检索 ${d.queries.length} 次`, `比对 ${d.hits.length} 个 URL`, `判定依据 ${basis.length ? basis.join(' / ') : '未提供'}`];
+  const basis = d.evidenceBasis ? `正文 ${d.evidenceBasis.fulltext} 篇 · 摘要 ${d.evidenceBasis.snippet} 条` : '未提供';
+  const parts = [`检索 ${d.queries.length} 次`, `比对 ${d.hits.length} 个 URL`, `判定依据：${basis}`];
   return `覆盖范围：${parts.join(' · ')}。未覆盖：检索库之外的内容。`;
 }
 function canCreateFromOriginality(status) {
@@ -135,7 +135,13 @@ function forceReasonErrorText(body) {
   if (code === 'ORIGINALITY_FORCE_REASON_TOO_LONG') return { hit: true, code, text: `理由超过 ${FORCE_REASON_MAX} 字上限` };
   return { hit: false, code, text: '' };
 }
-function showsReviewConfirm(status) { return String(status ?? '').trim() === 'review'; }
+// ---------- W296 R14：机器未发现重合 → 必须人工确认（与 lib/drama.ts 同源镜像） ----------
+function needsHumanConfirm(item) { return !!item && item.needs_human_confirm === true; }
+function confirmKindOf(status) { return String(status ?? '').trim() === 'review' ? 'review' : 'machine_passed'; }
+const MACHINE_PASSED_CONFIRM_TITLE = '机器未发现重合，但这不等于确认原创，请人工确认后再创建';
+const MACHINE_PASSED_CONFIRM_DESC = '机器只在检索结果里比对过，没找到重合不等于内容原创。请写明你已人工核对、可以继续创建的理由，确认后才会创建项目。';
+const CONFIRM_REQUIRED_CODE = 'ITEM_ORIGINALITY_CONFIRM_REQUIRED';
+const CONFIRM_REQUIRED_HINT = '请确认后再创建';
 
 // ---------- W270 R5：理由提示三态 + 409 后同步真实状态（与 lib/drama.ts 同源镜像） ----------
 function reasonHintState(ok, touched) {
@@ -146,9 +152,9 @@ const GATE_SYNC_CODES = ['ITEM_ORIGINALITY_HIGH', 'ITEM_ORIGINALITY_REVIEW', 'OR
 function shouldSyncAfterGate(code) { return GATE_SYNC_CODES.includes(String(code ?? '').trim()); }
 const GATE_SYNC_STALE_TIP = '状态可能已变化，请刷新页面';
 const GATE_SYNC_REVIEW_TIP = '当前仍为「需人工确认」，可补充更完整的理由后重试';
-function gateSyncNotice(synced, status) {
+function gateSyncNotice(synced, needsConfirm) {
   if (!synced) return GATE_SYNC_STALE_TIP;
-  return showsReviewConfirm(status) ? GATE_SYNC_REVIEW_TIP : '';
+  return needsConfirm ? GATE_SYNC_REVIEW_TIP : '';
 }
 
 // ---------- W273 R6：建项目中途失败（后端已回滚）的统一错误体（与 lib/drama.ts 同源镜像） ----------
@@ -173,6 +179,7 @@ function parseOriginalityDetail(raw) {
   const queries = Array.isArray(o?.queries) ? o.queries : [];
   const hits = Array.isArray(o?.hits) ? o.hits : [];
   const score = o?.score;
+  const eb = (o?.evidence_basis && typeof o.evidence_basis === 'object') ? o.evidence_basis : null;
   return {
     present: !!o,
     status: String(o?.status || ''), riskLevel: String(o?.risk_level || ''),
@@ -181,6 +188,7 @@ function parseOriginalityDetail(raw) {
     checkedAt: String(o?.checked_at || ''), error: String(o?.error || ''),
     elements, queries, hits,
     hasEvidence: hits.length > 0 || queries.length > 0 || Object.keys(elements).length > 0,
+    evidenceBasis: eb ? { fulltext: Math.max(0, Math.round(Number(eb.fulltext) || 0)), snippet: Math.max(0, Math.round(Number(eb.snippet) || 0)) } : null,
   };
 }
 
@@ -296,7 +304,7 @@ test('R1：review 不再弹注定失败的确认框（改为原位确认区）',
   const g = createGate('review');
   strictEqual(g.disabled, false, 'force 上线后 review 可点');
   strictEqual(g.tip, '该条目被判为需人工确认原创风险');
-  strictEqual(showsReviewConfirm('review'), true);
+  strictEqual(needsHumanConfirm({ needs_human_confirm: true }), true);
 });
 
 test('R1：命中要素用中文标签键值行，无花括号/引号', () => {
@@ -378,12 +386,14 @@ test('R2：409 兜底覆盖三种真实 code 与重复条目', () => {
 test('R3：blocked / unknown 仍禁用，且绝不出现确认区', () => {
   for (const st of ['blocked', 'unknown']) {
     strictEqual(createGate(st).disabled, true, `${st} 必须禁用`);
-    strictEqual(showsReviewConfirm(st), false, `${st} 不得有确认区`);
+    strictEqual(needsHumanConfirm({ needs_human_confirm: false }), false, `${st} 不得有确认区`);
   }
-  // 其它取值也没有确认区
-  for (const st of ['passed', 'unchecked', 'weird', '', null]) {
-    strictEqual(showsReviewConfirm(st), false, `${String(st)} 不得有确认区`);
+  // 前端只认 needs_human_confirm === true，其它值一律不当成需要确认
+  for (const v of [false, undefined, null, 'true', 1, 0, '']) {
+    strictEqual(needsHumanConfirm({ needs_human_confirm: v }), false, `${String(v)} 不得有确认区`);
   }
+  strictEqual(needsHumanConfirm(null), false);
+  strictEqual(needsHumanConfirm(undefined), false);
 });
 
 test('R3：理由校验——空/全空白不可提交，去首尾空白后计数', () => {
@@ -466,29 +476,27 @@ test('R5：409 之后按 code 判定是否重新拉详情（每个 409 只同步
   strictEqual(shouldSyncAfterGate('ITEM_ORIGINALITY_HIGH'), shouldSyncAfterGate('ITEM_ORIGINALITY_HIGH'));
 });
 
-test('R5：同步后的真实状态驱动门禁——blocked 收起确认区并禁用，review 保留确认区', () => {
+test('R5：同步后的真实状态驱动门禁——blocked 收起确认区并禁用，需人工确认则保留', () => {
   // 同步为 blocked：两类按钮禁用、无确认区
   strictEqual(createGate('blocked').disabled, true);
-  strictEqual(showsReviewConfirm('blocked'), false);
+  strictEqual(needsHumanConfirm({ needs_human_confirm: false }), false);
   // 同步为 unknown：同样禁用、无确认区
   strictEqual(createGate('unknown').disabled, true);
-  strictEqual(showsReviewConfirm('unknown'), false);
-  // 同步后仍是 review：确认区保留，按钮可点（走确认区）
+  strictEqual(needsHumanConfirm({ needs_human_confirm: false }), false);
+  // 同步后仍需人工确认：确认区保留，按钮可点（走确认区）
   strictEqual(createGate('review').disabled, false);
-  strictEqual(showsReviewConfirm('review'), true);
+  strictEqual(needsHumanConfirm({ needs_human_confirm: true }), true);
 });
 
 test('R5：刷新失败必须明说「状态可能已变化，请刷新页面」，不静默', () => {
-  strictEqual(gateSyncNotice(false, 'blocked'), GATE_SYNC_STALE_TIP);
-  strictEqual(gateSyncNotice(false, 'review'), GATE_SYNC_STALE_TIP);
-  strictEqual(gateSyncNotice(false, ''), GATE_SYNC_STALE_TIP);
+  strictEqual(gateSyncNotice(false, false), GATE_SYNC_STALE_TIP);
+  strictEqual(gateSyncNotice(false, true), GATE_SYNC_STALE_TIP);
   ok(GATE_SYNC_STALE_TIP.includes('刷新页面'), GATE_SYNC_STALE_TIP);
-  // 同步成功且仍是 review：给下一步
-  strictEqual(gateSyncNotice(true, 'review'), GATE_SYNC_REVIEW_TIP);
+  // 同步成功且仍需人工确认：给下一步
+  strictEqual(gateSyncNotice(true, true), GATE_SYNC_REVIEW_TIP);
   ok(GATE_SYNC_REVIEW_TIP.includes('补充更完整的理由'), GATE_SYNC_REVIEW_TIP);
-  // 同步成功且已 blocked / unknown：徽标与禁用按钮自己说明，不再多嘴
-  strictEqual(gateSyncNotice(true, 'blocked'), '');
-  strictEqual(gateSyncNotice(true, 'unknown'), '');
+  // 同步成功且不再需要确认（blocked / unknown）：徽标与禁用按钮自己说明，不再多嘴
+  strictEqual(gateSyncNotice(true, false), '');
 });
 
 // ================= W273 R6 建项目失败错误体 =================
@@ -799,12 +807,12 @@ test('R13：passed 徽标有 tooltip；抽屉有覆盖范围说明', () => {
     ok(/const isPassed = /.test(src), `${f} 必须按 passed 判定`);
   }
   // 覆盖范围说明：给得出就说，给不出就写「未提供」，不编造
-  const d = parseOriginalityDetail({ queries: ['a', 'b', 'c'], hits: [{ url: 'u1' }, { url: 'u2', basis: 'fulltext' }] });
+  const d = parseOriginalityDetail({ queries: ['a', 'b', 'c'], hits: [{ url: 'u1' }, { url: 'u2' }], evidence_basis: { fulltext: 30, snippet: 23 } });
   const text = originalityCoverage(d);
-  ok(text.includes('检索 3 次') && text.includes('比对 2 个 URL') && text.includes('判定依据 fulltext'), text);
+  ok(text.includes('检索 3 次') && text.includes('比对 2 个 URL') && text.includes('判定依据：正文 30 篇 · 摘要 23 条'), text);
   ok(text.includes('未覆盖：检索库之外的内容'), text);
   const none = originalityCoverage(parseOriginalityDetail({ queries: [], hits: [] }));
-  ok(none.includes('判定依据 未提供'), none);
+  ok(none.includes('判定依据：未提供'), none);
   const detailSrc = readFileSync(new URL('../src/components/InspirationDetailPage.tsx', import.meta.url), 'utf8');
   ok(/\{originalityCoverage\(oDetail\)\}/.test(detailSrc), '抽屉必须渲染覆盖范围说明');
   // 口径统一：抽屉的「判定」不再直接甩 passed 枚举
@@ -814,4 +822,140 @@ test('R13：passed 徽标有 tooltip；抽屉有覆盖范围说明', () => {
     const src = readFileSync(new URL(f, import.meta.url), 'utf8');
     ok(!/['「]通过['」]/.test(src), `${f} 不得再出现「通过」文案`);
   }
+});
+
+// ================= W296 R14 机器通过需人工确认 =================
+
+test('R14：确认区显示条件只认 needs_human_confirm；两种来源两套文案', () => {
+  strictEqual(needsHumanConfirm({ needs_human_confirm: true }), true);
+  for (const v of [false, undefined, null, 'true', 1, 0]) strictEqual(needsHumanConfirm({ needs_human_confirm: v }), false, String(v));
+  // 两种来源
+  strictEqual(confirmKindOf('review'), 'review');
+  strictEqual(confirmKindOf('passed'), 'machine_passed');
+  strictEqual(confirmKindOf('blocked'), 'machine_passed');
+  ok(MACHINE_PASSED_CONFIRM_TITLE.includes('不等于确认原创') && MACHINE_PASSED_CONFIRM_TITLE.includes('人工确认'), MACHINE_PASSED_CONFIRM_TITLE);
+  ok(MACHINE_PASSED_CONFIRM_TITLE !== '该条目被判为需人工确认原创风险', '两套文案必须能区分');
+  // 源码层
+  const src = readFileSync(new URL('../src/components/InspirationDetailPage.tsx', import.meta.url), 'utf8');
+  ok(/const needConfirm = needsHumanConfirm\(d as any\) \|\| confirmRequired;/.test(src), '显示条件必须是 needs_human_confirm（或 409 兜底标记）');
+  ok(!/showsReviewConfirm/.test(src), '不得再用 status === review 的本地判断');
+  ok(/const confirmKind = confirmKindOf\(originalityStatus\)/.test(src), '文案来源按状态分两套');
+  ok(/confirmKind === 'review' \? REVIEW_CONFIRM_TITLE : MACHINE_PASSED_CONFIRM_TITLE/.test(src), '标题分两套');
+  ok(/confirmKind === 'review' \? REVIEW_CONFIRM_DESC : MACHINE_PASSED_CONFIRM_DESC/.test(src), '说明分两套');
+  const lib = readFileSync(new URL('../src/lib/drama.ts', import.meta.url), 'utf8');
+  ok(!/export function showsReviewConfirm/.test(lib), '旧的本地判断函数应删除');
+});
+
+test('R14：409 ITEM_ORIGINALITY_CONFIRM_REQUIRED → 就地展开确认区 + 红条显示真实 code', () => {
+  const parsed = parseOriginalityError({
+    detail: { detail: '机器未发现重合，但按产品口径仍需人工确认一次才能建项目', code: 'ITEM_ORIGINALITY_CONFIRM_REQUIRED',
+              originality_status: 'passed', needs_human_confirm: true },
+  });
+  strictEqual(parsed.blocked, true, '红条要能显示这个 code');
+  strictEqual(parsed.code, CONFIRM_REQUIRED_CODE);
+  strictEqual(shouldSyncAfterGate(CONFIRM_REQUIRED_CODE), false, '这个 code 不改库里的状态，不同步');
+  strictEqual(CONFIRM_REQUIRED_HINT, '请确认后再创建');
+  const src = readFileSync(new URL('../src/components/InspirationDetailPage.tsx', import.meta.url), 'utf8');
+  const s = src.indexOf('if (parsed.code === CONFIRM_REQUIRED_CODE)');
+  const block = src.slice(s, src.indexOf('if (parsed.blocked)', s));
+  ok(s > 0, '必须有新 code 的分支');
+  ok(/setConfirmRequired\(true\)/.test(block) && /setForceTarget\(target\)/.test(block), '必须就地展开确认区');
+  ok(/setGateError\(\{ kind: 'originality', code: parsed\.code, reason: parsed\.reason \}\)/.test(block), '红条仍显示真实 code');
+  ok(/\{confirmRequired && \(/.test(src) && /\{CONFIRM_REQUIRED_HINT\}/.test(src), '确认区里补一句「请确认后再创建」');
+  ok(/setConfirmRequired\(false\)/.test(src), '取消与成功要清掉兜底标记');
+});
+
+test('R14：evidence_basis 两种显示（有值 / null）', () => {
+  const withBasis = parseOriginalityDetail({ evidence_basis: { fulltext: 30, snippet: 23 } });
+  deepStrictEqual(withBasis.evidenceBasis, { fulltext: 30, snippet: 23 });
+  ok(originalityCoverage(withBasis).includes('判定依据：正文 30 篇 · 摘要 23 条'));
+  strictEqual(parseOriginalityDetail({ evidence_basis: null }).evidenceBasis, null);
+  strictEqual(parseOriginalityDetail({}).evidenceBasis, null);
+  ok(originalityCoverage(parseOriginalityDetail({})).includes('判定依据：未提供'));
+  // 非法值不炸、归零
+  deepStrictEqual(parseOriginalityDetail({ evidence_basis: { fulltext: 'x', snippet: -3 } }).evidenceBasis, { fulltext: 0, snippet: 0 });
+});
+
+// ================= W297 R15 确认区等宽 + 展开时不推动其它按钮 =================
+
+// --- mirror of lib/drama.ts confirmActionClass / CONFIRM_ACTIONS_ROW_CLASS ---
+const CONFIRM_ACTIONS_ROW_CLASS = 'grid grid-cols-2 gap-2';
+function confirmActionClass(kind) {
+  return `${kind === 'submit' ? 'btn-primary' : 'btn-ghost'} !py-1.5 !px-3 text-[12px] w-full`;
+}
+
+test('R15：确认区两个按钮尺寸类逐个相同（等宽等高），只有颜色层不同', () => {
+  const submit = confirmActionClass('submit');
+  const cancel = confirmActionClass('cancel');
+  const sizeOf = s => s.split(' ').filter(c => !/^btn-(primary|ghost)$/.test(c)).join(' ');
+  strictEqual(sizeOf(submit), sizeOf(cancel), `尺寸类必须相同：${submit} / ${cancel}`);
+  ok(submit.includes('btn-primary') && cancel.includes('btn-ghost'), '颜色层不同：主按钮 / 次按钮');
+  ok(submit.includes('w-full') && cancel.includes('w-full'), '两个都要 w-full 撑满各自的栅格轨道');
+  ok(!/flex-1/.test(submit + cancel), '不用 flex-1（百分比 basis 会被内容算歪）');
+  ok(/grid-cols-2/.test(CONFIRM_ACTIONS_ROW_CLASS), '按钮行是两列等宽栅格');
+  // 源码层：确认区必须走这两个导出，不能再写死类名
+  const src = readFileSync(new URL('../src/components/InspirationDetailPage.tsx', import.meta.url), 'utf8');
+  const lib = readFileSync(new URL('../src/lib/drama.ts', import.meta.url), 'utf8');
+  ok(/export function confirmActionClass\(kind: 'submit' \| 'cancel'\)/.test(lib), 'lib 里要有同源实现');
+  ok(/export const CONFIRM_ACTIONS_ROW_CLASS = 'grid grid-cols-2 gap-2'/.test(lib), 'lib 里要有按钮行类名');
+  const s = src.indexOf('const renderConfirmArea');
+  const block = src.slice(s, src.indexOf('const onCreateClick', s));
+  ok(s > 0 && block.includes("className={confirmActionClass('submit')}") && block.includes("className={confirmActionClass('cancel')}"), '两个按钮都走 confirmActionClass');
+  ok(block.includes('className={CONFIRM_ACTIONS_ROW_CLASS}'), '按钮行用等宽栅格类');
+  ok(!/flex-1/.test(block), '确认区里不得再有 flex-1');
+  ok(!/autoFocus/.test(block), '确认区不得用 autoFocus（移动端会先聚焦页面内那份并把页面滚走）');
+});
+
+test('R15：确认区展开时次级操作收起、红条与确认区在面板末尾、吸底栏确认区在按钮行之前', () => {
+  const src = readFileSync(new URL('../src/components/InspirationDetailPage.tsx', import.meta.url), 'utf8');
+  // 桌面面板顺序：创建 → 次级（仅 !confirmOpen）→ 红条 → 确认区
+  const p = src.indexOf('<div className="text-[12.5px] font-semibold text-white mb-1">操作</div>');
+  const panel = src.slice(p, src.indexOf('{/* 评分卡', p));
+  ok(p > 0, '要找到操作面板');
+  const iCreate = panel.indexOf('{createActions}');
+  const iSecondary = panel.indexOf('{!confirmOpen && (');
+  const iRed = panel.indexOf('{gateErrorBar}');
+  const iArea = panel.indexOf('{renderConfirmArea(desktopAreaRef, desktopReasonRef)}');
+  ok(iCreate >= 0 && iCreate < iSecondary && iSecondary < iRed && iRed < iArea,
+    `顺序应为 创建 < 次级 < 红条 < 确认区（${iCreate}/${iSecondary}/${iRed}/${iArea}）`);
+  // 次级三个按钮都在 !confirmOpen 里
+  const sec = panel.slice(iSecondary, iRed);
+  for (const t of ['>编辑</button>', '>重新生成</button>', '>淘汰</button>']) ok(sec.includes(t), `次级按钮 ${t} 必须在 !confirmOpen 里`);
+  ok(/className="btn-ghost w-full" onClick=\{\(\) => setEditing\(true\)\}/.test(sec), '「编辑」保持 ghost');
+  // 吸底栏顺序：红条 → 确认区 → 按钮行（按钮行贴底不动）
+  const m = src.indexOf('移动端：操作按钮吸底');
+  const bar = src.slice(m, src.indexOf('{/* 编辑弹窗 */}', m));
+  const bRed = bar.indexOf('{gateErrorBar}');
+  const bArea = bar.indexOf('{renderConfirmArea(null, stickyReasonRef)}');
+  const bRow = bar.indexOf('{createActionsCompact}');
+  ok(m > 0 && bRed >= 0 && bRed < bArea && bArea < bRow,
+    `吸底栏顺序应为 红条 < 确认区 < 按钮行（${bRed}/${bArea}/${bRow}）`);
+  // 焦点：只在「收起 → 展开」时给可见那一份
+  ok(/if \(!forceTarget \|\| prev\) return;/.test(src), '切换目标时不抢焦点');
+  ok(/stickyReasonRef\.current\?\.focus\(\{ preventScroll: true \}\)/.test(src), '移动端聚焦吸底那份且不滚页面');
+  ok(/desktopAreaRef\.current\?\.scrollIntoView\(\{ block: 'nearest' \}\)/.test(src), '桌面端确认区超出首屏时只滚到刚好可见');
+});
+
+test('R15：详情页的 hooks 全部在早退之前（每次渲染钩子数量必须一致，否则 React #310）', () => {
+  const src = readFileSync(new URL('../src/components/InspirationDetailPage.tsx', import.meta.url), 'utf8');
+  const s = src.indexOf('export default function InspirationDetailPage');
+  const body = src.slice(s + 1);
+  const m = /^function /m.exec(body);   // 下一个顶层组件（EditInspirationDialog）之前就是本组件
+  const comp = m ? body.slice(0, m.index) : body;
+  const early = comp.indexOf('if (loading) {');
+  ok(s > 0 && early > 0, '要找到早退分支');
+  const tail = comp.slice(early);
+  for (const h of ['useState(', 'useRef(', 'useEffect(', 'useCallback(', 'useMemo(', 'useLayoutEffect(']) {
+    ok(!tail.includes(h), `早退之后不得再出现 ${h}`);
+  }
+});
+
+test('R15：吸底栏挂到 body（main 的 animate-fade-in 留下 transform，fixed 会相对 main 定位）', () => {
+  const src = readFileSync(new URL('../src/components/InspirationDetailPage.tsx', import.meta.url), 'utf8');
+  ok(/const overlay = \(node: ReactNode\) => \(overlayReady && typeof document !== 'undefined'\) \? createPortal\(node, document\.body\) : null;/.test(src),
+    'overlay 必须是挂 body 的 portal');
+  const m = src.indexOf('移动端：操作按钮吸底');
+  const bar = src.slice(m, src.indexOf('{/* 编辑弹窗 */}', m));
+  ok(/\{overlay\(\s*<div className="fixed bottom-0 inset-x-0 z-40 lg:hidden"/.test(bar), '吸底栏必须挂 body');
+  ok(/toast 仍在 main 里/.test(src), 'toast 这次不动（老问题写进报告）');
 });

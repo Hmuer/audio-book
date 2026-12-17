@@ -164,7 +164,7 @@ class SourceIn(BaseModel):
 # 序列化
 # =====================================================================
 
-def _item_summary(item: InspirationItem) -> dict:
+def _item_summary(item: InspirationItem, check: Any = None) -> dict:
     return {
         "id": item.id,
         "item_date": item.item_date.isoformat() if item.item_date else None,
@@ -177,8 +177,36 @@ def _item_summary(item: InspirationItem) -> dict:
         "recommended_type": item.recommended_type,
         # W250：原创状态（unchecked 不等于通过）+ 重复指向（默认列表已过滤）
         "originality_status": getattr(item, "originality_status", "unchecked"),
+        # W295：机器 passed 需人工确认才能建项目（列表按钮据此提示）
+        "needs_human_confirm": originality_mod.needs_human_confirm(
+            check, getattr(item, "originality_status", ""),
+            enabled=settings.ORIGINALITY_CONFIRM_MACHINE_PASSED,
+        ),
         "duplicate_of_id": getattr(item, "duplicate_of_id", None),
     }
+
+
+async def _current_checks_by_item(s, item_ids: list[int]) -> dict[int, Any]:
+    """列表页按需拿当前原创证据（W295：needs_human_confirm 需要 check 的 model/scope）。"""
+    from ..db.models import InspirationOriginalityCheck
+
+    ids = [int(i) for i in item_ids if i is not None]
+    if not ids:
+        return {}
+    rows = (
+        await s.execute(
+            select(InspirationOriginalityCheck)
+            .where(
+                InspirationOriginalityCheck.item_id.in_(ids),
+                InspirationOriginalityCheck.is_current.is_(True),
+            )
+            .order_by(InspirationOriginalityCheck.id.desc())
+        )
+    ).scalars().all()
+    out: dict[int, Any] = {}
+    for row in rows:
+        out.setdefault(int(row.item_id), row)
+    return out
 
 
 def _json_field(value: Any, item_id: int, name: str) -> str:
@@ -214,7 +242,7 @@ def _json_any(raw: str | None, default: Any) -> Any:
 
 def _item_detail(
     item: InspirationItem, sources: list[dict], gen: dict | None = None,
-    originality: dict | None = None,
+    originality: dict | None = None, needs_human_confirm: bool = False,
 ) -> dict:
     gen = gen or {}
     return {
@@ -263,6 +291,8 @@ def _item_detail(
         "status": item.status,
         # W250：原创闸门证据（unchecked/unknown 显式可辨，前端不得显示「通过」）
         "originality_status": getattr(item, "originality_status", "unchecked"),
+        # W295：机器判 passed 时必须人工确认一次才能建项目（人工 passed 不受影响）
+        "needs_human_confirm": bool(needs_human_confirm),
         "originality": originality,
         "duplicate_of_id": getattr(item, "duplicate_of_id", None),
         "created_project_type": item.created_project_type,
@@ -355,7 +385,7 @@ def _validated_force_reason(req: CreateReq) -> str:
     reason = str(req.force_reason or "").strip()
     if not reason:
         raise HTTPException(422, detail={
-            "detail": "人工放行原创 review 必须填写 reason（force_reason 不能为空）",
+            "detail": "人工放行原创检查（review 或机器 passed）必须填写 reason（force_reason 不能为空）",
             "code": "ORIGINALITY_FORCE_REASON_REQUIRED",
         })
     if len(reason) > ORIGINALITY_FORCE_REASON_MAX:
@@ -487,9 +517,11 @@ async def list_inspirations(
                 .limit(page_size)
             )
         ).scalars().all()
+        # W295：needs_human_confirm 要看证据 model/scope，必须在本 session 内批量取
+        checks = await _current_checks_by_item(s, [int(i.id) for i in rows])
 
     return {
-        "items": [_item_summary(i) for i in rows],
+        "items": [_item_summary(i, checks.get(int(i.id))) for i in rows],
         "total": total,
         "page": page,
         "page_size": page_size,
@@ -873,7 +905,9 @@ async def get_item(item_id: int, user: User = Depends(get_current_user)):
         names = await _resolve_source_names(s, rows)
         check = await originality_mod.latest_check(s, item.id)
         originality = None
+        needs_human_confirm = False
         if check is not None:
+            # W295：证据构成与「机器 passed 需人工确认」一起透出，前端不用猜 error 文本
             originality = {
                 "check_id": check.id,
                 "gate_scope": check.gate_scope,
@@ -887,7 +921,12 @@ async def get_item(item_id: int, user: User = Depends(get_current_user)):
                 "queries": _json_any(check.queries_json, []),
                 "hits": _json_any(check.hits_json, []),
                 "error": check.error,
+                "evidence_basis": originality_mod.parse_evidence_basis(check),
             }
+            needs_human_confirm = originality_mod.needs_human_confirm(
+                check, getattr(item, "originality_status", ""),
+                enabled=settings.ORIGINALITY_CONFIRM_MACHINE_PASSED,
+            )
         sources = [
             {
                 "id": r.id,
@@ -903,7 +942,10 @@ async def get_item(item_id: int, user: User = Depends(get_current_user)):
             }
             for r in rows
         ]
-        return _item_detail(item, sources, gen, originality)
+        return _item_detail(
+            item, sources, gen, originality,
+            needs_human_confirm=needs_human_confirm,
+        )
 
 
 @router.patch("/{item_id}")
@@ -1181,6 +1223,23 @@ async def create_project(item_id: int, req: CreateReq, user: User = Depends(get_
                 allow_review=req.force, override_reason=force_reason,
             )
 
+        # W295：机器判 passed 不再独立放行——必须 force + 理由（人工确认一次）。
+        # blocked/review/unknown 已在上面的闸门里 409，force 也越不过；这里只管 passed。
+        needs_confirm = originality_mod.machine_pass_confirm_required(
+            originality_check, getattr(item, "originality_status", ""),
+            enabled=settings.ORIGINALITY_CONFIRM_MACHINE_PASSED,
+        )
+        if needs_confirm and not (req.force and force_reason):
+            raise HTTPException(409, detail={
+                "detail": "机器未发现重合，但按产品口径仍需人工确认一次才能建项目",
+                "code": "ITEM_ORIGINALITY_CONFIRM_REQUIRED",
+                "item_id": item_id,
+                "originality_status": str(getattr(originality_check, "status", "passed")),
+                "risk_level": str(getattr(originality_check, "risk_level", "low")),
+                "check_id": int(getattr(originality_check, "id", 0) or 0) or None,
+                "needs_human_confirm": True,
+            })
+
         if req.target_type == "novel":
             payload = _json_obj(item.novel_payload_json)
             data, missing = _novel_fields_and_errors(payload, req.overrides or {})
@@ -1243,6 +1302,14 @@ async def create_project(item_id: int, req: CreateReq, user: User = Depends(get_
                     "[originality] originality_force_override project_id=%s check_id=%s "
                     "reason=%s target=novel",
                     job.job_id, override_check_id, force_reason,
+                )
+            if needs_confirm:
+                # W295：机器 passed 的人工确认留痕（basis 明确，便于审计口径）
+                logger.warning(
+                    "[originality] originality_force_override project_id=%s check_id=%s "
+                    "reason=%s target=novel basis=machine_passed",
+                    job.job_id, int(getattr(originality_check, "id", 0) or 0) or None,
+                    force_reason,
                 )
             return {
                 "project_type": "novel",
@@ -1307,6 +1374,13 @@ async def create_project(item_id: int, req: CreateReq, user: User = Depends(get_
                 project.originality_risk = "review"
                 if override_check_id is not None:
                     project.originality_check_id = override_check_id
+            elif needs_confirm:
+                # W295：机器 passed + 人工确认放行 → risk 记 passed（与「已人工确认」一致，
+                # 不把 review 硬套到 passed 证据上；paid 入口 ensure_project_originality 只拦 high）
+                project.originality_risk = "passed"
+                check_id = int(getattr(originality_check, "id", 0) or 0) or None
+                if check_id is not None:
+                    project.originality_check_id = check_id
             await s.commit()
         except Exception as e:  # noqa: BLE001
             # W272：闸门通过后建项目中途失败 → 回滚，不留「adopted 但没项目」的中间态
@@ -1322,6 +1396,13 @@ async def create_project(item_id: int, req: CreateReq, user: User = Depends(get_
                 "[originality] originality_force_override project_id=%s check_id=%s "
                 "reason=%s target=drama",
                 project.id, override_check_id, force_reason,
+            )
+        elif needs_confirm:
+            logger.warning(
+                "[originality] originality_force_override project_id=%s check_id=%s "
+                "reason=%s target=drama basis=machine_passed",
+                project.id, int(getattr(originality_check, "id", 0) or 0) or None,
+                force_reason,
             )
         # 接上 current-state.md 指出的断点：创建成功后自动按 resume 幂等提交 season_text
         await _ensure_season_text(project.id, item.owner_user_id or user.id)

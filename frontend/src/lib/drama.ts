@@ -1753,6 +1753,8 @@ export interface OriginalityDetail {
   queries: any[];
   hits: any[];
   hasEvidence: boolean;
+  /** W295：证据构成 `{fulltext: N, snippet: M}`；后端给不出时为 null（不要假装有） */
+  evidenceBasis: { fulltext: number; snippet: number } | null;
 }
 
 export function parseOriginalityDetail(raw: any): OriginalityDetail {
@@ -1761,6 +1763,7 @@ export function parseOriginalityDetail(raw: any): OriginalityDetail {
   const queries = Array.isArray(o?.queries) ? o.queries : [];
   const hits = Array.isArray(o?.hits) ? o.hits : [];
   const score = o?.score;
+  const eb = (o?.evidence_basis && typeof o.evidence_basis === 'object') ? o.evidence_basis : null;
   return {
     present: !!o,
     status: String(o?.status || ''),
@@ -1772,21 +1775,25 @@ export function parseOriginalityDetail(raw: any): OriginalityDetail {
     error: String(o?.error || ''),
     elements, queries, hits,
     hasEvidence: hits.length > 0 || queries.length > 0 || Object.keys(elements).length > 0,
+    evidenceBasis: eb
+      ? { fulltext: Math.max(0, Math.round(Number(eb.fulltext) || 0)), snippet: Math.max(0, Math.round(Number(eb.snippet) || 0)) }
+      : null,
   };
 }
 
 /**
- * R13：风险抽屉里的覆盖范围说明 —— 本次检查覆盖了什么、没覆盖什么。
- * 只说后端给得出的：检索式条数、命中 URL 数、hits 里的判定依据（`basis`，后端目前不返回 → 显示「未提供」）。
+ * R13 / R14：风险抽屉里的覆盖范围说明 —— 本次检查覆盖了什么、没覆盖什么。
+ * 只说后端给得出的：检索式条数、命中 URL 数、`evidence_basis`（W295）。
+ * `evidence_basis` 为 null 时显示「未提供」，不编造。
  */
 export function originalityCoverage(d: OriginalityDetail): string {
-  const basis = Array.from(new Set(
-    (d.hits || []).map(h => String(h?.basis || '').trim()).filter(Boolean),
-  ));
+  const basis = d.evidenceBasis
+    ? `正文 ${d.evidenceBasis.fulltext} 篇 · 摘要 ${d.evidenceBasis.snippet} 条`
+    : '未提供';
   const parts = [
     `检索 ${d.queries.length} 次`,
     `比对 ${d.hits.length} 个 URL`,
-    `判定依据 ${basis.length ? basis.join(' / ') : '未提供'}`,
+    `判定依据：${basis}`,
   ];
   return `覆盖范围：${parts.join(' · ')}。未覆盖：检索库之外的内容。`;
 }
@@ -1898,6 +1905,22 @@ export function createActionClass(created: boolean, compact: boolean): string {
   return `${created ? 'btn-ghost' : 'btn-primary'} ${width}`;
 }
 
+/* ---------- W297 R15：确认区两个按钮等宽 + 展开时不推动其它按钮 ---------- */
+
+/**
+ * 确认区按钮行的类名：两列等宽栅格。
+ * 不用 flex + flex-1：百分比 flex-basis 遇到子元素 width:100% 时会被浏览器算歪（实测 132 / 158）。
+ */
+export const CONFIRM_ACTIONS_ROW_CLASS = 'grid grid-cols-2 gap-2';
+
+/**
+ * 确认区两个按钮（确认并创建 / 取消）的类名：尺寸类逐个相同，只有颜色层不同。
+ * 两个都 w-full，宽度完全由栅格轨道决定 —— 同宽同高，与文字长短无关。
+ */
+export function confirmActionClass(kind: 'submit' | 'cancel'): string {
+  return `${kind === 'submit' ? 'btn-primary' : 'btn-ghost'} !py-1.5 !px-3 text-[12px] w-full`;
+}
+
 /** 评分卡标注：四项分数都是模型判断（后端 prompts.py 让 LLM 打分），不是统计口径 */
 export const SCORE_MODEL_NOTE = '以上为模型判断，非统计口径';
 /** 供给缺口说明：真正的供给量统计尚未上线 */
@@ -1996,10 +2019,29 @@ export function forceReasonErrorText(body: any): { hit: boolean; code: string; t
   return { hit: false, code, text: '' };
 }
 
-/** blocked / unknown 绝不出现确认区（写测试用，组件也用它判断） */
-export function showsReviewConfirm(status: unknown): boolean {
-  return String(status ?? '').trim() === 'review';
+/* ---------- W296 R14：机器未发现重合 → 必须人工确认 ---------- */
+
+/**
+ * 确认区是否要显示：只认后端给的 `needs_human_confirm === true`，不再用 `status === 'review'` 猜。
+ * 后端口径（W295）：review 恒 true；机器判的 passed 也 true；人工判的 passed 为 false；
+ * blocked / unknown / unchecked 为 false。
+ */
+export function needsHumanConfirm(item: { needs_human_confirm?: unknown } | null | undefined): boolean {
+  return !!item && (item as any).needs_human_confirm === true;
 }
+
+/** 确认区文案来源：review（判为需人工确认）/ machine_passed（机器未发现重合） */
+export type ConfirmKind = 'review' | 'machine_passed';
+export function confirmKindOf(status: unknown): ConfirmKind {
+  return String(status ?? '').trim() === 'review' ? 'review' : 'machine_passed';
+}
+
+/** 机器 passed 的确认区文案：必须点出「不等于原创」 */
+export const MACHINE_PASSED_CONFIRM_TITLE = '机器未发现重合，但这不等于确认原创，请人工确认后再创建';
+export const MACHINE_PASSED_CONFIRM_DESC = '机器只在检索结果里比对过，没找到重合不等于内容原创。请写明你已人工核对、可以继续创建的理由，确认后才会创建项目。';
+/** 409 新 code：本地 needs_human_confirm 是旧数据 / 缓存时，后端兜底拦下 */
+export const CONFIRM_REQUIRED_CODE = 'ITEM_ORIGINALITY_CONFIRM_REQUIRED';
+export const CONFIRM_REQUIRED_HINT = '请确认后再创建';
 
 /* ---------- W270 R5：理由提示不先骂人 + 409 之后同步后端落库的真实状态 ---------- */
 
@@ -2019,6 +2061,7 @@ export function reasonHintState(ok: boolean, touched: boolean): ReasonHintState 
  * 这些 409 code 说明后端闸门刚跑完并把 originality_status 落库了（`_persist_check` 会写并 commit），
  * 界面必须重新拉详情刷新徽标与门禁，否则会「红条说不行、按钮还亮着」。
  * ITEM_DUPLICATE 不在此列：它在跑检查之前就抛错，不改库里的状态。
+ * ITEM_ORIGINALITY_CONFIRM_REQUIRED 也不在此列：它不改库里的状态，只是要人工确认一次。
  */
 export const GATE_SYNC_CODES: readonly string[] = [
   'ITEM_ORIGINALITY_HIGH', 'ITEM_ORIGINALITY_REVIEW', 'ORIGINALITY_UNKNOWN',
@@ -2029,13 +2072,13 @@ export function shouldSyncAfterGate(code: unknown): boolean {
 
 /** 重新拉详情失败：不静默，明说状态可能已变化 */
 export const GATE_SYNC_STALE_TIP = '状态可能已变化，请刷新页面';
-/** 同步后仍是 review：确认区保持，可补更完整的理由重试 */
+/** 同步后仍需人工确认：确认区保持，可补更完整的理由重试 */
 export const GATE_SYNC_REVIEW_TIP = '当前仍为「需人工确认」，可补充更完整的理由后重试';
 
-/** 同步结果提示：失败必说；仍是 review 给下一步；其余（blocked / unknown）由徽标与禁用按钮自己说明 */
-export function gateSyncNotice(synced: boolean, status: unknown): string {
+/** 同步结果提示：失败必说；仍需人工确认给下一步；其余（blocked / unknown）由徽标与禁用按钮自己说明 */
+export function gateSyncNotice(synced: boolean, needsConfirm: boolean): string {
   if (!synced) return GATE_SYNC_STALE_TIP;
-  return showsReviewConfirm(status) ? GATE_SYNC_REVIEW_TIP : '';
+  return needsConfirm ? GATE_SYNC_REVIEW_TIP : '';
 }
 
 /* ---------- W273：建项目中途失败（后端已回滚）的统一错误体 ---------- */

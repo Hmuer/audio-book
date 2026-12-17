@@ -1,6 +1,6 @@
 'use client';
 
-import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useRef, useState, type ReactNode, type RefObject } from 'react';
 import { createPortal } from 'react-dom';
 import { api, errToLog, InspirationCreateValidationError } from '@/lib/api';
 import { formatDateTime } from '@/lib/time';
@@ -10,14 +10,15 @@ import {
 } from '@/lib/inspiration';
 import { NOVEL_GENRES, subsOf } from '@/lib/novelGenres';
 import {
-  FORCE_REASON_MAX, NO_QUERIES_TEXT, PASSED_TOOLTIP, PROJECT_CREATE_FAILED_TEXT, RECHECK_BUTTON_TEXT,
-  RECHECK_FAILED_TEXT, RECHECK_RUNNING_TEXT, RECHECK_TIMEOUT_TEXT, RECHECK_UNKNOWN_HINT,
+  CONFIRM_ACTIONS_ROW_CLASS, CONFIRM_REQUIRED_CODE, CONFIRM_REQUIRED_HINT, FORCE_REASON_MAX, MACHINE_PASSED_CONFIRM_DESC,
+  MACHINE_PASSED_CONFIRM_TITLE, NO_QUERIES_TEXT, PASSED_TOOLTIP, PROJECT_CREATE_FAILED_TEXT,
+  RECHECK_BUTTON_TEXT, RECHECK_FAILED_TEXT, RECHECK_RUNNING_TEXT, RECHECK_TIMEOUT_TEXT, RECHECK_UNKNOWN_HINT,
   REVIEW_CONFIRM_DESC, REVIEW_CONFIRM_TITLE, REVIEW_REASON_PLACEHOLDER, SCORE_GAP_TIP, SCORE_MODEL_NOTE,
-  canRecheck, createActionClass, createGate, describeCreation, duplicateLabel, forceReasonCheck,
-  forceReasonErrorText, formatElements, formatQueries, gateSyncNotice, originalityChipClass,
+  canRecheck, confirmActionClass, confirmKindOf, createActionClass, createGate, describeCreation, duplicateLabel, forceReasonCheck,
+  forceReasonErrorText, formatElements, formatQueries, gateSyncNotice, needsHumanConfirm, originalityChipClass,
   originalityCoverage, originalityMeta, parseCreateFailure, parseOriginalityDetail, parseOriginalityError,
   reasonHintState, recheckErrorText, recheckRetrySeconds, recheckRetryText, shouldSyncAfterGate,
-  showsReviewConfirm, stashCreationResult, toneChipStyle as dramaTone,
+  stashCreationResult, toneChipStyle as dramaTone,
 } from '@/lib/drama';
 import CreateNovelDialog from '@/components/CreateNovelDialog';
 
@@ -243,6 +244,8 @@ export default function InspirationDetailPage({ id }: { id: string }) {
   const [rechecking, setRechecking] = useState(false);
   const [recheckMsg, setRecheckMsg] = useState<{ kind: 'error' | 'warn' | 'ok'; text: string } | null>(null);
   const [retryLeft, setRetryLeft] = useState(0);   // 429 倒计时：归零前按钮保持禁用
+  // R14：收到 409 ITEM_ORIGINALITY_CONFIRM_REQUIRED 时就地展开确认区（本地 needs_human_confirm 可能是旧数据 / 缓存）
+  const [confirmRequired, setConfirmRequired] = useState(false);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   // 一键创建 422 + missing_fields → 「补全后创建」弹窗（复用 CreateNovelDialog）
   const [prefill, setPrefill] = useState<null | { missingFields: string[]; message: string }>(null);
@@ -268,32 +271,30 @@ export default function InspirationDetailPage({ id }: { id: string }) {
   /* -------- R5：409 之后按后端落库的真实状态同步界面 --------
      后端闸门跑完会把 originality_status 写库并 commit（`_persist_check`），409 错误体里也带着这个状态。
      不刷新的话界面会「红条说不行、按钮还亮着」。
-     - 先用错误体里的状态立刻收口（不等详情回来）；
+     - 先用错误体里的状态立刻收口（不等详情回来）；blocked / unknown 按契约不会要人工确认，先收起确认区；
      - 再重新拉一次详情，用返回的真实状态刷新徽标、门禁与风险证据；
-     - 仍是 review → 确认区保持/展开，可补更完整的理由重试；
-     - blocked / unknown → 收起确认区、清掉理由，不留任何放行入口；
+     - 仍需人工确认（`needs_human_confirm`）→ 确认区保持/展开，可补更完整的理由重试；
+     - 否则 → 收起确认区、清掉理由，不留任何放行入口；
      - 拉取失败 → 不静默，红条里明说「状态可能已变化，请刷新页面」。 */
   const syncAfterGate = useCallback(async (target: 'novel' | 'drama', bodyStatus: string) => {
-    const applyStatus = (st: string) => {
-      if (showsReviewConfirm(st)) {
-        setForceTarget(prev => prev ?? target);
-      } else {
-        setForceTarget(null); setForceReason(''); setReasonTouched(false);
-      }
+    const closeArea = () => {
+      setForceTarget(null); setForceReason(''); setReasonTouched(false); setConfirmRequired(false);
     };
     if (bodyStatus) {
       setD(prev => (prev ? { ...prev, originality_status: bodyStatus } : prev));
-      applyStatus(bodyStatus);
+      // 契约（W295）：blocked / unknown 的 needs_human_confirm 恒为 false
+      if (bodyStatus === 'blocked' || bodyStatus === 'unknown') closeArea();
     }
     try {
       const item = await api.inspirationGet(id);
       setD(item);
-      const st = String((item as any)?.originality_status || '');
-      applyStatus(st);
+      const need = needsHumanConfirm(item as any);
+      if (need) setForceTarget(prev => prev ?? target);
+      else closeArea();
       notifyInspirationRefreshed();
-      return { ok: true, status: st };
+      return { ok: true, needsConfirm: need };
     } catch {
-      return { ok: false, status: bodyStatus };
+      return { ok: false, needsConfirm: false };
     }
   }, [id]);
 
@@ -364,7 +365,7 @@ export default function InspirationDetailPage({ id }: { id: string }) {
         ? { target_type: target, force: true, force_reason: forceReason }
         : { target_type: target });
       // 创建成功：确认区收起，理由清空（不留在界面上）
-      setForceTarget(null); setForceReason(''); setReasonTouched(false);
+      setForceTarget(null); setForceReason(''); setReasonTouched(false); setConfirmRequired(false);
       // 漫剧：画幅/时长/说明一律以创建响应为准（后端锁定 9:16、默认 120 秒），
       // 不读灵感卡 drama_payload 的推断值；老后端缺字段时安全回退
       if (target === 'drama') {
@@ -396,13 +397,21 @@ export default function InspirationDetailPage({ id }: { id: string }) {
       } else {
         // 原创闸门 409：就地红条显示 code 与原因（不只弹 toast）
         const parsed = parseOriginalityError((e as any)?.body);
+        if (parsed.code === CONFIRM_REQUIRED_CODE) {
+          // R14：本地 needs_human_confirm 是旧数据 / 缓存时，后端兜底拦下 → 就地展开确认区（不是只弹红条）
+          setGateError({ kind: 'originality', code: parsed.code, reason: parsed.reason });
+          setConfirmRequired(true);
+          setForceTarget(target);
+          push('error', '需要人工确认', parsed.reason || parsed.code);
+          return;
+        }
         if (parsed.blocked) {
           setGateError({ kind: 'originality', code: parsed.code, reason: parsed.reason, note: '' });
           push('error', '创建被原创闸门拒绝', parsed.reason || parsed.code);
           if (shouldSyncAfterGate(parsed.code)) {
             // R5：闸门已把真实状态落库 → 重新拉详情刷新徽标与门禁（每个 409 只同步一次）
             const synced = await syncAfterGate(target, parsed.status);
-            setGateError(prev => (prev ? { ...prev, note: gateSyncNotice(synced.ok, synced.status) } : prev));
+            setGateError(prev => (prev ? { ...prev, note: gateSyncNotice(synced.ok, synced.needsConfirm) } : prev));
           }
           return;
         }
@@ -453,6 +462,36 @@ export default function InspirationDetailPage({ id }: { id: string }) {
       push('error', '重新生成失败', errMsg(e));
     }
   }, [id, push]);
+
+  /* -------- R15：确认区抢焦点（hooks 必须都在早退之前，否则渲染钩子数量不一致 → React #310） -------- */
+  const desktopAreaRef = useRef<HTMLDivElement>(null);
+  const desktopReasonRef = useRef<HTMLTextAreaElement>(null);
+  const stickyReasonRef = useRef<HTMLTextAreaElement>(null);
+  const prevForceTargetRef = useRef<'novel' | 'drama' | null>(null);
+  // 只在「收起 → 展开」时抢焦点（切换目标时不抢，免得把用户从按钮上拽走）。
+  // 不用 autoFocus：移动端页面内与吸底各有一份，autoFocus 会先聚焦页面内那份，把页面滚到几千像素外。
+  useEffect(() => {
+    const prev = prevForceTargetRef.current;
+    prevForceTargetRef.current = forceTarget;
+    if (!forceTarget || prev) return;
+    // 与吸底栏的 lg:hidden 同一个断点
+    if (window.matchMedia('(min-width: 1024px)').matches) {
+      desktopReasonRef.current?.focus();
+      // 矮视口下确认区可能超出首屏：只滚到刚好整块可见（已在视口内则不动）
+      desktopAreaRef.current?.scrollIntoView({ block: 'nearest' });
+    } else {
+      stickyReasonRef.current?.focus({ preventScroll: true });
+    }
+  }, [forceTarget]);
+
+  /* -------- R15：吸底栏挂到 body（design-language §3.7） --------
+     外层 <main> 的 animate-fade-in 结束后仍保留 transform（matrix(1, 0, 0, 1, 0, 0)），
+     留在 main 里的 position:fixed 会相对 main 定位而不是视口：吸底栏会掉到文档末尾（页面顶部根本看不到）。
+     弹窗早已挂 body；吸底栏这次也挂过去。首次渲染不挂（与静态导出的 HTML 一致），挂载后再挂。
+     toast 仍在 main 里（长页面看不见是同一个根因的老问题，这次没动，见报告）。 */
+  const [overlayReady, setOverlayReady] = useState(false);
+  useEffect(() => { setOverlayReady(true); }, []);
+  const overlay = (node: ReactNode) => (overlayReady && typeof document !== 'undefined') ? createPortal(node, document.body) : null;
 
   if (loading) {
     return (
@@ -512,6 +551,11 @@ export default function InspirationDetailPage({ id }: { id: string }) {
   const showRecheck = canRecheck(originalityStatus);
   // R13：passed = 机器没找到重合 ≠ 原创，给 tooltip
   const isPassed = originalityStatus === 'passed';
+  // R14：确认区显示条件 = 后端 needs_human_confirm === true（或 409 CONFIRM_REQUIRED 的兜底标记）；文案按来源分两套
+  const needConfirm = needsHumanConfirm(d as any) || confirmRequired;
+  const confirmKind = confirmKindOf(originalityStatus);
+  const confirmTitle = confirmKind === 'review' ? REVIEW_CONFIRM_TITLE : MACHINE_PASSED_CONFIRM_TITLE;
+  const confirmDesc = confirmKind === 'review' ? REVIEW_CONFIRM_DESC : MACHINE_PASSED_CONFIRM_DESC;
   const oDetail = parseOriginalityDetail((d as any)?.originality);
   // 检索式按「格式化后还剩几行」判断：有原始数据但全是空条目时也算没有，不能渲染一个空区块
   const queryLines = formatQueries(oDetail.queries);
@@ -525,7 +569,8 @@ export default function InspirationDetailPage({ id }: { id: string }) {
   // R5：初始只有灰色提示；点过一次提交 / 失焦且为空之后才转红；理由合格则不显示
   const reasonHint = reasonHintState(reasonCheck.ok, reasonTouched);
 
-  // 就地红条：渲染在操作栏顶部（反馈离操作最近，不藏在页面顶部）
+  // 就地红条：渲染在操作面板里（不藏在页面顶部）。R15 起放在面板末尾、确认区之前——
+  // 放在顶部会把两个创建按钮整体往下推（红条实测高 93px，还要加 10px 间距），与「展开时按钮不动」的口径不一致。
   const gateErrorBar = gateError ? (
     <div className="rounded-lg px-3 py-2.5 flex items-start gap-2"
       style={{ background: 'rgba(var(--status-error-bg),0.10)', border: '1px solid rgba(var(--status-error-bg),0.4)' }}
@@ -543,22 +588,30 @@ export default function InspirationDetailPage({ id }: { id: string }) {
     </div>
   ) : null;
 
-  // review 原位确认区：渲染在操作按钮下方（展开即见，不弹窗）
-  const reviewConfirmArea = (showsReviewConfirm(originalityStatus) && forceTarget) ? (
-    <div className="rounded-lg p-3 space-y-2"
+  // R14：确认区渲染在操作按钮下方（展开即见，不弹窗）。显示条件只认后端的 needs_human_confirm，
+  // 加上「409 CONFIRM_REQUIRED 兜底展开」的本地标记；文案按来源分两套。
+  // R15：页面内面板与移动端吸底各渲染一份、共用同一份状态；refs 只用来给「当前可见的那一份」抢焦点。
+  const confirmOpen = needConfirm && !!forceTarget;
+  const renderConfirmArea = (
+    areaRef: RefObject<HTMLDivElement> | null,
+    reasonRef: RefObject<HTMLTextAreaElement>,
+  ) => !confirmOpen ? null : (
+    <div ref={areaRef} className="rounded-lg p-3 space-y-2"
       style={{ background: 'rgba(var(--status-warn-bg),0.08)', border: '1px solid rgba(var(--status-warn-bg),0.35)' }}>
-      <div className="text-[12px] font-semibold text-white">{REVIEW_CONFIRM_TITLE}</div>
-      <div className="text-[11px] text-ink-600 leading-5">{REVIEW_CONFIRM_DESC}</div>
+      <div className="text-[12px] font-semibold text-white">{confirmTitle}</div>
+      <div className="text-[11px] text-ink-600 leading-5">{confirmDesc}</div>
+      {confirmRequired && (
+        <div className="text-[11px]" style={{ color: 'rgb(var(--status-warn-fg))' }}>{CONFIRM_REQUIRED_HINT}</div>
+      )}
       <div className="space-y-1">
-        <textarea className="input text-[12px] w-full" rows={3}
-          autoFocus
+        <textarea ref={reasonRef} className="input text-[12px] w-full" rows={3}
           data-force-reason="1"
           maxLength={FORCE_REASON_MAX}
           placeholder={REVIEW_REASON_PLACEHOLDER}
           value={forceReason}
           onChange={e => setForceReason(e.target.value)}
           onBlur={e => {
-            // 移动端同时有「页面内」与「吸底」两处确认区：后挂载那处的 autoFocus 抢焦不算「用户离开输入框」
+            // 页面内与吸底两处确认区共用一份理由：焦点在两份之间移动不算「用户离开输入框」
             const next = e.relatedTarget as HTMLElement | null;
             if (next?.dataset?.forceReason === '1') return;
             if (!reasonCheck.ok) setReasonTouched(true);
@@ -575,10 +628,10 @@ export default function InspirationDetailPage({ id }: { id: string }) {
             role={reasonHint === 'error' ? 'alert' : undefined}>{reasonCheck.error}</div>
         )}
       </div>
-      {/* 两列等宽：用 grid 而不是 flex-1 —— 百分比 flex-basis 遇到子元素 width:100% 时会被浏览器算歪（实测 132/158） */}
-      <div className="grid grid-cols-2 gap-2">
+      {/* R15：两列等宽栅格 + 两个按钮都 w-full（尺寸类逐个相同，只有颜色层不同） */}
+      <div className={CONFIRM_ACTIONS_ROW_CLASS}>
         <span className="relative min-w-0">
-          <button type="button" className="btn-primary !py-1.5 !px-3 text-[12px] w-full"
+          <button type="button" className={confirmActionClass('submit')}
             disabled={!reasonCheck.ok || !!createBusy}
             title={reasonCheck.ok ? undefined : reasonCheck.error}
             onClick={() => { if (forceTarget && reasonCheck.ok) void doCreate(forceTarget, reasonCheck.reason); }}>
@@ -591,18 +644,18 @@ export default function InspirationDetailPage({ id }: { id: string }) {
               onClick={() => setReasonTouched(true)} />
           )}
         </span>
-        <button type="button" className="btn-ghost !py-1.5 !px-3 text-[12px] flex-1"
+        <button type="button" className={confirmActionClass('cancel')}
           disabled={!!createBusy}
-          onClick={() => { setForceTarget(null); setForceReason(''); setReasonTouched(false); }}>
+          onClick={() => { setForceTarget(null); setForceReason(''); setReasonTouched(false); setConfirmRequired(false); }}>
           取消
         </button>
       </div>
     </div>
-  ) : null;
+  );
 
   const onCreateClick = (target: 'novel' | 'drama') => {
-    if (showsReviewConfirm(originalityStatus)) {
-      // review：先展开原位确认区，不直接创建
+    if (needConfirm) {
+      // 需要人工确认（review / 机器未发现重合）：先展开原位确认区，不直接创建
       setGateError(null);
       // 重新展开时回到初始态（灰色提示，不带上次留下的红字）
       if (forceTarget == null) setReasonTouched(false);
@@ -883,24 +936,30 @@ export default function InspirationDetailPage({ id }: { id: string }) {
           {/* 操作区（桌面，置顶） */}
           <div className="glass-panel p-4 sm:p-5 space-y-2.5 animate-fade-in">
             <div className="text-[12.5px] font-semibold text-white mb-1">操作</div>
-            {gateErrorBar}
             {createActions}
-            {reviewConfirmArea}
-            <button className="btn-ghost w-full" onClick={() => setEditing(true)}>编辑</button>
-            <button className="btn-ghost w-full" disabled={!canRegenerate}
-              title={canRegenerate ? undefined : '仅「待评估 / 已采用」状态可重新生成'}
-              onClick={() => setConfirm({
-                title: '重新生成这条灵感？',
-                desc: '将重新采集信号并生成一条新灵感；当前条目会被标记为「已替代」，已创建的项目不受影响。',
-                confirmText: '重新生成', onConfirm: doRegenerate,
-              })}>重新生成</button>
-            <button className="btn-ghost w-full" style={{ color: 'rgb(var(--status-error-fg))' }} disabled={!canReject}
-              title={canReject ? undefined : '仅「待评估」状态可淘汰'}
-              onClick={() => setConfirm({
-                title: '淘汰这条灵感？',
-                desc: '淘汰后状态变为「已淘汰」，不再出现在默认筛选中，可随时在列表中查看。',
-                danger: true, confirmText: '淘汰', onConfirm: doReject,
-              })}>淘汰</button>
+            {/* R15：确认区展开时原地顶替三个次级操作——它们收起（不可见、不可点），取消 / 提交后恢复。
+                红条与确认区都放在面板末尾：面板只向下生长，任何按钮都不会被推动。 */}
+            {!confirmOpen && (
+              <>
+                <button className="btn-ghost w-full" onClick={() => setEditing(true)}>编辑</button>
+                <button className="btn-ghost w-full" disabled={!canRegenerate}
+                  title={canRegenerate ? undefined : '仅「待评估 / 已采用」状态可重新生成'}
+                  onClick={() => setConfirm({
+                    title: '重新生成这条灵感？',
+                    desc: '将重新采集信号并生成一条新灵感；当前条目会被标记为「已替代」，已创建的项目不受影响。',
+                    confirmText: '重新生成', onConfirm: doRegenerate,
+                  })}>重新生成</button>
+                <button className="btn-ghost w-full" style={{ color: 'rgb(var(--status-error-fg))' }} disabled={!canReject}
+                  title={canReject ? undefined : '仅「待评估」状态可淘汰'}
+                  onClick={() => setConfirm({
+                    title: '淘汰这条灵感？',
+                    desc: '淘汰后状态变为「已淘汰」，不再出现在默认筛选中，可随时在列表中查看。',
+                    danger: true, confirmText: '淘汰', onConfirm: doReject,
+                  })}>淘汰</button>
+              </>
+            )}
+            {gateErrorBar}
+            {renderConfirmArea(desktopAreaRef, desktopReasonRef)}
           </div>
 
           {/* 评分卡：竞争度按全站约定以「蓝海度」正向展示；四项都是模型判断，必须标明 */}
@@ -951,46 +1010,49 @@ export default function InspirationDetailPage({ id }: { id: string }) {
         </div>
       </div>
 
-      {/* 移动端：操作按钮吸底 */}
-      <div className="fixed bottom-0 inset-x-0 z-40 lg:hidden"
-        style={{ background: 'rgb(var(--ink-50))', borderTop: '1px solid rgb(var(--ink-300))' }}>
-        <div className="px-4 py-2.5 max-w-[1280px] mx-auto space-y-2">
-          {gateErrorBar}
-          <div className="flex items-center gap-2">
-          {createActionsCompact}
-          <button className="btn-ghost shrink-0 !px-3" onClick={() => setEditing(true)}>编辑</button>
-          <div className="relative shrink-0">
-            <button className="btn-ghost !px-3" aria-label="更多操作"
-              onClick={() => setMobileMenuOpen(v => !v)}>⋯</button>
-            {mobileMenuOpen && (
-              <>
-                <div className="fixed inset-0 z-40" onClick={() => setMobileMenuOpen(false)} />
-                <div className="absolute right-0 bottom-full mb-1.5 z-50 min-w-[150px] p-1.5 animate-scale-in shadow-[0_20px_50px_-16px_rgba(0,0,0,0.85)]"
-                  style={{ background: 'rgb(var(--ink-100))', border: '1px solid rgb(var(--ink-300))', borderRadius: 'var(--radius-md)' }}>
-                  <button type="button" className="w-full text-left px-3 py-2 text-[13px] transition-colors hover:bg-ink-200 disabled:opacity-40"
-                    style={{ borderRadius: 'var(--radius-xs)', color: 'rgb(var(--ink-800))' }}
-                    disabled={!canRegenerate}
-                    onClick={() => { setMobileMenuOpen(false); setConfirm({
-                      title: '重新生成这条灵感？',
-                      desc: '将重新采集信号并生成一条新灵感；当前条目会被标记为「已替代」，已创建的项目不受影响。',
-                      confirmText: '重新生成', onConfirm: doRegenerate,
-                    }); }}>重新生成</button>
-                  <button type="button" className="w-full text-left px-3 py-2 text-[13px] transition-colors hover:bg-ink-200 disabled:opacity-40"
-                    style={{ borderRadius: 'var(--radius-xs)', color: 'rgb(var(--status-error-fg))' }}
-                    disabled={!canReject}
-                    onClick={() => { setMobileMenuOpen(false); setConfirm({
-                      title: '淘汰这条灵感？',
-                      desc: '淘汰后状态变为「已淘汰」，不再出现在默认筛选中，可随时在列表中查看。',
-                      danger: true, confirmText: '淘汰', onConfirm: doReject,
-                    }); }}>淘汰</button>
-                </div>
-              </>
-            )}
+      {/* 移动端：操作按钮吸底（R15：挂 body，否则会相对 <main> 定位、掉到文档末尾） */}
+      {overlay(
+        <div className="fixed bottom-0 inset-x-0 z-40 lg:hidden"
+          style={{ background: 'rgb(var(--ink-50))', borderTop: '1px solid rgb(var(--ink-300))' }}>
+          <div className="px-4 py-2.5 max-w-[1280px] mx-auto space-y-2">
+            {gateErrorBar}
+            {/* R15：确认区放在按钮行之前——吸底栏贴底生长，按钮行始终留在原位，不会被顶上去 */}
+            {renderConfirmArea(null, stickyReasonRef)}
+            <div className="flex items-center gap-2">
+            {createActionsCompact}
+            <button className="btn-ghost shrink-0 !px-3" onClick={() => setEditing(true)}>编辑</button>
+            <div className="relative shrink-0">
+              <button className="btn-ghost !px-3" aria-label="更多操作"
+                onClick={() => setMobileMenuOpen(v => !v)}>⋯</button>
+              {mobileMenuOpen && (
+                <>
+                  <div className="fixed inset-0 z-40" onClick={() => setMobileMenuOpen(false)} />
+                  <div className="absolute right-0 bottom-full mb-1.5 z-50 min-w-[150px] p-1.5 animate-scale-in shadow-[0_20px_50px_-16px_rgba(0,0,0,0.85)]"
+                    style={{ background: 'rgb(var(--ink-100))', border: '1px solid rgb(var(--ink-300))', borderRadius: 'var(--radius-md)' }}>
+                    <button type="button" className="w-full text-left px-3 py-2 text-[13px] transition-colors hover:bg-ink-200 disabled:opacity-40"
+                      style={{ borderRadius: 'var(--radius-xs)', color: 'rgb(var(--ink-800))' }}
+                      disabled={!canRegenerate}
+                      onClick={() => { setMobileMenuOpen(false); setConfirm({
+                        title: '重新生成这条灵感？',
+                        desc: '将重新采集信号并生成一条新灵感；当前条目会被标记为「已替代」，已创建的项目不受影响。',
+                        confirmText: '重新生成', onConfirm: doRegenerate,
+                      }); }}>重新生成</button>
+                    <button type="button" className="w-full text-left px-3 py-2 text-[13px] transition-colors hover:bg-ink-200 disabled:opacity-40"
+                      style={{ borderRadius: 'var(--radius-xs)', color: 'rgb(var(--status-error-fg))' }}
+                      disabled={!canReject}
+                      onClick={() => { setMobileMenuOpen(false); setConfirm({
+                        title: '淘汰这条灵感？',
+                        desc: '淘汰后状态变为「已淘汰」，不再出现在默认筛选中，可随时在列表中查看。',
+                        danger: true, confirmText: '淘汰', onConfirm: doReject,
+                      }); }}>淘汰</button>
+                  </div>
+                </>
+              )}
+            </div>
+            </div>
           </div>
-          </div>
-          {reviewConfirmArea}
         </div>
-      </div>
+      )}
 
       {/* 编辑弹窗 */}
       {editing && (

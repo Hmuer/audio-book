@@ -1550,6 +1550,21 @@ acrawler 挑战页（`byted_acrawler`/`__ac_signature`/`__ac_nonce` + reload）�
    `scripts/mark_originality_risk.py` 写人工证据用 `model="w250-manual"` 并带
    `source="manual"` 标记。
    注意：直连 `POST /api/drama/projects` 目前不过原创闸门，闸门入口只有灵感建项目这一条。
+   **W295 机器 passed 人工确认（产品口径，依据 W292 回放）**：`passed` 不再自动等于可建。
+   当前证据是**机器来源**的 `passed`（`gate_scope` ∈ auto/recheck/item/project 且 `model`
+   不以 `-manual` 结尾）→ 建项目必须 `force=true` + `force_reason`，否则 409
+   **`ITEM_ORIGINALITY_CONFIRM_REQUIRED`**（body 带 `needs_human_confirm=true`）；
+   放行后项目 `originality_risk=passed` + `originality_check_id`，日志
+   `originality_force_override` 带 `basis=machine_passed`。人工来源的 `passed`
+   （`model` 以 `-manual` 结尾 / `gate_scope=manual`）已确认过，**直接放行**。
+   `blocked`/`unknown` 不受影响：即使 force 仍 409（不许任何松动），`review` 仍返回
+   旧 code `ITEM_ORIGINALITY_REVIEW`。条目 payload（详情与列表）新增
+   `needs_human_confirm: bool`：`review` 恒 `true`；有效 `passed` 且机器来源为 `true`
+   （开关关闭时 `false`）；人工 `passed` 为 `false`；`blocked/unknown/unchecked` 为 `false`。
+   详情 `originality` 新增
+   `evidence_basis: {"fulltext": N, "snippet": M}`（从证据 `error` 的
+   `evidence=fulltext:N/snippet:M` 解析，旧证据回退 `hits_json.evidence_source`，
+   解析不到返回 `null`，不报错、不加表列）。
 5. **证据表**：`inspiration_originality_check`（与 `inspiration_item_sources` 分离），
    逐次追加，`is_current=1` 为最新；字段含 `gate_scope`（premise/item/project/manual/auto/recheck）、
    `status/risk_level/score`、`elements_hash/elements_json`、`queries_json/hits_json`、
@@ -1565,6 +1580,8 @@ acrawler 挑战页（`byted_acrawler`/`__ac_signature`/`__ac_nonce` + reload）�
 8. **开关**：`ORIGINALITY_GATE_ENABLED` 默认 `true`；测试夹具关闭以免触发真实检索，
    线上不要关。`INSPIRATION_AUTO_ORIGINALITY_CHECK` 默认 `true`，控制「生成后自动检查」，
    关闭后退回「建项目时才查」；它同时受 `ORIGINALITY_GATE_ENABLED` 总闸约束。
+   `ORIGINALITY_CONFIRM_MACHINE_PASSED` 默认 `true`：控制「机器 passed 必须人工确认一次」；
+   设为 `false` 回退旧口径（机器 passed 可直接建项目，仅应急/回退用）。
    存量标记脚本默认 dry-run，`--apply` 才写库，且只改
    `duplicate_of_id/originality_status` 与项目两列，不删条、不改 `status`：
 

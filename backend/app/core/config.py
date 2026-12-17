@@ -480,6 +480,10 @@ class Settings(BaseSettings):
     INSPIRATION_ENABLED: bool = True  # 总开关；关闭后不自动运行，手动也禁用
     # W250 原创闸门总开关（默认开；关掉后 create_project 不做原创拦截，仅测试/应急用）
     ORIGINALITY_GATE_ENABLED: bool = True
+    # W295 机器判 passed 是否必须人工确认一次才能建项目（默认开）。
+    # 依据 W292 回放：机器分不清「照搬到同名书」与「查到自己已发布作品」，passed 不能独立放行。
+    # 关闭后退回「机器 passed 可直接建项目」的旧口径（仅应急/回退用）。
+    ORIGINALITY_CONFIRM_MACHINE_PASSED: bool = True
     # W283 生成后自动原创检查（默认开）：每日生成 finalize 后后台逐条检查新条目，
     # 结论直接写 originality_status；关闭则退回「建项目时才查」。受上面的总闸约束。
     INSPIRATION_AUTO_ORIGINALITY_CHECK: bool = True

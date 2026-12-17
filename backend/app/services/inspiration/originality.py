@@ -1294,6 +1294,113 @@ def is_manual_check(check: Any) -> bool:
     )
 
 
+# ---------------------------------------------------------------------------
+# W295：机器 passed 需人工确认（产品口径，见 README「机器 passed 人工确认」）
+# ---------------------------------------------------------------------------
+#: 机器产出的 gate_scope（人工证据另有 manual 标记，is_manual_check 可辨）
+MACHINE_SCOPES = frozenset({"auto", "recheck", "item", "project"})
+
+#: `error` 里的证据构成（`_fetch_note` 写入：evidence=fulltext:N/snippet:M）
+_EVIDENCE_BASIS_RE = re.compile(r"evidence=fulltext:(\d+)/snippet:(\d+)")
+
+
+def parse_evidence_basis(check: Any) -> dict[str, int] | None:
+    """证据构成：正文/摘要各几条。解析不到返回 None（不报错、不加表列）。
+
+    优先读 `error` 里的 `evidence=fulltext:N/snippet:M`（`_fetch_note` 写入）；
+    旧证据没有这串时回退 `hits_json` 的 `evidence_source` 计数。
+    """
+    if check is None:
+        return None
+    matched = _EVIDENCE_BASIS_RE.search(str(getattr(check, "error", "") or ""))
+    if matched:
+        return {"fulltext": int(matched.group(1)), "snippet": int(matched.group(2))}
+    try:
+        hits = json.loads(str(getattr(check, "hits_json", "") or "[]"))
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(hits, list):
+        return None
+    full = snip = 0
+    seen_source = False
+    for hit in hits:
+        if not isinstance(hit, dict):
+            continue
+        source = str(hit.get("evidence_source", "") or "").strip().lower()
+        if source == "fulltext":
+            full += 1
+            seen_source = True
+        elif source == "snippet":
+            snip += 1
+            seen_source = True
+    return {"fulltext": full, "snippet": snip} if seen_source else None
+
+
+def machine_passed(check: Any) -> bool:
+    """这条证据是否是「机器判 passed」（非人工来源）。"""
+    if check is None:
+        return False
+    if str(getattr(check, "status", "") or "").strip() != "passed":
+        return False
+    scope = str(getattr(check, "gate_scope", "") or "").strip().lower()
+    if scope and scope not in MACHINE_SCOPES:
+        return False
+    return not is_manual_check(check)
+
+
+def _effective_severity(check: Any, item_status: str) -> int | None:
+    """条目状态与当前证据里更强的一个（unchecked 视为无下限）。"""
+    item_severity = STATUS_SEVERITY.get(str(item_status or "").strip())
+    check_severity = (
+        STATUS_SEVERITY.get(str(getattr(check, "status", "") or "").strip())
+        if check is not None else None
+    )
+    if item_severity is None:
+        return check_severity
+    if check_severity is None:
+        return item_severity
+    return max(item_severity, check_severity)
+
+
+def machine_pass_confirm_required(
+    check: Any, item_status: str = "", *, enabled: bool = True,
+) -> bool:
+    """**创造入口**是否必须人工确认（W295）：只有「有效结论 passed + 机器来源」。
+
+    - 有效结论不是 passed（含 blocked/review/unknown/unchecked 下限更高时）→ False，
+      各自走原有门，不要用这个开关顶替；
+    - 人工来源的 passed → False（人工已经确认过）；
+    - 机器来源的 passed → True（`enabled=False` 时回退旧口径直接放行）。
+    """
+    if not enabled:
+        return False
+    if check is None:
+        return False
+    if _effective_severity(check, item_status) != STATUS_SEVERITY["passed"]:
+        return False
+    return machine_passed(check)
+
+
+def needs_human_confirm(
+    check: Any, item_status: str = "", *, enabled: bool = True,
+) -> bool:
+    """**payload** 的 `needs_human_confirm`（W295 派单口径）：
+
+    - 有效结论 `review` → True（本来就必须人工放行，与开关无关）；
+    - 有效结论 `passed` 且机器来源 → True（`enabled=False` 回退旧口径为 False）；
+    - 人工来源的 passed → False（人工已确认过）；
+    - `blocked` / `unknown` / `unchecked` / 无证据 → False（各自走各自的门）。
+    """
+    effective = _effective_severity(check, item_status)
+    if effective is None:
+        return False
+    if effective == STATUS_SEVERITY["review"]:
+        return True
+    if effective != STATUS_SEVERITY["passed"]:
+        return False
+    return bool(enabled) and machine_passed(check)
+
+
 async def latest_manual_check(s, item_id: int):
     """最近一条人工证据（**不要求 is_current**）。
 
