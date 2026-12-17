@@ -188,6 +188,11 @@ class SourceResult:
     state_ids: list[str] | None = None
     # sitemap 差分源专用：运行元信息（总 ID 数/集合哈希/新增数/截断/分片状态）
     meta: dict[str, Any] | None = None
+    # 多路径差分源专用（红果题材切片）：每个路径各自的状态文件（只落成功的路径）
+    state_files: list[dict[str, Any]] | None = None
+    # 运行元信息的一行摘要。`inspiration_snapshot_runs` 没有 meta 列（不改 schema），
+    # 只能复用现有 `error` 列（SQLite String(512)）落这行；失败时 error 优先。
+    run_note: str | None = None
     # 入库源名覆盖（行与 run 都用它）；空则沿用 source_key
     record_key: str | None = None
 
@@ -1035,6 +1040,327 @@ def save_sitemap_sidecars(results: Sequence[SourceResult],
     return written
 
 
+# ---------------------------------------------------------------------------
+# W300：红果「体裁×题材」路径切片差分（题材级疑似上新）
+#
+# 口径（写死在代码与报告里，别拿它当别的意思）：
+#   - 这不是「某题材全部新增」，而是**该题材切片前 N 条里的新面孔数（疑似上新）**；
+#   - 站点每个切片硬上限 800 条（page=35 → 404），5 页只看到前 120 名；
+#   - 只能看榜单面，看不到全量供给，12 个路径的新增也**不能相加**成「全站题材新增」。
+#
+# 合规：robots 只禁 query 式筛选（?topic=/?sort_type=/?time=/?gender=/?background=
+#   /?setting=），路径式 /category/{genre}/{topic} 由站方 sitemap 自己就在推；
+#   本 runner 只发路径式 + 仅 `page` 一个 query 参数，`assert_robots_allowed` 兜底。
+#
+# 成本：12 路径 × 5 页 = 60 请求/天，串行 ≥1.5s（约 2 分钟）；单路径失败隔离、
+#   404 即停（翻超封顶）、不重试；失败路径**不写状态**，避免次日把存量误判成新增。
+# ---------------------------------------------------------------------------
+_HONGGUO_CAT_ROOT = "https://hongguoduanju.com"
+HONGGUO_CAT_GENRES: tuple[str, ...] = ("ai-drama", "comic-drama")
+#: 试水 6 题材：覆盖「爱情/悬疑/古装/都市/玄幻/志怪」，与漫剧供给最相关；
+#: 红果没有「系统规则怪谈」路径，用最近的「志怪(supernatural)」替代（见报告）。
+HONGGUO_CAT_TOPICS: tuple[str, ...] = (
+    "romance", "suspense", "costume", "urban", "fantasy", "supernatural",
+)
+HONGGUO_CAT_TOPIC_NAMES: dict[str, str] = {
+    "romance": "爱情", "suspense": "悬疑", "costume": "古装",
+    "urban": "都市", "fantasy": "玄幻", "supernatural": "志怪",
+}
+HONGGUO_CAT_PAGES = 5
+HONGGUO_CAT_PAGE_SIZE = 24
+HONGGUO_CAT_INTERVAL = 1.5
+#: 单 run 新面孔入库上限（防首日无基线/大换血时一次写爆）；超出记 truncated。
+HONGGUO_CAT_NEW_LIMIT = 500
+CAT_STATE_SUBDIR = "hongguo_cat"
+CAT_STATE_RETENTION_DAYS = 3
+_CAT_DETAIL_LINK_RE = re.compile(r"/detail(?:\.html)?\?series_id=([0-9A-Za-z_.-]+)")
+_CAT_PATH_PAIRS: tuple[tuple[str, str], ...] = tuple(
+    (genre, topic) for genre in HONGGUO_CAT_GENRES for topic in HONGGUO_CAT_TOPICS
+)
+
+
+def cat_slice_path(genre: str, topic: str) -> str:
+    """切片路径（不含 query）；只接受注册过的体裁×题材组合。"""
+    if genre not in HONGGUO_CAT_GENRES:
+        raise ValueError(f"未注册的体裁: {genre}")
+    if topic not in HONGGUO_CAT_TOPICS:
+        raise ValueError(f"未注册的题材: {topic}")
+    return f"/category/{genre}/{topic}"
+
+
+def cat_slice_url(genre: str, topic: str, page: int) -> str:
+    """切片页 URL：路径式 + 仅 `page` 一个参数（robots 允许的唯一形态）。"""
+    if not 1 <= page <= HONGGUO_CAT_PAGES:
+        raise ValueError(f"页号越界: {page}（本源只抓前 {HONGGUO_CAT_PAGES} 页）")
+    url = f"{_HONGGUO_CAT_ROOT}{cat_slice_path(genre, topic)}?page={page}"
+    params = {k.lower() for k, _ in parse_qsl(
+        urlsplit(url).query, keep_blank_values=True)}
+    if params - {"page"}:
+        raise ValueError(f"切片 URL 只允许 page 参数: {sorted(params - {'page'})}")
+    assert_robots_allowed(url)
+    return url
+
+
+def parse_cat_slice_ids(content: bytes | str) -> list[str]:
+    """切片页 HTML → series_id 列表（**保持页面顺序**，rank 依赖它）。
+
+    列表页是 SSR，24 张卡各带一个 `/detail?series_id=` 链接；同一页内重复只算首个。
+    不做任何标题/题材猜测：本函数只认链接里的 ID。
+    """
+    text = content.decode("utf-8", "replace") if isinstance(content, bytes) else content
+    seen: set[str] = set()
+    out: list[str] = []
+    for match in _CAT_DETAIL_LINK_RE.finditer(text):
+        sid = match.group(1)
+        if sid in seen:
+            continue
+        seen.add(sid)
+        out.append(sid)
+    return out
+
+
+def cat_item_key(genre: str, topic: str, sid: str) -> str:
+    """item_key 带上路径：同一部剧出现在多个题材切片时，各算各的「该题材新面孔」。"""
+    raw = f"hongguo_cat:{genre}/{topic}:{sid}".encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()[:16]
+
+
+def cat_state_base(state_dir: str | Path | None = None) -> Path:
+    """状态根目录：默认 `$DATA_DIR/snapshots/hongguo_cat`（不进 git 仓库）。"""
+    if state_dir:
+        return Path(state_dir)
+    return Path(settings.DATA_DIR) / "snapshots" / CAT_STATE_SUBDIR
+
+
+def cat_slice_state_dir(base: str | Path, genre: str, topic: str) -> Path:
+    """每个路径一个独立状态目录（`{genre}__{topic}`），互不覆盖。"""
+    return Path(base) / f"{genre}__{topic}"
+
+
+def cat_run_note(meta: dict[str, Any]) -> str:
+    """压成一行运行摘要（≤512 字符），落 `inspiration_snapshot_runs.error`。
+
+    runs 表没有 meta 列（本单不改 schema），只能复用现有 `error` 列；
+    完整 per-path meta 另存各路径的 `runs-YYYY-MM-DD.json` 与报告。
+    """
+    paths = meta.get("path_results") or []
+    head = (
+        f"cat_slice paths={meta.get('paths_total', 0)} "
+        f"ok={meta.get('paths_ok', 0)} fail={meta.get('paths_failed', 0)} "
+        f"new={meta.get('new_total', 0)} req={meta.get('requests', 0)} "
+        f"elapsed_ms={meta.get('elapsed_ms', 0)} "
+        f"404={len(meta.get('page_404') or [])} "
+        f"trunc={int(bool(meta.get('truncated')))}"
+    )
+    parts: list[str] = []
+    for item in paths:
+        status = {"ok": "ok", "empty": "empty", "failed": "fail"}.get(
+            item.get("status"), "fail")
+        parts.append(
+            f"{item.get('genre')}/{item.get('topic')}:{status},"
+            f"{item.get('ids', 0)},{item.get('new', 0)}"
+        )
+    text = head + "; " + "; ".join(parts) if parts else head
+    return text[:512]
+
+
+async def fetch_hongguo_cat(
+    client: httpx.AsyncClient, spec: SourceSpec, *, day: date, timeout: float,
+    state_dir: str | Path | None = None,
+) -> SourceResult:
+    """红果题材切片日差分 runner：12 路径 × 5 页 → 每路径与上一份全集求差。
+
+    失败语义：**单路径失败只影响该路径**（不写状态、不产行），其它路径照常；
+    404 表示翻过该切片封顶（page=35 起），记 `page_404` 后立即停该路径的后续页。
+    首日没有上一份全集时 0 行（绝不猜），但当天全集仍会落状态，供次日差分。
+    """
+    started = time.monotonic()
+    fetched_at = _fetched_at_now()
+    base = cat_state_base(state_dir)
+    path_results: list[dict[str, Any]] = []
+    state_files: list[dict[str, Any]] = []
+    rows: list[SnapshotRow] = []
+    requests_made = 0
+    new_total = 0
+    truncated = False
+    http_status: int | None = None
+    first_failure: str | None = None
+
+    for genre, topic in _CAT_PATH_PAIRS:
+        path = cat_slice_path(genre, topic)
+        slice_dir = cat_slice_state_dir(base, genre, topic)
+        previous_day, previous_ids, corrupt = find_previous_sitemap_state(
+            slice_dir, day, max_back=CAT_STATE_RETENTION_DAYS,
+        )
+        ids_order: list[str] = []
+        rank_map: dict[str, int] = {}
+        pages_ok = 0
+        page_404: int | None = None
+        empty_page: int | None = None
+        last_status: int | None = None
+        last_page_ids = 0
+        failure: str | None = None
+
+        for page in range(1, HONGGUO_CAT_PAGES + 1):
+            url = cat_slice_url(genre, topic, page)
+            if requests_made:
+                await asyncio.sleep(HONGGUO_CAT_INTERVAL)
+            requests_made += 1
+            try:
+                resp = await _safe_get(client, url, headers=spec.headers, timeout=timeout)
+            except Exception as e:  # noqa: BLE001 - 单路径失败隔离
+                failure = f"请求失败: {type(e).__name__}: {e}"[:200]
+                break
+            last_status = resp.status_code
+            if resp.status_code == 404:
+                page_404 = page
+                break
+            if resp.status_code >= 400:
+                failure = f"HTTP {resp.status_code}"
+                break
+            body = _enforce_size(resp)
+            page_ids = parse_cat_slice_ids(body)
+            last_page_ids = len(page_ids)
+            if not page_ids:
+                # 200 但空列表：切片到底了；与 404 一样停，不再翻。
+                empty_page = page
+                break
+            pages_ok += 1
+            if http_status is None:
+                http_status = resp.status_code
+            for offset, sid in enumerate(page_ids):
+                if sid in rank_map:
+                    continue
+                rank_map[sid] = (page - 1) * HONGGUO_CAT_PAGE_SIZE + offset + 1
+                ids_order.append(sid)
+
+        if failure:
+            if first_failure is None:
+                first_failure = f"{genre}/{topic}: {failure}"
+            path_results.append({
+                "genre": genre, "topic": topic,
+                "name": HONGGUO_CAT_TOPIC_NAMES.get(topic, topic),
+                "path": path, "status": "failed", "error": failure,
+                "pages_ok": pages_ok, "ids": len(ids_order), "new": 0,
+                "page_404": page_404, "empty_page": empty_page,
+                "previous_date": previous_day.isoformat() if previous_day else None,
+                "state_missing": previous_ids is None, "state_corrupt": corrupt,
+                "http_status": last_status,
+            })
+            continue
+
+        new_ids = new_ids_since(ids_order, previous_ids)
+        remaining = max(HONGGUO_CAT_NEW_LIMIT - len(rows), 0)
+        path_truncated = len(new_ids) > remaining
+        selected = new_ids[:remaining]
+        truncated = truncated or path_truncated
+        new_total += len(new_ids)
+        elapsed_ms = int((time.monotonic() - started) * 1000)
+        for sid in selected:
+            rows.append(_row(
+                spec=spec, day=day,
+                url=f"{_HONGGUO_CAT_ROOT}/detail?series_id={sid}",
+                rank=rank_map.get(sid), list_size=len(ids_order),
+                fields={
+                    "genre": genre, "topic": topic,
+                    "topic_name": HONGGUO_CAT_TOPIC_NAMES.get(topic, topic),
+                    "path": path,
+                    "detail_url": f"{_HONGGUO_CAT_ROOT}/detail?series_id={sid}",
+                    "series_id": sid,
+                    "rank_in_slice": rank_map.get(sid),
+                    "page": max((rank_map.get(sid, 1) - 1)
+                                // HONGGUO_CAT_PAGE_SIZE + 1, 1),
+                },
+                raw_hash=None, http_status=last_status,
+                fetched_at=fetched_at, latency_ms=elapsed_ms,
+                key=cat_item_key(genre, topic, sid),
+            ))
+
+        # 只有成功抓到的路径才落状态；失败路径不能覆盖旧全集。
+        state_files.append({
+            "dir": str(slice_dir), "ids": ids_order,
+            "meta": {
+                "genre": genre, "topic": topic, "path": path,
+                "pages_ok": pages_ok, "page_404": page_404,
+                "empty_page": empty_page,
+            },
+        })
+        path_results.append({
+            "genre": genre, "topic": topic,
+            "name": HONGGUO_CAT_TOPIC_NAMES.get(topic, topic),
+            "path": path,
+            "status": "ok" if pages_ok else "empty",
+            "pages_ok": pages_ok,
+            # 第 5 页仍是满 24 条 → 该切片后面可能还有，但本源只抓到这 120 名。
+            "more_pages_possible": bool(
+                pages_ok and page_404 is None and empty_page is None
+                and last_page_ids == HONGGUO_CAT_PAGE_SIZE),
+            "ids": len(ids_order), "new": len(new_ids),
+            "selected": len(selected), "truncated": path_truncated,
+            "page_404": page_404, "empty_page": empty_page,
+            "previous_date": previous_day.isoformat() if previous_day else None,
+            "state_missing": previous_ids is None, "state_corrupt": corrupt,
+            "http_status": last_status,
+        })
+
+    latency = int((time.monotonic() - started) * 1000)
+    ok_count = sum(1 for p in path_results if p["status"] == "ok")
+    empty_count = sum(1 for p in path_results if p["status"] == "empty")
+    failed_count = sum(1 for p in path_results if p["status"] == "failed")
+    meta: dict[str, Any] = {
+        "kind": "cat_slice_diff",
+        "genres": list(HONGGUO_CAT_GENRES),
+        "topics": list(HONGGUO_CAT_TOPICS),
+        "pages_per_path": HONGGUO_CAT_PAGES,
+        "paths_total": len(_CAT_PATH_PAIRS),
+        "paths_ok": ok_count, "paths_empty": empty_count,
+        "paths_failed": failed_count,
+        "page_404": [
+            f"{p['genre']}/{p['topic']}@p{p['page_404']}"
+            for p in path_results if p.get("page_404")
+        ],
+        "new_total": new_total, "selected": len(rows),
+        "requests": requests_made, "truncated": truncated,
+        "elapsed_ms": latency, "path_results": path_results,
+    }
+    if failed_count == len(_CAT_PATH_PAIRS):
+        return SourceResult(
+            source_key=spec.key, status="failed", rows=[], http_status=http_status,
+            error=(f"全部 {failed_count} 路径失败: {first_failure or '未知'}")[:500],
+            latency_ms=latency, fetched_at=fetched_at,
+            url=f"{_HONGGUO_CAT_ROOT}/category/{HONGGUO_CAT_GENRES[0]}",
+            snapshot_date=day, meta=meta, state_files=[],
+            run_note=cat_run_note(meta), record_key=spec.record_key,
+        )
+    return SourceResult(
+        source_key=spec.key, status="ok" if rows else "empty", rows=rows,
+        http_status=http_status, latency_ms=latency, fetched_at=fetched_at,
+        url=f"{_HONGGUO_CAT_ROOT}/category/{HONGGUO_CAT_GENRES[0]}",
+        snapshot_date=day, meta=meta, state_files=state_files,
+        run_note=cat_run_note(meta), record_key=spec.record_key,
+    )
+
+
+def save_cat_sidecars(results: Sequence[SourceResult],
+                      *, state_dir: str | Path | None = None) -> list[Path]:
+    """**只在 --apply 成功后**落每个路径的状态文件；dry-run/失败绝不动旧状态。
+
+    `state_dir` 只为 CLI 调用对称保留：runner 已把每路径目录解析成绝对/最终路径。
+    """
+    written: list[Path] = []
+    for result in results:
+        if result.snapshot_date is None or result.status == "failed":
+            continue
+        for item in result.state_files or []:
+            ids = item.get("ids")
+            if ids is None:
+                continue
+            written.append(save_sitemap_state(
+                Path(item["dir"]), result.snapshot_date,
+                list(ids), dict(item.get("meta") or {}),
+            ))
+    return written
+
 
 def _source_blueprints() -> tuple[SourceBlueprint, ...]:
     """注册表：新增 HTML 源只加一条 SourceBlueprint，采集与 CLI 无需改分支。"""
@@ -1056,6 +1382,15 @@ def _source_blueprints() -> tuple[SourceBlueprint, ...]:
                         {"User-Agent": _DESKTOP_UA}, None,
                         runner=fetch_hongguo_sitemap,
                         record_key="hongguo_sitemap_new"),
+        # 第 9 源：红果「体裁×题材」路径切片日差分（题材级疑似上新）。
+        # 与 hongguo_sitemap 相互独立：sitemap 看全量 ID 面，本源只看 12 个切片的
+        # 前 5 页（120 名/路径）；独立状态、独立入库源名，互不覆盖。
+        SourceBlueprint("hongguo_cat", (
+            f"{_HONGGUO_CAT_ROOT}/category/{HONGGUO_CAT_GENRES[0]}"
+            f"/{HONGGUO_CAT_TOPICS[0]}"
+        ), "hongguo", {"User-Agent": _DESKTOP_UA}, None,
+            runner=fetch_hongguo_cat,
+            record_key="hongguo_cat_new"),
     )
 
 
@@ -1247,7 +1582,9 @@ async def upsert_results(session: AsyncSession, results: list[SourceResult]) -> 
             status=result.status,
             item_count=result.item_count,
             http_status=result.http_status,
-            error=result.error,
+            # 失败保留 error；成功源的「运行元信息一行摘要」也复用这一列
+            # （表没有 meta 列且本单不改 schema，见 SourceResult.run_note）。
+            error=result.error or result.run_note,
             latency_ms=result.latency_ms,
             fetched_at=result.fetched_at,
             parse_version=PARSE_VERSION,

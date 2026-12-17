@@ -48,6 +48,7 @@ from app.services.inspiration.snapshots import (  # noqa: E402
     collect_all,
     collect_and_persist,
     local_today,
+    save_cat_sidecars,
     save_sitemap_sidecars,
     summary_dict,
 )
@@ -63,7 +64,7 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     p.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT, help="单源 HTTP 超时秒")
     p.add_argument("--interval", type=float, default=MIN_SOURCE_INTERVAL, help="源间隔秒，默认 1.2")
     p.add_argument("--state-dir", default=None,
-                   help="sitemap 差分的状态目录（默认 $DATA_DIR/snapshots/hongguo_sitemap）")
+                   help="差分状态根目录（sitemap 默认 $DATA_DIR/snapshots/hongguo_sitemap，题材切片默认 $DATA_DIR/snapshots/hongguo_cat）")
     p.add_argument("--json", action="store_true", help="额外输出机器可读摘要")
     return p.parse_args(argv)
 
@@ -181,6 +182,8 @@ async def main(argv: list[str] | None = None) -> int:
         await _apply(Path(args.db).expanduser(), summary, results)
         # 状态文件只在真正写库成功后落；dry-run 与失败都不写，避免次日差分被污染。
         written = save_sitemap_sidecars(results, state_dir=args.state_dir)
+        # 红果题材切片是每路径独立状态（新增源，不动 hongguo_sitemap 的状态）。
+        written += save_cat_sidecars(results, state_dir=args.state_dir)
         for path in written:
             print(f"state: {path}")
     if args.json:

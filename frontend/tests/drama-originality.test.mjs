@@ -24,9 +24,14 @@ function originalityMeta(status) {
 function toneChipStyle(tone) {
   if (tone === 'warn') return { background: 'rgba(var(--status-warn-bg),0.14)', color: 'rgb(var(--status-warn-fg))' };
   if (tone === 'bad') return { background: 'rgba(var(--status-error-bg),0.12)', color: 'rgb(var(--status-error-fg))' };
-  if (tone === 'neutral') return { background: 'rgba(var(--ink-400),0.35)', color: 'rgb(var(--ink-700))' };
-  if (tone === 'idle') return { background: 'rgba(var(--ink-500),0.06)', color: 'rgb(var(--ink-500))' };
+  if (tone === 'neutral') return { background: 'rgba(var(--ink-600),0.22)', color: 'rgb(var(--ink-700))' };
+  if (tone === 'idle') return { background: 'transparent', color: 'rgb(var(--ink-600))', ring: 'inset 0 0 0 1px rgb(var(--ink-600))' };
   return { background: 'rgba(var(--status-muted-bg),0.12)', color: 'rgb(var(--status-muted-fg))' };
+}
+// --- mirror of lib/drama.ts originalityChipStyle ---
+function originalityChipStyle(status) {
+  const s = toneChipStyle(originalityMeta(status).tone);
+  return s.ring ? { background: s.background, color: s.color, boxShadow: s.ring } : { background: s.background, color: s.color };
 }
 const PASSED_TOOLTIP = '机器仅在检索结果中比对，未发现重合不代表内容原创；正式使用前建议人工确认。';
 function originalityCoverage(d) {
@@ -604,14 +609,15 @@ test('R7：详情页原创徽标必须用 drama 的 toneChipStyle（防止再次
 
   // 源码层：详情页只允许用 dramaTone 渲染原创徽标；其它 chip 仍用 inspiration 的 toneChipStyle
   const src = readFileSync(new URL('../src/components/InspirationDetailPage.tsx', import.meta.url), 'utf8');
-  ok(/toneChipStyle as dramaTone/.test(src), '必须从 @/lib/drama 引入 toneChipStyle as dramaTone');
-  ok(/dramaTone\(oMeta\.tone/.test(src), '原创徽标必须用 dramaTone(oMeta.tone)');
+  ok(/originalityChipStyle/.test(src) && /from '@\/lib\/drama'/.test(src), '必须从 @/lib/drama 引入 originalityChipStyle');
+  ok(/const oStyle = originalityChipStyle\(originalityStatus\)/.test(src), '原创徽标必须用 originalityChipStyle(originalityStatus)');
+  ok(!/dramaTone/.test(src), '不得再绕回 dramaTone（原创徽标统一走 originalityChipStyle）');
   ok(!/[^a-zA-Z]toneChipStyle\(oMeta\.tone/.test(src), '不得用 inspiration 的 toneChipStyle 渲染原创徽标');
   ok(/toneChipStyle\(meta\.tone\)/.test(src), 'StatusChip 仍用 inspiration 的 toneChipStyle（不要连带改坏）');
   ok(/toneChipStyle\(cred\.tone\)/.test(src), '来源可信度仍用 inspiration 的 toneChipStyle（不要连带改坏）');
   // 列表页同样用 drama 的
   const listSrc = readFileSync(new URL('../src/components/InspirationPage.tsx', import.meta.url), 'utf8');
-  ok(/toneChipStyle as dramaTone/.test(listSrc) && /dramaTone\(m\.tone/.test(listSrc), '列表页用 dramaTone');
+  ok(/originalityChipStyle\(st0\)/.test(listSrc) && !/dramaTone/.test(listSrc), '列表页同样用 originalityChipStyle');
 });
 
 // ================= W284 R10 操作栏一致性与开关移除 =================
@@ -782,7 +788,7 @@ test('R13：五种徽标的文案与颜色两两不同；passed 不是「通过�
   const statuses = ['blocked', 'review', 'unknown', 'unchecked', 'passed'];
   const metas = statuses.map(originalityMeta);
   strictEqual(new Set(metas.map(m => m.label)).size, 5, '五种文案必须互不相同');
-  const colors = metas.map(m => { const s = toneChipStyle(m.tone); return `${s.background}|${s.color}`; });
+  const colors = metas.map(m => { const s = toneChipStyle(m.tone); return `${s.background}|${s.color}|${s.ring || ''}`; });
   strictEqual(new Set(colors).size, 5, `五种颜色必须互不相同：${colors.join(' / ')}`);
   // passed：不是「通过 / 安全 / 原创」，不用绿色
   const passed = originalityMeta('passed');
@@ -790,7 +796,7 @@ test('R13：五种徽标的文案与颜色两两不同；passed 不是「通过�
   ok(!['通过', '安全', '原创'].some(w => passed.label.includes(w)), passed.label);
   const ps = toneChipStyle(passed.tone);
   ok(!ps.background.includes('success') && !ps.color.includes('success'), 'passed 不得用绿色');
-  ok(ps.background.includes('--ink-400') && ps.color.includes('--ink-700'), 'passed 用中性灰蓝');
+  ok(/--ink-(400|500|600)/.test(ps.background) && ps.color.includes('--ink-700'), 'passed 用中性灰蓝');
   // 语义层：drama.ts 里 passed 确实指向 neutral，unchecked 指向 idle
   const lib = readFileSync(new URL('../src/lib/drama.ts', import.meta.url), 'utf8');
   ok(/passed: \{ label: '未发现重合', tone: 'neutral' \}/.test(lib), 'drama.ts passed → 未发现重合 / neutral');
@@ -879,7 +885,7 @@ test('R14：evidence_basis 两种显示（有值 / null）', () => {
 // ================= W297 R15 确认区等宽 + 展开时不推动其它按钮 =================
 
 // --- mirror of lib/drama.ts confirmActionClass / CONFIRM_ACTIONS_ROW_CLASS ---
-const CONFIRM_ACTIONS_ROW_CLASS = 'grid grid-cols-2 gap-2';
+const CONFIRM_ACTIONS_ROW_CLASS = 'grid grid-cols-[repeat(auto-fit,minmax(112px,1fr))] gap-2';
 function confirmActionClass(kind) {
   return `${kind === 'submit' ? 'btn-primary' : 'btn-ghost'} !py-1.5 !px-3 text-[12px] w-full`;
 }
@@ -892,12 +898,12 @@ test('R15：确认区两个按钮尺寸类逐个相同（等宽等高），只�
   ok(submit.includes('btn-primary') && cancel.includes('btn-ghost'), '颜色层不同：主按钮 / 次按钮');
   ok(submit.includes('w-full') && cancel.includes('w-full'), '两个都要 w-full 撑满各自的栅格轨道');
   ok(!/flex-1/.test(submit + cancel), '不用 flex-1（百分比 basis 会被内容算歪）');
-  ok(/grid-cols-2/.test(CONFIRM_ACTIONS_ROW_CLASS), '按钮行是两列等宽栅格');
+  ok(/grid-cols-\[repeat\(auto-fit,minmax\(112px,1fr\)\)\]/.test(CONFIRM_ACTIONS_ROW_CLASS), '按钮行是等宽自适应栅格');
   // 源码层：确认区必须走这两个导出，不能再写死类名
   const src = readFileSync(new URL('../src/components/InspirationDetailPage.tsx', import.meta.url), 'utf8');
   const lib = readFileSync(new URL('../src/lib/drama.ts', import.meta.url), 'utf8');
   ok(/export function confirmActionClass\(kind: 'submit' \| 'cancel'\)/.test(lib), 'lib 里要有同源实现');
-  ok(/export const CONFIRM_ACTIONS_ROW_CLASS = 'grid grid-cols-2 gap-2'/.test(lib), 'lib 里要有按钮行类名');
+  ok(/export const CONFIRM_ACTIONS_ROW_CLASS = 'grid grid-cols-\[repeat\(auto-fit,minmax\(112px,1fr\)\)\] gap-2'/.test(lib), 'lib 里要有按钮行类名');
   const s = src.indexOf('const renderConfirmArea');
   const block = src.slice(s, src.indexOf('const onCreateClick', s));
   ok(s > 0 && block.includes("className={confirmActionClass('submit')}") && block.includes("className={confirmActionClass('cancel')}"), '两个按钮都走 confirmActionClass');
@@ -933,7 +939,7 @@ test('R15：确认区展开时次级操作收起、红条与确认区在面板�
   // 焦点：只在「收起 → 展开」时给可见那一份
   ok(/if \(!forceTarget \|\| prev\) return;/.test(src), '切换目标时不抢焦点');
   ok(/stickyReasonRef\.current\?\.focus\(\{ preventScroll: true \}\)/.test(src), '移动端聚焦吸底那份且不滚页面');
-  ok(/desktopAreaRef\.current\?\.scrollIntoView\(\{ block: 'nearest' \}\)/.test(src), '桌面端确认区超出首屏时只滚到刚好可见');
+  ok(/desktopAreaRef\.current\?\.lastElementChild\?\.scrollIntoView\(\{ block: 'nearest' \}\)/.test(src), '桌面端只保证两个按钮可见（按钮行已在视口内就不滚）');
 });
 
 test('R15：详情页的 hooks 全部在早退之前（每次渲染钩子数量必须一致，否则 React #310）', () => {
@@ -950,12 +956,143 @@ test('R15：详情页的 hooks 全部在早退之前（每次渲染钩子数量�
   }
 });
 
-test('R15：吸底栏挂到 body（main 的 animate-fade-in 留下 transform，fixed 会相对 main 定位）', () => {
-  const src = readFileSync(new URL('../src/components/InspirationDetailPage.tsx', import.meta.url), 'utf8');
-  ok(/const overlay = \(node: ReactNode\) => \(overlayReady && typeof document !== 'undefined'\) \? createPortal\(node, document\.body\) : null;/.test(src),
-    'overlay 必须是挂 body 的 portal');
-  const m = src.indexOf('移动端：操作按钮吸底');
-  const bar = src.slice(m, src.indexOf('{/* 编辑弹窗 */}', m));
-  ok(/\{overlay\(\s*<div className="fixed bottom-0 inset-x-0 z-40 lg:hidden"/.test(bar), '吸底栏必须挂 body');
-  ok(/toast 仍在 main 里/.test(src), 'toast 这次不动（老问题写进报告）');
+// ================= W299 R16 固定定位根因 + 徽标对比度 + 确认区文案带类型 =================
+
+test('R16：入场动画结束后不残留 transform（填充模式 backwards，不能 both / forwards）', () => {
+  // 注释里的字样不算数：先去掉 CSS 注释再查
+  const css = readFileSync(new URL('../src/app/globals.css', import.meta.url), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '');
+  const i = css.indexOf('@keyframes fade-in-up');
+  ok(i > 0, '要找到 @keyframes fade-in-up');
+  const block = css.slice(i, css.indexOf('}', css.indexOf('}', i) + 1) + 1);   // from / to 两条
+  ok(/from\s*\{[^}]*transform:\s*translateY\(10px\)/.test(block), '起始帧保持上移入场');
+  // 真正生效的是填充模式：动画插值过 transform 之后，Chromium 把 forwards 填充值算成 matrix(1,0,0,1,0,0)，
+  // 结束帧写 transform: none 也一样（浏览器实测），所以不能靠结束帧
+  const rule = /\.animate-fade-in\s*\{([^}]*)\}/.exec(css);
+  ok(rule, '要找到 .animate-fade-in 规则');
+  ok(/animation:\s*fade-in-up/.test(rule[1]), '仍然用 fade-in-up');
+  ok(/\bbackwards\b/.test(rule[1]), `填充模式必须是 backwards：${rule[1].trim()}`);
+  ok(!/\b(both|forwards)\b/.test(rule[1]), '不得用 both / forwards（动画结束后会残留 transform）');
+  // <main> 仍然挂这个类（根因就出在它身上）
+  const shell = readFileSync(new URL('../src/app/page.tsx', import.meta.url), 'utf8');
+  ok(/<main[\s\S]{0,160}?animate-fade-in/.test(shell), '<main> 仍带 animate-fade-in');
+  // 详情页吸底栏回到 main 里（不再靠 portal 绕开）
+  const detail = readFileSync(new URL('../src/components/InspirationDetailPage.tsx', import.meta.url), 'utf8');
+  ok(!/const overlay = /.test(detail), '不再需要 overlay portal');
+  ok(/<div className="fixed bottom-0 inset-x-0 z-40 lg:hidden"/.test(detail), '吸底栏留在 main 里');
 });
+
+// --- 颜色工具：从 globals.css 读真实 token，算渲染色 / 对比度 / ΔE ---
+const CSS_VARS = (() => {
+  const css = readFileSync(new URL('../src/app/globals.css', import.meta.url), 'utf8');
+  const out = {};
+  for (const m of css.matchAll(/--([a-z0-9-]+):\s*(\d+),\s*(\d+),\s*(\d+)\s*;/g)) out[m[1]] = [Number(m[2]), Number(m[3]), Number(m[4])];
+  return out;
+})();
+function parseColor(s) {
+  if (s === 'transparent') return [0, 0, 0, 0];
+  let m = /^rgba\(var\(--([a-z0-9-]+)\),([\d.]+)\)$/.exec(s);
+  if (m) return [...CSS_VARS[m[1]], Number(m[2])];
+  m = /^rgb\(var\(--([a-z0-9-]+)\)\)$/.exec(s);
+  if (m) return [...CSS_VARS[m[1]], 1];
+  throw new Error(`无法解析颜色：${s}`);
+}
+function over(fg, bg) { const a = fg[3]; return [0, 1, 2].map(i => Math.round(fg[i] * a + bg[i] * (1 - a))); }
+function relLum([r, g, b]) {
+  const f = v => { const x = v / 255; return x <= 0.03928 ? x / 12.92 : ((x + 0.055) / 1.055) ** 2.4; };
+  return 0.2126 * f(r) + 0.7152 * f(g) + 0.0722 * f(b);
+}
+function contrast(a, b) { const la = relLum(a), lb = relLum(b); return (Math.max(la, lb) + 0.05) / (Math.min(la, lb) + 0.05); }
+function toLab([r, g, b]) {
+  const f = v => { const x = v / 255; return x <= 0.04045 ? x / 12.92 : ((x + 0.055) / 1.055) ** 2.4; };
+  const [R, G, B] = [f(r), f(g), f(b)];
+  const X = (0.4124 * R + 0.3576 * G + 0.1805 * B) / 0.95047, Y = 0.2126 * R + 0.7152 * G + 0.0722 * B, Z = (0.0193 * R + 0.1192 * G + 0.9505 * B) / 1.08883;
+  const g2 = t => (t > 0.008856 ? t ** (1 / 3) : 7.787 * t + 16 / 116);
+  const [fx, fy, fz] = [g2(X), g2(Y), g2(Z)];
+  return [116 * fy - 16, 500 * (fx - fy), 200 * (fy - fz)];
+}
+function deltaE(a, b) { const la = toLab(a), lb = toLab(b); return Math.sqrt(la.reduce((s, v, i) => s + (v - lb[i]) ** 2, 0)); }
+const fmt = c => `rgb(${c.join(', ')})`;
+
+test('R16：五种徽标文字对比度 ≥ 4.5:1；「未发现重合」与「未检查」底色 ΔE ≥ 8', (t) => {
+  // 徽标真实出现的三种底色：详情页（页面底）、列表卡片（glass-panel）、列表悬停行（ink-200 40% 叠在卡片上）
+  const c0 = CSS_VARS['ink-0'], c1 = CSS_VARS['ink-100'], c2 = CSS_VARS['ink-200'];
+  ok(c0 && c1 && c2, '要能从 globals.css 读到 --ink-0 / --ink-100 / --ink-200');
+  const bgs = { 页面底: c0, 卡片底: c1, 悬停行: c0.map((_, i) => Math.round(c1[i] * 0.6 + c2[i] * 0.4)) };
+  const statuses = ['blocked', 'review', 'passed', 'unknown', 'unchecked'];
+  const rendered = {};
+  const lines = [];
+  for (const st of statuses) {
+    const s = toneChipStyle(originalityMeta(st).tone);
+    const fg = parseColor(s.color).slice(0, 3);
+    const fill = parseColor(s.background);
+    rendered[st] = {};
+    for (const [name, bg] of Object.entries(bgs)) {
+      const r = over(fill, bg);
+      rendered[st][name] = r;
+      const c = contrast(fg, r);
+      ok(c >= 4.5, `${st} 在${name}上文字对比度 ${c.toFixed(2)}:1 < 4.5:1（文字 ${fmt(fg)} / 底 ${fmt(r)}）`);
+      lines.push(`${st.padEnd(9)} ${name}  底 ${fmt(r).padEnd(18)} 文字 ${fmt(fg).padEnd(18)} 对比度 ${c.toFixed(2)}:1`);
+    }
+  }
+  // 「未检查」：描边、无底色、亮一档灰字
+  const idle = toneChipStyle('idle');
+  strictEqual(idle.background, 'transparent');
+  ok(/inset 0 0 0 1px/.test(idle.ring || ''), '未检查用内描边（不占尺寸）');
+  ok(idle.color.includes('--ink-600'), '未检查文字提到 ink-600');
+  // 描边与文字的非文本对比度 ≥ 3:1（WCAG 1.4.11）
+  const ring = parseColor(/rgb\(var\(--[a-z0-9-]+\)\)/.exec(idle.ring)[0]).slice(0, 3);
+  for (const [name, bg] of Object.entries(bgs)) ok(contrast(ring, bg) >= 3, `未检查描边在${name}上对比度 ${contrast(ring, bg).toFixed(2)} < 3`);
+  // ΔE：未发现重合 vs 未检查（两种底色上都要 ≥ 8）
+  const pairs = [];
+  for (let i = 0; i < statuses.length; i++) for (let j = i + 1; j < statuses.length; j++) {
+    for (const name of Object.keys(bgs)) {
+      const d = deltaE(rendered[statuses[i]][name], rendered[statuses[j]][name]);
+      pairs.push({ a: statuses[i], b: statuses[j], name, d });
+    }
+  }
+  for (const name of Object.keys(bgs)) {
+    const d = pairs.find(p => p.a === 'passed' && p.b === 'unchecked' && p.name === name).d;
+    ok(d >= 8, `未发现重合 vs 未检查 在${name}上 ΔE ${d.toFixed(1)} < 8`);
+  }
+  lines.push('两两底色 ΔE（页面底 / 卡片底）：');
+  for (let i = 0; i < statuses.length; i++) for (let j = i + 1; j < statuses.length; j++) {
+    const dp = pairs.find(p => p.a === statuses[i] && p.b === statuses[j] && p.name === '页面底').d;
+    const dc = pairs.find(p => p.a === statuses[i] && p.b === statuses[j] && p.name === '卡片底').d;
+    lines.push(`  ${statuses[i].padEnd(9)} vs ${statuses[j].padEnd(9)} ${dp.toFixed(1).padStart(5)} / ${dc.toFixed(1).padStart(5)}`);
+  }
+  t.diagnostic('\n' + lines.join('\n'));
+  // 源码层：两页都用 originalityChipStyle（唯一映射）
+  for (const f of ['../src/components/InspirationPage.tsx', '../src/components/InspirationDetailPage.tsx']) {
+    const src = readFileSync(new URL(f, import.meta.url), 'utf8');
+    ok(/originalityChipStyle\(/.test(src) && /style=\{(oStyle|st)\}/.test(src), `${f} 徽标必须走 originalityChipStyle`);
+  }
+});
+
+// --- mirror of lib/drama.ts confirmSubmitText / confirmTargetHint ---
+function confirmSubmitText(target, busy) {
+  if (busy) return '创建中…';
+  return target === 'novel' ? '确认并创建小说' : '确认并创建漫剧';
+}
+function confirmTargetHint(target) { return target === 'novel' ? '将创建：小说项目' : '将创建：漫剧草稿'; }
+
+test('R16：确认区提交按钮文案与「将创建」小字随目标类型切换；两按钮仍等宽', () => {
+  strictEqual(confirmSubmitText('novel', false), '确认并创建小说');
+  strictEqual(confirmSubmitText('drama', false), '确认并创建漫剧');
+  strictEqual(confirmSubmitText('novel', true), '创建中…');
+  strictEqual(confirmSubmitText('drama', true), '创建中…');
+  strictEqual(confirmTargetHint('novel'), '将创建：小说项目');
+  strictEqual(confirmTargetHint('drama'), '将创建：漫剧草稿');
+  // 两种文案等长 → 切换类型不改变按钮宽度
+  strictEqual(confirmSubmitText('novel', false).length, confirmSubmitText('drama', false).length);
+  const src = readFileSync(new URL('../src/components/InspirationDetailPage.tsx', import.meta.url), 'utf8');
+  ok(/\{confirmSubmitText\(forceTarget, !!createBusy\)\}/.test(src), '提交按钮文案必须走 confirmSubmitText');
+  ok(/\{confirmTargetHint\(forceTarget\)\}/.test(src), '标题下方必须有一行「将创建：…」');
+  const lib = readFileSync(new URL('../src/lib/drama.ts', import.meta.url), 'utf8');
+  ok(/export function confirmSubmitText\(target: 'novel' \| 'drama', busy: boolean\)/.test(lib), 'lib 里要有同源实现');
+  ok(/export function confirmTargetHint\(target: 'novel' \| 'drama'\)/.test(lib), 'lib 里要有同源实现');
+  // 等宽：两个按钮仍走 confirmActionClass（w-full），行是 auto-fit 等宽栅格
+  ok(/className=\{confirmActionClass\('submit'\)\}/.test(src) && /className=\{confirmActionClass\('cancel'\)\}/.test(src), '两个按钮仍走 confirmActionClass');
+  ok(/minmax\(112px,1fr\)/.test(CONFIRM_ACTIONS_ROW_CLASS), '窄栏放不下两列时上下排列，仍等宽');
+});
+
+

@@ -31,6 +31,7 @@ from backend.app.services.inspiration.snapshots import (
     collect_all,
     collect_and_persist,
     extract_hongguo_detail_genre,
+    fetch_hongguo_cat,
     fetch_hongguo_sitemap,
     fetch_source,
     find_previous_sitemap_state,
@@ -326,15 +327,19 @@ def test_source_registry_is_the_only_source_list():
     assert available_source_keys() == [
         "qidian_yuepiao", "qidian_newbook", "qidian_category:catid21",
         "hongguo_hot_ai", "baidu_hot", "iqiyi_anime", "iqiyi_short",
-        "hongguo_sitemap",
+        "hongguo_sitemap", "hongguo_cat",
     ]
-    assert len(SOURCE_BLUEPRINTS) == 8
+    assert len(SOURCE_BLUEPRINTS) == 9
     assert all(b.key for b in SOURCE_BLUEPRINTS)
     # sitemap 差分源是多请求+跨天状态，逻辑在 runner 里，不走单页 parser。
     sitemap = next(b for b in SOURCE_BLUEPRINTS if b.key == "hongguo_sitemap")
     assert sitemap.runner is fetch_hongguo_sitemap and sitemap.parser is None
     # 采集单元叫 hongguo_sitemap，入库源叫 hongguo_sitemap_new（行与 run 同名）
     assert sitemap.record_key == "hongguo_sitemap_new"
+    # W300 的题材切片是另一个独立源，复用同一套差分状态机制但状态目录/入库名不同。
+    cat = next(b for b in SOURCE_BLUEPRINTS if b.key == "hongguo_cat")
+    assert cat.runner is fetch_hongguo_cat and cat.parser is None
+    assert cat.record_key == "hongguo_cat_new"
 
 
 IQIYI_SUB_HTML = """

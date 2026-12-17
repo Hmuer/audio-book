@@ -450,9 +450,15 @@ body {
 
   @keyframes fade-in-up {
     from { opacity: 0; transform: translateY(10px); }
-    to   { opacity: 1; transform: translateY(0); }
+    to   { opacity: 1; transform: none; }
   }
-  .animate-fade-in { animation: fade-in-up 0.4s cubic-bezier(0.2, 0.9, 0.3, 1) both; }
+  /* R16：填充模式必须是 backwards，不能是 both / forwards。
+     动画一旦插值过 transform，Chromium 在动画结束后仍把填充值算成 matrix(1, 0, 0, 1, 0, 0)
+     （实测：结束帧写 transform: none 也一样）—— 它仍是 transform，会让元素继续充当
+     position:fixed 后代的包含块 + 层叠上下文：吸底栏贴在文档末尾、toast 落在视口外。
+     结束帧与元素自身样式相同（opacity 1 / transform none），所以去掉 forwards 填充后视觉不变，
+     动画结束后回到自身样式，fixed 后代重新相对视口定位。 */
+  .animate-fade-in { animation: fade-in-up 0.4s cubic-bezier(0.2, 0.9, 0.3, 1) backwards; }
 
   @keyframes scale-in {
     from { opacity: 0; transform: translateY(6px) scale(0.97); }

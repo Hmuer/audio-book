@@ -5,18 +5,30 @@ import type { DramaEpisode, DramaStage } from './api';
 
 export type Tone = 'cold' | 'ok' | 'warn' | 'muted' | 'bad' | 'synth' | 'neutral' | 'idle';
 
-/** tone → chip 的背景/前景（全部来自 CSS token，禁止 hex） */
-export function toneChipStyle(tone: Tone): { background: string; color: string } {
+/** tone → chip 的背景/前景（全部来自 CSS token，禁止 hex）；ring 只给需要描边的 tone */
+export function toneChipStyle(tone: Tone): { background: string; color: string; ring?: string } {
   if (tone === 'cold') return { background: 'rgba(var(--status-info-bg),0.12)', color: 'rgb(var(--status-info-fg))' };
   if (tone === 'ok') return { background: 'rgba(var(--status-success-bg),0.12)', color: 'rgb(var(--status-success-fg))' };
   if (tone === 'warn') return { background: 'rgba(var(--status-warn-bg),0.14)', color: 'rgb(var(--status-warn-fg))' };
   if (tone === 'bad') return { background: 'rgba(var(--status-error-bg),0.12)', color: 'rgb(var(--status-error-fg))' };
   if (tone === 'synth') return { background: 'rgba(var(--status-synth-bg),0.14)', color: 'rgb(var(--status-synth-fg))' };
   // R13：中性灰蓝（passed 用）——不能给「安全」的绿色；与 muted / idle 都不同
-  if (tone === 'neutral') return { background: 'rgba(var(--ink-400),0.35)', color: 'rgb(var(--ink-700))' };
-  // R13：更暗的灰（unchecked 用）——「还没查」比「查过但没查完」更弱
-  if (tone === 'idle') return { background: 'rgba(var(--ink-500),0.06)', color: 'rgb(var(--ink-500))' };
+  // R16：底色从 ink-400@0.35 提到 ink-600@0.22 —— 「未检查」改成无底色后，在卡片底上两者 ΔE 只有 6.9（< 8），
+  // 提亮后页面底 / 卡片底 / 悬停行上 ΔE 分别为 14.8 / 12.3 / 11.8（tests/drama-originality.test.mjs 里有断言）。
+  if (tone === 'neutral') return { background: 'rgba(var(--ink-600),0.22)', color: 'rgb(var(--ink-700))' };
+  // R16：「未检查」= 描边、无底色 + 亮一档灰字。原 ink-500 灰字在页面底上只有 3.49:1（低于 AA 4.5:1），
+  // 改成 ink-600；底色改透明，用 1px 内描边（同样 ink-600，悬停行上非文本对比度 ≥ 3:1）和「未完成检查」的灰底区分（内描边不改尺寸，五种徽标高度一致）。
+  if (tone === 'idle') return { background: 'transparent', color: 'rgb(var(--ink-600))', ring: 'inset 0 0 0 1px rgb(var(--ink-600))' };
   return { background: 'rgba(var(--status-muted-bg),0.12)', color: 'rgb(var(--status-muted-fg))' };
+}
+
+/**
+ * R16：原创徽标的内联样式（列表页 / 详情页共用同一份，唯一映射）。
+ * 只有「未检查」带描边：boxShadow 用内描边，不占布局尺寸。
+ */
+export function originalityChipStyle(status: string): { background: string; color: string; boxShadow?: string } {
+  const s = toneChipStyle(originalityMeta(status).tone as Tone);
+  return s.ring ? { background: s.background, color: s.color, boxShadow: s.ring } : { background: s.background, color: s.color };
 }
 
 /** 项目状态（§14.1）：draft / in_production / ready / exported / blocked */
@@ -1908,10 +1920,12 @@ export function createActionClass(created: boolean, compact: boolean): string {
 /* ---------- W297 R15：确认区两个按钮等宽 + 展开时不推动其它按钮 ---------- */
 
 /**
- * 确认区按钮行的类名：两列等宽栅格。
+ * 确认区按钮行的类名：等宽栅格，列数按容器宽度自适应。
  * 不用 flex + flex-1：百分比 flex-basis 遇到子元素 width:100% 时会被浏览器算歪（实测 132 / 158）。
+ * R16：提交按钮文案带上类型后要 7 个字（约 108px），窄栏放不下两列；用 auto-fit + minmax(112px, 1fr)
+ * —— 容器够宽就两列等宽，不够就上下各占满一行（仍然等宽），不会把文字挤成两行。
  */
-export const CONFIRM_ACTIONS_ROW_CLASS = 'grid grid-cols-2 gap-2';
+export const CONFIRM_ACTIONS_ROW_CLASS = 'grid grid-cols-[repeat(auto-fit,minmax(112px,1fr))] gap-2';
 
 /**
  * 确认区两个按钮（确认并创建 / 取消）的类名：尺寸类逐个相同，只有颜色层不同。
@@ -1919,6 +1933,17 @@ export const CONFIRM_ACTIONS_ROW_CLASS = 'grid grid-cols-2 gap-2';
  */
 export function confirmActionClass(kind: 'submit' | 'cancel'): string {
   return `${kind === 'submit' ? 'btn-primary' : 'btn-ghost'} !py-1.5 !px-3 text-[12px] w-full`;
+}
+
+/** R16：确认区提交按钮文案随目标类型切换（创建中统一显示「创建中…」） */
+export function confirmSubmitText(target: 'novel' | 'drama', busy: boolean): string {
+  if (busy) return '创建中…';
+  return target === 'novel' ? '确认并创建小说' : '确认并创建漫剧';
+}
+
+/** R16：确认区标题下方的小字——说清这次确认会建什么 */
+export function confirmTargetHint(target: 'novel' | 'drama'): string {
+  return target === 'novel' ? '将创建：小说项目' : '将创建：漫剧草稿';
 }
 
 /** 评分卡标注：四项分数都是模型判断（后端 prompts.py 让 LLM 打分），不是统计口径 */

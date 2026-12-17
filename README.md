@@ -1379,13 +1379,14 @@ PASS/FAIL；脚本以 `mode=ro` 打开 SQLite，不写库、不启应用、不�
 - `title/summary/author` 仅库内溯源；测试断言提示词构造函数不读取本表，
   `to_llm_view()` 白名单不可绕过。
 
-默认采集 8 个源、串行且源间 ≥1.2s：起点月票总榜 / 新书榜 / 分类月票（catid21，月份取
+默认采集 9 个源、串行且源间 ≥1.2s：起点月票总榜 / 新书榜 / 分类月票（catid21，月份取
 批次日期）、红果热播 AI 短剧榜、百度实时热搜、爱奇艺漫剧榜（4 子榜）、爱奇艺短剧榜
-（12 子榜，热搜为空壳）、红果 sitemap 日差分（第 8 源，口径见下节「疑似上新」）。
+（12 子榜，热搜为空壳）、红果 sitemap 日差分（第 8 源）、红果「体裁×题材」路径切片
+日差分（第 9 源，试水 12 路径）。后两者口径见下文「疑似上新」与「题材级疑似上新」两节。
 源由 `snapshots.SOURCE_BLUEPRINTS` 注册表生成，新增源只加一条 `SourceBlueprint`；
 子榜 id 每天从 `.rtab__sub__link` 现取，**禁止硬编码**。多请求/跨天状态的源用
-`SourceBlueprint(..., runner=...)` 挂自己的执行器（当前只有 `hongguo_sitemap`），
-其余源仍是单页 parser。
+`SourceBlueprint(..., runner=...)` 挂自己的执行器（当前是 `hongguo_sitemap` 与
+`hongguo_cat`），其余源仍是单页 parser。
 爱奇艺标题取 `rvi__tit1` 的 `title` 属性（`get_text` 会带名次），指标必须
 `metric_name + metric_raw + metric_value` 成对存；题材榜按 `rvi__type1` 的类型词
 二次过滤并记录 `fields.boards`；`cover_host` 只留封面 host，不存完整 URL/二进制，
@@ -1465,8 +1466,60 @@ python scripts/collect_snapshots.py --db /tmp/app-copy.db --source hongguo_sitem
 各 40,959 个 detail ID，16/17/18/19 分别为 17,085 / 28,047 / 26,459 / 1,125，
 20–33 为 0（只有 player）。详情页 `/detail?series_id=` 实测 HTTP 200、72KB，但正文是
 acrawler 挑战页（`byted_acrawler`/`__ac_signature`/`__ac_nonce` + reload），无
-`<title>`/meta/题材，故题材维度另派一单用红果 85 个「体裁×题材」**路径式**分类页
+`<title>`/meta/题材，故题材维度另派一单用红果「体裁×题材」**路径式**分类页
 切片差分来做，本源不承担。定时化时这 34 次/日需运维确认。
+
+### 红果「体裁×题材」路径切片日差分（W300）：题材级「疑似上新」
+
+第 9 源 `hongguo_cat` 回答「某个题材最近有没有新面孔」。做法：对红果分类页的
+**路径式**切片 `/category/{体裁}/{题材}`（robots 允许，query 式筛选被 Disallow），
+每天抓试水范围的 **2 体裁 × 6 题材 = 12 个路径、每路径前 5 页（120 条）**，
+每个路径各自与上一份全集求差，新出现的 ID 写入 `inspiration_snapshots`
+（`source_key='hongguo_cat_new'`，`fields_json = {genre, topic, topic_name, path,
+detail_url, series_id, rank_in_slice, page}`）。
+
+**口径必须读对，写死在代码注释与页面文案里**：
+
+> 这是「该题材**切片前 120 名**里的新面孔数（疑似上新）」，**不是该题材全部新增**，
+> 更不是全站题材新增。站点每个切片硬上限 800 条（`page=35` → 404），5 页只看到
+> 榜单面；12 个切片的数字**不能相加**（同一部剧会同时出现在多个题材/体裁下，
+> `item_key` 故意按路径构造，各记各的）。
+
+实现要点：
+
+- 合规：URL 只允许 `/category/{genre}/{topic}?page=N`，构造后用
+  `assert_robots_allowed` 闸门兜底；测试断言 URL 里不出现
+  `topic=/sort_type=/time=/gender=/background=/setting=`。不做任何重试。
+- **失败隔离**：单路径 HTTP 失败/异常只影响该路径（不产行、不写状态），其它路径照常；
+  404（翻过该切片封顶）或 200 空列表即停该路径后续页，记 `page_404` / `empty_page`。
+- 新增上限 500/run（防首日无基线或大换血写爆），超出记 `truncated=true`；
+  `item_key = sha256("hongguo_cat:{genre}/{topic}:{series_id}")[:16]`。
+- 状态：`$DATA_DIR/snapshots/hongguo_cat/{genre}__{topic}/` 下每路径独立
+  `ids-YYYY-MM-DD.json.gz` + `runs-YYYY-MM-DD.json`，**只留 3 天**、不进 git；
+  **失败路径不写状态**，避免残缺全集让次日把存量误判成新增。
+- 不改 schema：`inspiration_snapshot_runs` 没有 meta 列，运行摘要（总路径数/每路径
+  状态/新增数/请求数/耗时/404/truncated）压成一行 ≤512 字符复用现有 `error` 列；
+  完整 per-path 元信息在各路径 `runs-YYYY-MM-DD.json`。失败时 `error` 优先。
+- 首次运行（含上线首日）没有上一份全集：写 0 行、`state_missing=true`，
+  **第二天才第一次有差值**；缺失/损坏超过 3 天也判「无上一日」，绝不误报。
+- 成本：12×5=60 次请求/日，串行 ≥1.5s，实测约 114s；加上 sitemap 34 次，两源合计
+  约 94 次/日。定时化时这 60 次/日需运维确认。
+
+```bash
+cd backend
+# 单跑第 9 源（dry-run：只读，不写库也不写状态）
+python scripts/collect_snapshots.py --db /tmp/app-copy.db --source hongguo_cat --state-dir /tmp/w300-state --json
+# 次日：同一状态目录再跑 --apply（只在 /tmp 副本上），差分出该题材切片的新面孔
+python scripts/collect_snapshots.py --db /tmp/app-copy.db --source hongguo_cat --state-dir /tmp/w300-state --date 2026-12-18 --apply
+```
+
+实测（2026-12-17，只读 dry-run）：12/12 路径、60/60 请求全 200，每路径解析 120 个
+series_id，无 404，总耗时 113.8s；首日无基线 0 行，12 个路径都 `more_pages_possible=true`
+（第 5 页仍是满 24 条，说明切片后面还有）。扩到全量 85 个组合（probe2 口径；
+taxonomy 实测 81，差 4 无法复现，不影响本单）的估算：85×5=425 次请求约 13.5
+分钟；若按探测口径翻到 800 封顶（85×34≈2,890 次）约 91 分钟，且仍只是「每题材
+≤800 的切片 topN」，不是题材总量。
+
 
 ### 原创闸门与存量语义（W250）
 

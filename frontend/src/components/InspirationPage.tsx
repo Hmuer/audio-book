@@ -8,7 +8,7 @@ import {
   INSPIRATION_STATUS, RUN_STATUS, STAGE_LABEL,
   sourceTypeLabel, stageLabel, toneChipStyle, triggerLabel,
 } from '@/lib/inspiration';
-import { PASSED_TOOLTIP, originalityChipClass, originalityMeta, toneChipStyle as dramaTone } from '@/lib/drama';
+import { PASSED_TOOLTIP, originalityChipClass, originalityChipStyle, originalityMeta } from '@/lib/drama';
 import { NOVEL_GENRES } from '@/lib/novelGenres';
 
 /* ============================================================
@@ -453,11 +453,11 @@ function LibraryTab({ reloadSignal, push, onGenerate, canGenerate }: {
                             {(() => {
                               const st0 = String((it as any).originality_status || 'unchecked');
                               const m = originalityMeta(st0);
-                              const st = dramaTone(m.tone as any);
+                              const st = originalityChipStyle(st0);
                               const isPassed = st0 === 'passed';
                               const chip = (
                                 <span className={originalityChipClass()}
-                                  style={{ background: st.background, color: st.color }}
+                                  style={st}
                                   aria-label={isPassed ? `${m.label}：${PASSED_TOOLTIP}` : undefined}>
                                   <span className="badge-dot" style={{ backgroundColor: st.color }} />
                                   {m.label}
