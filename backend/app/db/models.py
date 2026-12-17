@@ -1533,6 +1533,28 @@ class DramaContentInvalidation(Base):
     decided_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
 
 
+class DramaAuthorization(Base):
+    """W315：消费式授权留痕（append-only）。
+
+    - 强制理由：`reason_code` + 非空 `reason`（≤200，禁纯空格/纯数字/敏感词），由服务层校验；
+    - `scope_ids_json` **故意不建外键**：项目/集/镜删除后，授权证据仍要保留；
+    - `actor_kind=user|system`；系统任务禁止占位用户（actor_user_id 为空）；
+    - 与被授权动作同一事务写入；`authorization_id` 落到任务 `progress_json`。
+    """
+    __tablename__ = "drama_authorizations"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    action: Mapped[str] = mapped_column(String(32), index=True)
+    reason_code: Mapped[str] = mapped_column(String(64))
+    reason: Mapped[str] = mapped_column(String(200))
+    actor_user_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    actor_kind: Mapped[str] = mapped_column(String(8), default="user")
+    scope_kind: Mapped[str] = mapped_column(String(16))
+    scope_ids_json: Mapped[str] = mapped_column(Text, default="[]")
+    evidence_hash: Mapped[str] = mapped_column(String(64), default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow, index=True)
+
+
 class DramaShotCandidate(Base):
     """每镜每次出图/出视频的候选（§D.2），保留历史供人工挑选。
 

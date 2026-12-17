@@ -98,6 +98,8 @@ class EpisodeBriefContext:
     project_status: str | None = None
     #: W304：`{episode_id: 实际落库分镜行数}`，用于分镜解析对账（只读生成时快照）
     shot_count: dict[str, int] = field(default_factory=dict)
+    #: W315：`{episode_id: [defect...]}`，单镜质检坏标记（列表/详情三态用）
+    shot_defects: dict[str, list] = field(default_factory=dict)
 
 
 def _volume_index_of(ep, ctx: EpisodeBriefContext | None) -> int | None:
@@ -184,8 +186,10 @@ def _qa_state(ep, ctx: EpisodeBriefContext | None) -> dict:
             report_missing = [x for x in items if isinstance(x, dict)]
         report_id = qa.get("report_id")
     shot_count = None
+    defects: list = []
     if ctx is not None:
         shot_count = int(ctx.shot_count.get(ep.id, 0) or 0)
+        defects = list(ctx.shot_defects.get(ep.id) or [])
         # W304：未进入生产的纯壳集不标 incomplete（页面显示未开始），避免项目列表全红
         if not completeness.episode_started(
             scenes_json=getattr(ep, "scenes_json", None), shot_count=shot_count,
@@ -193,7 +197,8 @@ def _qa_state(ep, ctx: EpisodeBriefContext | None) -> dict:
             status=getattr(ep, "status", None),
         ):
             return {"status": "unknown", "started": False, "missing_items": [],
-                    "report_id": None, "has_report": report_status is not None}
+                    "defects": [], "report_id": None,
+                    "has_report": report_status is not None}
     # 合并：实时对账项按 kind 覆盖报告里的同类项（分镜被删/改后不应继续报旧值）
     merged: dict[str, dict] = {str(x.get("kind")): x for x in report_missing}
     if shot_count is not None:
@@ -203,8 +208,10 @@ def _qa_state(ep, ctx: EpisodeBriefContext | None) -> dict:
         if live is not None:
             merged[str(live.get("kind"))] = live
     missing = list(merged.values())
-    # 产品口径「先坏后缺」：报告 blocked（有阻断）优先于缺件
-    if report_status == "blocked":
+    # 产品口径「先坏后缺」：报告 blocked 或单镜判坏优先于缺件
+    if defects:
+        status = "blocked"
+    elif report_status == "blocked":
         status = "blocked"
     elif report_status == "incomplete" or missing:
         status = "incomplete"
@@ -216,6 +223,7 @@ def _qa_state(ep, ctx: EpisodeBriefContext | None) -> dict:
         "status": status,
         "started": True,
         "missing_items": missing,
+        "defects": defects,
         "report_id": report_id,
         "has_report": report_status is not None,
     }
@@ -235,6 +243,8 @@ def _media_state(ep, ctx: EpisodeBriefContext | None) -> str:
     qa = ctx.qa_report.get(ep.id) if ctx is not None else None
     # W304：三态投影。缺件（incomplete）优先于 blocked；旧报告走 overall_status 兼容。
     qa_status = _qa_state(ep, ctx).get("status") if ctx is not None else None
+    if qa_status == "blocked":
+        return "blocked"
     if qa_status == "incomplete":
         return "incomplete"
     if qa_status == "blocked":
@@ -380,6 +390,19 @@ async def load_episode_brief_context(
     )).all()
     for _ep_id, _cnt in shot_rows:
         ctx.shot_count[str(_ep_id)] = int(_cnt or 0)
+    # W315：单镜质检坏标记（只取三列，列表/详情不跑文件检查）
+    qa_rows = (await session.execute(
+        select(DramaShot.episode_id, DramaShot.id, DramaShot.idx,
+               DramaShot.image_qa_json, DramaShot.image_status).where(
+            DramaShot.drama_id == drama_id
+        )
+    )).all()
+    for _ep_id, _sid, _idx, _qa, _st in qa_rows:
+        defect = completeness.shot_defect(type("_S", (), {
+            "id": _sid, "idx": _idx, "image_qa_json": _qa, "image_status": _st,
+        })())
+        if defect is not None:
+            ctx.shot_defects.setdefault(str(_ep_id), []).append(defect)
 
     # 3) 当前 QA 报告：只认 compose_key 与集当前成片一致的报告（旧片不追溯）
     episodes = (await session.execute(

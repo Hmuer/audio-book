@@ -61,6 +61,15 @@ SOURCE_OF_TRUTH: dict[str, str] = {
 }
 
 READY_VIDEO = ("ready", "dialogue_warn")
+
+#: 单镜「做坏了」的持久化标记（来源：`drama_shots.image_qa_json` 与 `image_status`）
+#: - `image_qa_json.status ∈ fail/bad`（W174 质检 QAResult.status）；
+#: - 人工/机器坏标签：`human_label` / `labels` / `labels_v2` / `review_label` / `verdict`
+#:   的 `label|verdict == bad|fail`；
+#: - `image_status == blocked`（质检不过、待人工处理）。
+_BAD_MARK_VALUES = ("bad", "fail", "failed", "block", "blocked")
+_BAD_MARK_KEYS = ("human_label", "human_label_v2", "labels", "labels_v2",
+                  "review_label", "verdict", "label")
 _AUDIO_MODES = ("mix", "tts_only", "video_only")
 _ALL_STATES = ("present", "missing", "defective", "unverifiable", "not_applicable", "legacy")
 
@@ -130,6 +139,71 @@ def _shot_has_dialogue(shot: Any) -> bool:
 
 def _episode_has_dialogue(shots: Iterable[Any]) -> bool:
     return any(_shot_has_dialogue(s) for s in shots)
+
+
+def _as_bad_mark(value: Any) -> str:
+    """把各种坏标记形态归一成非空原因字符串；不是坏标记返回 ""。"""
+    if isinstance(value, bool):
+        return "marked_bad" if value else ""
+    if isinstance(value, str):
+        return value.strip().lower() if value.strip().lower() in _BAD_MARK_VALUES else ""
+    if isinstance(value, Mapping):
+        for key in ("label", "verdict", "status", "result"):
+            if key in value and _as_bad_mark(value.get(key)):
+                return _as_bad_mark(value.get(key))
+        return ""
+    return ""
+
+
+def shot_defect(shot: Any) -> dict | None:
+    """单镜是否「做坏了」：返回 defect 项或 None。
+
+    只认**已持久化**的坏标记；`image_qa_json` 为空 / 没有标记 ≠ 坏（不许为了让测试过放宽判据）。
+    """
+    shot_id = int(getattr(shot, "id", 0) or 0)
+    idx = int(getattr(shot, "idx", 0) or 0)
+    image_status = str(getattr(shot, "image_status", "") or "").strip().lower()
+    raw = getattr(shot, "image_qa_json", None)
+    data = raw
+    if isinstance(raw, str):
+        try:
+            data = json.loads(raw) if raw.strip() else {}
+        except (TypeError, ValueError):
+            data = {}
+    reasons: list[str] = []
+    sources: list[str] = []
+    if image_status == "blocked":
+        reasons.append("image_status_blocked")
+        sources.append("drama_shots.image_status")
+    if isinstance(data, Mapping):
+        status = str(data.get("status") or "").strip().lower()
+        if status in _BAD_MARK_VALUES:
+            reasons.append(f"image_qa_status_{status}")
+            sources.append("drama_shots.image_qa_json.status")
+        for key in _BAD_MARK_KEYS:
+            if key not in data:
+                continue
+            mark = _as_bad_mark(data.get(key))
+            if mark:
+                reasons.append(f"{key}_{mark}")
+                sources.append(f"drama_shots.image_qa_json.{key}")
+        overall = data.get("overall")
+        if isinstance(overall, Mapping):
+            st = str(overall.get("status") or "").strip().lower()
+            if st in _BAD_MARK_VALUES:
+                reasons.append(f"image_qa_overall_{st}")
+                sources.append("drama_shots.image_qa_json.overall.status")
+    if not reasons:
+        return None
+    return {
+        "kind": "shot_quality",
+        "shot_id": shot_id,
+        "idx": idx,
+        "reason": "shot_quality_bad",
+        "message": f"镜{idx or shot_id} 质检判坏：" + "、".join(sorted(set(reasons))),
+        "source": "、".join(sorted(set(sources))),
+        "reasons": sorted(set(reasons)),
+    }
 
 
 def _legacy_before(dt: Any) -> bool:
@@ -314,6 +388,7 @@ async def inspect_episode(
         getattr(storage, "archives_remotely", False))))
     items: list[dict] = []
     warnings: list[dict] = []
+    defects: list[dict] = []
 
     def add(kind: str, state_result: tuple[str, str, dict], *, required=True,
             message: str = "", action: str = "") -> dict:
@@ -365,6 +440,18 @@ async def inspect_episode(
             warnings.append({"kind": "shot_parse", "reason": "shot_count_shortfall",
                              "message": f"声明的镜数比实际落库多 {int(declared) - len(shot_list)}",
                              "expected": int(declared), "actual": len(shot_list)})
+
+    # 单镜判坏（独立于缺件）：任一镜质检坏 → 整集 blocked（先坏后缺）
+    for shot in shot_list:
+        defect = shot_defect(shot)
+        if defect is not None:
+            defects.append(defect)
+    if defects:
+        items.append(_item(
+            "shot_quality", "defective", reason="shot_quality_bad",
+            message=f"{len(defects)} 个分镜被判坏（画质/元素缺陷）",
+            evidence={"defects": defects},
+        ))
 
     audios = _is_audio_mode(getattr(__import__(
         "backend.app.core.config", fromlist=["settings"]).settings,
@@ -571,6 +658,7 @@ async def inspect_episode(
         "status": status,
         "counts": counts,
         "items": items,
+        "defects": defects,
         "warnings": warnings,
         "legacy": any(it["state"] == "legacy" for it in items),
         "checked_at": checked,
@@ -682,7 +770,9 @@ def episode_started(*, scenes_json: Any, shot_count: int, compose_key: str | Non
 def episode_qa_status(*, scenes_json: Any, shot_count: int,
                       report: Mapping[str, Any] | None,
                       compose_key: str | None = None,
-                      status: str | None = None) -> tuple[str | None, list[dict]]:
+                      status: str | None = None,
+                      defects: Iterable[Mapping[str, Any]] | None = None,
+                      ) -> tuple[str | None, list[dict]]:
     """廉价三态（列表/详情用：「先坏后缺」）。不做文件检查（那是 inspection 端点的事）。
 
     未进入生产的纯壳集返回 `(None, [])`（页面显示未开始，不是「未齐件」）。
@@ -704,6 +794,11 @@ def episode_qa_status(*, scenes_json: Any, shot_count: int,
     parse_item = parse_missing_item(scenes_json, int(shot_count or 0))
     if parse_item is not None:
         items.append(parse_item)
+    defect_rows = [dict(x) for x in (defects or [])]
+    if defect_rows:
+        items.append(_item("shot_quality", "defective", reason="shot_quality_bad",
+                           message=f"{len(defect_rows)} 个分镜被判坏",
+                           evidence={"defects": defect_rows}))
     if any(x["state"] == "defective" for x in items):
         return "blocked", items
     if any(x["state"] in ("missing", "unverifiable") for x in items):
@@ -744,6 +839,19 @@ async def project_qa_flags(session, project_ids: Iterable[str]) -> dict[str, dic
             DramaShot.episode_id.in_(ep_ids)).group_by(DramaShot.episode_id)
     )).all()
     shot_count = {str(ep_id): int(cnt or 0) for ep_id, cnt in shot_rows}
+    # W315：单镜判坏（只取两列，不读文件）
+    qa_rows = (await session.execute(
+        select(DramaShot.episode_id, DramaShot.id, DramaShot.idx,
+               DramaShot.image_qa_json, DramaShot.image_status).where(
+            DramaShot.episode_id.in_(ep_ids))
+    )).all()
+    defects_by_ep: dict[str, list] = {}
+    for ep_id, sid, idx, qa, st in qa_rows:
+        defect = shot_defect(type("_S", (), {
+            "id": sid, "idx": idx, "image_qa_json": qa, "image_status": st,
+        })())
+        if defect is not None:
+            defects_by_ep.setdefault(str(ep_id), []).append(defect)
     expected = {str(e.id): str(e.compose_key or "") for e in eps}
     report_by_ep: dict[str, dict] = {}
     tasks = (await session.execute(
@@ -767,7 +875,7 @@ async def project_qa_flags(session, project_ids: Iterable[str]) -> dict[str, dic
         st, _items = episode_qa_status(
             scenes_json=e.scenes_json, shot_count=shot_count.get(str(e.id), 0),
             report=report_by_ep.get(str(e.id)), compose_key=e.compose_key,
-            status=e.status,
+            status=e.status, defects=defects_by_ep.get(str(e.id)),
         )
         if st is None:
             continue

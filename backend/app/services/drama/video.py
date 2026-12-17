@@ -828,6 +828,17 @@ async def _retry_video_for_dialogue(
     # W246：冻结后不得再发起任何上游提交（台词重试同样算）
     async with get_session_factory()() as _guard_s:
         await ensure_project_writable(_guard_s, drama_id, "视频重试提交")
+    # W315：系统自动重试是付费动作 → 系统授权留痕（固定 reason_code）
+    async with get_session_factory()() as _auth_s:
+        from . import authorizations as _auth_mod
+
+        await _auth_mod.authorize_system(
+            _auth_s, action="regenerate_paid", scope_kind="shot",
+            scope_ids=[shot.id, drama_id, episode_id],
+            reason_code="system_dialogue_retry",
+            reason="台词覆盖不足自动重生成一次（系统）",
+        )
+        await _auth_s.commit()
     try:
         task_id = await provider.submit(
             prompt, image_path=frame, seconds=int(shot.duration_sec or 5),

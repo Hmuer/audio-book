@@ -594,6 +594,7 @@ def build_qa_report(
     missing_items: list[dict] | None = None,
     shots_snapshot: dict | None = None,
     inspection: dict | None = None,
+    defects: list[dict] | None = None,
 ) -> dict:
     """组装 `drama-qa/v1` 报告：G1（字幕对齐）+ G2（误念）+ G3（音画规格）+ G5（帧/静帧）。
 
@@ -652,7 +653,7 @@ def build_qa_report(
         ))
     items = (inspection or {}).get("items") if isinstance(inspection, dict) else None
     overall = qa_gates.overall_from_gates(
-        gates, missing_items=missing_items, items=items,
+        gates, missing_items=missing_items, items=items, defects=defects,
     )
     import uuid
 
@@ -666,6 +667,7 @@ def build_qa_report(
         "comparable_ratio": qa_gates.report_comparable_ratio(gates),
         "shots_snapshot": shots_snapshot or None,
         "inspection": inspection or None,
+        "defects": list(defects or []),
         "gates": gates,
         "overall": overall,
     }

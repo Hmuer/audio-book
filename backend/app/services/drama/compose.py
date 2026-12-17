@@ -502,7 +502,7 @@ async def _write_qa_report(
             g5=True, frame_stats=frame_stats, freeze_spans=freeze_spans,
             g5_error=freeze_error,
             missing_items=missing_items, shots_snapshot=_snapshot,
-            inspection=inspection,
+            inspection=inspection, defects=inspection.get("defects") or [],
         )
         postcheck.write_qa_report(out, report)
         # W184：对齐摘要与 qa_report 同一事务写进 compose 任务进度（合并式，不覆盖）

@@ -36,6 +36,8 @@ router = APIRouter(prefix="/api/drama", tags=["drama"])
 
 class UnblockReq(BaseModel):
     reason: str = Field(default="", max_length=512)
+    # W315：解锁/重置熔断必须带授权理由（reason_code 可选，reason 必填；422 且不执行）
+    reason_code: str = Field(default="", max_length=64)
 
 
 def _utcnow() -> datetime:
@@ -165,6 +167,15 @@ async def unblock_shot(shot_id: int, req: UnblockReq,
         shot = await _get_shot_checked(s, shot_id, user)
         if str(shot.image_status or "") != "blocked":
             raise HTTPException(409, "只有 blocked 的镜头可以解锁")
+        from ..services.drama import authorizations as auth_mod
+        try:
+            auth_row = await auth_mod.authorize_user(
+                s, action="reset_breaker", reason_code=req.reason_code,
+                reason=req.reason, actor_user_id=int(user.id),
+                scope_kind="shot", scope_ids=[shot_id, shot.drama_id],
+            )
+        except auth_mod.AuthorizationInvalid as e:
+            raise HTTPException(422, detail={"code": e.code, "detail": str(e)}) from e
         clear_shot_blocked(shot, reason=req.reason, user_id=int(user.id))
         await s.commit()
         logger.info("[drama.qa] 人工解锁 shot=%s user=%s reason=%s",
@@ -173,6 +184,7 @@ async def unblock_shot(shot_id: int, req: UnblockReq,
             "shot_id": int(shot.id), "image_status": shot.image_status,
             "image_attempt": int(shot.image_attempt or 0),
             "note": "已置 pending，不重置计数；可手动重新生成或等待阶段重跑",
+            "authorization_id": int(auth_row.id),
         }
 
 @router.post("/qa/episodes/{episode_id}/unblock")
@@ -202,6 +214,15 @@ async def unblock_episode_qa(episode_id: str, req: UnblockReq,
             ).order_by(DramaShot.idx)
         )).scalars().all())
         qa_reasons = set(QA_BLOCKED_REASONS)
+        from ..services.drama import authorizations as auth_mod
+        try:
+            auth_row = await auth_mod.authorize_user(
+                s, action="reset_breaker", reason_code=req.reason_code,
+                reason=req.reason, actor_user_id=int(user.id),
+                scope_kind="episode", scope_ids=[episode_id, episode.drama_id],
+            )
+        except auth_mod.AuthorizationInvalid as e:
+            raise HTTPException(422, detail={"code": e.code, "detail": str(e)}) from e
         unblocked: list[dict] = []
         skipped: list[dict] = []
         for shot in rows:
@@ -223,5 +244,6 @@ async def unblock_episode_qa(episode_id: str, req: UnblockReq,
             "skipped": skipped,
             "reason": req.reason,
             "counts_reset": False,
+            "authorization_id": int(auth_row.id),
             "note": "仅放行质检 blocked；预算 blocked 需单独处理；质量重试计数不重置",
         }

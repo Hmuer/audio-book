@@ -261,7 +261,7 @@ async def test_prop_regenerate_is_accepted(
 
     _patch_regen(monkeypatch, _Image(), rec)
     async with _client(admin_token) as c:
-        r = await c.post(f"/api/drama/assets/{aid}/regenerate-image")
+        r = await c.post(f"/api/drama/assets/{aid}/regenerate-image", json={"reason_code": "test", "reason": "自动化测试"})
         assert r.status_code == 202, r.text
         body = r.json()
         assert body["status"] == "accepted" and body["accepted"] is True
@@ -293,7 +293,7 @@ async def test_state_regenerate_targets_only_that_state(
 
     _patch_regen(monkeypatch, _Image(), rec)
     async with _client(admin_token) as c:
-        r = await c.post(f"/api/drama/assets/{aid}/states/{hurt_sid}/regenerate-image")
+        r = await c.post(f"/api/drama/assets/{aid}/states/{hurt_sid}/regenerate-image", json={"reason_code": "test", "reason": "自动化测试"})
         assert r.status_code == 202, r.text
         body = r.json()
         assert body["status"] == "accepted"
@@ -325,8 +325,8 @@ async def test_state_regenerate_same_state_twice_is_deduplicated(
 
     _patch_regen(monkeypatch, _Image(), rec)
     async with _client(admin_token) as c:
-        r1 = await c.post(f"/api/drama/assets/{aid}/states/{sid}/regenerate-image")
-        r2 = await c.post(f"/api/drama/assets/{aid}/states/{sid}/regenerate-image")
+        r1 = await c.post(f"/api/drama/assets/{aid}/states/{sid}/regenerate-image", json={"reason_code": "test", "reason": "自动化测试"})
+        r2 = await c.post(f"/api/drama/assets/{aid}/states/{sid}/regenerate-image", json={"reason_code": "test", "reason": "自动化测试"})
         assert r1.json()["status"] == "accepted"
         assert r2.status_code == 202
         assert r2.json()["status"] == "running"
@@ -352,10 +352,10 @@ async def test_state_regenerate_unknown_state_is_404(
 
     _patch_regen(monkeypatch, _Image(), rec)
     async with _client(admin_token) as c:
-        r = await c.post(f"/api/drama/assets/{aid}/states/{foreign}/regenerate-image")
+        r = await c.post(f"/api/drama/assets/{aid}/states/{foreign}/regenerate-image", json={"reason_code": "test", "reason": "自动化测试"})
         assert r.status_code == 404
         assert r.json()["detail"]["code"] == "ASSET_STATE_NOT_FOUND"
-        r = await c.post(f"/api/drama/assets/{aid}/states/999999/regenerate-image")
+        r = await c.post(f"/api/drama/assets/{aid}/states/999999/regenerate-image", json={"reason_code": "test", "reason": "自动化测试"})
         assert r.status_code == 404
 
 

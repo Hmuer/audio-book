@@ -1287,6 +1287,15 @@ async def generate_shot_image(
                     status="qa_failed",
                 )
                 if retry_allowed:
+                    # W315：系统自动重出也是付费动作 → 系统授权留痕（与计数同一事务）
+                    from . import authorizations as _auth_mod
+
+                    await _auth_mod.authorize_system(
+                        s, action="regenerate_paid", scope_kind="shot",
+                        scope_ids=[shot_id, drama_id, episode_id],
+                        reason_code="system_image_qa_retry",
+                        reason="图像质检不合格自动重出（系统）",
+                    )
                     await image_qa.bump_retry_counters(
                         s, shot_id=shot_id, episode_id=episode_id,
                     )

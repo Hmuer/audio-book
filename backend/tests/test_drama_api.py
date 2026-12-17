@@ -116,7 +116,7 @@ async def test_create_list_and_detail(_isolate_data_dir, admin_token):
 async def test_stage_dependency_chain(_isolate_data_dir, admin_token, monkeypatch):
     from backend.app.api import drama_routes
 
-    async def _fake_submit(drama_id, episode_id, stage, owner):
+    async def _fake_submit(drama_id, episode_id, stage, owner, **kw):
         return {"task_id": "task_x", "status": "queued"}
     monkeypatch.setattr(drama_routes.drama_queue, "submit", _fake_submit)
     async with _client(admin_token) as c:
@@ -124,7 +124,7 @@ async def test_stage_dependency_chain(_isolate_data_dir, admin_token, monkeypatc
         ep = await _add_episode(c, proj["id"])
 
         # 未生成大纲 → script 422「请先生成大纲与设定」
-        r = await c.post(f"/api/drama/projects/{proj['id']}/stage/script", json={"episode_id": ep["id"]})
+        r = await c.post(f"/api/drama/projects/{proj['id']}/stage/script", json={"reason_code": "test", "reason": "自动化测试", "episode_id": ep["id"]})
         assert r.status_code == 422
         assert "请先生成大纲与设定" in r.json()["detail"]
 
@@ -134,11 +134,11 @@ async def test_stage_dependency_chain(_isolate_data_dir, admin_token, monkeypatc
             p_row = await s.get(DramaProject, proj["id"])
             p_row.outline_json = '{"synopsis": "测试大纲"}'
             await s.commit()
-        r = await c.post(f"/api/drama/projects/{proj['id']}/stage/script", json={"episode_id": ep["id"]})
+        r = await c.post(f"/api/drama/projects/{proj['id']}/stage/script", json={"reason_code": "test", "reason": "自动化测试", "episode_id": ep["id"]})
         assert r.status_code == 202
 
         # assets 需 scripted → 422（episode 仍是 draft）
-        r = await c.post(f"/api/drama/projects/{proj['id']}/stage/assets", json={"episode_id": ep["id"]})
+        r = await c.post(f"/api/drama/projects/{proj['id']}/stage/assets", json={"reason_code": "test", "reason": "自动化测试", "episode_id": ep["id"]})
         assert r.status_code == 422
 
         # 手动把 episode 置 scripted 后 assets → 202
@@ -146,7 +146,7 @@ async def test_stage_dependency_chain(_isolate_data_dir, admin_token, monkeypatc
             e = await s.get(DramaEpisode, ep["id"])
             e.status = "scripted"
             await s.commit()
-        r = await c.post(f"/api/drama/projects/{proj['id']}/stage/assets", json={"episode_id": ep["id"]})
+        r = await c.post(f"/api/drama/projects/{proj['id']}/stage/assets", json={"reason_code": "test", "reason": "自动化测试", "episode_id": ep["id"]})
         assert r.status_code == 202
 
         # video 未配置 → 409
@@ -154,12 +154,12 @@ async def test_stage_dependency_chain(_isolate_data_dir, admin_token, monkeypatc
             e = await s.get(DramaEpisode, ep["id"])
             e.status = "voiced"
             await s.commit()
-        r = await c.post(f"/api/drama/projects/{proj['id']}/stage/video", json={"episode_id": ep["id"]})
+        r = await c.post(f"/api/drama/projects/{proj['id']}/stage/video", json={"reason_code": "test", "reason": "自动化测试", "episode_id": ep["id"]})
         assert r.status_code == 409
         assert r.json()["detail"] == "未配置视频模型"
 
         # compose 需 voiced（图文版）→ 202
-        r = await c.post(f"/api/drama/projects/{proj['id']}/stage/compose", json={"episode_id": ep["id"]})
+        r = await c.post(f"/api/drama/projects/{proj['id']}/stage/compose", json={"reason_code": "test", "reason": "自动化测试", "episode_id": ep["id"]})
         assert r.status_code == 202
 
 
@@ -179,7 +179,7 @@ async def test_stage_conflict_when_running(_isolate_data_dir, admin_token):
                 stage="script", status="running", created_at=_now(), updated_at=_now(),
             ))
             await s.commit()
-        r = await c.post(f"/api/drama/projects/{proj['id']}/stage/script", json={"episode_id": ep["id"]})
+        r = await c.post(f"/api/drama/projects/{proj['id']}/stage/script", json={"reason_code": "test", "reason": "自动化测试", "episode_id": ep["id"]})
         assert r.status_code == 409
 
 
@@ -235,12 +235,14 @@ async def test_unblock_requires_bigger_budget(_isolate_data_dir, admin_token):
             p.status = "blocked"
             await s.commit()
         # 预算仍不足 → 409
-        r = await c.post(f"/api/drama/projects/{proj['id']}/unblock")
+        r = await c.post(f"/api/drama/projects/{proj['id']}/unblock", json={"reason_code": "test", "reason": "自动化测试"})
         assert r.status_code == 409
         # 调大预算后解除
-        r = await c.patch(f"/api/drama/projects/{proj['id']}", json={"budget_cny": 20.0})
+        r = await c.patch(f"/api/drama/projects/{proj['id']}", json={
+            "budget_cny": 20.0, "reason_code": "cost_override",
+            "reason": "人工核定后调大预算"})
         assert r.status_code == 200
-        r = await c.post(f"/api/drama/projects/{proj['id']}/unblock")
+        r = await c.post(f"/api/drama/projects/{proj['id']}/unblock", json={"reason_code": "test", "reason": "自动化测试"})
         assert r.status_code == 200
         assert r.json()["status"] != "blocked"
 
@@ -690,7 +692,7 @@ async def test_patch_asset_locks_fields_and_prop_image_accepted(
         monkeypatch.setattr(assets_mod, "generate_asset_state_image_guarded", _rec)
         monkeypatch.setattr(assets_mod, "asset_run_in_flight", _no_in_flight)
         monkeypatch.setattr(assets_mod, "_RUNNING_ASSET_STATES", set())
-        r = await c.post(f"/api/drama/assets/{prop_id}/regenerate-image")
+        r = await c.post(f"/api/drama/assets/{prop_id}/regenerate-image", json={"reason_code": "test", "reason": "自动化测试"})
         assert r.status_code == 202, r.text
         body = r.json()
         assert body["status"] == "accepted" and body["asset_kind"] == "prop"

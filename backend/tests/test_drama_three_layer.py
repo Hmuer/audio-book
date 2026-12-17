@@ -344,14 +344,14 @@ async def test_project_detail_is_slim(_isolate_data_dir, admin_token):
 async def test_project_stage_submit_requires_outline(_isolate_data_dir, admin_token, monkeypatch):
     from backend.app.api import drama_routes
 
-    async def _fake_submit(drama_id, episode_id, stage, owner):
+    async def _fake_submit(drama_id, episode_id, stage, owner, **kw):
         assert episode_id is None
         return {"task_id": "t_vol", "status": "queued"}
 
     monkeypatch.setattr(drama_routes.drama_queue, "submit", _fake_submit)
     async with _client(admin_token) as c:
         proj = await _create(c, target=3)
-        r = await c.post(f"/api/drama/projects/{proj['id']}/stage/volumes", json={})
+        r = await c.post(f"/api/drama/projects/{proj['id']}/stage/volumes", json={"reason_code": "test", "reason": "自动化测试", })
         assert r.status_code == 422
         assert "请先生成大纲" in r.json()["detail"]
 
@@ -360,9 +360,9 @@ async def test_project_stage_submit_requires_outline(_isolate_data_dir, admin_to
             p = await s.get(DramaProject, proj["id"])
             p.outline_json = '{"synopsis": "总纲"}'
             await s.commit()
-        r = await c.post(f"/api/drama/projects/{proj['id']}/stage/volumes", json={})
+        r = await c.post(f"/api/drama/projects/{proj['id']}/stage/volumes", json={"reason_code": "test", "reason": "自动化测试", })
         assert r.status_code == 202
-        r = await c.post(f"/api/drama/projects/{proj['id']}/stage/episode_outline", json={})
+        r = await c.post(f"/api/drama/projects/{proj['id']}/stage/episode_outline", json={"reason_code": "test", "reason": "自动化测试", })
         assert r.status_code == 202
 
 
@@ -512,7 +512,7 @@ async def test_auto_prefetch_disabled_by_default_and_can_enable(
     pid = await _seed_prefetch(db_session)
     submitted: list[str] = []
 
-    async def _fake_submit(drama_id, episode_id, stage, owner):
+    async def _fake_submit(drama_id, episode_id, stage, owner, **kw):
         submitted.append(stage)
         return {"task_id": "t", "status": "queued"}
 

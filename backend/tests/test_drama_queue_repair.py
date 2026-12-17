@@ -134,6 +134,6 @@ async def test_resubmit_while_running_returns_409(_isolate_data_dir, db_session,
         await s.commit()
 
     async with _client(admin_token) as c:
-        r = await c.post("/api/drama/projects/dq4/stage/tts", json={"episode_id": "dq4e1"})
+        r = await c.post("/api/drama/projects/dq4/stage/tts", json={"reason_code": "test", "reason": "自动化测试", "episode_id": "dq4e1"})
     assert r.status_code == 409
     assert "已有任务在运行" in r.json()["detail"]

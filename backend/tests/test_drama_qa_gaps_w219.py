@@ -181,7 +181,7 @@ async def test_episode_unblock_only_touches_qa_blocked(_isolate_data_dir, db_ses
 
     async with _client(admin_token) as c:
         r = await c.post("/api/drama/qa/episodes/ep_w219/unblock",
-                         json={"reason": "人工确认画面可用"})
+                         json={"reason_code": "manual_qa_unblock", "reason": "人工确认画面可用"})
         assert r.status_code == 200, r.text
         body = r.json()
         assert [x["shot_id"] for x in body["unblocked"]] == [ids[1]]

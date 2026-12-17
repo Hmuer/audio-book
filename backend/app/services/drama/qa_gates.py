@@ -704,6 +704,7 @@ def overall_from_gates(
     *,
     missing_items: Sequence[Mapping[str, Any]] | None = None,
     items: Sequence[Mapping[str, Any]] | None = None,
+    defects: Sequence[Mapping[str, Any]] | None = None,
 ) -> dict:
     """汇总 `overall{status, missing_items}`（W304；产品口径见 incomplete-spec-20261217）。
 
@@ -729,6 +730,7 @@ def overall_from_gates(
         if g.get("level") == LEVEL_UNKNOWN and _UNKNOWN_BLOCKS.get(str(g.get("id"))):
             blocking = True
     defective = any(str(r.get("state")) == "defective" for r in rows)
+    defective = defective or bool(defects)  # 单镜判坏（独立于缺件）也按 blocked
     lacking = [r for r in rows if str(r.get("state")) in ("missing", "unverifiable")]
     if blocking or defective:
         status = "blocked"

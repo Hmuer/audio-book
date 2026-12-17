@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import uuid
 from datetime import UTC, datetime
@@ -116,6 +117,7 @@ async def _heal_orphan_tasks() -> int:
 
 async def submit(
     drama_id: str, episode_id: str | None, stage: str, owner_user_id: int | None,
+    *, authorization: dict | None = None,
 ) -> dict:
     """入队（幂等）：同 drama+episode+stage 有 queued/running 复用；终态重置为 queued 重跑。
 
@@ -125,6 +127,22 @@ async def submit(
     async with factory() as s:
         # W246：冻结守卫（入队即拒，不产生任务/队列行）
         await ensure_project_writable(s, drama_id, f"阶段排队 {stage}")
+        # W315：授权留痕与任务创建同一事务（append-only；理由不合法直接抛，动作不执行）
+        auth_row = None
+        if authorization:
+            from . import authorizations as auth_mod
+
+            auth_row = auth_mod.build_authorization_row(
+                action=str(authorization.get("action") or "regenerate_paid"),
+                reason_code=str(authorization.get("reason_code") or ""),
+                reason=str(authorization.get("reason") or ""),
+                actor_user_id=authorization.get("actor_user_id"),
+                scope_kind=str(authorization.get("scope_kind") or "project"),
+                scope_ids=[drama_id] + ([episode_id] if episode_id else []),
+            )
+            s.add(auth_row)
+            await s.flush()
+            authorization = {**authorization, "id": int(auth_row.id)}
         episode_match = (
             DramaGenerationTask.episode_id.is_(None) if episode_id is None
             else DramaGenerationTask.episode_id == episode_id
@@ -140,13 +158,19 @@ async def submit(
             if row.status in ("queued", "running"):
                 # 幂等：仍在排队/运行 → 复用（接口层会返回 409）；顺手修复历史孤儿队列项
                 action = await _ensure_queued_item(s, row)
+                if authorization:
+                    _stamp_authorization(row, authorization.get("id"))
                 if action in ("created", "reset"):
                     logger.warning(
                         "[drama.queue] 修复队列项 task=%s action=%s", row.id[:8], action,
                     )
                     await s.commit()
+                elif authorization:
+                    await s.commit()
                 return {"task_id": row.id, "status": row.status}
             row.status = "queued"
+            if authorization:
+                _stamp_authorization(row, authorization.get("id"))
             row.error = None
             row.started_at = None
             row.finished_at = None
@@ -171,6 +195,8 @@ async def submit(
             )
             s.add(task)
             await s.flush()
+            if authorization:
+                _stamp_authorization(task, authorization.get("id"))
             s.add(DramaQueueItem(
                 task_id=task.id, drama_id=drama_id, status="queued",
                 created_at=_utcnow(),
@@ -181,6 +207,20 @@ async def submit(
     logger.info("[drama.queue] enqueue drama=%s episode=%s stage=%s",
                 drama_id[:8], (episode_id or "-")[:8], stage)
     return {"task_id": task_id, "status": "queued"}
+
+
+def _stamp_authorization(task, authorization_id: int | None) -> None:
+    """把 authorization_id 写进任务 progress_json（同一事务内，不改其它进度键）。"""
+    if not authorization_id or task is None:
+        return
+    try:
+        progress = json.loads(task.progress_json or "{}")
+    except (TypeError, ValueError):
+        progress = {}
+    if not isinstance(progress, dict):
+        progress = {}
+    progress["authorization_id"] = int(authorization_id)
+    task.progress_json = json.dumps(progress, ensure_ascii=False)
 
 
 async def _claim_next() -> DramaQueueItem | None:

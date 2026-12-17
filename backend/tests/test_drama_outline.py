@@ -156,7 +156,7 @@ async def test_outline_stage_gate_and_force(_isolate_data_dir, admin_token, monk
 
     submitted: list[tuple] = []
 
-    async def _fake_submit(drama_id, episode_id, stage, owner):
+    async def _fake_submit(drama_id, episode_id, stage, owner, **kw):
         submitted.append((drama_id, episode_id, stage, owner))
         return {"task_id": f"task_{stage}", "status": "queued"}
 
@@ -168,7 +168,7 @@ async def test_outline_stage_gate_and_force(_isolate_data_dir, admin_token, monk
         pid = r.json()["id"]
 
         # 首次 outline：无需 force，project 级任务（episode_id=None）
-        r = await c.post(f"/api/drama/projects/{pid}/stage/outline", json={})
+        r = await c.post(f"/api/drama/projects/{pid}/stage/outline", json={"reason_code": "test", "reason": "自动化测试", })
         assert r.status_code == 202, r.text
         assert submitted[-1][1] is None
 
@@ -177,12 +177,12 @@ async def test_outline_stage_gate_and_force(_isolate_data_dir, admin_token, monk
             p = await s.get(DramaProject, pid)
             p.outline_json = '{"synopsis": "已存在"}'
             await s.commit()
-        r = await c.post(f"/api/drama/projects/{pid}/stage/outline", json={})
+        r = await c.post(f"/api/drama/projects/{pid}/stage/outline", json={"reason_code": "test", "reason": "自动化测试", })
         assert r.status_code == 409
         assert "已存在" in r.json()["detail"]
 
         # force=true 可重建
-        r = await c.post(f"/api/drama/projects/{pid}/stage/outline?force=true", json={})
+        r = await c.post(f"/api/drama/projects/{pid}/stage/outline?force=true", json={"reason_code": "test", "reason": "自动化测试", })
         assert r.status_code == 202
 
 
@@ -191,7 +191,7 @@ async def test_outline_legacy_project_returns_notice(_isolate_data_dir, admin_to
                                                      monkeypatch):
     from backend.app.api import drama_routes
 
-    async def _fake_submit(drama_id, episode_id, stage, owner):
+    async def _fake_submit(drama_id, episode_id, stage, owner, **kw):
         return {"task_id": "t1", "status": "queued"}
 
     monkeypatch.setattr(drama_routes.drama_queue, "submit", _fake_submit)
@@ -210,7 +210,7 @@ async def test_outline_legacy_project_returns_notice(_isolate_data_dir, admin_to
                             scene_desc="旧镜", asset_ids_json="[]", lines_json="[]"))
             await s.commit()
 
-        r = await c.post(f"/api/drama/projects/{pid}/stage/outline", json={})
+        r = await c.post(f"/api/drama/projects/{pid}/stage/outline", json={"reason_code": "test", "reason": "自动化测试", })
         assert r.status_code == 202
         assert "旧结构" in (r.json().get("notice") or "")
 

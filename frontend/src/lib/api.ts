@@ -1262,19 +1262,21 @@ export const api = {
     _fetch<{ items: DramaAsset[] }>(`/api/drama/projects/${encodeURIComponent(id)}/assets`),
   dramaPatchAsset: (assetId: number, body: Record<string, unknown>) =>
     _fetch<DramaAsset>(`/api/drama/assets/${assetId}`, { method: 'PATCH', body: JSON.stringify(body) }),
-  dramaRegenAssetImage: (assetId: number) =>
-    _fetch<{ asset_id: number; status: string }>(`/api/drama/assets/${assetId}/regenerate-image`, { method: 'POST' }),
+  dramaRegenAssetImage: (assetId: number, auth?: Record<string, string>) =>
+    _fetch<{ asset_id: number; status: string; authorization_id?: number }>(
+      `/api/drama/assets/${assetId}/regenerate-image`,
+      { method: 'POST', body: auth ? JSON.stringify(auth) : undefined }),
   /**
    * 单状态重出图（W231）：只动该 state_key 的当前最新版本；旧版本保留不覆盖。
    * 单独走 fetch：需要把后端错误体里的 `code`（ASSET_STATE_NOT_FOUND / IMAGE_PROVIDER_MISSING /
    * IMAGE_COST_UNKNOWN / BUDGET_EXCEEDED）原样带给界面，_fetch 只保留 detail 字符串。
    */
-  dramaRegenAssetStateImage: async (assetId: number, stateId: number) => {
+  dramaRegenAssetStateImage: async (assetId: number, stateId: number, auth?: Record<string, string>) => {
     const token = getToken();
     const headers: Record<string, string> = { 'Content-Type': 'application/json' };
     if (token) headers['Authorization'] = `Bearer ${token}`;
     const res = await fetch(`${BASE}/api/drama/assets/${assetId}/states/${stateId}/regenerate-image`, {
-      method: 'POST', headers,
+      method: 'POST', headers, body: auth ? JSON.stringify(auth) : undefined,
     });
     if (res.status === 401) {
       clearToken();
@@ -1294,12 +1296,13 @@ export const api = {
   // 阶段执行：202 { task_id, status? }
   // 阶段执行：202 { task_id, status?, notice? }
   // outline 为项目级（不带 episode_id）；已有设定时须带 ?force=true（后端 409 人工闸门）
-  dramaStage: (id: string, stage: DramaStage, episodeId?: string, opts?: { force?: boolean }) =>
-    _fetch<{ task_id: string; status?: string; notice?: string }>(
+  dramaStage: (id: string, stage: DramaStage, episodeId?: string,
+    opts?: { force?: boolean; auth?: Record<string, string> }) =>
+    _fetch<{ task_id: string; status?: string; notice?: string; authorization_id?: number }>(
       `/api/drama/projects/${encodeURIComponent(id)}/stage/${stage}${opts?.force ? '?force=true' : ''}`,
       {
         method: 'POST',
-        body: JSON.stringify(episodeId ? { episode_id: episodeId } : {}),
+        body: JSON.stringify({ ...(episodeId ? { episode_id: episodeId } : {}), ...(opts?.auth || {}) }),
       },
     ),
   // 分镜表 HITL 保存（乐观锁：shots_version 不匹配 → 409）
@@ -1308,20 +1311,25 @@ export const api = {
       method: 'PATCH',
       body: JSON.stringify({ shots_version: shotsVersion, shots }),
     }),
-  dramaRegenShotImage: (shotId: number) =>
-    _fetch<{ task_id: string }>(`/api/drama/shots/${shotId}/regenerate-image`, { method: 'POST' }),
-  dramaRegenShotAudio: (shotId: number) =>
-    _fetch<{ task_id: string }>(`/api/drama/shots/${shotId}/regenerate-audio`, { method: 'POST' }),
-  dramaRegenShotVideo: (shotId: number) =>
-    _fetch<{ task_id: string }>(`/api/drama/shots/${shotId}/regenerate-video`, { method: 'POST' }),
+  dramaRegenShotImage: (shotId: number, auth?: Record<string, string>) =>
+    _fetch<{ task_id: string; authorization_id?: number }>(`/api/drama/shots/${shotId}/regenerate-image`,
+      { method: 'POST', body: auth ? JSON.stringify(auth) : undefined }),
+  dramaRegenShotAudio: (shotId: number, auth?: Record<string, string>) =>
+    _fetch<{ task_id: string; authorization_id?: number }>(`/api/drama/shots/${shotId}/regenerate-audio`,
+      { method: 'POST', body: auth ? JSON.stringify(auth) : undefined }),
+  dramaRegenShotVideo: (shotId: number, auth?: Record<string, string>) =>
+    _fetch<{ task_id: string; authorization_id?: number }>(`/api/drama/shots/${shotId}/regenerate-video`,
+      { method: 'POST', body: auth ? JSON.stringify(auth) : undefined }),
   dramaSkipShotVideo: (shotId: number) =>
     _fetch<{ ok?: boolean; status?: string }>(`/api/drama/shots/${shotId}/skip-video`, { method: 'POST' }),
   dramaTasks: (id: string, page = 1) =>
     _fetch<DramaTaskListResp>(`/api/drama/projects/${encodeURIComponent(id)}/tasks?page=${page}&page_size=20`),
   dramaUsage: (id: string) =>
     _fetch<{ items: DramaUsageItem[] }>(`/api/drama/projects/${encodeURIComponent(id)}/usage`),
-  dramaUnblock: (id: string) =>
-    _fetch<DramaProject>(`/api/drama/projects/${encodeURIComponent(id)}/unblock`, { method: 'POST' }),
+  dramaUnblock: (id: string, auth?: Record<string, string>) =>
+    _fetch<DramaProject & { authorization_id?: number }>(
+      `/api/drama/projects/${encodeURIComponent(id)}/unblock`,
+      { method: 'POST', body: auth ? JSON.stringify(auth) : undefined }),
   dramaCancelTask: (taskId: string) =>
     _fetch<{ task_id: string; status: string }>(`/api/drama/tasks/${encodeURIComponent(taskId)}/cancel`, { method: 'POST' }),
   // 成片下载（旧方案：整文件 fetch 成 Blob 再触发保存；无进度、不可续传）
@@ -1401,8 +1409,18 @@ export const api = {
     _fetch<any>(`/api/drama/projects/${encodeURIComponent(id)}/freeze`, {
       method: 'POST', body: JSON.stringify({ reason }),
     }),
-  dramaUnfreeze: (id: string) =>
-    _fetch<any>(`/api/drama/projects/${encodeURIComponent(id)}/unfreeze`, { method: 'POST' }),
+  dramaUnfreeze: (id: string, auth?: Record<string, string>) =>
+    _fetch<any>(`/api/drama/projects/${encodeURIComponent(id)}/unfreeze`,
+      { method: 'POST', body: auth ? JSON.stringify(auth) : undefined }),
+
+  /**
+   * 授权留痕（W316）：审计只读列表。后端未上线时返回 404/501，调用方显示「接口未就绪」。
+   * 形状：{ items: [...], total? }，每项带 action_label / reason_label（前端不硬编中文）。
+   */
+  dramaAuthorizations: (projectId: string, pageSize = 5) =>
+    _fetch<{ items: any[]; total?: number }>(
+      `/api/drama/authorizations?project_id=${encodeURIComponent(projectId)}&page=1&page_size=${pageSize}`,
+      { method: 'GET' }),
 
   // ---------- 质检可见 + 人工稿（W234 契约；后端未上线时调用方按缺失降级） ----------
   dramaEpisodeQaSummary: (epId: string) =>

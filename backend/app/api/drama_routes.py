@@ -15,7 +15,7 @@ from pathlib import Path
 from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import FileResponse, RedirectResponse, Response
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, model_validator, Field
 from sqlalchemy import delete, func, select, text, update
 
 from ..core.config import get_active, settings
@@ -354,7 +354,52 @@ async def api_create_drama_project(req: CreateDramaReq, user: User = Depends(get
         return {**drama_service.drama_public(project), "idempotent": existed}
 
 
+class AuthorizationReq(BaseModel):
+    """W315：消费式授权（人工动作必须显式给理由，否则 422 且不执行）。
+
+    `reason_text` 是产品规格里的字段名（docs/drama-quality/authorization-spec-20261217.md），
+    `reason` 是历史字段名；两者都给时以 `reason_text` 为准，避免两版前端 422。
+    """
+    reason_code: str = Field(default="", max_length=64)
+    reason: str = Field(default="", max_length=200)
+    reason_text: str = Field(default="", max_length=200)
+
+    @model_validator(mode="after")
+    def _merge_reason_text(self):
+        if self.reason_text:
+            self.reason = self.reason_text
+        return self
+
+
+async def _authorize(s, *, action: str, req: AuthorizationReq | None,
+                     user: User, scope_kind: str, scope_ids: list) -> int:
+    """同一事务写授权行（append-only）；不合法 → 422，动作不执行。"""
+    from ..services.drama import authorizations as auth_mod
+
+    try:
+        row = await auth_mod.authorize_user(
+            s, action=action, reason_code=(req.reason_code if req else ""),
+            reason=(req.reason if req else ""), actor_user_id=int(user.id),
+            scope_kind=scope_kind, scope_ids=scope_ids,
+        )
+    except auth_mod.AuthorizationInvalid as e:
+        raise HTTPException(422, detail={"code": e.code, "detail": str(e)}) from e
+    except TypeError as e:  # 允许测试注入 int 之外的 user 替身
+        raise HTTPException(422, detail={"code": "AUTHORIZATION_INVALID",
+                                         "detail": str(e)}) from e
+    return int(row.id)
+
+
 class PatchDramaReq(BaseModel):
+    reason_code: str = Field(default="", max_length=64)
+    reason: str = Field(default="", max_length=200)
+    reason_text: str = Field(default="", max_length=200)
+
+    @model_validator(mode="after")
+    def _merge_reason_text(self):
+        if self.reason_text:
+            self.reason = self.reason_text
+        return self
     title: str | None = Field(default=None, max_length=256)
     logline: str | None = Field(default=None, max_length=512)
     audience: str | None = Field(default=None, max_length=32)
@@ -375,6 +420,14 @@ async def patch_project(drama_id: str, req: PatchDramaReq, user: User = Depends(
     factory = get_session_factory()
     async with factory() as s:
         project = await _get_checked(s, drama_id, user)
+        auth_id = None
+        if req.budget_cny is not None:
+            # W315：调整预算属于 cost_override，必须带理由
+            auth_id = await _authorize(
+                s, action="cost_override",
+                req=AuthorizationReq(reason_code=req.reason_code, reason=req.reason),
+                user=user, scope_kind="project", scope_ids=[drama_id],
+            )
         if req.episodes_target is not None:
             if req.episodes_target < project.episodes_target:
                 max_idx = (await s.execute(
@@ -395,7 +448,10 @@ async def patch_project(drama_id: str, req: PatchDramaReq, user: User = Depends(
                 s, project, owner_user_id=user.id, target=int(project.episodes_target or 1),
             )
         await s.commit()
-        return drama_service.drama_public(project)
+        body = drama_service.drama_public(project)
+        if auth_id is not None:
+            body["authorization_id"] = auth_id
+        return body
 
 
 @router.post("/projects/{drama_id}/episodes")
@@ -1010,6 +1066,11 @@ async def submit_stage(
     if stage not in _STAGE_ORDER:
         raise HTTPException(422, "未知阶段")
     episode_id = str((body or {}).get("episode_id") or "") or None
+    # W315：整集重跑/阶段重跑属于付费动作，必须带理由（422 且不执行）
+    auth_req = AuthorizationReq(
+        reason_code=str((body or {}).get("reason_code") or ""),
+        reason=str((body or {}).get("reason") or ""),
+    )
 
     factory = get_session_factory()
     notice: str | None = None
@@ -1060,7 +1121,19 @@ async def submit_stage(
             if running:
                 raise HTTPException(409, "本集该阶段已有任务在运行")
 
-    res = await drama_queue.submit(drama_id, episode_id, stage, user.id)
+    from ..services.drama import authorizations as auth_mod
+
+    try:
+        auth_mod.normalize_reason_code(auth_req.reason_code)
+        auth_mod.normalize_reason(auth_req.reason)
+    except auth_mod.AuthorizationInvalid as e:
+        raise HTTPException(422, detail={"code": e.code, "detail": str(e)}) from e
+    res = await drama_queue.submit(
+        drama_id, episode_id, stage, user.id,
+        authorization={"action": "regenerate_paid", "reason_code": auth_req.reason_code,
+                       "reason": auth_req.reason, "actor_user_id": int(user.id),
+                       "scope_kind": "episode" if episode_id else "project"},
+    )
     if notice:
         res = {**res, "notice": notice}
     return res
@@ -1408,7 +1481,8 @@ async def put_shot_prompt_override(
 
 
 @router.post("/shots/{shot_id}/regenerate-image", status_code=202)
-async def regen_shot_image(shot_id: int, trigger: str = Query("manual"),
+async def regen_shot_image(shot_id: int, req: AuthorizationReq | None = None,
+                           trigger: str = Query("manual"),
                            user: User = Depends(get_current_user)):
     """人工重跑一镜（契约 §E.4）：`trigger=manual` 只出一张、不增质量重试计数。
 
@@ -1418,6 +1492,8 @@ async def regen_shot_image(shot_id: int, trigger: str = Query("manual"),
     async with factory() as s:
         shot = await _get_shot_checked(s, shot_id, user)
         await _ensure_writable(s, shot.drama_id, "分镜图重生成")
+        auth_id = await _authorize(s, action="regenerate_paid", req=req, user=user,
+                                   scope_kind="shot", scope_ids=[shot_id, shot.drama_id])
         project = await s.get(DramaProject, shot.drama_id)
         shot.image_status = "pending"
         await s.commit()
@@ -1430,15 +1506,19 @@ async def regen_shot_image(shot_id: int, trigger: str = Query("manual"),
         shot.drama_id, shot.owner_user_id, shot_id, project, seed_offset=1,
         manual=manual,
     ))
-    return {"shot_id": shot_id, "status": "queued", "trigger": "manual" if manual else "auto"}
+    return {"shot_id": shot_id, "status": "queued",
+            "trigger": "manual" if manual else "auto", "authorization_id": auth_id}
 
 
 @router.post("/shots/{shot_id}/regenerate-audio", status_code=202)
-async def regen_shot_audio(shot_id: int, user: User = Depends(get_current_user)):
+async def regen_shot_audio(shot_id: int, req: AuthorizationReq | None = None,
+                           user: User = Depends(get_current_user)):
     factory = get_session_factory()
     async with factory() as s:
         shot = await _get_shot_checked(s, shot_id, user)
         await _ensure_writable(s, shot.drama_id, "配音重生成")
+        auth_id = await _authorize(s, action="regenerate_paid", req=req, user=user,
+                                   scope_kind="shot", scope_ids=[shot_id, shot.drama_id])
         project = await s.get(DramaProject, shot.drama_id)
         shot.audio_status = "pending"
         await s.commit()
@@ -1449,11 +1529,12 @@ async def regen_shot_audio(shot_id: int, user: User = Depends(get_current_user))
     asyncio.create_task(tts_mod.synthesize_shot(
         shot.drama_id, shot.owner_user_id, shot_id, project.narrator_voice_id,
     ))
-    return {"shot_id": shot_id, "status": "queued"}
+    return {"shot_id": shot_id, "status": "queued", "authorization_id": auth_id}
 
 
 @router.post("/shots/{shot_id}/regenerate-video", status_code=202)
-async def regen_shot_video(shot_id: int, user: User = Depends(get_current_user)):
+async def regen_shot_video(shot_id: int, req: AuthorizationReq | None = None,
+                           user: User = Depends(get_current_user)):
     _drama_enabled()
     pid, _mid, _prov = get_active("video")
     if not pid:
@@ -1462,6 +1543,8 @@ async def regen_shot_video(shot_id: int, user: User = Depends(get_current_user))
     async with factory() as s:
         shot = await _get_shot_checked(s, shot_id, user)
         await _ensure_writable(s, shot.drama_id, "视频重生成")
+        auth_id = await _authorize(s, action="regenerate_paid", req=req, user=user,
+                                   scope_kind="shot", scope_ids=[shot_id, shot.drama_id])
         shot.video_status = "pending"
         await s.commit()
         drama_id, owner_user_id = shot.drama_id, shot.owner_user_id
@@ -1471,7 +1554,7 @@ async def regen_shot_video(shot_id: int, user: User = Depends(get_current_user))
     from ..services.drama import video as video_mod
 
     asyncio.create_task(video_mod.generate_shot_video(drama_id, owner_user_id, shot_id))
-    return {"shot_id": shot_id, "status": "queued"}
+    return {"shot_id": shot_id, "status": "queued", "authorization_id": auth_id}
 
 
 @router.post("/shots/{shot_id}/skip-video")
@@ -1563,7 +1646,8 @@ async def project_usage(drama_id: str, user: User = Depends(get_current_user)):
 
 
 @router.post("/projects/{drama_id}/unblock")
-async def unblock_project(drama_id: str, user: User = Depends(get_current_user)):
+async def unblock_project(drama_id: str, req: AuthorizationReq | None = None,
+                           user: User = Depends(get_current_user)):
     factory = get_session_factory()
     async with factory() as s:
         project = await _get_checked(s, drama_id, user)
@@ -1571,10 +1655,13 @@ async def unblock_project(drama_id: str, user: User = Depends(get_current_user))
         await _ensure_writable(s, drama_id, "预算放行")
         if float(project.spent_cny or 0) >= float(project.budget_cny or 0):
             raise HTTPException(409, "预算仍不满足（spent >= budget），请先调大 budget_cny")
+        # W315：预算放行必须带理由，留痕与状态变更同一事务
+        auth_id = await _authorize(s, action="unblock_project", req=req, user=user,
+                                   scope_kind="project", scope_ids=[drama_id])
         if project.status == "blocked":
             project.status = "in_production" if any_episode(s, drama_id) else "draft"
         await s.commit()
-        return drama_service.drama_public(project)
+        return {**drama_service.drama_public(project), "authorization_id": auth_id}
 
 
 def any_episode(s, drama_id: str) -> bool:
@@ -1973,19 +2060,21 @@ async def cleanup_local_artifacts(drama_id: str, user: User = Depends(get_curren
 
 
 @router.post("/assets/{asset_id}/regenerate-image", status_code=202)
-async def regen_asset_image(asset_id: int, user: User = Depends(get_current_user)):
+async def regen_asset_image(asset_id: int, req: AuthorizationReq | None = None,
+                            user: User = Depends(get_current_user)):
     """资产级重出图（兼容旧入口）：目标是该资产的 **default 状态**。
 
     W231：不再拒绝 prop（道具也出定妆图）；目标 default 已有图时由
     `asset_states.state_for_image` 推进一个新版本（v2/v3…），旧图永不覆盖。
     单状态精确重出图用 `POST /assets/{asset_id}/states/{state_id}/regenerate-image`。
     """
-    return await _regen_asset_image(asset_id, None, user)
+    return await _regen_asset_image(asset_id, None, user, req)
 
 
 @router.post("/assets/{asset_id}/states/{state_id}/regenerate-image", status_code=202)
 async def regen_asset_state_image(
-    asset_id: int, state_id: int, user: User = Depends(get_current_user),
+    asset_id: int, state_id: int, req: AuthorizationReq | None = None,
+    user: User = Depends(get_current_user),
 ):
     """单状态版本重出图（W231）：只动该 `state_key` 的当前版本，其它状态一律不碰。
 
@@ -1998,10 +2087,11 @@ async def regen_asset_state_image(
       被拒时抛 4xx 且带 `code`（ASSET_STATE_NOT_FOUND / IMAGE_PROVIDER_MISSING /
       IMAGE_COST_UNKNOWN / BUDGET_EXCEEDED）。
     """
-    return await _regen_asset_image(asset_id, int(state_id), user)
+    return await _regen_asset_image(asset_id, int(state_id), user, req)
 
 
-async def _regen_asset_image(asset_id: int, state_id: int | None, user: User):
+async def _regen_asset_image(asset_id: int, state_id: int | None, user: User,
+                             req: AuthorizationReq | None = None):
     """资产/状态重出图的公共实现（鉴权、在途去重、成本/预算预检、排后台任务）。"""
     import asyncio
 
@@ -2019,6 +2109,9 @@ async def _regen_asset_image(asset_id: int, state_id: int | None, user: User):
         asset = await _get_asset_checked(s, asset_id, user)
         # W246：冻结项目不得再出定妆图（单张/单状态都在这里拦）
         await _ensure_writable(s, asset.drama_id, "资产定妆图重生成")
+        auth_id = await _authorize(s, action="regenerate_paid", req=req, user=user,
+                                   scope_kind="asset",
+                                   scope_ids=[asset_id, (state_id or 0), asset.drama_id])
         if state_id is not None:
             requested = await s.get(DramaAssetState, int(state_id))
             if requested is None or int(requested.asset_id) != int(asset.id):

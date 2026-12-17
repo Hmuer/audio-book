@@ -11,6 +11,7 @@ import DramaSeasonOverview from '@/components/DramaSeasonOverview';
 import DramaInlineContent, { DramaAssetInlineBlocks, hasInlineDirty } from '@/components/DramaInlineContent';
 import DramaShotCandidates from '@/components/DramaShotCandidates';
 import DramaShotQaPanel from '@/components/DramaShotQaPanel';
+import DramaAuthorizationDialog from '@/components/DramaAuthorizationDialog';
 import {
   api, errToLog, getToken,
   type DramaAsset, type DramaEpisode, type DramaScene, type DramaVoiceOption, type DramaEpisodeDetail, type DramaProjectDetail,
@@ -19,6 +20,11 @@ import {
   setFrozenListener,
 } from '@/lib/api';
 import { formatDateTime, relativeTime } from '@/lib/time';
+import {
+  AUTH_LIST_EMPTY, AUTH_LIST_NOT_READY, AUTH_LIST_TITLE,
+  authErrorText, authListErrorText, authorizationRow,
+  type AuthActionId,
+} from '@/lib/dramaAuth';
 import {
   STEPS, canRunStage, dramaErrInfo, episodeStatusMeta, explainConflict, fmtMoney,
   isBudgetExhausted, isShotDialogueFailed, isShotVideoReady, projectProgressPct, projectStatusMeta, shotStatusMeta,
@@ -385,6 +391,30 @@ function StepBar({ episode, videoActive, hasOutline, ctx }: {
 type TabKey = DramaStage;
 const TABS: { key: TabKey; label: string }[] = STEPS.map(s => ({ key: s.stage, label: s.tab }));
 
+/**
+ * W316 授权留痕：一次需要理由的付费/放行动作。
+ * run 拿到 {reason_code, reason_text} 后真正调用接口；抛错则由弹窗显示（不关闭、不丢输入）。
+ */
+type AuthRequest = {
+  action: AuthActionId;
+  title: string;
+  consequence?: string;
+  target?: string;
+  confirmText?: string;
+  danger?: boolean;
+  run: (payload: Record<string, string>) => Promise<any>;
+};
+
+/** 审计列表的三种状态（不变量：接口未就绪时不编数据） */
+type AuthListState = {
+  loading: boolean;
+  items: ReturnType<typeof authorizationRow>[];
+  /** 接口未就绪（404/501）：显性占位 */
+  notReady: string;
+  /** 其它读取失败：如实显示 */
+  error: string;
+};
+
 export default function DramaWorkbenchPage({ id, vol, ep, stage, globalTab }: {
   id: string;
   /** URL 回位：卷号 / 集号 / 集内阶段 / 全局 Tab */
@@ -415,6 +445,12 @@ export default function DramaWorkbenchPage({ id, vol, ep, stage, globalTab }: {
   const [volSeq, setVolSeq] = useState<number | undefined>(vol);
   const [busyStage, setBusyStage] = useState<DramaStage | null>(null);
   const [confirm, setConfirm] = useState<null | { title: string; desc?: string; danger?: boolean; confirmText: string; onConfirm: () => void }>(null);
+  // W316 授权留痕：花钱 / 绕过闸门的动作先问「原因类型 + 具体理由」
+  const [authReq, setAuthReq] = useState<AuthRequest | null>(null);
+  const [authBusy, setAuthBusy] = useState(false);
+  const [authError, setAuthError] = useState('');
+  const [authListOpen, setAuthListOpen] = useState(false);
+  const [authList, setAuthList] = useState<AuthListState>({ loading: false, items: [], notReady: '', error: '' });
   const [mobileActionOpen, setMobileActionOpen] = useState(false);
   const [lightboxShot, setLightboxShot] = useState<DramaShot | null>(null);
   const [promptOpenId, setPromptOpenId] = useState<number | null>(null);
@@ -555,6 +591,69 @@ export default function DramaWorkbenchPage({ id, vol, ep, stage, globalTab }: {
     setTasks(t.items || []);
   }, [id]);
 
+  /* ---------------- W316 授权留痕 ---------------- */
+  const askAuth = useCallback((req: AuthRequest) => {
+    setAuthError('');
+    setAuthBusy(false);
+    setAuthReq(req);
+  }, []);
+
+  const closeAuth = useCallback(() => {
+    if (authBusy) return;
+    setAuthReq(null);
+    setAuthError('');
+  }, [authBusy]);
+
+  /** 弹窗提交：成功才关闭；失败保留弹窗与用户输入（规格 §5.1） */
+  const submitAuth = useCallback(async (payload: Record<string, string>) => {
+    if (!authReq || authBusy) return;
+    setAuthBusy(true);
+    setAuthError('');
+    try {
+      const r = await authReq.run(payload);
+      const aid = Number((r as any)?.authorization_id) || 0;
+      setAuthReq(null);
+      if (aid) {
+        push('success', `已执行并记录（#${aid}）`, '理由已写入授权记录');
+      } else {
+        // 后端还没返回记录号时不要谎称已记录
+        push('success', '已执行', '后端未返回授权记录号（接口未上线时如此）');
+      }
+    } catch (e: any) {
+      const status = Number(e?.status) || 0;
+      const body = e?.body || { detail: e?.detail ?? e?.code };
+      setAuthError(authErrorText(status, body, String(e?.detail || e?.message || '')));
+    } finally {
+      setAuthBusy(false);
+    }
+  }, [authReq, authBusy, push]);
+
+  const loadAuthList = useCallback(async () => {
+    setAuthList(prev => ({ ...prev, loading: true, notReady: '', error: '' }));
+    try {
+      const r = await api.dramaAuthorizations(id, 5);
+      setAuthList({
+        loading: false,
+        items: (r.items || []).map((x: any) => authorizationRow(x)),
+        notReady: '',
+        error: '',
+      });
+    } catch (e: any) {
+      const status = Number(e?.status) || 0;
+      const text = authListErrorText(status, String(e?.detail || e?.message || ''));
+      setAuthList({
+        loading: false,
+        items: [],
+        notReady: status === 404 || status === 501 ? text : '',
+        error: status === 404 || status === 501 ? '' : text,
+      });
+    }
+  }, [id]);
+
+  useEffect(() => {
+    if (authListOpen) void loadAuthList();
+  }, [authListOpen, loadAuthList]);
+
   const loadAll = useCallback(async () => {
     setError('');
     try {
@@ -631,14 +730,15 @@ export default function DramaWorkbenchPage({ id, vol, ep, stage, globalTab }: {
   };
 
   /* ---------------- 阶段提交 ---------------- */
-  const submitStage = useCallback(async (stage: DramaStage, opts?: { force?: boolean }) => {
+  const submitStage = useCallback(async (stage: DramaStage, opts?: { force?: boolean; auth?: Record<string, string> }) => {
     // outline 是项目级阶段，不需要集号；其余阶段必须有当前集
     const projectLevel = isProjectStage(stage);
     if (!projectLevel && !epId) { push('error', '请先创建一集'); return; }
     if (!projectLevel && shotsDirty) { push('error', '分镜表有未保存的修改', '请先保存分镜再执行该阶段'); return; }
     setBusyStage(stage);
     try {
-      const r = await api.dramaStage(id, stage, projectLevel ? undefined : epId, { force: opts?.force });
+      const r = await api.dramaStage(id, stage, projectLevel ? undefined : epId,
+        { force: opts?.force, auth: opts?.auth });
       push('info', `已提交「${stageLabel(stage)}」`,
         r?.notice || '任务已入队，可在任务记录查看进度');
       await loadProject();
@@ -647,6 +747,9 @@ export default function DramaWorkbenchPage({ id, vol, ep, stage, globalTab }: {
       notifyDramaRefreshed();
     } catch (e) {
       const info = dramaErrInfo(e);
+      // W316：从授权弹窗发起的提交，错误一律抛回弹窗显示（弹窗不关闭、不丢输入）；
+      // 页面直连的提交维持原提示。
+      if (opts?.auth) throw e;
       if (info.status === 409) {
         push('error', '无法提交该阶段', explainConflict(info.detail));
         loadProject().catch(() => {});
@@ -695,15 +798,19 @@ export default function DramaWorkbenchPage({ id, vol, ep, stage, globalTab }: {
     } finally { setNarratorSaving(false); }
   };
 
-  const unblock = async () => {
-    try {
-      await api.dramaUnblock(id);
-      push('success', '已解除预算熔断');
-      loadAll();
-    } catch (e) {
-      const info = dramaErrInfo(e);
-      push('error', '解除失败', info.detail);
-    }
+  const unblock = () => {
+    askAuth({
+      action: 'budget_unblock',
+      title: '解除预算熔断？',
+      consequence: `本项目已花费 ${fmtMoney(project?.spent_cny)} / 预算 ${fmtMoney(project?.budget_cny)}。`
+        + '解除后恢复生成入口，后续生成会继续产生费用。',
+      confirmText: '解除',
+      run: async payload => {
+        const r = await api.dramaUnblock(id, payload);
+        await loadAll();
+        return r;
+      },
+    });
   };
 
   /* ---------------- 分镜 HITL ---------------- */
@@ -732,19 +839,27 @@ export default function DramaWorkbenchPage({ id, vol, ep, stage, globalTab }: {
     } finally { setSavingShots(false); }
   };
 
-  const regen = async (kind: 'image' | 'audio' | 'video', shot: DramaShot) => {
-    try {
-      if (kind === 'image') await api.dramaRegenShotImage(shot.id);
-      else if (kind === 'audio') await api.dramaRegenShotAudio(shot.id);
-      else await api.dramaRegenShotVideo(shot.id);
-      push('info', `已提交第 ${shot.idx} 镜${kind === 'image' ? '重生成图' : kind === 'audio' ? '重配音' : '重生成视频'}`);
-      await loadProject();
-      if (epDetail) await loadEpisode(epDetail.id);
-      loadSide();
-    } catch (e) {
-      const info = dramaErrInfo(e);
-      push('error', '提交失败', info.status === 409 ? explainConflict(info.detail) : info.detail);
-    }
+  /** 单镜重跑（花钱）：先问理由，再提交（W316） */
+  const regen = (kind: 'image' | 'audio' | 'video', shot: DramaShot) => {
+    const action: AuthActionId = kind === 'image'
+      ? 'manual_rerun_image' : kind === 'video' ? 'manual_rerun_video' : 'manual_rerun_audio';
+    const verb = kind === 'image' ? '重生成图' : kind === 'video' ? '重生成视频' : '重配音';
+    askAuth({
+      action,
+      title: `重跑第 ${shot.idx} 镜（${verb}）？`,
+      consequence: '会重新调用付费模型生成这一镜并产生费用；其它镜不受影响。',
+      confirmText: '重跑',
+      run: async payload => {
+        const r = kind === 'image' ? await api.dramaRegenShotImage(shot.id, payload)
+          : kind === 'audio' ? await api.dramaRegenShotAudio(shot.id, payload)
+            : await api.dramaRegenShotVideo(shot.id, payload);
+        push('info', `已提交第 ${shot.idx} 镜${verb}`);
+        await loadProject();
+        if (epDetail) await loadEpisode(epDetail.id);
+        loadSide();
+        return r;
+      },
+    });
   };
 
   const skipVideo = async (shot: DramaShot) => {
@@ -800,6 +915,24 @@ export default function DramaWorkbenchPage({ id, vol, ep, stage, globalTab }: {
   const activeTask = project.queue || [];
   const epStatus = String(currentEp?.status || '');
   const canComposeFull = epStatus === 'video_ready' || epStatus === 'composed' || epStatus === 'exported';
+
+  // W316：该阶段已有产物、又提交一次 = 整集重跑（花钱）→ 先问理由。
+  // compose 是免费 ffmpeg，不在此列。
+  const stageIsPaidRerun = (stage: DramaStage): boolean => {
+    if (isProjectStage(stage) || stage === 'compose' || !currentEp) return false;
+    const i = STEPS.findIndex(s => s.stage === stage);
+    return i >= 0 && stageReachedIndex(epStatus, true) > i;
+  };
+  const runStageWithAuth = (stage: DramaStage, opts?: { force?: boolean }) => {
+    if (!stageIsPaidRerun(stage)) { void submitStage(stage, opts); return; }
+    askAuth({
+      action: 'manual_rerun_episode',
+      title: `重跑本集「${stageLabel(stage)}」？`,
+      consequence: '该阶段已有产物，重跑会重新调用付费模型并产生费用；已完成的镜可能跳过。',
+      confirmText: '重跑',
+      run: payload => submitStage(stage, { ...opts, auth: payload }),
+    });
+  };
 
   // 各阶段按钮可用性
   const hasOutline = !!outline && Object.keys(outline).length > 0;
@@ -1056,17 +1189,17 @@ export default function DramaWorkbenchPage({ id, vol, ep, stage, globalTab }: {
               onContentSaved={() => { void loadAll(); }}
               onReload={() => loadProject()}
               frozen={frozen}
-              onRegen={() => setConfirm({
+              askAuth={askAuth}
+              onRegen={() => askAuth({
+                action: 'manual_rerun_image',
                 title: `${a.status === 'imaged' && a.image_path ? '重新生成' : '生成'}「${a.name}」定妆图？`,
-                desc: `${singleGenAction(a.status === 'imaged' && !!a.image_path, '定妆图', { overwrite: false }).confirm} 不影响其他资产。`,
+                consequence: `${singleGenAction(a.status === 'imaged' && !!a.image_path, '定妆图', { overwrite: false }).confirm} 不影响其他资产。`,
                 confirmText: a.status === 'imaged' && a.image_path ? '重新生成' : '生成',
-                onConfirm: async () => {
-                  setConfirm(null);
-                  try {
-                    await api.dramaRegenAssetImage(a.id);
-                    push('info', '已提交重新出图', '稍后刷新查看');
-                    setTimeout(() => { loadProject().catch(() => {}); }, 2500);
-                  } catch (e) { push('error', '提交失败', errMsg(e)); }
+                run: async payload => {
+                  const r = await api.dramaRegenAssetImage(a.id, payload);
+                  push('info', '已提交重新出图', '稍后刷新查看');
+                  setTimeout(() => { loadProject().catch(() => {}); }, 2500);
+                  return r;
                 },
               })}
               onSaveVoice={async v => {
@@ -1091,17 +1224,17 @@ export default function DramaWorkbenchPage({ id, vol, ep, stage, globalTab }: {
               onContentSaved={() => { void loadAll(); }}
               onReload={() => loadProject()}
               frozen={frozen}
-              onRegen={() => setConfirm({
+              askAuth={askAuth}
+              onRegen={() => askAuth({
+                action: 'manual_rerun_image',
                 title: `${a.status === 'imaged' && a.image_path ? '重新生成' : '生成'}「${a.name}」场景图？`,
-                desc: `${singleGenAction(a.status === 'imaged' && !!a.image_path, '场景图', { overwrite: false }).confirm} 不影响其他资产。`,
+                consequence: `${singleGenAction(a.status === 'imaged' && !!a.image_path, '场景图', { overwrite: false }).confirm} 不影响其他资产。`,
                 confirmText: a.status === 'imaged' && a.image_path ? '重新生成' : '生成',
-                onConfirm: async () => {
-                  setConfirm(null);
-                  try {
-                    await api.dramaRegenAssetImage(a.id);
-                    push('info', '已提交重新出图', '稍后刷新查看');
-                    setTimeout(() => { loadProject().catch(() => {}); }, 2500);
-                  } catch (e) { push('error', '提交失败', errMsg(e)); }
+                run: async payload => {
+                  const r = await api.dramaRegenAssetImage(a.id, payload);
+                  push('info', '已提交重新出图', '稍后刷新查看');
+                  setTimeout(() => { loadProject().catch(() => {}); }, 2500);
+                  return r;
                 },
               })}
               onSaveVoice={async () => { /* 场景无音色 */ }}
@@ -1120,17 +1253,17 @@ export default function DramaWorkbenchPage({ id, vol, ep, stage, globalTab }: {
               onContentSaved={() => { void loadAll(); }}
               onReload={() => loadProject()}
               frozen={frozen}
-              onRegen={() => setConfirm({
+              askAuth={askAuth}
+              onRegen={() => askAuth({
+                action: 'manual_rerun_image',
                 title: `${a.status === 'imaged' && a.image_path ? '重新生成' : '生成'}「${a.name}」定妆图？`,
-                desc: `${singleGenAction(a.status === 'imaged' && !!a.image_path, '定妆图', { overwrite: false }).confirm} 不影响其他资产。`,
+                consequence: `${singleGenAction(a.status === 'imaged' && !!a.image_path, '定妆图', { overwrite: false }).confirm} 不影响其他资产。`,
                 confirmText: a.status === 'imaged' && a.image_path ? '重新生成' : '生成',
-                onConfirm: async () => {
-                  setConfirm(null);
-                  try {
-                    await api.dramaRegenAssetImage(a.id);
-                    push('info', '已提交重新出图', '稍后刷新查看');
-                    setTimeout(() => { loadProject().catch(() => {}); }, 2500);
-                  } catch (e) { push('error', '提交失败', errMsg(e)); }
+                run: async payload => {
+                  const r = await api.dramaRegenAssetImage(a.id, payload);
+                  push('info', '已提交重新出图', '稍后刷新查看');
+                  setTimeout(() => { loadProject().catch(() => {}); }, 2500);
+                  return r;
                 },
               })}
               onSaveVoice={async () => { /* 道具无音色 */ }}
@@ -1574,18 +1707,17 @@ export default function DramaWorkbenchPage({ id, vol, ep, stage, globalTab }: {
           </span>
           <span className="flex-1" />
           <button type="button" className="btn-ghost !py-1 !px-2.5 text-[11.5px] shrink-0"
-            onClick={() => setConfirm({
-              title: '确认解冻该项目？',
-              desc: unfreezeConfirmText(frozenReason),
+            onClick={() => askAuth({
+              action: 'project_unfreeze',
+              title: '解除项目冻结？',
+              consequence: unfreezeConfirmText(frozenReason),
               confirmText: '解冻',
-              onConfirm: async () => {
-                setConfirm(null);
-                try {
-                  await api.dramaUnfreeze(id);
-                  setFrozenOverride(null);
-                  push('success', '已解冻', '生成入口已恢复');
-                  await loadProject();
-                } catch (e) { push('error', '解冻失败', errMsg(e)); }
+              run: async payload => {
+                const r = await api.dramaUnfreeze(id, payload);
+                setFrozenOverride(null);
+                push('success', '已解冻', '生成入口已恢复');
+                await loadProject();
+                return r;
               },
             })}>解冻</button>
         </div>
@@ -1837,6 +1969,56 @@ export default function DramaWorkbenchPage({ id, vol, ep, stage, globalTab }: {
             )}
           </div>
 
+          {/* W316：人工操作记录（授权留痕）—— 折叠；接口未就绪时明说，不编数据 */}
+          <div className="glass-panel p-4 sm:p-5">
+            <div className="flex items-center justify-between gap-2">
+              <button type="button" className="flex items-center gap-1.5 text-[12.5px] font-semibold text-white"
+                aria-expanded={authListOpen} aria-controls="auth-list-body"
+                onClick={() => setAuthListOpen(v => !v)}>
+                <span aria-hidden>{authListOpen ? '▾' : '▸'}</span>
+                <span>{AUTH_LIST_TITLE}</span>
+                {authList.items.length > 0 && (
+                  <span className="text-[10.5px] font-normal text-ink-500">（{authList.items.length} 条）</span>
+                )}
+              </button>
+              {authListOpen && (
+                <button className="btn-ghost !py-0.5 !px-2 text-[10.5px]"
+                  onClick={() => void loadAuthList()}>刷新</button>
+              )}
+            </div>
+            {authListOpen && (
+              <div id="auth-list-body" className="mt-2">
+                {authList.loading ? (
+                  <div className="text-[11.5px] text-ink-500 py-2">读取中…</div>
+                ) : authList.notReady ? (
+                  <div className="text-[11.5px] py-2 leading-relaxed" style={{ color: 'rgb(var(--status-warn-fg))' }}>
+                    {authList.notReady}
+                  </div>
+                ) : authList.error ? (
+                  <div className="text-[11.5px] py-2 leading-relaxed" style={{ color: 'rgb(var(--status-error-fg))' }}>
+                    {authList.error}
+                  </div>
+                ) : authList.items.length === 0 ? (
+                  <div className="text-[11.5px] text-ink-500 py-2">{AUTH_LIST_EMPTY}</div>
+                ) : (
+                  <div className="space-y-1.5 max-h-[240px] overflow-y-auto">
+                    {authList.items.map(it => (
+                      <div key={it.id} className="text-[11.5px] leading-relaxed">
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <span className="text-ink-500 tabular-nums">{it.time ? formatDateTime(it.time) : '—'}</span>
+                          <span className="text-white">{it.actionLabel}</span>
+                          <span className="chip !py-0 !px-1.5 text-[10px]" style={toneChipStyle('muted')}>{it.reasonLabel}</span>
+                        </div>
+                        <div className="text-ink-600 truncate" title={it.reasonText}>{it.summary || '（无理由文本）'}</div>
+                        <div className="text-[10.5px] text-ink-500">{it.actor}</div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+
           <div className="glass-panel p-4 sm:p-5">
             <div className="text-[12.5px] font-semibold text-white mb-2">操作</div>
             <button className="btn-ghost w-full mb-2" onClick={() => { loadProject().catch(() => {}); if (epId) loadEpisode(epId).catch(() => {}); loadSide(); }}>
@@ -1860,7 +2042,7 @@ export default function DramaWorkbenchPage({ id, vol, ep, stage, globalTab }: {
           <button className="btn-primary shrink-0 !px-3 text-[12px]"
             disabled={!stageEnabled(primaryStage).ok || !!busyStage}
             title={stageEnabled(primaryStage).why}
-            onClick={() => submitStage(primaryStage)}>
+            onClick={() => runStageWithAuth(primaryStage)}>
             {/* 文案取自 lib/drama 的阶段动作映射：7 个阶段全覆盖，未知阶段兜底为「提交{阶段名}」 */}
             {busyStage === primaryStage ? '提交中…' : stageActionLabel(primaryStage)}
           </button>
@@ -1892,6 +2074,23 @@ export default function DramaWorkbenchPage({ id, vol, ep, stage, globalTab }: {
         onConfirm={() => confirm?.onConfirm()}
         onCancel={() => setConfirm(null)}
       />
+
+      {/* W316：授权理由弹窗（一次操作只问一次；失败保持打开、不丢输入） */}
+      {authReq && (
+        <DramaAuthorizationDialog
+          open
+          action={authReq.action}
+          title={authReq.title}
+          consequence={authReq.consequence}
+          target={authReq.target}
+          confirmText={authReq.confirmText}
+          danger={authReq.danger}
+          submitting={authBusy}
+          serverError={authError}
+          onCancel={closeAuth}
+          onSubmit={payload => void submitAuth(payload)}
+        />
+      )}
     </div>
   );
 
@@ -1909,7 +2108,7 @@ export default function DramaWorkbenchPage({ id, vol, ep, stage, globalTab }: {
         className={`${base} ${size} shrink-0`}
         disabled={!s.ok || !!busyStage || blocked}
         title={blocked ? FROZEN_TIP : s.why}
-        onClick={() => { if (!blocked) submitStage(stage); }}>
+        onClick={() => { if (!blocked) runStageWithAuth(stage); }}>
         {busyStage === stage ? '提交中…' : label}
       </button>
     );
@@ -2431,11 +2630,13 @@ function ComposeOutputs({ ep, projectTitle, videoActive, canFull, push, frozen =
 }
 
 /* ============================ 资产卡片 ============================ */
-function AssetCard({ asset, aspect, voices, onRegen, onSaveVoice, push, noImage, onContentSaved, onReload, frozen = false }: {
+function AssetCard({ asset, aspect, voices, onRegen, askAuth, onSaveVoice, push, noImage, onContentSaved, onReload, frozen = false }: {
   asset: DramaAsset;
   aspect: string;
   voices: Voice[];
   onRegen: () => void;
+  /** W316：单张出图是付费动作 → 交给页面级授权弹窗（一次只问一次） */
+  askAuth?: (req: AuthRequest) => void;
   onSaveVoice: (voiceId: string) => Promise<void>;
   push: (t: Toast['type'], title: string, desc?: string) => void;
   /** 道具：不出定妆图，只显示文字设定 */
@@ -2515,17 +2716,31 @@ function AssetCard({ asset, aspect, voices, onRegen, onSaveVoice, push, noImage,
     }
   };
 
-  const submitRegen = async () => {
-    setImgBusy(true); setImgError('');
-    startStatusRef.current = `${asset.status}:${asset.image_seed ?? ''}:${asset.image_path ?? ''}`;
-    try {
-      await api.dramaRegenAssetImage(asset.id);
-      setImgConfirm(false);
-      push('info', '已提交出图', '生成中，完成后自动换图');
-    } catch (e: any) {
-      setImgError(String(e?.detail || e?.message || '提交失败'));
-      setImgBusy(false);
-    }
+  const submitRegen = () => {
+    const img = asset.status === 'imaged' && !!asset.image_path;
+    const run = async (payload: Record<string, string>) => {
+      setImgBusy(true); setImgError('');
+      startStatusRef.current = `${asset.status}:${asset.image_seed ?? ''}:${asset.image_path ?? ''}`;
+      try {
+        const r = await api.dramaRegenAssetImage(asset.id, payload);
+        push('info', '已提交出图', '生成中，完成后自动换图');
+        return r;
+      } catch (e: any) {
+        setImgError(String(e?.detail || e?.message || '提交失败'));
+        setImgBusy(false);
+        throw e;
+      }
+    };
+    setImgConfirm(false);
+    if (!askAuth) { void run({}); return; }
+    askAuth({
+      action: 'manual_rerun_image',
+      title: img ? '重新生成这张定妆图？' : '生成这张定妆图？',
+      consequence: `${singleGenAction(img, '定妆图', { overwrite: false }).confirm}`
+        + ` 当前模型：${modelLabel || '读取中…'}；预估积分：按实际扣费。`,
+      confirmText: '确认生成',
+      run,
+    });
   };
 
   // 轮询：父组件刷新后状态变化即结束
