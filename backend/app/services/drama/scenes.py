@@ -77,14 +77,20 @@ def build_snapshot(
     declared_by_scene: dict[str, int] | None = None,
     scripts_version: str = SCRIPTS_VERSION,
     shot_profile_version: str = SHOT_PROFILE_VERSION,
+    tracks_by_scene: dict[str, dict] | None = None,
 ) -> dict:
-    """生成时快照（`script.py` 在写 scenes_json 时调用）。"""
+    """生成时快照（`script.py` 在写 scenes_json 时调用）。
+
+    W317：`tracks_by_scene`（`{scene_no: {track, confidence, rule_ids,
+    classifier_version}}`）只在该开关打开时传入；**不传/传 None 时不写该键**，
+    所以关闭开关的落库结果与 W304 基线逐字节一致（旧数据也不会被改写）。
+    """
     declared = {
         str(k): int(v) for k, v in (declared_by_scene or {}).items() if str(k)
     }
     total = sum(declared.values())
     expected = int(expected_shots) if expected_shots is not None else total
-    return {
+    snapshot = {
         "expected_shots": expected,
         "declared_shots": total,
         "declared_by_scene": declared,
@@ -92,3 +98,9 @@ def build_snapshot(
         "shot_profile_version": str(shot_profile_version or SHOT_PROFILE_VERSION),
         "taken_at": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
     }
+    if tracks_by_scene is not None:
+        snapshot["tracks_by_scene"] = {
+            str(k): dict(v) for k, v in tracks_by_scene.items()
+            if str(k) and isinstance(v, dict)
+        }
+    return snapshot

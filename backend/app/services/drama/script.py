@@ -432,6 +432,29 @@ def _language_columns(normalized: dict, entry: dict) -> dict:
     }
 
 
+def _track_snapshot_extra(result) -> dict:
+    """W317：开关打开时返回 `{shot_profile_version, tracks_by_scene}`，否则 `{}`。
+
+    影子档（record_only）只分类 + 只记版本：**不读宽高/时长、不调 LLM、不写 DB**，
+    所以对镜数/镜号/时长/提示词零影响。分类/加载异常只记日志并保持占位版本，
+    绝不阻断剧本生成（影子档不得成为新故障点）。
+    """
+    if not bool(getattr(settings, "DRAMA_TRACK_SHADOW_ENABLED", False)):
+        return {}
+    try:
+        from . import track_profiles as track_mod
+
+        profiles = track_mod.load()
+        return {
+            "shot_profile_version": profiles.version,
+            "tracks_by_scene": track_mod.tracks_for_scenes(result.scenes),
+        }
+    except Exception as e:  # noqa: BLE001 - 分类失败不影响剧本落库
+        logger.warning("[drama] 轨道影子档落库失败（保持占位版本）：%s: %s",
+                       type(e).__name__, e)
+        return {}
+
+
 def shots_for_persist(result, *, character_ids: set[int] | None = None,
                       capability=None) -> list[MergedShot]:
     """按 DRAMA_SHOT_MODE 产出落库行：scene=合场，shot=原样一对多。"""
@@ -1403,6 +1426,9 @@ async def persist_script(
         for spec in rows:
             key = str(getattr(spec, "scene_no", "") or "") or "unspecified"
             declared_by_scene[key] = declared_by_scene.get(key, 0) + 1
+        # W317：文武三轨影子档（record_only）——只分类 + 只写版本，不改镜数/时长/
+        # 提示词。开关关闭（默认）时**不分类、不写 tracks_by_scene**，落库与基线一致。
+        track_extra = _track_snapshot_extra(result)
         snapshot = scenes_mod.build_snapshot(
             expected_shots=_shot_count(
                 int(result.target_duration_sec or 0),
@@ -1410,6 +1436,7 @@ async def persist_script(
                 max(6, int(settings.DRAMA_MAX_SHOTS_PER_EPISODE)),
             ),
             declared_by_scene=declared_by_scene,
+            **track_extra,
         )
         episode.scenes_json = scenes_mod.dump_scenes(
             [x.model_dump() for x in result.scenes], snapshot,

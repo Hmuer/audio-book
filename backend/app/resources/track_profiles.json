@@ -1,0 +1,197 @@
+{
+  "schema_version": 1,
+  "profile_id": "track-shadow-1",
+  "active_tier": "record_only",
+  "classifier": {
+    "version": "track-rules-1",
+    "default_track": "A",
+    "min_desc_chars": 8,
+    "thresholds": {
+      "combat_c": 2,
+      "weapon_c": 1,
+      "impact_c": 1
+    },
+    "lexicon": {
+      "combat": [
+        "踹",
+        "劈",
+        "刺",
+        "挥刀",
+        "出拳",
+        "格挡",
+        "跃起",
+        "扑向",
+        "擒住",
+        "击中"
+      ],
+      "weapon": [
+        "刀",
+        "剑",
+        "匕首",
+        "长枪",
+        "棍",
+        "鞭"
+      ],
+      "impact": [
+        "砸",
+        "撞",
+        "倒地",
+        "震退",
+        "碎裂",
+        "飞溅",
+        "撞墙"
+      ],
+      "transition": [
+        "突然",
+        "猛然",
+        "话音未落",
+        "就在这时",
+        "下一刻",
+        "破门",
+        "拔刀"
+      ],
+      "dialogue": [
+        "说",
+        "道",
+        "问",
+        "答",
+        "沉默",
+        "苦笑",
+        "开口",
+        "回了句"
+      ]
+    },
+    "rules": [
+      {
+        "order": 1,
+        "id": "C.combat2",
+        "track": "C",
+        "confidence": "high",
+        "when": {
+          "combat_min": 2
+        }
+      },
+      {
+        "order": 2,
+        "id": "C.weapon_impact",
+        "track": "C",
+        "confidence": "high",
+        "when": {
+          "weapon_min": 1,
+          "impact_min": 1
+        }
+      },
+      {
+        "order": 3,
+        "id": "B.transition_combat",
+        "track": "B",
+        "confidence": "high",
+        "when": {
+          "transition_min": 1,
+          "combat_min": 1
+        }
+      },
+      {
+        "order": 4,
+        "id": "B.single_combat",
+        "track": "B",
+        "confidence": "low",
+        "when": {
+          "combat_min": 1
+        }
+      },
+      {
+        "order": 5,
+        "id": "A.dialogue",
+        "track": "A",
+        "confidence": "high",
+        "when": {
+          "dialogue_min": 1,
+          "combat_max": 0
+        }
+      },
+      {
+        "order": 6,
+        "id": "A.fallback",
+        "track": "A",
+        "confidence": "low",
+        "when": {}
+      }
+    ]
+  },
+  "tiers": {
+    "record_only": {
+      "inject_prompt": false,
+      "tier_code": "r",
+      "models": {
+        "conservative_v1": {
+          "A": {
+            "label": "文戏/对峙",
+            "hint": ""
+          },
+          "B": {
+            "label": "文转武",
+            "hint": ""
+          },
+          "C": {
+            "label": "武戏",
+            "hint": ""
+          }
+        },
+        "happywan_v1": {
+          "A": {
+            "label": "文戏/对峙",
+            "hint": ""
+          },
+          "B": {
+            "label": "文转武",
+            "hint": ""
+          },
+          "C": {
+            "label": "武戏",
+            "hint": ""
+          }
+        }
+      }
+    },
+    "shadow": {
+      "inject_prompt": true,
+      "tier_code": "s",
+      "models": {
+        "conservative_v1": {
+          "A": {
+            "label": "文戏/对峙",
+            "hint": "本场为文戏，以人物反应与对话推进为主。"
+          },
+          "B": {
+            "label": "文转武",
+            "hint": "本场由静转动，先压住再起势。"
+          },
+          "C": {
+            "label": "武戏",
+            "hint": "本场为动作冲突，画面要交代清楚谁对谁做了什么。"
+          }
+        },
+        "happywan_v1": {
+          "A": {
+            "label": "文戏/对峙",
+            "hint": "本场为文戏，以人物反应与对话推进为主。"
+          },
+          "B": {
+            "label": "文转武",
+            "hint": "本场由静转动，先压住再起势。"
+          },
+          "C": {
+            "label": "武戏",
+            "hint": "本场为动作冲突，画面要交代清楚谁对谁做了什么。"
+          }
+        }
+      }
+    }
+  },
+  "reserved": {
+    "enforced": null,
+    "params": null
+  },
+  "content_hash": "sha256:74267c913c9dc2564e0f24fbbb36e0fe1750168fd4556afa9957d21c95195adf"
+}

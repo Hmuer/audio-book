@@ -1064,6 +1064,15 @@ NOVEL_TTS_HOME="${NOVEL_TTS_HOME:-$HOME/.novel-tts}" \
   在起后台任务前同步早拦。**不拦**：文本编辑、内容版本/回滚、提示词 override、只读查看、统计、
   质检报告；冻结是停止投入，不是锁死整理。批量冻结脚本：
   `/opt/audio-book/scripts/freeze_projects.py --ids a,b --reason "..."`（默认 dry-run，`--apply` 才写）。
+- **单镜判坏 → 整集 blocked（W315）**：`completeness.shot_defect` 读 `drama_shots.image_qa_json`
+  （`status=fail/bad`、`human_label/labels/labels_v2/review_label/verdict=bad`、`overall.status=fail`）
+  与 `image_status=blocked`；任一镜命中 → 该集 `blocked`，并在 inspection 新增独立 `defects[]`
+  （与 `missing_items[]` 分开；纯壳集不参与）。**空 `image_qa_json` 不等于坏**，不误判。
+- **授权留痕（W315）**：新表 `drama_authorizations`（create_all，append-only，无 UPDATE/DELETE 入口；
+  `scope_ids` 不建外键，删项目后证据保留）。`unblock_project / cost_override / regenerate_paid /
+  reset_breaker` 四类动作必须带 `reason_code` + 非空 `reason`（≤200、禁纯数字/敏感词），否则 422 且不执行；
+  人工动作 actor 来自登录态，系统自动重试落 `actor_kind=system` + `system_*` 固定 reason_code；
+  `authorization_id` 写入被授权任务 `progress_json.authorization_id`，授权行与被授权动作同一事务。
 - **终检三态（W304）**：`completeness.inspect_episode` 按必备件核验单集，输出
   `pass / incomplete / blocked`（产品口径见 `docs/drama-quality/incomplete-spec-20261217.md`），
   **判定顺序「先坏后缺」**：任一适用项 `defective`（文件在但坏了 / QA blocking）→ `blocked`；
@@ -1078,6 +1087,15 @@ NOVEL_TTS_HOME="${NOVEL_TTS_HOME:-$HOME/.novel-tts}" \
   分镜生成时把声明镜数快照写进 `scenes_json`（`{"schema": "drama-scenes/v2", "scenes": [...],
   "snapshot": {...}}`，零迁移），对账只读快照、不读当前脚本；API 仍返回 `scenes_json` 数组，
   另加只读 `scenes_snapshot`。
+- **文武三轨影子档（W317，record_only）**：轨参数唯一权威是
+  `backend/app/resources/track_profiles.json`（track×tier×model；启动校验 R1–R11，任一失败**拒绝启动**）。
+  分类器 `services/drama/track_profiles.classify_track(scene_no, scene_desc)` 是确定性关键词+阈值、
+  **不用 LLM**（C 需两条独立证据：`combat≥2` 或 `weapon≥1 且 impact≥1`；异常回退 `A/low`，绝不向上抛）。
+  唯一设置项 `DRAMA_TRACK_SHADOW_ENABLED`（布尔，默认关）；轨参数不进设置页。
+  开关打开时，剧本落库把 `shot_profile_version`（`track-shadow-1#<hash12>`）与
+  `tracks_by_scene` 写进 `scenes_json.snapshot`，**不改镜数/镜号/时长/提示词、不新增表列**；
+  关闭时保持 `p0-none` 且不写 `tracks_by_scene`，落库与基线一致。`shadow` 档（提示词注入）**未启用**
+  （`record_only` 的 hint 必须为空）；`image_prompt_version` 紧凑后缀留给 shadow 档，本单不写。
 - **删除项目的级联（W241）**：`DELETE /api/drama/projects/{id}` 显式删除项目拥有的全部从属表
   （SQLite 未开 FK，DDL 的 `ON DELETE CASCADE` 不生效）：`drama_episodes / drama_volumes /
   drama_shots / drama_assets / drama_asset_states / drama_shot_candidates / drama_facts /

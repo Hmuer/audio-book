@@ -166,6 +166,13 @@ async def lifespan(app: FastAPI):
     # 先建库（app_settings 表需要存在）→ 再回填 providers 配置 → 再迁移旧 JSON → 最后加载 app_settings
     await init_db()
     logger.info("DB initialized")
+    # W317：文武三轨影子档数据文件启动校验（R1–R11）。校验失败**拒绝启动**——
+    # 数据文件是轨参数的唯一权威，不允许「先跑起来再说」；文件坏了必须由发布/CI 拦住。
+    from .services.drama import track_profiles as _track_profiles
+
+    _track = _track_profiles.load()   # TrackProfileError 直接向上抛
+    logger.info("[drama] 轨道影子档 profile=%s version=%s tier=%s",
+                _track.profile_id, _track.version, _track.active_tier)
     try:
         from .services.drama.content_versions import ensure_content_schema
         await ensure_content_schema()   # W205：内容版本/失效/override 列（幂等）

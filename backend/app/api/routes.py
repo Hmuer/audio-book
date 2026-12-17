@@ -2439,6 +2439,11 @@ _EDITABLE_SETTINGS = {
         "灰度开关，打开需报批",
     ),
     "DRAMA_SCENE_MAX_SECONDS": ("int", "AI漫剧", "场景长镜单段时长上限（秒），超出按上限均分"),
+    "DRAMA_TRACK_SHADOW_ENABLED": (
+        "bool", "AI漫剧",
+        "文武三轨影子档（record_only）：只分类并记录版本，不改镜数/时长/提示词；"
+        "默认关。唯一轨相关设置项——轨参数只在 track_profiles.json，不在设置页",
+    ),
     "DRAMA_MAX_SHOTS_PER_EPISODE": ("int", "AI漫剧", "单集镜数硬上限"),
     "DRAMA_MAX_EPISODES": ("int", "AI漫剧", "单项目集数上限（千集规模，默认 1000）"),
     "DRAMA_VOLUME_SIZE": ("int", "AI漫剧", "每卷集数（默认 20，卷纲/集纲与分页按此分卷）"),

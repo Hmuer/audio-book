@@ -526,6 +526,9 @@ class Settings(BaseSettings):
     # 灰度默认 off；打开由项目负责人另行报批，不要在这里改默认值。
     DRAMA_SCENE_GATE_MODE: str = "off"
     DRAMA_SCENE_MAX_SECONDS: int = 30  # scene 模式单段视频时长上限（秒），超出按该上限均分
+    # W317 文武三轨影子档（record_only）：只分类 + 只记版本，不改镜数/时长/提示词。
+    # 唯一轨相关设置项；轨参数只在 backend/app/resources/track_profiles.json。默认关。
+    DRAMA_TRACK_SHADOW_ENABLED: bool = False
     DRAMA_MAX_SHOTS_PER_EPISODE: int = 24  # 单集镜数硬上限
     DRAMA_MAX_EPISODES: int = 1000  # 单项目集数上限（千集规模）
     DRAMA_VOLUME_SIZE: int = 20  # 每卷集数（卷容量，生成/分页按此分卷）
