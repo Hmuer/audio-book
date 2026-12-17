@@ -23,7 +23,7 @@ import { formatDateTime, relativeTime } from '@/lib/time';
 import {
   AUTH_LIST_EMPTY, AUTH_LIST_NOT_READY, AUTH_LIST_TITLE,
   authErrorText, authListErrorText, authorizationRow,
-  type AuthActionId,
+  type AuthActionId, type AuthRequest,
 } from '@/lib/dramaAuth';
 import {
   STEPS, canRunStage, dramaErrInfo, episodeStatusMeta, explainConflict, fmtMoney,
@@ -391,20 +391,6 @@ function StepBar({ episode, videoActive, hasOutline, ctx }: {
 type TabKey = DramaStage;
 const TABS: { key: TabKey; label: string }[] = STEPS.map(s => ({ key: s.stage, label: s.tab }));
 
-/**
- * W316 授权留痕：一次需要理由的付费/放行动作。
- * run 拿到 {reason_code, reason_text} 后真正调用接口；抛错则由弹窗显示（不关闭、不丢输入）。
- */
-type AuthRequest = {
-  action: AuthActionId;
-  title: string;
-  consequence?: string;
-  target?: string;
-  confirmText?: string;
-  danger?: boolean;
-  run: (payload: Record<string, string>) => Promise<any>;
-};
-
 /** 审计列表的三种状态（不变量：接口未就绪时不编数据） */
 type AuthListState = {
   loading: boolean;
@@ -605,7 +591,7 @@ export default function DramaWorkbenchPage({ id, vol, ep, stage, globalTab }: {
   }, [authBusy]);
 
   /** 弹窗提交：成功才关闭；失败保留弹窗与用户输入（规格 §5.1） */
-  const submitAuth = useCallback(async (payload: Record<string, string>) => {
+  const submitAuth = useCallback(async (payload: { reason_code: string; reason_text: string }) => {
     if (!authReq || authBusy) return;
     setAuthBusy(true);
     setAuthError('');
@@ -1693,6 +1679,7 @@ export default function DramaWorkbenchPage({ id, vol, ep, stage, globalTab }: {
           episodeBlockedShotIds={shots.filter((x: any) => x.image_status === 'blocked').map((x: any) => x.id)}
           onClose={() => setCandidateShot(null)}
           onChanged={() => { if (epDetail) void loadEpisode(epDetail.id); }}
+          askAuth={askAuth}
           push={push} />
       )}
 
@@ -2088,7 +2075,7 @@ export default function DramaWorkbenchPage({ id, vol, ep, stage, globalTab }: {
           submitting={authBusy}
           serverError={authError}
           onCancel={closeAuth}
-          onSubmit={payload => void submitAuth(payload)}
+          onSubmit={payload => void submitAuth(payload as { reason_code: string; reason_text: string })}
         />
       )}
     </div>

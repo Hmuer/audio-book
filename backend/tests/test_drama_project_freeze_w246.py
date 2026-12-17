@@ -186,11 +186,14 @@ async def test_freeze_unfreeze_api_and_fields(_isolate_data_dir, admin_token):
         assert frozen.frozen_at == first
         assert frozen.frozen_reason == "内容要素照搬，停止投入"
 
-        # 解冻（幂等）
-        r = await c.post(f"/api/drama/projects/{seed['drama_id']}/unfreeze")
+        # 解冻（W321：冻结中的项目必须带授权理由）
+        r = await c.post(f"/api/drama/projects/{seed['drama_id']}/unfreeze",
+                         json={"reason_code": "manual_unfreeze",
+                               "reason": "人工确认恢复项目投入"})
         assert r.status_code == 200 and r.json()["frozen_at"] is None
+        # 幂等：已解冻再解冻仍 200，且不重复写授权行
         r = await c.post(f"/api/drama/projects/{seed['drama_id']}/unfreeze")
-        assert r.status_code == 200
+        assert r.status_code == 200 and "authorization_id" not in r.json()
 
 
 # --------------------------------------------- 2) 冻结后 API 入口全被拒 --
@@ -380,7 +383,9 @@ async def test_unfreeze_restores_generation_and_other_project_unaffected(
 
     # 解冻后恢复
     async with _client(admin_token) as c:
-        r = await c.post(f"/api/drama/projects/{seed['drama_id']}/unfreeze")
+        r = await c.post(f"/api/drama/projects/{seed['drama_id']}/unfreeze",
+                         json={"reason_code": "manual_unfreeze",
+                               "reason": "人工确认恢复项目投入"})
         assert r.status_code == 200
     async with get_session_factory()() as s:
         project = await s.get(DramaProject, seed["drama_id"])

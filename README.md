@@ -1073,6 +1073,23 @@ NOVEL_TTS_HOME="${NOVEL_TTS_HOME:-$HOME/.novel-tts}" \
   reset_breaker` 四类动作必须带 `reason_code` + 非空 `reason`（≤200、禁纯数字/敏感词），否则 422 且不执行；
   人工动作 actor 来自登录态，系统自动重试落 `actor_kind=system` + `system_*` 固定 reason_code；
   `authorization_id` 写入被授权任务 `progress_json.authorization_id`，授权行与被授权动作同一事务。
+- **授权审计查询（W320）**：`GET /api/drama/authorizations`（只读）——`limit`(≤200,默认 50)/
+  `offset`/`action`/`drama_id`（兼容 `project_id`）/`actor_user_id`/`since`/`until`
+  （另兼容前端 `page`/`page_size`）；返回 `{total, items:[...]}`，每项含
+  `id/action/action_label/reason_code/reason_label/reason/actor_user_id/actor_kind/scope_kind/scope_ids/created_at`。
+  **权限**：owner 只看自己项目的记录（按 `scope_ids` 里的 drama_id 精确匹配），admin 看全部。
+  **只读**：没有任何 PATCH/PUT/DELETE 入口（append-only）。**不接受理由全文搜索**——只支持
+  action/项目/操作者/时间过滤，避免把敏感理由当查询条件。
+- **放行质检与调预算也留痕（W320）**：候选页放行（`POST /shots/{id}/unblock`、
+  `POST /qa/episodes/{id}/unblock`）记 `action=qa_unblock`；`PATCH /projects/{id}` 里
+  `budget_cny` **值真的变化**时强制理由、记 `action=budget_raise`（传同值或改其它字段不要求理由）。
+  理由校验统一收紧为 **4–200 字、单行、至少 2 个汉字**，禁纯数字/纯链接/随机串/价格数字（如 `0.57元/张`）。
+  `qa_unblock` 允许省略 `reason_code`（默认 `other`，理由文本仍必填），前端当天不会 422。
+- **解冻必须授权（W321）**：`POST /projects/{id}/unfreeze` 在项目**处于冻结状态**时必须带
+  `reason_code` + `reason`（否则 422，**项目仍冻结、零写入**）；成功则解冻 + 同事务写
+  `action=project_unfreeze` 授权行，响应带 `authorization_id`；**已解冻再解冻幂等成功、不重复记账**。
+  冻结守卫只拦生成/导出，**不拦解冻**（否则永远解不开）。动作语义分开记账：候选/整集放行 =
+  `qa_unblock`（质检放行），`reset_breaker` 保留给成本/熔断重置，两者不混用。
 - **终检三态（W304）**：`completeness.inspect_episode` 按必备件核验单集，输出
   `pass / incomplete / blocked`（产品口径见 `docs/drama-quality/incomplete-spec-20261217.md`），
   **判定顺序「先坏后缺」**：任一适用项 `defective`（文件在但坏了 / QA blocking）→ `blocked`；

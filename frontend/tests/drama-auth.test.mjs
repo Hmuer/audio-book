@@ -13,6 +13,7 @@ const AUTH = new URL('../src/lib/dramaAuth.ts', import.meta.url);
 const DIALOG = new URL('../src/components/DramaAuthorizationDialog.tsx', import.meta.url);
 const PAGE = new URL('../src/components/DramaWorkbenchPage.tsx', import.meta.url);
 const API = new URL('../src/lib/api.ts', import.meta.url);
+const CAND = new URL('../src/components/DramaShotCandidates.tsx', import.meta.url);
 const read = u => readFileSync(u, 'utf8');
 
 // ---------------- 镜像：枚举与校验 ----------------
@@ -45,11 +46,11 @@ const SENSITIVE = [
   /(password|passwd|secret|token|api[_-]?key|access[_-]?key|webhook)\s*[:=：]\s*\S{4,}/i,
   /[A-Za-z0-9+/=_-]{32,}/, /https?:\/\/\S+/,
   /(¥|￥|RMB|CNY|USD|\$)\s*\d/, /\d+(\.\d+)?\s*(元|块|积分|credits?)/i,
+  /凭据|密钥|价格|credential|api[_-]?key|secret|token|password/i,
 ];
 function isLowInfoReason(text) {
-  const han = (text.match(/[\u4e00-\u9fa5]/g) || []).length;
-  if (han >= 2) return false;
-  return !/[A-Za-z]{3,}/.test(text);
+  // 后端 normalize_reason：理由必须含 ≥2 个汉字（纯英文也会 422）
+  return (text.match(/[\u4e00-\u9fa5]/g) || []).length < 2;
 }
 function hasSensitiveReason(text) { return SENSITIVE.some(re => re.test(text)); }
 function validateReason(action, code, raw) {
@@ -63,8 +64,8 @@ function validateReason(action, code, raw) {
   if (trimmed.length < MIN) return { ok: false, error: `理由至少 ${MIN} 个字` };
   if (trimmed.length > MAX) return { ok: false, error: `理由最多 ${MAX} 字` };
   if (/[\r\n]/.test(trimmed)) return { ok: false, error: '理由请写单行（不要换行）' };
-  if (isLowInfoReason(trimmed)) return { ok: false, error: '理由太空泛，请写清楚原因（至少 2 个汉字）' };
-  if (hasSensitiveReason(trimmed)) return { ok: false, error: '理由里不要包含密钥、链接或价格数字' };
+  if (isLowInfoReason(trimmed)) return { ok: false, error: '请写清为什么放行：理由至少包含 2 个汉字' };
+  if (hasSensitiveReason(trimmed)) return { ok: false, error: '理由里不要包含凭据、密钥、链接或价格' };
   return { ok: true, error: '' };
 }
 const AUTH_ERROR_TEXT = {
@@ -77,6 +78,11 @@ const AUTH_ERROR_TEXT = {
   AUTH_REASON_SENSITIVE: '理由里不要包含密钥、链接或价格数字',
   AUTH_REASON_CODE_NOT_ALLOWED: '该动作不支持这个原因类型',
   AUTHORIZATION_REASON_INVALID: '理由不合法，请重填',
+  AUTHORIZATION_REASON_TOO_LONG: '理由太长（最多 200 字）',
+  AUTHORIZATION_REASON_SENSITIVE: '理由里不要包含凭据、密钥、链接或价格',
+  AUTHORIZATION_CODE_REQUIRED: '缺少原因类型',
+  AUTHORIZATION_CODE_INVALID: '原因类型不合法',
+  AUTHORIZATION_INVALID: '理由不合法，请重填',
   AUTH_FORBIDDEN: '没有权限执行该操作（仅项目所有者或管理员）',
   AUTH_UNAUTHORIZED: '登录已失效，请重新登录',
 };
@@ -176,24 +182,26 @@ test('W316：理由不许空 / 纯空格 / 纯数字 / 纯符号 / 换行 / 敏�
   const A = 'manual_rerun_image';
   strictEqual(validateReason(A, 'quality_redo', '').error, '请填写理由');
   strictEqual(validateReason(A, 'quality_redo', '     ').error, '请填写理由');
-  strictEqual(validateReason(A, 'quality_redo', '123456').error, '理由太空泛，请写清楚原因（至少 2 个汉字）');
-  strictEqual(validateReason(A, 'quality_redo', '。。。。。').error, '理由太空泛，请写清楚原因（至少 2 个汉字）');
+  strictEqual(validateReason(A, 'quality_redo', '123456').error, '请写清为什么放行：理由至少包含 2 个汉字');
+  strictEqual(validateReason(A, 'quality_redo', '。。。。。').error, '请写清为什么放行：理由至少包含 2 个汉字');
   strictEqual(validateReason(A, 'quality_redo', '重做').error, '理由至少 4 个字');
   strictEqual(validateReason(A, 'quality_redo', '好'.repeat(201)).error, '理由最多 200 字');
   strictEqual(validateReason(A, 'quality_redo', '第一行\n第二行').error, '理由请写单行（不要换行）');
   // 敏感：密钥 / URL / 价格
-  strictEqual(validateReason(A, 'quality_redo', '质量不达标 sk-abcdefghijklmn').error, '理由里不要包含密钥、链接或价格数字');
-  strictEqual(validateReason(A, 'quality_redo', '看 https://example.com/x 不合格').error, '理由里不要包含密钥、链接或价格数字');
-  strictEqual(validateReason(A, 'quality_redo', '一张 0.57元/张 太贵').error, '理由里不要包含密钥、链接或价格数字');
-  strictEqual(validateReason(A, 'quality_redo', 'price: 1234 元').error, '理由里不要包含密钥、链接或价格数字');
-  // 合法：2 个汉字 / 3 个连续字母
+  strictEqual(validateReason(A, 'quality_redo', '质量不达标 sk-abcdefghijklmn').error, '理由里不要包含凭据、密钥、链接或价格');
+  strictEqual(validateReason(A, 'quality_redo', '看 https://example.com/x 不合格').error, '理由里不要包含凭据、密钥、链接或价格');
+  strictEqual(validateReason(A, 'quality_redo', '一张 0.57元/张 太贵').error, '理由里不要包含凭据、密钥、链接或价格');
+  strictEqual(validateReason(A, 'quality_redo', '单价 1234 元太贵').error, '理由里不要包含凭据、密钥、链接或价格');
+  // 合法：≥2 个汉字（纯英文按后端会被 422，前端不再放行）
   strictEqual(validateReason(A, 'quality_redo', '质量不达标重做').ok, true);
-  strictEqual(validateReason(A, 'quality_redo', 'retry ok').ok, true);
+  strictEqual(validateReason(A, 'quality_redo', 'retry ok').ok, false);
+  strictEqual(validateReason(A, 'quality_redo', '重试一次').ok, true);
   // 边界：4 个字刚好、200 字刚好
   strictEqual(validateReason(A, 'quality_redo', '重新出图').ok, true);
   strictEqual(validateReason(A, 'quality_redo', '质'.repeat(200)).ok, true);
-  ok(isLowInfoReason('abc') === false, '3 个连续字母不算低信息');
-  ok(isLowInfoReason('a1b2') === true, '单字母夹杂数字算低信息');
+  ok(isLowInfoReason('abc') === true, '纯英文不足 2 个汉字 → 低信息（后端同样拒绝）');
+  ok(isLowInfoReason('a1b2') === true, '字母数字混杂仍是低信息');
+  ok(isLowInfoReason('重试') === false, '2 个汉字刚好通过');
   ok(hasSensitiveReason('Bearer abcdefghijklmnop') === true);
   ok(hasSensitiveReason('已看片确认质检误判') === false);
 });
@@ -290,4 +298,45 @@ test('W316：审计接口 404/501 显示「接口未就绪」，不显示空列�
   ok(read(AUTH).includes(notReady), '文案在 lib 里定死');
   // 页面把 notReady 渲染成 warn 色，而不是「还没有授权记录」
   ok(/authList\.notReady \?/.test(page), '未就绪单独分支');
+});
+// ================= 7. R19：候选页放行共用同一弹窗 + 解冻必须弹窗 =================
+test('R19：候选页放行走同一个授权弹窗（qa_unblock），不再自带确认框', () => {
+  const cand = read(CAND);
+  // 复用共享类型与弹窗（由页面传入 askAuth，页面只挂一个 DramaAuthorizationDialog）
+  ok(/import type \{ AuthRequest \} from '@\/lib\/dramaAuth'/.test(cand), '复用 lib 的 AuthRequest 类型');
+  ok(/askAuth: \(req: AuthRequest\) => void/.test(cand), '组件接收共享弹窗');
+  ok(/action: 'qa_unblock'/.test(cand), '动作名 qa_unblock');
+  ok(/run: payload => runUnblock\(scope, payload\)/.test(cand), '理由通过弹窗 payload 传入');
+  // 旧的「可选放行原因」输入框必须消失（它是不带 reason_code 的旁路）
+  ok(!/放行原因（可选）/.test(cand), '旧的可选理由输入框已移除');
+  ok(!/setConfirm\(/.test(cand), '不再用组件内确认框');
+  // 放行请求带授权体
+  ok(/api\.dramaUnblockShot\(shotId, payload\)/.test(cand), '单镜放行带 payload');
+  ok(/api\.dramaUnblockShot\(id, payload\)/.test(cand), '整集逐镜放行也带 payload');
+  // 页面把 askAuth 传给候选面板（同一个实例，不是第二个弹窗组件）
+  const page = read(PAGE);
+  ok(/<DramaShotCandidates[\s\S]{0,600}askAuth=\{askAuth\}/.test(page), '页面把 askAuth 传下去');
+});
+
+test('R19：放行接口必须收 reason_code + reason_text（不能只发 reason）', () => {
+  const api = read(API);
+  ok(/dramaUnblockShot: \(shotId: number, auth\?: \{ reason_code: string; reason_text: string \}\)/.test(api),
+    '签名要求 reason_code + reason_text');
+  ok(!/dramaUnblockShot[\s\S]{0,200}\{ reason \}/.test(api), '不再只发 { reason }');
+  const cand = read(CAND);
+  ok(/reason_code: string; reason_text: string/.test(cand), 'payload 形状一致');
+});
+
+test('R19：解冻只有弹窗一条路，动作名 project_unfreeze', () => {
+  const page = read(PAGE);
+  // 全仓只有一处调用解冻，且在授权弹窗的 run 里
+  const calls = [...page.matchAll(/api\.dramaUnfreeze\(([^)]*)\)/g)].map(m => m[1]);
+  ok(calls.length === 1, `解冻调用只应有 1 处，实际 ${calls.length}`);
+  ok(/id, payload/.test(calls[0]), '解冻请求带授权 payload');
+  ok(/action: 'project_unfreeze'/.test(page), '动作名 project_unfreeze');
+  // 解冻按钮本身只负责打开弹窗，不能直连接口
+  const btn = page.slice(page.indexOf('>解冻</button>') - 700, page.indexOf('>解冻</button>'));
+  ok(/askAuth\(\{/.test(btn), '解冻按钮 → 弹窗');
+  ok(/run: async payload =>/.test(btn), '真正请求在 run 里');
+  ok(!/onClick=\{async[\s\S]{0,80}dramaUnfreeze/.test(page), '没有「点一下就解冻」的旁路');
 });

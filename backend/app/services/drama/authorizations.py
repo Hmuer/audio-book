@@ -17,7 +17,35 @@ from typing import Any, Iterable
 
 from ...db.models import DramaAuthorization
 
-ACTIONS = ("unblock_project", "cost_override", "regenerate_paid", "reset_breaker")
+#: W320：补产品规格里的 `qa_unblock`（放行质检阻断）与 `budget_raise`（调高预算），
+#: `project_unfreeze`（解除冻结）留给 W246 解冻入口接线时使用（动作名先占位，P2 再启用）。
+ACTIONS = (
+    "unblock_project", "cost_override", "regenerate_paid", "reset_breaker",
+    "qa_unblock", "budget_raise", "project_unfreeze",
+)
+
+#: 审计接口返回的 action 中文名（前端不硬编码中文）
+ACTION_LABELS = {
+    "unblock_project": "解除预算阻断",
+    "cost_override": "成本覆盖",
+    "regenerate_paid": "付费重跑",
+    "reset_breaker": "重置质检熔断",
+    "qa_unblock": "放行质检阻断",
+    "budget_raise": "调高预算",
+    "project_unfreeze": "解除项目冻结",
+}
+
+#: reason_code 中文名（只映射常用值，未知值回退原样）
+REASON_CODE_LABELS = {
+    "content_reviewed": "内容已复核",
+    "quality_redo": "质量重做",
+    "creative_decision": "创作决定",
+    "cost_budget_adjusted": "预算调整",
+    "manual_unblock": "人工解除",
+    "manual_regen": "人工重出",
+    "manual_rerun": "人工重跑",
+    "other": "其他",
+}
 #: 系统任务固定 reason_code（禁止占位用户）
 SYSTEM_REASON_CODES = {
     "regenerate_paid": "system_auto_retry",
@@ -26,8 +54,13 @@ SYSTEM_REASON_CODES = {
     "unblock_project": "system_unblock",
 }
 
+REASON_MIN = 4
 REASON_MAX = 200
 _DIGITS_ONLY = re.compile(r"^[0-9]+$")
+_HAN = re.compile(r"[\u4e00-\u9fff]")
+_URL = re.compile(r"(https?://|www\.)", re.I)
+_PRICE = re.compile(r"[￥¥]\s*\d|\d+(\.\d+)?\s*(元|块)")
+_RANDOM = re.compile(r"^[A-Za-z0-9_\-+=/]{20,}$")
 _SENSITIVE = re.compile(r"凭据|密钥|价格|secret|token|password|credential|api[_-]?key", re.I)
 
 
@@ -50,9 +83,22 @@ def normalize_reason(reason: str) -> str:
     if len(text) > REASON_MAX:
         raise AuthorizationInvalid(f"授权理由过长（{len(text)} 字，上限 {REASON_MAX} 字）",
                                    code="AUTHORIZATION_REASON_TOO_LONG")
+    if len(text) < REASON_MIN:
+        raise AuthorizationInvalid(f"授权理由过短（{len(text)} 字，至少 {REASON_MIN} 字）",
+                                   code="AUTHORIZATION_REASON_INVALID")
+    if "\n" in text or "\r" in text:
+        raise AuthorizationInvalid("授权理由必须是单行文本",
+                                   code="AUTHORIZATION_REASON_INVALID")
     if not re.search(r"[^\d\s]", text) or _DIGITS_ONLY.match(text.replace(" ", "")):
         raise AuthorizationInvalid("授权理由不能是纯数字", code="AUTHORIZATION_REASON_INVALID")
-    if _SENSITIVE.search(text):
+    if _URL.search(text):
+        raise AuthorizationInvalid("授权理由不得包含链接", code="AUTHORIZATION_REASON_INVALID")
+    if _RANDOM.match(text):
+        raise AuthorizationInvalid("授权理由不能是随机串", code="AUTHORIZATION_REASON_INVALID")
+    if len(_HAN.findall(text)) < 2:
+        raise AuthorizationInvalid("授权理由至少要包含 2 个汉字，写清为什么放行",
+                                   code="AUTHORIZATION_REASON_INVALID")
+    if _SENSITIVE.search(text) or _PRICE.search(text):
         raise AuthorizationInvalid("授权理由不得包含凭据/密钥/价格等敏感信息",
                                    code="AUTHORIZATION_REASON_SENSITIVE")
     return text

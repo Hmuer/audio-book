@@ -8,6 +8,7 @@ import {
   defaultCandidateId, parseBlockedReason, parseCandidates, retryProgress,
   type ShotCandidate, type ShotCandidatesView,
 } from '@/lib/drama';
+import type { AuthRequest } from '@/lib/dramaAuth';
 
 /* ============================================================
    出图候选挑选 + blocked 人工放行（P5 前端）
@@ -25,19 +26,19 @@ interface Props {
   onClose: () => void;
   /** 选中候选 / 放行成功后回调（父组件刷新该镜或整集） */
   onChanged?: (what: 'select' | 'unblock' | 'unblock_episode') => void;
+  /** W322：放行是「绕过质检闸门」，共用页面上的授权弹窗（action=qa_unblock） */
+  askAuth: (req: AuthRequest) => void;
   push: (kind: 'success' | 'error' | 'info', title: string, detail?: string) => void;
 }
 
 export default function DramaShotCandidates({
-  shotId, shotIdx, episodeBlockedShotIds = [], onClose, onChanged, push,
+  shotId, shotIdx, episodeBlockedShotIds = [], onClose, onChanged, askAuth, push,
 }: Props) {
   const [view, setView] = useState<ShotCandidatesView | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [picked, setPicked] = useState<number | null>(null);
   const [busy, setBusy] = useState(false);
-  const [confirm, setConfirm] = useState<null | { scope: 'shot' | 'episode'; count: number }>(null);
-  const [reason, setReason] = useState('');
 
   const load = useCallback(async () => {
     setLoading(true); setError('');
@@ -70,31 +71,49 @@ export default function DramaShotCandidates({
     }
   };
 
-  const unblock = async (scope: 'shot' | 'episode') => {
-    if (busy) return;
+  /** 真正执行放行：payload 由共享授权弹窗给（reason_code + reason_text） */
+  const runUnblock = async (scope: 'shot' | 'episode',
+    payload: { reason_code: string; reason_text: string }) => {
     setBusy(true);
     try {
       if (scope === 'shot') {
-        await api.dramaUnblockShot(shotId, reason.trim());
+        const r = await api.dramaUnblockShot(shotId, payload);
         push('success', '已人工放行该镜', '已置 pending，不重置重试计数');
-      } else {
-        // 后端暂无整集放行端点：逐镜放行，失败的镜汇总提示
-        let ok = 0; const failed: number[] = [];
-        for (const id of episodeBlockedShotIds) {
-          try { await api.dramaUnblockShot(id, reason.trim()); ok += 1; }
-          catch { failed.push(id); }
-        }
-        push(failed.length ? 'info' : 'success', `整集放行完成：成功 ${ok} 镜`,
-          failed.length ? `失败 ${failed.length} 镜（可能已不是 blocked）` : '已置 pending，不重置重试计数');
+        onChanged?.('unblock');
+        await load();
+        return r;
       }
-      setConfirm(null); setReason('');
-      onChanged?.(scope === 'shot' ? 'unblock' : 'unblock_episode');
+      // 后端暂无整集放行端点：逐镜放行（每次都是一条授权记录），失败镜汇总提示
+      let ok = 0; const failed: number[] = []; let last: any = null;
+      for (const id of episodeBlockedShotIds) {
+        try {
+          last = await api.dramaUnblockShot(id, payload);
+          ok += 1;
+        } catch { failed.push(id); }
+      }
+      push(failed.length ? 'info' : 'success', `整集放行完成：成功 ${ok} 镜`,
+        failed.length ? `失败 ${failed.length} 镜（可能已不是 blocked）` : '已置 pending，不重置重试计数');
+      onChanged?.('unblock_episode');
       await load();
-    } catch (e: any) {
-      push('error', '放行失败', String(e?.message || ''));
+      if (failed.length) throw new Error(`失败 ${failed.length} 镜`);
+      return last;
     } finally {
       setBusy(false);
     }
+  };
+
+  const askUnblock = (scope: 'shot' | 'episode') => {
+    const count = scope === 'shot' ? 1 : episodeBlockedShotIds.length;
+    askAuth({
+      action: 'qa_unblock',
+      title: scope === 'shot' ? `人工放行第 ${shotIdx} 镜？` : `整集人工放行 ${count} 个 blocked 镜？`,
+      target: scope === 'shot' ? `第 ${shotIdx} 镜（1 镜）` : `本集 ${count} 个 blocked 镜`,
+      consequence: '放行只把 blocked 置回 pending，不会自动重新生成；重试计数不重置。'
+        + '之后手动重新生成仍会计费，且可能出废片。'
+        + (scope === 'episode' ? ' 后端暂无整集放行端点，这里会逐镜放行（每镜一条授权记录）。' : ''),
+      confirmText: '放行',
+      run: payload => runUnblock(scope, payload),
+    });
   };
 
   const blocked = parseBlockedReason(view?.error);
@@ -206,45 +225,18 @@ export default function DramaShotCandidates({
           <span className="flex-1" />
           <button type="button" className="btn-ghost !py-1 !px-2 text-[11px]"
             disabled={busy || episodeBlockedShotIds.length === 0}
-            onClick={() => setConfirm({ scope: 'episode', count: episodeBlockedShotIds.length })}>
+            onClick={() => askUnblock('episode')}>
             整集人工放行（{episodeBlockedShotIds.length} 镜）
           </button>
           <button type="button" className="btn-primary !py-1 !px-3 text-[11px]"
             disabled={busy || view?.imageStatus !== 'blocked'}
             title={view?.imageStatus !== 'blocked' ? '只有 blocked 的镜头可以放行' : undefined}
-            onClick={() => setConfirm({ scope: 'shot', count: 1 })}>
+            onClick={() => askUnblock('shot')}>
             人工放行此镜
           </button>
         </div>
       </div>
 
-      {/* 二次确认 */}
-      {confirm && (
-        <div className="fixed inset-0 z-[80] flex items-center justify-center p-4"
-          style={{ background: 'rgba(var(--color-black),0.66)' }}
-          role="dialog" aria-modal="true" aria-label="确认人工放行"
-          onClick={() => setConfirm(null)}>
-          <div className="glass-panel w-full max-w-[480px] p-4 space-y-3" onClick={e => e.stopPropagation()}>
-            <div className="text-[13px] font-semibold text-white">
-              {confirm.scope === 'shot' ? `确认放行第 ${shotIdx} 镜？` : `确认放行本集 ${confirm.count} 个 blocked 镜？`}
-            </div>
-            <div className="text-[12px] text-ink-600">
-              放行后该镜回到 pending，不会自动重新生成；你手动重新生成时仍会计费，且可能出废片。
-              重试计数不重置（单镜 {shotProgress.text}、本集 {epProgress.text}）。
-              {confirm.scope === 'episode' && ' 后端暂无整集放行端点，这里会逐镜放行。'}
-            </div>
-            <input className="input text-[12px]" placeholder="放行原因（可选）"
-              value={reason} maxLength={512} onChange={e => setReason(e.target.value)} />
-            <div className="flex items-center gap-2 justify-end">
-              <button type="button" className="btn-ghost !py-1 !px-2 text-[11px]" onClick={() => setConfirm(null)}>取消</button>
-              <button type="button" className="btn-primary !py-1 !px-3 text-[11px]" disabled={busy}
-                onClick={() => void unblock(confirm.scope)}>
-                {busy ? '处理中…' : '确认放行'}
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
     </div>,
     document.body,
   );

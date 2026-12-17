@@ -1436,9 +1436,10 @@ export const api = {
     _qaFetch<any>(`/api/drama/shots/${shotId}/candidates`, { method: 'GET' }),
   dramaSelectCandidate: (shotId: number, candidateId: number) =>
     _qaFetch<any>(`/api/drama/shots/${shotId}/candidates/${candidateId}/select`, { method: 'POST' }),
-  dramaUnblockShot: (shotId: number, reason = '') =>
+  /** W322：放行质检阻断必须带授权理由（action=qa_unblock，后端缺 code 时默认 other） */
+  dramaUnblockShot: (shotId: number, auth?: { reason_code: string; reason_text: string }) =>
     _qaFetch<any>(`/api/drama/shots/${shotId}/unblock`, {
-      method: 'POST', body: JSON.stringify({ reason }),
+      method: 'POST', body: JSON.stringify(auth || {}),
     }),
   dramaQaHealth: () => _qaFetch<any>('/api/drama/qa/health', { method: 'GET' }),
 

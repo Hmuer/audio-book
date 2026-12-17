@@ -9,7 +9,7 @@ import logging
 import shutil
 import time
 import urllib.parse
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from fastapi import APIRouter, Depends, HTTPException, Query
@@ -22,6 +22,7 @@ from ..core.config import get_active, settings
 from ..db.models import (
     DramaAsset,
     DramaAssetState,
+    DramaAuthorization,
     DramaEpisode,
     DramaFact,
     DramaFactUsage,
@@ -277,17 +278,36 @@ async def freeze_drama_project(
 
 @router.post("/projects/{drama_id}/unfreeze")
 async def unfreeze_drama_project(
-    drama_id: str, user: User = Depends(get_current_user),
+    drama_id: str, req: AuthorizationReq | None = None,
+    user: User = Depends(get_current_user),
 ):
-    """解冻项目（W246）：显式调用才恢复生成能力。"""
+    """解冻项目（W246）：显式调用才恢复生成能力。
+
+    W321：解冻 = 恢复花钱，必须落 `project_unfreeze` 授权行：
+    - 项目当前**已冻结**且理由缺失/不合法 → **422，项目仍冻结、零写入**；
+    - 合法 → 解冻 + 同事务写授权行，`authorization_id` 随响应返回（可回溯）；
+    - **幂等**：本来就没冻结 → 仍返回 200 成功，但**不重复写授权行**（没有可恢复的花钱能力）。
+    - 冻结守卫不拦本入口（否则永远解不开）。
+    """
     from ..services.drama import freeze as freeze_mod
 
     factory = get_session_factory()
     async with factory() as s:
         project = await _get_checked(s, drama_id, user)
+        was_frozen = bool(freeze_mod.is_frozen(project)
+                          or getattr(project, "frozen_reason", None))
+        auth_id = None
+        if was_frozen:
+            auth_id = await _authorize(
+                s, action="project_unfreeze", req=req, user=user,
+                scope_kind="project", scope_ids=[drama_id],
+            )
         await freeze_mod.unfreeze_project(s, project, user_id=user.id)
         await s.commit()
-        return {"ok": True, **drama_service.drama_public(project)}
+        body = {"ok": True, **drama_service.drama_public(project)}
+        if auth_id is not None:
+            body["authorization_id"] = auth_id
+        return body
 
 
 @router.get("/projects")
@@ -421,10 +441,11 @@ async def patch_project(drama_id: str, req: PatchDramaReq, user: User = Depends(
     async with factory() as s:
         project = await _get_checked(s, drama_id, user)
         auth_id = None
-        if req.budget_cny is not None:
-            # W315：调整预算属于 cost_override，必须带理由
+        # W320：调高预算必须留痕（action=budget_raise）——不记预算就能「先涨再解冻」绕过留痕。
+        # 只在值**真的变化**时要求理由；传同值不算调预算，编辑标题等其它字段完全不要求。
+        if req.budget_cny is not None and float(req.budget_cny) != float(project.budget_cny or 0.0):
             auth_id = await _authorize(
-                s, action="cost_override",
+                s, action="budget_raise",
                 req=AuthorizationReq(reason_code=req.reason_code, reason=req.reason),
                 user=user, scope_kind="project", scope_ids=[drama_id],
             )
@@ -452,6 +473,118 @@ async def patch_project(drama_id: str, req: PatchDramaReq, user: User = Depends(
         if auth_id is not None:
             body["authorization_id"] = auth_id
         return body
+
+
+def _scope_ids_of(row: DramaAuthorization) -> list[str]:
+    try:
+        data = json.loads(row.scope_ids_json or "[]")
+    except (TypeError, ValueError):
+        return []
+    if not isinstance(data, list):
+        return []
+    return [str(x) for x in data if str(x).strip()]
+
+
+def _auth_public(row: DramaAuthorization) -> dict:
+    """审计列表项；字段名按产品规格，另带 action_label/reason_label（前端不硬编码中文）。"""
+    from ..services.drama.authorizations import ACTION_LABELS, REASON_CODE_LABELS
+
+    created = getattr(row, "created_at", None)
+    return {
+        "id": int(row.id),
+        "action": row.action,
+        "action_label": ACTION_LABELS.get(row.action, row.action),
+        "reason_code": row.reason_code,
+        "reason_label": REASON_CODE_LABELS.get(row.reason_code, row.reason_code),
+        "reason": row.reason,
+        "actor_user_id": row.actor_user_id,
+        "actor_kind": row.actor_kind,
+        "scope_kind": row.scope_kind,
+        "scope_ids": _scope_ids_of(row),
+        "created_at": (created.isoformat(sep=" ", timespec="seconds")
+                       if created else None),
+    }
+
+
+def _parse_when(value: str, *, end: bool = False) -> datetime:
+    """解析 `since`/`until`（ISO 日期或日期时间，无时区按 UTC 理解）。"""
+    text = str(value or "").strip()
+    try:
+        if len(text) == 10:                     # YYYY-MM-DD：until 取当日末尾
+            dt = datetime.fromisoformat(text)
+            if end:
+                dt = dt + timedelta(days=1)
+        else:
+            dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError as e:
+        raise HTTPException(422, detail={
+            "code": "AUTH_QUERY_INVALID", "detail": f"时间格式不合法：{text}"}) from e
+    if dt.tzinfo is not None:
+        dt = dt.astimezone(UTC).replace(tzinfo=None)
+    return dt
+
+
+@router.get("/authorizations")
+async def list_authorizations(
+    limit: int = Query(50, ge=1, le=200),
+    offset: int = Query(0, ge=0),
+    action: str | None = Query(None, max_length=32),
+    drama_id: str | None = Query(None, max_length=64),
+    project_id: str | None = Query(None, max_length=64),   # 前端兼容别名（= drama_id）
+    actor_user_id: int | None = Query(None, ge=1),
+    since: str | None = Query(None, max_length=40),
+    until: str | None = Query(None, max_length=40),
+    page: int | None = Query(None, ge=1),                 # 前端兼容别名（= offset 分页）
+    page_size: int | None = Query(None, ge=1, le=200),    # 前端兼容别名（= limit）
+    user: User = Depends(get_current_user),
+):
+    """只读审计：人工操作记录（W320）。
+
+    - 权限：owner 只看**自己项目**的记录；admin 看全部；
+    - 项目过滤按 `scope_ids` 里的 drama_id 精确匹配（scope_kind 为 project/episode/shot/asset 都带 drama_id）；
+    - **不接受理由全文搜索**（避免把敏感理由当查询条件），只支持 action/项目/操作者/时间过滤；
+    - **只读**：本路由没有任何 PATCH/PUT/DELETE 写入口，append-only 由测试锁定。
+    """
+    if page_size is not None:
+        limit = int(page_size)
+    if page is not None:
+        offset = (int(page) - 1) * limit
+    factory = get_session_factory()
+    async with factory() as s:
+        stmt = select(DramaAuthorization)
+        if action:
+            stmt = stmt.where(DramaAuthorization.action == str(action))
+        if actor_user_id is not None:
+            stmt = stmt.where(DramaAuthorization.actor_user_id == int(actor_user_id))
+        if since:
+            stmt = stmt.where(DramaAuthorization.created_at >= _parse_when(since))
+        if until:
+            end_of_day = len(str(until).strip()) == 10
+            dt = _parse_when(until, end=end_of_day)
+            stmt = (stmt.where(DramaAuthorization.created_at < dt) if end_of_day
+                    else stmt.where(DramaAuthorization.created_at <= dt))
+        stmt = stmt.order_by(
+            DramaAuthorization.created_at.desc(), DramaAuthorization.id.desc(),
+        )
+        rows = list((await s.execute(stmt)).scalars().all())
+        admin = is_admin_user(user)
+        own_ids: set[str] = set()
+        if not admin:
+            own_ids = {str(x) for x in (await s.execute(
+                select(DramaProject.id).where(DramaProject.owner_user_id == user.id)
+            )).scalars().all()}
+        wanted = str(drama_id or project_id or "").strip()
+        filtered: list[DramaAuthorization] = []
+        for row in rows:
+            ids = _scope_ids_of(row)
+            if not admin and not (own_ids & set(ids)):
+                continue
+            if wanted and wanted not in ids:
+                continue
+            filtered.append(row)
+        total = len(filtered)
+        items = [_auth_public(r) for r in filtered[offset: offset + limit]]
+    return {"total": total, "items": items, "limit": limit, "offset": offset}
 
 
 @router.post("/projects/{drama_id}/episodes")

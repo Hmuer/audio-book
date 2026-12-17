@@ -97,6 +97,17 @@ export const ACTION_META: Record<AuthActionId, {
   },
 };
 
+/** 弹窗请求：页面先收集理由，payload 再由 run 发到后端 */
+export interface AuthRequest {
+  action: AuthActionId;
+  title: string;
+  consequence?: string;
+  target?: string;
+  confirmText?: string;
+  danger?: boolean;
+  run: (payload: { reason_code: string; reason_text: string }) => Promise<any>;
+}
+
 export const AUTH_REASON_MAX = 200;
 export const AUTH_REASON_MIN = 4;
 
@@ -118,13 +129,16 @@ const SENSITIVE_PATTERNS: RegExp[] = [
   /https?:\/\/\S+/,
   /(¥|￥|RMB|CNY|USD|\$)\s*\d/,
   /\d+(\.\d+)?\s*(元|块|积分|credits?)/i,
+  // 后端 normalize_reason 同样按关键词拦：凭据 / 密钥 / 价格 / credential / api_key
+  /凭据|密钥|价格|credential|api[_-]?key|secret|token|password/i,
 ];
 
-/** 低信息理由：既没有 2 个汉字，也没有 3 个连续字母 */
+/**
+ * 低信息理由：不足 2 个汉字（后端 `normalize_reason` 硬要求「至少包含 2 个汉字」，
+ * 纯英文/纯数字都会被 422，所以前端不再放行「3 个连续字母」）。
+ */
 export function isLowInfoReason(text: string): boolean {
-  const han = (text.match(/[\u4e00-\u9fa5]/g) || []).length;
-  if (han >= 2) return false;
-  return !/[A-Za-z]{3,}/.test(text);
+  return (text.match(/[\u4e00-\u9fa5]/g) || []).length < 2;
 }
 
 export function hasSensitiveReason(text: string): boolean {
@@ -144,8 +158,8 @@ export function validateReason(action: AuthActionId, code: string, raw: string):
   if (trimmed.length < AUTH_REASON_MIN) return { ok: false, error: `理由至少 ${AUTH_REASON_MIN} 个字` };
   if (trimmed.length > AUTH_REASON_MAX) return { ok: false, error: `理由最多 ${AUTH_REASON_MAX} 字` };
   if (/[\r\n]/.test(trimmed)) return { ok: false, error: '理由请写单行（不要换行）' };
-  if (isLowInfoReason(trimmed)) return { ok: false, error: '理由太空泛，请写清楚原因（至少 2 个汉字）' };
-  if (hasSensitiveReason(trimmed)) return { ok: false, error: '理由里不要包含密钥、链接或价格数字' };
+  if (isLowInfoReason(trimmed)) return { ok: false, error: '请写清为什么放行：理由至少包含 2 个汉字' };
+  if (hasSensitiveReason(trimmed)) return { ok: false, error: '理由里不要包含凭据、密钥、链接或价格' };
   return { ok: true, error: '' };
 }
 
@@ -170,6 +184,11 @@ const AUTH_ERROR_TEXT: Record<string, string> = {
   AUTH_REASON_SENSITIVE: '理由里不要包含密钥、链接或价格数字',
   AUTH_REASON_CODE_NOT_ALLOWED: '该动作不支持这个原因类型',
   AUTHORIZATION_REASON_INVALID: '理由不合法，请重填',
+  AUTHORIZATION_REASON_TOO_LONG: '理由太长（最多 200 字）',
+  AUTHORIZATION_REASON_SENSITIVE: '理由里不要包含凭据、密钥、链接或价格',
+  AUTHORIZATION_CODE_REQUIRED: '缺少原因类型',
+  AUTHORIZATION_CODE_INVALID: '原因类型不合法',
+  AUTHORIZATION_INVALID: '理由不合法，请重填',
   AUTH_FORBIDDEN: '没有权限执行该操作（仅项目所有者或管理员）',
   AUTH_UNAUTHORIZED: '登录已失效，请重新登录',
 };

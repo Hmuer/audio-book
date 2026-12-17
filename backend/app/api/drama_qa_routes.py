@@ -16,7 +16,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 from sqlalchemy import select
 
 from ..db.models import DramaEpisode, DramaProject, DramaShot, DramaShotCandidate, User
@@ -35,9 +35,19 @@ router = APIRouter(prefix="/api/drama", tags=["drama"])
 
 
 class UnblockReq(BaseModel):
+    """放行质检阻断（W320：action=`qa_unblock`）。
+
+    `reason_text` 是产品规格字段名，`reason` 是历史字段名（两者都给以 `reason_text` 为准）。
+    """
     reason: str = Field(default="", max_length=512)
-    # W315：解锁/重置熔断必须带授权理由（reason_code 可选，reason 必填；422 且不执行）
     reason_code: str = Field(default="", max_length=64)
+    reason_text: str = Field(default="", max_length=512)
+
+    @model_validator(mode="after")
+    def _merge_reason_text(self):
+        if self.reason_text:
+            self.reason = self.reason_text
+        return self
 
 
 def _utcnow() -> datetime:
@@ -169,8 +179,9 @@ async def unblock_shot(shot_id: int, req: UnblockReq,
             raise HTTPException(409, "只有 blocked 的镜头可以解锁")
         from ..services.drama import authorizations as auth_mod
         try:
+            # W321：候选页/整集放行允许省略 reason_code → 默认 "other"（理由文本仍必填）
             auth_row = await auth_mod.authorize_user(
-                s, action="reset_breaker", reason_code=req.reason_code,
+                s, action="qa_unblock", reason_code=(req.reason_code or "other"),
                 reason=req.reason, actor_user_id=int(user.id),
                 scope_kind="shot", scope_ids=[shot_id, shot.drama_id],
             )
@@ -216,8 +227,9 @@ async def unblock_episode_qa(episode_id: str, req: UnblockReq,
         qa_reasons = set(QA_BLOCKED_REASONS)
         from ..services.drama import authorizations as auth_mod
         try:
+            # W321：候选页/整集放行允许省略 reason_code → 默认 "other"（理由文本仍必填）
             auth_row = await auth_mod.authorize_user(
-                s, action="reset_breaker", reason_code=req.reason_code,
+                s, action="qa_unblock", reason_code=(req.reason_code or "other"),
                 reason=req.reason, actor_user_id=int(user.id),
                 scope_kind="episode", scope_ids=[episode_id, episode.drama_id],
             )
