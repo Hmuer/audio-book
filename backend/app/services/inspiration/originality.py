@@ -815,6 +815,7 @@ async def extract_elements(item: Any, *, llm: Any | None = None,
                            model: str = "") -> tuple[OriginalityElements, str]:
     """LLM 抽要素；失败回退本地确定性抽取。返回 (elements, error)。"""
     fallback = local_elements(item)
+
     if llm is None:
         try:
             llm = get_llm()
@@ -940,6 +941,35 @@ async def fetch_fulltexts(urls: list[str], *,
             )
     return out
 
+
+def _judge_ready(
+    elements: OriginalityElements, wants: list[Candidate],
+    evidence: dict[str, dict[str, str]],
+) -> list[Candidate]:
+    """W292：抓不到正文、简介又是样板/无词面重合的候选不送判。
+
+    「前 2 名一律送判」是为了让抓到的正文有用；若正文没抓到、摘要也不是实质简介
+    （`<300 字` 或样板话术）且与要素无 ≥2 词面重合，这种候选没有任何可逐字引用
+    的剧情文本，送判只会多花 token 而结论必然 0 命中——直接退回摘要层不判。
+    只要摘要够厚、或标题命中（强信号）、或拿到了正文，就照常送去判定。
+    """
+    ready: list[Candidate] = []
+    for cand in wants:
+        ev = evidence.get(cand.url) or {}
+        if ev.get("evidence") == EVIDENCE_FULLTEXT:
+            ready.append(cand)
+            continue
+        if _candidate_overlap(elements, cand) >= REVIEW_ELEMENT_COUNT:
+            ready.append(cand)
+            continue
+        if title_similarity(
+            elements.title_core, candidate_title(cand.title)
+        ) >= ROUTE_TITLE_RATIO:
+            ready.append(cand)
+            continue
+        if _excerpt_is_rich(cand):
+            ready.append(cand)
+    return ready
 
 async def _prepare_evidence(
     elements: OriginalityElements, usable: list[Candidate],
@@ -1121,6 +1151,10 @@ async def _run_judge(
     evidence, stats = await _prepare_evidence(
         elements, usable, wants, fetch=fetch_fulltext, fetcher=fetcher,
     )
+    wants = _judge_ready(elements, wants, evidence)
+    if not wants:
+        # 没有任何候选具备可逐字引用的证据：判定给不出 quote，结论只能是 passed/low
+        return JudgeOutcome(verified=[], fetch_stats=stats, wants=[])
     if llm is None:
         try:
             llm = get_llm()

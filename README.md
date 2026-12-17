@@ -1503,9 +1503,23 @@ acrawler 挑战页（`byted_acrawler`/`__ac_signature`/`__ac_nonce` + reload）�
    review≥2 / 逐字 quote` 的判据一个字没动。**
    成本量级：并发 3、约 **60–70 秒/条、5–7 万 token/条**（旧长查询约 0.9 万 token
    但一半以上查询是空检索）。
+   **W292 正文补强**：检索到 ≠ 有证据——平台候选的 300 字简介里九成是样板话术
+   （`QQ阅读提供…在线阅读服务`），逐字 quote 引不出剧情，判定只能给 low。所以判定前
+   对「标题（`candidate_title` 后）≥0.5」或「排名前 2」的候选抓约 **2000 字正文**
+   （`services/inspiration/fulltext.py`），再用正文判定；抓不到就退回摘要，证据行用
+   `evidence_source=fulltext|snippet` 标明这次引的是正文还是摘要。抓取规矩：串行、
+   间隔 **≥1.5s**、普通浏览器 UA、遵守 robots（`robots_disallow` 直接放弃）；403/429/
+   验证码/JS 墙**一次即放弃（`fetch_blocked`），不重试**；正文只在内存里参与判定，
+   **不入库、不落盘、不进日志**，证据行只留 ≤200 字 quote 与来源 URL。候选按 URL
+   （忽略 query）去重，同一页只算一个候选。送判路由：`ROUTE_RICH_TOP=3` 不动，但
+   **前 2 名一律送判**（它们会被抓正文）；标题命中时额外送判第 4–6 名（只用摘要）。
+   18 条回放实测判定阶段 **8.7 秒/5.9k token 中位**（另加每条 0–3 次串行抓取），
+   15 条已知照搬复现 **10/15 blocked+review**。
 3. **判定规则**：检索可用候选 <3、检索失败、判定失败 → `unknown`；命中一作品
    ≥3 个要素且有逐字 quote → `blocked/high`；恰好 2 个 → `review/medium`；否则
-   `passed/low`。`high` 不接受模型自报，quote 必须逐字出现在候选 ≤300 字简介中，
+   `passed/low`。`high` 不接受模型自报，quote 必须逐字出现在**该候选的实际
+   证据文本**中（W292 起：抓到正文用 ≈2000 字正文判定，抓不到退回 ≤300 字摘要；
+   证据行以 `evidence_source=fulltext|snippet` 标明来源，quote 截 ≤200 字），
    未知要素 code 丢弃；temperature 0，两次判定不一致降 `review`。**`unknown` 不放行，
    页面文案与 `unchecked` 可辨，不显示「通过」。** W288 起 `unknown` 的 `error` 不再
    无故为空：候选不足写 `insufficient_candidates:<可用候选数>/<检索结果总数>`，附带
