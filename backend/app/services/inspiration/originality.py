@@ -31,6 +31,7 @@ import time
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any, Callable, Iterable
+from urllib.parse import urlsplit
 
 import httpx
 from pydantic import BaseModel, Field
@@ -43,6 +44,11 @@ from .collect import (
     _call_web_search,
     _enrich_urls,
     _resolve_search_llm,
+)
+from .fulltext import (
+    FULLTEXT_CHARS,
+    FULLTEXT_MIN_INTERVAL,
+    FULLTEXT_TIMEOUT_SECONDS,
 )
 
 logger = logging.getLogger(__name__)
@@ -64,9 +70,63 @@ QUERY_COUNT = 6
 QUERY_TOP_N = 5
 CANDIDATE_LIMIT = 10
 MIN_USABLE_CANDIDATES = 3
+#: W289：送判（把候选交给 LLM 判定）的标题相似度下限。
+#: 检索标题被站点后缀稀释前，同名作品只有 0.48；改名照搬（短剧《工科状元：金殿复试》
+#: →《工科生的金殿复试》）约 0.55——两者都低于原路由的 TITLE_RATIO(0.85)，于是
+#: 「检索已经找到」却永不进判定。改后 0.5 覆盖这两类，只放宽「看哪些证据」，
+#: 判定门槛（≥3 blocked / 2 review / 逐字 quote）一个字不动。
+ROUTE_TITLE_RATIO = 0.5
+#: W289：判定只对「有实质简介」的候选有意义——300 字简介是平台样板（`QQ阅读提供…
+#: 在线阅读服务`）时判定无 quote 可引，只能给 low。因此对排名前 `ROUTE_RICH_TOP`
+#: 的「有实质简介」候选也送判；样板候选不送（省调用，也不会因此放行）。
+ROUTE_RICH_TOP = 3
+#: 简介算「有实质内容」的下限：至少 100 字且不含平台样板话术。
+RICH_EXCERPT_MIN = 100
+_RICH_BOILERPLATE = ("在线阅读服务", "在线阅读小说", "本站提供", "欢迎关注", "最新章节")
+#: W292：正文抓取路由——排名前 `FULLTEXT_ROUTE_TOP` 或标题（去后缀后）≥`ROUTE_TITLE_RATIO`
+#: 的候选，抓约 2000 字正文给判定；抓不到退回 ≤300 字摘要（`evidence=snippet`）。
+FULLTEXT_ROUTE_TOP = 2
+#: W292：标题命中是强信号，额外把第 4–6 名也送判（这部分只用摘要，不抓正文）。
+TITLE_EXTRA_TOP = 6
+#: 判定证据类型（写进证据行，便于事后核账：这次到底看的是正文还是摘要）
+EVIDENCE_FULLTEXT = "fulltext"
+EVIDENCE_SNIPPET = "snippet"
+#: 证据行里单条 quote 上限（W292：正文命中也要截断，原文不进库）
+QUOTE_MAX_CHARS = 200
 EXCERPT_CHARS = 300
 QUERY_CONCURRENCY = 3
 SEARCH_TIMEOUT_SECONDS = 90.0
+
+#: W289：检索系统提示。网关实测——同一查询不加这句时模型常在 0 次 web_search_call
+#: 的情况下直接作答（长查询 1/1、普通短查询 1/1、短查询批次 1/3 不触发），
+#: 加上后 3/3 触发、每次 2–3 次搜索；配合 tool_choice="required" 作二次加固。
+#: 指令只约束「必须先搜再答」，不改判定口径。
+SEARCH_INSTRUCTIONS = (
+    "你是中文网络检索器。收到检索词后必须先调用 web_search（一次可发起多个检索词），"
+    "再依据检索结果作答；禁止在检索前给出任何结论。"
+)
+
+
+def _search_call_queries(payload: dict[str, Any], limit: int = 6) -> list[str]:
+    """取出网关实际执行的检索词（output 里 web_search_call 的 action.query）。
+
+    证据里同时记「我们发的查询」和「网关真搜的词」，才能核对改写有没有丢要素。
+    """
+    out: list[str] = []
+    output = payload.get("output") if isinstance(payload, dict) else None
+    for item in output if isinstance(output, list) else []:
+        if not isinstance(item, dict) or item.get("type") != "web_search_call":
+            continue
+        action = item.get("action")
+        if not isinstance(action, dict):
+            continue
+        raw = action.get("query") or action.get("queries")
+        for q in (raw if isinstance(raw, list) else [raw]):
+            if isinstance(q, str) and q.strip() and q.strip() not in out:
+                out.append(q.strip()[:120])
+        if len(out) >= limit:
+            break
+    return out[:limit]
 
 ELEMENT_CODES = ("E1", "E3", "E4", "E5", "E6")
 ELEMENT_LABELS = {
@@ -189,6 +249,8 @@ class SearchResult:
     candidates: list[Candidate] = field(default_factory=list)
     queries: list[dict[str, Any]] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
+    #: 重试后仍 0 次 web_search_call 的查询数（W289：不是「0 结果」，是「没搜」）
+    no_tool_calls: int = 0
 
     @property
     def usable(self) -> list[Candidate]:
@@ -216,6 +278,24 @@ def text_similarity(a: Any, b: Any) -> float:
 
 def title_similarity(a: Any, b: Any) -> float:
     return text_similarity(normalize_title(a), normalize_title(b))
+
+
+#: 搜索结果标题普遍带站点后缀（`_第2章 …在线阅读-QQ阅读`、`| 起点中文网`、`最新章节`），
+#: 整串算标题相似度会被后缀稀释：同名作品的得分只有 0.48，低于 TITLE_RATIO，
+#: 于是「检索已经找到同名作品」却从不送进判定，等于假放行。
+_TITLE_SITE_CUT_RE = re.compile(
+    r"[_|｜]|最新章节|全文免费阅读|在线阅读|全部章节|全文无弹窗|无弹窗|章节列表|"
+    r"全文阅读|免费阅读|TXT下载|手机版|起点中文网|QQ阅读|番茄小说|红果|爱奇艺"
+)
+
+
+def candidate_title(title: Any) -> str:
+    """把搜索结果标题还原成作品名（去掉站点后缀/章节尾巴），只用于相似度判定。"""
+    s = str(title or "")
+    m = _TITLE_SITE_CUT_RE.search(s)
+    if m:
+        s = s[:m.start()]
+    return s.strip(" -—·:|｜")
 
 
 def _bigrams(text: str) -> set[str]:
@@ -423,43 +503,113 @@ def item_duplicate_review_only(item: Any, match: dict[str, Any]) -> bool:
 # 查询矩阵（6 条，三层各 2 条）
 # ---------------------------------------------------------------------------
 
+# W289：查询必须是「短关键词」，不是要素长句。旧版把 40–60 字要素句直接拼进
+# 查询，网关侧模型读完长句就直接作答、不发起 web_search（实测 5/6 条查询 0 次
+# 工具调用），于是「检索成功、结果为 0」其实是「根本没搜」。这里改成确定性切词：
+# 按标点/连接词把要素切成 ≤14 字词块，每组查询的关键词部分 ≤20 字。
+_QUERY_TERM_LIMIT = 14
+_QUERY_KEYWORD_CAP = 20
+_CUT_RE = re.compile(
+    r"(?:以及|同时|并且|因为|所以|因此|使得|视为|成为|不再|不被|还要|反复|不断"
+    r"|终于|甚至|一边|与|和|及|而|却|但|因|让|被|把|对|向|中|下|后|前|里|的|地|得"
+    r"|[，。；、：！？（）()\[\]【】《》“”\"'·—])"
+)
+_CUT_TRIM = "，。；、：！？（）()[]【】《》“”\"'·— 的了"
+_HEAD_CHARS = frozenset("的了是在就都也又还很最更而却但其该将这给从")
+
+
+def _query_terms(text: str, *, limit: int = _QUERY_TERM_LIMIT,
+                 max_terms: int = 3) -> list[str]:
+    """把一段要素切成 ≤limit 字的词块（确定性，不调模型）。
+
+    只在「标点 / 连接词」处切，切出来的都是原文连续子串，绝不拼出「有人的纽带」
+    这类跨词碎片。去掉纯数字/单字残渣；查询词只求短与密，不追求完整句子。
+    """
+    rem = str(text or "").strip()
+    out: list[str] = []
+    while rem and len(out) < max_terms:
+        while len(rem) > 8 and rem[0] in _HEAD_CHARS:
+            rem = rem[1:]
+        rem = rem.lstrip(_CUT_TRIM)
+        if not rem:
+            break
+        cut = min(len(rem), limit)
+        for m in _CUT_RE.finditer(rem):
+            if 3 <= m.start() <= limit:
+                cut = m.start()
+                break
+        term = rem[:cut].strip()
+        rem = rem[cut:]
+        if len(term) >= 2 and not re.fullmatch(r"[\d.\s]+", term):
+            out.append(term.replace("，", " "))
+    return out
+
+
+def _key_terms(fields: list[tuple[str, int]], cap: int = _QUERY_KEYWORD_CAP) -> str:
+    """按字段顺序取词块，整段关键词不超过 cap 字（放不下就停，宁可少不超长）。"""
+    parts: list[str] = []
+    total = 0
+    for text, n in fields:
+        for term in _query_terms(text, max_terms=n):
+            extra = len(term) + (1 if parts else 0)
+            if total + extra > cap:
+                return " ".join(parts)
+            parts.append(term)
+            total += extra
+    return " ".join(parts)
+
+
 def build_queries(elements: OriginalityElements, item: Any) -> list[dict[str, str]]:
-    """6 条固定层查询；只含要素文本，不含原始标题整句（避免直接搜到同名 IP）。"""
+    """6 条固定层关键词查询（三层各 2 条）。
+
+    W289 重写：旧版是 `f"{genre} 小说 {ident[:24]} {conflict[:24]}"` 这类 40–60 字
+    长句，实测模型不触发 web_search。新版用 `_key_terms` 切成 2–4 个真实词块，
+    另加一条「原标题 + 小说」：同名照搬是最典型的洗稿形态，标题检索精度最高。
+    """
+    title = str(_item_get(item, "title", "") or "").strip()
     ident = elements.protagonist_identity.strip()
     conflict = elements.core_conflict.strip()
     rule = elements.world_rule.strip()
-    prop = elements.key_prop.strip()
-    unique = elements.unique_combination.strip()
+    prop = elements.key_prop.strip() or rule
+    unique = elements.unique_combination.strip() or prop
     core = elements.title_core.strip()
-    genre = str(_item_get(item, "genre_major", "") or "")
+    genre = str(_item_get(item, "genre_major", "") or "").strip()
     era = elements.era.strip()
-    short = (core[:12] if core else ident[:12]) or "故事"
+    proper = ", ".join(elements.proper_nouns or [])
+
+    def _q(fields: list[tuple[str, int]], suffix: str, head: str = "") -> str:
+        kw = _key_terms(fields)
+        body = f"{head} {kw}".strip()
+        if not body:
+            return ""
+        return f"{body} {suffix}"
+
     qs: list[str] = [
-        f"{genre} 小说 {ident[:24]} {conflict[:24]}".strip(),
-        f"{short} 类似 作品 {genre}".strip(),
-        f"{ident[:24]} {rule[:28]} 小说".strip(),
-        f"{prop[:24]} {unique[:28]} 设定".strip(),
-        f"{era[:12]} {genre} {conflict[:28]} 故事".strip(),
-        f"{short} {prop[:20]} 相似 题材".strip(),
+        f"{title} 小说" if title else "",
+        _q([(conflict, 2)], "小说", genre),
+        _q([(ident, 2), (rule, 1)], "小说"),
+        _q([(unique, 2)], "设定"),
+        _q([(conflict, 2)], "短剧"),
+        _q([(core, 2)], "作品"),
     ]
     layers = ["L1", "L1", "L2", "L2", "L3", "L3"]
     out: list[dict[str, str]] = []
     seen: set[str] = set()
     for layer, q in zip(layers, qs):
         q = _WS_RE.sub(" ", q).strip()
-        if not q:
-            continue
-        if q in seen:
+        if not q or q in seen:
             continue
         seen.add(q)
         out.append({"layer": layer, "query": q})
-    # 不足 6 条时用要素短句补齐，仍保证不重复
-    filler = [ident, conflict, rule, prop, unique, genre, era, short]
+    # 不足 6 条时用剩余要素补，仍保证短且不重复
+    filler = [proper, era, prop, unique, core, conflict]
     for text in filler:
-        text = _WS_RE.sub(" ", str(text or "")).strip()
         if len(out) >= QUERY_COUNT:
             break
-        q = f"{text[:28]} 作品 设定"
+        kw = _key_terms([(text, 2)])
+        if not kw:
+            continue
+        q = _WS_RE.sub(" ", f"{kw} 作品").strip()
         if q in seen:
             continue
         seen.add(q)
@@ -477,6 +627,35 @@ _PLATFORM_MAP = {
     "bilibili": "B站", "weibo": "微博", "baidu": "百度",
     "toutiao": "今日头条", "changdunovel": "番茄小说",
 }
+
+
+def _url_key(url: str) -> str:
+    """URL 去重键：忽略 query/fragment 与末尾斜杠（同一页不同参数只算一个候选）。"""
+    raw = str(url or "").strip()
+    if raw.startswith("//"):
+        raw = "https:" + raw
+    elif "://" not in raw:
+        raw = "https://" + raw
+    try:
+        parts = urlsplit(raw)
+    except ValueError:
+        return raw.lower()
+    host = (parts.hostname or "").lower()
+    path = (parts.path or "/").rstrip("/") or "/"
+    return f"{parts.scheme.lower()}://{host}{path}"
+
+
+def dedupe_candidates(cands: list[Candidate]) -> list[Candidate]:
+    """按 `_url_key` 去重（保留第一条），避免同一页把可用候选数冲高。"""
+    seen: set[str] = set()
+    out: list[Candidate] = []
+    for cand in cands:
+        key = _url_key(cand.url)
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(cand)
+    return out
 
 
 def platform_of(url: str) -> str:
@@ -507,13 +686,47 @@ async def search_candidates(
     async def _one(q: dict[str, str]) -> list[str]:
         async with sem:
             t0 = time.monotonic()
+            from .collect import count_web_search_calls, extract_search_urls
+            calls = 0
+            retried = False
             try:
-                payload = await _call_web_search(client, search, q["query"], timeout=timeout)
-                from .collect import extract_search_urls
-                urls = extract_search_urls(payload)[:QUERY_TOP_N]
+                # W289：网关没有独立搜索接口，搜索仍由模型发起。强指令 + required
+                # 把「先调 web_search」变成硬约束；实测 3/3 触发（旧长查询 0/1）。
+                payload = await _call_web_search(
+                    client, search, q["query"], timeout=timeout,
+                    instructions=SEARCH_INSTRUCTIONS, force_search=True,
+                )
+                calls = count_web_search_calls(payload)
+                if calls == 0:
+                    # 残余失败（模型仍直接作答）只重试 1 次，用「检索：」任务句重发
+                    retried = True
+                    payload = await _call_web_search(
+                        client, search, f"检索：{q['query']}", timeout=timeout,
+                        instructions=SEARCH_INSTRUCTIONS, force_search=True,
+                    )
+                    calls = count_web_search_calls(payload)
+                terms = _search_call_queries(payload)
+                tokens = int((payload.get("usage") or {}).get("total_tokens") or 0)
+                if calls == 0:
+                    # 关键：不能记成 ok + result_count=0 —— 那会被读成「搜了没结果」
+                    msg = f"{q['layer']}:no_tool_call"
+                    result.no_tool_calls += 1
+                    result.errors.append(msg)
+                    result.queries.append({
+                        "layer": q["layer"], "query": q["query"], "ok": False,
+                        "result_count": 0, "web_search_calls": 0, "retried": retried,
+                        "tokens": tokens,
+                        "latency_ms": int((time.monotonic() - t0) * 1000),
+                        "error": msg,
+                    })
+                    return []
+                raw_urls = extract_search_urls(payload)
+                urls = raw_urls[:QUERY_TOP_N]
                 result.queries.append({
                     "layer": q["layer"], "query": q["query"], "ok": True,
-                    "result_count": len(urls),
+                    "result_count": len(urls), "raw_result_count": len(raw_urls),
+                    "web_search_calls": calls,
+                    "search_terms": terms, "retried": retried, "tokens": tokens,
                     "latency_ms": int((time.monotonic() - t0) * 1000),
                 })
                 return urls
@@ -522,7 +735,7 @@ async def search_candidates(
                 result.errors.append(msg)
                 result.queries.append({
                     "layer": q["layer"], "query": q["query"], "ok": False,
-                    "result_count": 0,
+                    "result_count": 0, "web_search_calls": calls, "retried": retried,
                     "latency_ms": int((time.monotonic() - t0) * 1000),
                     "error": msg,
                 })
@@ -540,8 +753,11 @@ async def search_candidates(
     seen: set[str] = set()
     for slot in range(QUERY_TOP_N):
         for urls in per_query:
-            if slot < len(urls) and urls[slot] not in seen:
-                seen.add(urls[slot])
+            if slot >= len(urls):
+                continue
+            key = _url_key(urls[slot])
+            if key not in seen:
+                seen.add(key)
                 merged.append(urls[slot])
     merged = merged[:CANDIDATE_LIMIT]
     if not merged:
@@ -550,9 +766,14 @@ async def search_candidates(
     async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as c2:
         enriched = await _enrich_urls(c2, merged)
     fetched = datetime.now(UTC).replace(tzinfo=None)
+    seen_keys: set[str] = set()
     for url, title, desc in enriched:
         if not title and not desc:
             continue
+        key = _url_key(url)
+        if key in seen_keys:
+            continue
+        seen_keys.add(key)
         result.candidates.append(Candidate(
             url=url, title=(title or "")[:256],
             platform=platform_of(url),
@@ -650,29 +871,179 @@ def _candidate_overlap(elements: OriginalityElements, cand: Candidate) -> int:
     return count
 
 
-def _judge_prompt(elements: OriginalityElements, candidates: list[Candidate]) -> str:
-    payload = {
-        "elements": _element_pairs(elements),
-        "candidates": [
-            {"url": c.url, "title": c.title, "platform": c.platform,
-             "excerpt": c.excerpt[:EXCERPT_CHARS]}
-            for c in candidates
-        ],
+def _excerpt_is_rich(cand: Candidate) -> bool:
+    """候选简介是否含实质内容（而非平台样板），判定才有 quote 可引。"""
+    text = str(getattr(cand, "excerpt", "") or "")
+    if len(text) < RICH_EXCERPT_MIN:
+        return False
+    return not any(mark in text for mark in _RICH_BOILERPLATE)
+
+
+def _candidates_for_judge(
+    elements: OriginalityElements, usable: list[Candidate],
+) -> list[Candidate]:
+    """W289：选出交给 LLM 判定的候选。
+
+    - 词面 ≥2 要素重合的照旧送判；
+    - 标题（去站点后缀/章节尾巴后）≥`ROUTE_TITLE_RATIO` 的也送判：改名/换皮搬的
+      作品在 40–60 字要素长句上几乎不可能有词面重合，原 0.85 门槛会把它们永远
+      挡在判定之外（实测同名作品被后缀稀释后只有 0.48）；
+    - 排名前 `ROUTE_RICH_TOP` 且简介有实质内容的也送判：判定的 high 结论必须逐字
+      quote 简介，样板简介（`QQ阅读提供…在线阅读服务`）无论如何都引不出证据。
+    这里只影响「判定看得见哪些证据」，判定门槛不变（≥3 blocked / 2 review / 逐字 quote）。
+    """
+    wants: list[Candidate] = []
+    title_hit = False
+    for idx, cand in enumerate(usable):
+        sim = title_similarity(elements.title_core, candidate_title(cand.title))
+        hit = sim >= ROUTE_TITLE_RATIO
+        if hit:
+            title_hit = True
+        if (_candidate_overlap(elements, cand) >= REVIEW_ELEMENT_COUNT
+                or hit
+                or idx < FULLTEXT_ROUTE_TOP          # 前 2 名一律送判（W292：会抓正文）
+                or (idx < ROUTE_RICH_TOP and _excerpt_is_rich(cand))):
+            wants.append(cand)
+    # W292：标题命中说明「确实搜到了同源作品」，把第 4–6 名也交给判定（强信号、
+    # 不抓正文，成本≈+1 次判定调用）；没有标题命中时不扩，避免白烧判定预算。
+    if title_hit:
+        for idx in range(ROUTE_RICH_TOP, TITLE_EXTRA_TOP):
+            if idx < len(usable) and usable[idx] not in wants:
+                wants.append(usable[idx])
+    return wants
+
+
+def _needs_fulltext(elements: OriginalityElements, cand: Candidate, idx: int) -> bool:
+    """W292：排名前 2 或标题命中（去后缀后 ≥0.5）的候选才值得抓正文。"""
+    if idx < FULLTEXT_ROUTE_TOP:
+        return True
+    return title_similarity(
+        elements.title_core, candidate_title(cand.title)
+    ) >= ROUTE_TITLE_RATIO
+
+
+async def fetch_fulltexts(urls: list[str], *,
+                          min_interval: float = FULLTEXT_MIN_INTERVAL,
+                          timeout: float = FULLTEXT_TIMEOUT_SECONDS,
+                          ) -> dict[str, Any]:
+    """串行抓多个候选正文（本函数自己就是节流器：一次一个、间隔 ≥1.5s）。
+
+    **正文不返回给调用方以外的地方**：本函数不写盘、不写库、不 logger 输出正文。
+    """
+    from .fulltext import fetch_candidate_text  # 延迟导入，避免循环依赖
+    out: dict[str, Any] = {}
+    client_timeout = httpx.Timeout(timeout + 5.0)
+    async with httpx.AsyncClient(follow_redirects=True, timeout=client_timeout) as client:
+        for url in urls:
+            out[url] = await fetch_candidate_text(
+                url, client=client, min_interval=min_interval, timeout=timeout,
+            )
+    return out
+
+
+async def _prepare_evidence(
+    elements: OriginalityElements, usable: list[Candidate],
+    wants: list[Candidate], *, fetch: bool = True,
+    fetcher: Callable[[list[str]], Any] | None = None,
+) -> tuple[dict[str, dict[str, str]], dict[str, int]]:
+    """给每个送判候选准备证据文本：(摘要 → 可抓就升级为正文)。"""
+    stats = {"fulltext": 0, "snippet": 0, "fetch_blocked": 0, "too_short": 0,
+             "robots_disallow": 0, "error": 0}
+    evidence: dict[str, dict[str, str]] = {
+        c.url: {"text": c.excerpt, "evidence": EVIDENCE_SNIPPET} for c in wants
     }
+    if not fetch or not wants:
+        stats["snippet"] = len(wants)
+        return evidence, stats
+    idx_of = {c.url: i for i, c in enumerate(usable)}
+    fetchable = [
+        c for c in wants
+        if _needs_fulltext(elements, c, idx_of.get(c.url, TITLE_EXTRA_TOP))
+    ]
+    outcomes: dict[str, Any] = {}
+    if fetchable:
+        try:
+            outcomes = await (fetcher or fetch_fulltexts)([c.url for c in fetchable])
+        except Exception as e:  # noqa: BLE001 - 抓正文失败绝不打断判定
+            logger.info("[inspiration] fulltext_failed %s", type(e).__name__)
+            outcomes = {}
+    for cand in fetchable:
+        out = outcomes.get(cand.url) if isinstance(outcomes, dict) else None
+        if out is None:
+            stats["error"] += 1
+            continue
+        if getattr(out, "ok", False) and getattr(out, "text", ""):
+            evidence[cand.url] = {
+                "text": out.text, "evidence": EVIDENCE_FULLTEXT,
+                "fetch": str(getattr(out, "reason", "ok")),
+            }
+            stats["fulltext"] += 1
+            continue
+        reason = str(getattr(out, "reason", "error") or "error")
+        if reason not in stats:
+            reason = "error"
+        stats[reason] += 1
+    stats["snippet"] = sum(
+        1 for v in evidence.values() if v["evidence"] == EVIDENCE_SNIPPET
+    )
+    return evidence, stats
+
+
+def _fetch_note(stats: dict[str, int]) -> str:
+    """把「正文/摘要」构成写进证据 error（不含正文，仅计数）。"""
+    if not stats:
+        return ""
+    full = int(stats.get("fulltext") or 0)
+    snip = int(stats.get("snippet") or 0)
+    if full + snip == 0:
+        return ""
+    note = f"evidence=fulltext:{full}/snippet:{snip}"
+    blocked = int(stats.get("fetch_blocked") or 0)
+    short = int(stats.get("too_short") or 0)
+    robots = int(stats.get("robots_disallow") or 0)
+    err = int(stats.get("error") or 0)
+    extras = [f"{k}:{v}" for k, v in
+              (("fetch_blocked", blocked), ("too_short", short),
+               ("robots_disallow", robots), ("fetch_error", err)) if v]
+    if extras:
+        note += "；" + " ".join(extras)
+    return note
+
+
+def _judge_prompt(elements: OriginalityElements, candidates: list[Candidate],
+                   evidence: dict[str, dict[str, str]] | None = None) -> str:
+    """判定 prompt；`evidence` 给出每个候选实际使用的证据（正文或摘要）。"""
+    evidence = evidence or {}
+    rows = []
+    for c in candidates:
+        item = evidence.get(c.url) or {}
+        kind = str(item.get("evidence") or EVIDENCE_SNIPPET)
+        text = str(item.get("text") or c.excerpt or "")
+        limit = FULLTEXT_CHARS if kind == EVIDENCE_FULLTEXT else EXCERPT_CHARS
+        rows.append({
+            "url": c.url, "title": c.title, "platform": c.platform,
+            "evidence": kind, "text": text[:limit],
+        })
+    payload = {"elements": _element_pairs(elements), "candidates": rows}
     return (
         "判断下列候选是否与给定作品共享实质性要素。每个候选输出：url、title、"
         "matched_elements（仅 E1/E3/E4/E5/E6）、evidence（element+quote，quote 必须逐字"
-        "来自候选简介）、risk（high/medium/low）、reason。没有实质重合就返回低风险。\n\n"
+        "来自该候选的 text 字段）、risk（high/medium/low）、reason。"
+        "text 是候选正文节选（evidence=fulltext）或平台摘要（evidence=snippet），"
+        "两种都只允许逐字引用，不得改写或拼接。没有实质重合就返回低风险。\n\n"
         + json.dumps(payload, ensure_ascii=False)
     )
 
 
 async def _judge_once(elements: OriginalityElements, candidates: list[Candidate],
-                      llm: Any, model: str = "") -> JudgeResult:
+                      llm: Any, model: str = "",
+                      evidence: dict[str, dict[str, str]] | None = None) -> JudgeResult:
     extra = {"model": model} if model else {}
+    prompt = _judge_prompt(elements, candidates, evidence)
+    max_tokens = 2000 + 200 * len(candidates)
     out = await llm.chat_structured(
-        _judge_prompt(elements, candidates), JudgeResult,
-        system_prompt=JUDGE_SYSTEM, temperature=0, max_tokens=2000, **extra,
+        prompt, JudgeResult,
+        system_prompt=JUDGE_SYSTEM, temperature=0, max_tokens=max_tokens, **extra,
     )
     return out if isinstance(out, JudgeResult) else JudgeResult(**dict(out))
 
@@ -681,8 +1052,15 @@ def _norm_quote(text: Any) -> str:
     return _WS_RE.sub("", str(text or "")).lower()
 
 
-def verify_verdicts(result: JudgeResult, candidates: list[Candidate]) -> list[dict[str, Any]]:
-    """逐字校验：quote 不在候选摘录 -> 该要素不计；未知要素 code 丢弃。"""
+def verify_verdicts(result: JudgeResult, candidates: list[Candidate],
+                    evidence: dict[str, dict[str, str]] | None = None,
+                    ) -> list[dict[str, Any]]:
+    """逐字校验：quote 不在「该候选实际证据文本」里 -> 该要素不计；未知 code 丢弃。
+
+    W292：证据可能是抓到 2000 字正文（`evidence=fulltext`）或退回的摘要
+    （`evidence=snippet`）；quote 只存 ≤200 字片段与来源 URL，正文本身不进证据行。
+    """
+    evidence = evidence or {}
     by_url = {c.url: c for c in candidates}
     verified: list[dict[str, Any]] = []
     for hit in result.candidates:
@@ -691,6 +1069,9 @@ def verify_verdicts(result: JudgeResult, candidates: list[Candidate]) -> list[di
         )
         if cand is None:
             continue
+        item = evidence.get(cand.url) or {}
+        kind = str(item.get("evidence") or EVIDENCE_SNIPPET)
+        haystack = str(item.get("text") or cand.excerpt or "")
         valid: list[str] = []
         quotes: list[dict[str, str]] = []
         for ev in hit.evidence:
@@ -698,17 +1079,69 @@ def verify_verdicts(result: JudgeResult, candidates: list[Candidate]) -> list[di
             quote = str(ev.quote or "").strip()
             if code not in ELEMENT_CODES or not quote or len(quote) < 4:
                 continue
-            if _norm_quote(quote) not in _norm_quote(cand.excerpt):
+            if _norm_quote(quote) not in _norm_quote(haystack):
                 continue
             if code not in valid:
                 valid.append(code)
-            quotes.append({"element": code, "quote": quote[:160]})
+            quotes.append({"element": code, "quote": quote[:QUOTE_MAX_CHARS]})
         verified.append({
             "url": cand.url, "title": cand.title, "platform": cand.platform,
             "matched_elements": valid, "evidence": quotes,
+            "evidence_source": kind,
             "risk": str(hit.risk or "").lower(), "reason": str(hit.reason or "")[:200],
         })
     return verified
+
+
+@dataclass
+class JudgeOutcome:
+    """一次判定的完整结果（含证据构成统计，供证据行与报告核账）。"""
+
+    verified: list[dict[str, Any]] = field(default_factory=list)
+    judge_ok: bool = True
+    inconsistent: bool = False
+    error: str = ""
+    fetch_stats: dict[str, int] = field(default_factory=dict)
+    wants: list[Candidate] = field(default_factory=list)
+
+
+async def _run_judge(
+    elements: OriginalityElements, usable: list[Candidate], *,
+    llm: Any | None = None, model: str = "", fetch_fulltext: bool = True,
+    fetcher: Callable[[list[str]], Any] | None = None,
+) -> JudgeOutcome:
+    """路由候选 ->（可选）抓正文 -> 连判两次 + 逐字校验。
+
+    W292：判定器只在意「证据够不够引用」。抓正文失败不降级整体结论，只把该候选退回
+    ≤300 字摘要；结论本身该怎么判还怎么判（不因抓不到而放行）。
+    """
+    wants = _candidates_for_judge(elements, usable)
+    if not wants:
+        return JudgeOutcome(verified=[], fetch_stats={}, wants=[])
+    evidence, stats = await _prepare_evidence(
+        elements, usable, wants, fetch=fetch_fulltext, fetcher=fetcher,
+    )
+    if llm is None:
+        try:
+            llm = get_llm()
+        except Exception as e:  # noqa: BLE001
+            return JudgeOutcome(verified=[], judge_ok=False,
+                                error=f"no_llm:{type(e).__name__}",
+                                fetch_stats=stats, wants=wants)
+    try:
+        first = await _judge_once(elements, wants, llm, model, evidence=evidence)
+        second = await _judge_once(elements, wants, llm, model, evidence=evidence)
+        v1 = verify_verdicts(first, wants, evidence)
+        v2 = verify_verdicts(second, wants, evidence)
+    except Exception as e:  # noqa: BLE001
+        return JudgeOutcome(verified=[], judge_ok=False,
+                            error=f"judge_failed:{type(e).__name__}",
+                            fetch_stats=stats, wants=wants)
+    result = JudgeOutcome(verified=v1, fetch_stats=stats, wants=wants)
+    if _verdict_signature(v1) != _verdict_signature(v2):
+        result.inconsistent = True
+        result.error = "judge_inconsistent"
+    return result
 
 
 def _verdict_signature(rows: list[dict[str, Any]]) -> tuple:
@@ -983,16 +1416,61 @@ async def _library_elements_hits(s, item: Any, elements: OriginalityElements) ->
     return out
 
 
+def _unknown_reason(usable_count: int, queries: list[dict], *,
+                    planned: int = QUERY_COUNT, no_tool_calls: int = 0) -> str:
+    """W288：把 unknown 的成因写进证据 error，便于界面与排查。
+
+    格式 `insufficient_candidates:<可用候选数>/<检索返回的结果总数>`；后面附带
+    零召回查询数（这次生产事故里 5/6 条查询召回 0，一眼能看出问题）。查询计划
+    条数不足时另记 `query_plan_incomplete`。正常 unknown（检索/判定异常）由
+    sr.errors / judge_err 自己带原因，这里只补「候选不足」这一类空错误。
+    """
+    parts: list[str] = []
+    if usable_count < MIN_USABLE_CANDIDATES:
+        total = sum(int(q.get("result_count") or 0) for q in queries)
+        ok_rows = [q for q in queries if q.get("ok")]
+        zero = sum(1 for q in ok_rows if int(q.get("result_count") or 0) == 0)
+        parts.append(f"insufficient_candidates:{usable_count}/{total}")
+        if queries:
+            parts.append(f"zero_result_queries={zero}/{len(queries)}")
+            # W289：与 zero_result 区分开——这些查询连 web_search 都没发起
+            if no_tool_calls:
+                parts.append(f"search_not_triggered={no_tool_calls}/{len(queries)}")
+    if planned < QUERY_COUNT:
+        parts.append(f"query_plan_incomplete:{planned}/{QUERY_COUNT}")
+    return ";".join(parts)
+
+
+def candidates_from_check(check: Any) -> int:
+    """该证据对应的「可用外部候选数」（库内命中不算外部候选）。"""
+    try:
+        hits = json.loads(str(getattr(check, "hits_json", "") or "[]"))
+    except (TypeError, ValueError):
+        return 0
+    if not isinstance(hits, list):
+        return 0
+    return sum(
+        1 for h in hits
+        if isinstance(h, dict) and str(h.get("source") or "") != "library"
+    )
+
+
 async def check_item_originality(
     s, item: Any, *, gate_scope: str = "item", force: bool = False,
+    refresh: bool = False,
     llm: Any | None = None, searcher: Callable[..., Any] | None = None,
     model: str = "", now: datetime | None = None,
     floor_status: str = "", floor_check_id: int | None = None,
+    fetch_fulltext: bool = True,
+    fetcher: Callable[[list[str]], Any] | None = None,
 ):
     """跑一次原创闸门：复用 -> 库内 -> 外部检索 -> LLM 判定 -> 证据落库。
 
     W272 `floor_status`：本次结论不得低于该状态（人工结论 / 同要素既有结论），
     低于时只写 is_current=0 的追溯证据，有效状态与返回的 check 保持下限那条。
+
+    W288 `refresh`：显式重查时跳过复用，强制走一次完整检查（含外部检索）。
+    仅供用户主动触发的重查入口使用；建项目闸门与自动检查一律走复用。
     """
     t0 = time.monotonic()
     elements, extract_err = await extract_elements(item, llm=llm, model=model)
@@ -1002,7 +1480,12 @@ async def check_item_originality(
     # 复用它，避免同一条目一天内被查两次。`force` 只保留 API 兼容语义（原来它顺带
     # 表示「强制重查」，该行为随本单收掉；结论过期/要素变化/换模板仍会重跑）。
     current = await latest_check(s, int(item.id))
-    if check_reusable(current, hash_value, now=now):
+    if refresh:
+        logger.info(
+            "[inspiration] originality_reuse_skipped_refresh item=%s check_id=%s "
+            "scope=%s", int(item.id), int(getattr(current, "id", 0) or 0), gate_scope,
+        )
+    if not refresh and check_reusable(current, hash_value, now=now):
         # W272：复用也不能复用出「比人工结论更弱」的状态
         if not floor_status or status_severity(current.status) >= status_severity(
             floor_status
@@ -1058,44 +1541,32 @@ async def check_item_originality(
     # 单条查询失败不等于「检索不可用」：只要凑够 3 条可用候选就继续判定，
     # 否则任何一个 403/超时都会把整次检查打成 unknown。可用候选不足由判定表兜底。
     usable = sr.usable
-    search_ok = len(usable) >= MIN_USABLE_CANDIDATES and len(queries) == QUERY_COUNT
-    # 只把「≥2 要素词面重合」或标题 ≥0.85 的候选交给 LLM
-    wants: list[Candidate] = []
-    for cand in usable:
-        if _candidate_overlap(elements, cand) >= REVIEW_ELEMENT_COUNT:
-            wants.append(cand)
-        elif title_similarity(elements.title_core, cand.title) >= TITLE_RATIO:
-            wants.append(cand)
-    judge_ok = True
-    inconsistent = False
-    verified: list[dict[str, Any]] = []
-    judge_err = ""
-    if wants:
-        if llm is None:
-            try:
-                llm = get_llm()
-            except Exception as e:  # noqa: BLE001
-                llm = None
-                judge_err = f"no_llm:{type(e).__name__}"
-        if llm is None:
-            judge_ok = False
-        else:
-            try:
-                first = await _judge_once(elements, wants, llm, model)
-                second = await _judge_once(elements, wants, llm, model)
-                v1 = verify_verdicts(first, wants)
-                v2 = verify_verdicts(second, wants)
-                if _verdict_signature(v1) != _verdict_signature(v2):
-                    # W250：两次不一致不直接判死，降 review（人工确认）
-                    inconsistent = True
-                    judge_err = "judge_inconsistent"
-                verified = v1
-            except Exception as e:  # noqa: BLE001
-                judge_ok = False
-                judge_err = f"judge_failed:{type(e).__name__}"
+    # W289：把「0 次工具调用」也算检索失败。旧口径只看可用候选数，5 条查询根本没
+    # 搜、靠剩 1 条凑够 3 个候选时仍判 search_ok=True，等于在空检索上判 passed。
+    search_ok = (
+        len(usable) >= MIN_USABLE_CANDIDATES
+        and len(queries) == QUERY_COUNT
+        and sr.no_tool_calls == 0
+    )
+    # 送判路由 +（W292）正文补强：标题命中或排名前 2 的候选抓 2000 字正文，
+    # 其余用 ≤300 字摘要；两次判定仍按原口径校验逐字 quote。
+    outcome = await _run_judge(
+        elements, usable, llm=llm, model=model,
+        fetch_fulltext=fetch_fulltext, fetcher=fetcher,
+    )
+    judge_ok = outcome.judge_ok
+    inconsistent = outcome.inconsistent
+    verified = outcome.verified
+    judge_err = outcome.error
     status, risk, score = decide_status(
         verified, judge_ok=judge_ok, candidate_count=len(usable),
         search_ok=search_ok, inconsistent=inconsistent,
+    )
+    # W288：unknown 必须能看出原因（此前候选不足时 error 为空，界面/日志无从判断）。
+    unknown_note = (
+        _unknown_reason(len(usable), sr.queries, planned=len(queries),
+                        no_tool_calls=sr.no_tool_calls)
+        if status == "unknown" else ""
     )
     hits = [c.to_public() for c in usable]
     for row in verified:
@@ -1104,6 +1575,7 @@ async def check_item_originality(
                 hit.update({
                     "matched_elements": row["matched_elements"],
                     "evidence": row["evidence"],
+                    "evidence_source": row.get("evidence_source", EVIDENCE_SNIPPET),
                     "risk": row["risk"], "reason": row["reason"],
                 })
                 break
@@ -1111,7 +1583,11 @@ async def check_item_originality(
         s, item, gate_scope=gate_scope, status=status, risk=risk, score=score,
         elements=elements, hash_value=hash_value, queries=sr.queries, hits=hits,
         model=model, latency_ms=int((time.monotonic() - t0) * 1000),
-        error="；".join(sr.errors + ([judge_err] if judge_err else []))[:1000],
+        error="；".join(
+            ([unknown_note] if unknown_note else [])
+            + sr.errors + ([judge_err] if judge_err else [])
+            + ([_fetch_note(outcome.fetch_stats)] if outcome.fetch_stats else [])
+        )[:1000],
         floor_status=floor_status, floor_check_id=floor_check_id,
     )
 

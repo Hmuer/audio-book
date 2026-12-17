@@ -3,7 +3,7 @@
 // tests/drama-status.test.mjs 内联同一份映射做回归（与 inspiration 模块同做法）。
 import type { DramaEpisode, DramaStage } from './api';
 
-export type Tone = 'cold' | 'ok' | 'warn' | 'muted' | 'bad' | 'synth';
+export type Tone = 'cold' | 'ok' | 'warn' | 'muted' | 'bad' | 'synth' | 'neutral' | 'idle';
 
 /** tone → chip 的背景/前景（全部来自 CSS token，禁止 hex） */
 export function toneChipStyle(tone: Tone): { background: string; color: string } {
@@ -12,6 +12,10 @@ export function toneChipStyle(tone: Tone): { background: string; color: string }
   if (tone === 'warn') return { background: 'rgba(var(--status-warn-bg),0.14)', color: 'rgb(var(--status-warn-fg))' };
   if (tone === 'bad') return { background: 'rgba(var(--status-error-bg),0.12)', color: 'rgb(var(--status-error-fg))' };
   if (tone === 'synth') return { background: 'rgba(var(--status-synth-bg),0.14)', color: 'rgb(var(--status-synth-fg))' };
+  // R13：中性灰蓝（passed 用）——不能给「安全」的绿色；与 muted / idle 都不同
+  if (tone === 'neutral') return { background: 'rgba(var(--ink-400),0.35)', color: 'rgb(var(--ink-700))' };
+  // R13：更暗的灰（unchecked 用）——「还没查」比「查过但没查完」更弱
+  if (tone === 'idle') return { background: 'rgba(var(--ink-500),0.06)', color: 'rgb(var(--ink-500))' };
   return { background: 'rgba(var(--status-muted-bg),0.12)', color: 'rgb(var(--status-muted-fg))' };
 }
 
@@ -1652,21 +1656,31 @@ export function defaultCandidateId(items: ShotCandidate[]): number | null {
 
 /**
  * originality_status 合法值：unchecked / passed / review / blocked / unknown。
- * 没有 high 这个值——high 结论落成 blocked。unknown 与 unchecked 必须可辨，都不能显示成「通过」。
+ * 没有 high 这个值——high 结论落成 blocked。
+ *
+ * R13 语义修正：`passed` 只是「机器在检索结果里没找到重合证据」，**不是**「确认原创 / 安全」。
+ * 后端回放：15 条已知照搬里 11 条会被判成 passed。所以：
+ * - 文案是「未发现重合」，不是「通过」；
+ * - 不用绿色（绿色 = 安全信号，这里给不了这个保证），用中性灰蓝 `neutral`；
+ * - 必须带 tooltip 说明机器只比对了检索结果。
+ * 五种状态的文案与颜色两两不同（unknown=muted 灰、unchecked=idle 更暗的灰）。
  */
 export const ORIGINALITY_META: Record<string, { label: string; tone: Tone }> = {
   blocked: { label: '原创风险', tone: 'bad' },
   review: { label: '需人工确认', tone: 'warn' },
   unknown: { label: '未完成检查', tone: 'muted' },
-  unchecked: { label: '未检查', tone: 'muted' },
-  passed: { label: '通过', tone: 'ok' },
+  unchecked: { label: '未检查', tone: 'idle' },
+  passed: { label: '未发现重合', tone: 'neutral' },
 };
+
+/** passed 徽标的 tooltip：机器只比对了检索结果，不能当原创证明 */
+export const PASSED_TOOLTIP = '机器仅在检索结果中比对，未发现重合不代表内容原创；正式使用前建议人工确认。';
 
 export function originalityMeta(status: unknown): { label: string; tone: Tone; known: boolean } {
   const key = String(status ?? '').trim();
   const hit = ORIGINALITY_META[key];
   if (hit) return { ...hit, known: true };
-  // 未知取值：原样显示并标注，不臆测成「通过」
+  // 未知取值：原样显示并标注，不臆测成「未发现重合」
   return { label: key ? `${key}（unknown）` : '未知', tone: 'muted', known: false };
 }
 
@@ -1761,6 +1775,22 @@ export function parseOriginalityDetail(raw: any): OriginalityDetail {
   };
 }
 
+/**
+ * R13：风险抽屉里的覆盖范围说明 —— 本次检查覆盖了什么、没覆盖什么。
+ * 只说后端给得出的：检索式条数、命中 URL 数、hits 里的判定依据（`basis`，后端目前不返回 → 显示「未提供」）。
+ */
+export function originalityCoverage(d: OriginalityDetail): string {
+  const basis = Array.from(new Set(
+    (d.hits || []).map(h => String(h?.basis || '').trim()).filter(Boolean),
+  ));
+  const parts = [
+    `检索 ${d.queries.length} 次`,
+    `比对 ${d.hits.length} 个 URL`,
+    `判定依据 ${basis.length ? basis.join(' / ') : '未提供'}`,
+  ];
+  return `覆盖范围：${parts.join(' · ')}。未覆盖：检索库之外的内容。`;
+}
+
 /* ---------- W254 R1：创建门禁 / 命中要素与检索式格式化 / 徽标不换行 ---------- */
 
 /**
@@ -1844,7 +1874,7 @@ export function createGate(status: unknown): { disabled: boolean; tip: string } 
   // unchecked = 没查过，不是有问题：闸门只在建项目那一刻跑，点创建时当场查。
   // 每天新生成的灵感必然是 unchecked，禁掉等于主线堵死，所以放开并说明后果。
   if (key === 'unchecked') {
-    return { disabled: false, tip: '首次创建时会自动做原创检查，未通过将被拦截' };
+    return { disabled: false, tip: '首次创建时会自动做原创检查，发现风险将被拦截' };
   }
   if (key === 'blocked') return { disabled: true, tip: '项目已因原创风险阻止创建' };
   if (key === 'unknown') return { disabled: true, tip: '原创检查未能完成，请先重跑检查' };
@@ -1872,6 +1902,62 @@ export function createActionClass(created: boolean, compact: boolean): string {
 export const SCORE_MODEL_NOTE = '以上为模型判断，非统计口径';
 /** 供给缺口说明：真正的供给量统计尚未上线 */
 export const SCORE_GAP_TIP = '当前是模型估计，真正的供给量统计尚未上线。';
+
+/* ---------- W290：unknown / unchecked 显式重查（重新检查入口） ---------- */
+
+/**
+ * 只有 unknown / unchecked 可以重查；blocked / review 走人工确认那条路，不显示入口。
+ * 后端 `POST /api/inspirations/{id}/originality/recheck` 也是这个口径（其余一律 409）。
+ */
+export function canRecheck(status: unknown): boolean {
+  const key = String(status ?? '').trim();
+  return key === 'unknown' || key === 'unchecked';
+}
+
+export const RECHECK_BUTTON_TEXT = '重新检查';
+export const RECHECK_RUNNING_TEXT = '检查中…';
+export const RECHECK_FAILED_TEXT = '检查失败，请重试';
+/**
+ * W291：客户端超时提示。不能说「失败」——后端可能真的跑完并落库了；
+ * 也不自动重试（避免重复触发检索、重复烧钱），用户再点会如实拿到 409 IN_PROGRESS 或 429。
+ */
+export const RECHECK_TIMEOUT_TEXT = '检查超时，可能仍在后台运行，稍后可刷新查看结果';
+/** unknown 抽屉里的白话解释（error 原文照常显示，不许藏） */
+export const RECHECK_UNKNOWN_HINT = '检索结果不足，无法判断，可重新检查';
+
+/** 409 的 code → 中文（就地提示，不弹窗） */
+export function recheckErrorText(body: any): { hit: boolean; code: string; text: string } {
+  const nested = (body?.detail && typeof body.detail === 'object') ? body.detail : null;
+  const code = String(nested?.code || body?.code || '');
+  const reason = String(nested?.reason || '');
+  if (code === 'ORIGINALITY_RECHECK_NOT_ALLOWED') {
+    return {
+      hit: true, code,
+      text: reason === 'manual_evidence' ? '该条目已有人工原创结论，机器不能覆盖' : '当前结论不允许重新检查',
+    };
+  }
+  if (code === 'ORIGINALITY_RECHECK_IN_PROGRESS') {
+    return { hit: true, code, text: '检查正在进行中，请稍候' };
+  }
+  if (code === 'ITEM_DUPLICATE') {
+    return { hit: true, code, text: '这是重复条目，请到原条目上检查' };
+  }
+  return { hit: false, code, text: '' };
+}
+
+/** 429 的等待秒数：优先读 `Retry-After` 头（api 层已解析成 retryAfter），其次错误体里的 retry_after_seconds */
+export function recheckRetrySeconds(err: { retryAfter?: number | null; body?: any } | null | undefined): number | null {
+  const h = Number(err?.retryAfter);
+  if (Number.isFinite(h) && h > 0) return Math.ceil(h);
+  const b = Number(err?.body?.detail?.retry_after_seconds ?? err?.body?.retry_after_seconds);
+  if (Number.isFinite(b) && b > 0) return Math.ceil(b);
+  return null;
+}
+
+/** 429 提示：必须把秒数读出来 */
+export function recheckRetryText(seconds: number): string {
+  return `请 ${Math.max(1, Math.ceil(Number(seconds) || 0))} 秒后再试`;
+}
 
 /* ---------- W266：review 人工确认（原位确认区 + 必填理由） ---------- */
 

@@ -8,7 +8,7 @@ import {
   INSPIRATION_STATUS, RUN_STATUS, STAGE_LABEL,
   sourceTypeLabel, stageLabel, toneChipStyle, triggerLabel,
 } from '@/lib/inspiration';
-import { originalityChipClass, originalityMeta, toneChipStyle as dramaTone } from '@/lib/drama';
+import { PASSED_TOOLTIP, originalityChipClass, originalityMeta, toneChipStyle as dramaTone } from '@/lib/drama';
 import { NOVEL_GENRES } from '@/lib/novelGenres';
 
 /* ============================================================
@@ -451,13 +451,28 @@ function LibraryTab({ reloadSignal, push, onGenerate, canGenerate }: {
                           <div className="flex items-center gap-1.5 flex-wrap">
                             <StatusChip status={it.status} />
                             {(() => {
-                              const m = originalityMeta((it as any).originality_status);
+                              const st0 = String((it as any).originality_status || 'unchecked');
+                              const m = originalityMeta(st0);
                               const st = dramaTone(m.tone as any);
-                              return (
+                              const isPassed = st0 === 'passed';
+                              const chip = (
                                 <span className={originalityChipClass()}
-                                  style={{ background: st.background, color: st.color }}>
+                                  style={{ background: st.background, color: st.color }}
+                                  aria-label={isPassed ? `${m.label}：${PASSED_TOOLTIP}` : undefined}>
                                   <span className="badge-dot" style={{ backgroundColor: st.color }} />
                                   {m.label}
+                                </span>
+                              );
+                              if (!isPassed) return chip;
+                              // R13：passed 只是「机器没找到重合」，悬停 / 聚焦时展开说明
+                              return (
+                                <span className="relative inline-flex group">
+                                  {chip}
+                                  <span role="tooltip"
+                                    className="pointer-events-none absolute right-0 top-full z-50 mt-1.5 hidden w-[260px] group-hover:block has-[:focus-visible]:block rounded-lg px-2.5 py-2 text-[11px] leading-4 whitespace-normal"
+                                    style={{ background: 'rgb(var(--ink-100))', border: '1px solid rgb(var(--ink-300))', color: 'rgb(var(--ink-600))' }}>
+                                    {PASSED_TOOLTIP}
+                                  </span>
                                 </span>
                               );
                             })()}

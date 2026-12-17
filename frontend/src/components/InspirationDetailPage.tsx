@@ -1,6 +1,6 @@
 'use client';
 
-import { useCallback, useEffect, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { api, errToLog, InspirationCreateValidationError } from '@/lib/api';
 import { formatDateTime } from '@/lib/time';
@@ -10,13 +10,14 @@ import {
 } from '@/lib/inspiration';
 import { NOVEL_GENRES, subsOf } from '@/lib/novelGenres';
 import {
-  FORCE_REASON_MAX, NO_QUERIES_TEXT, PROJECT_CREATE_FAILED_TEXT, REVIEW_CONFIRM_DESC,
-  REVIEW_CONFIRM_TITLE, REVIEW_REASON_PLACEHOLDER, SCORE_GAP_TIP, SCORE_MODEL_NOTE,
-  createActionClass, createGate, describeCreation, duplicateLabel, forceReasonCheck,
+  FORCE_REASON_MAX, NO_QUERIES_TEXT, PASSED_TOOLTIP, PROJECT_CREATE_FAILED_TEXT, RECHECK_BUTTON_TEXT,
+  RECHECK_FAILED_TEXT, RECHECK_RUNNING_TEXT, RECHECK_TIMEOUT_TEXT, RECHECK_UNKNOWN_HINT,
+  REVIEW_CONFIRM_DESC, REVIEW_CONFIRM_TITLE, REVIEW_REASON_PLACEHOLDER, SCORE_GAP_TIP, SCORE_MODEL_NOTE,
+  canRecheck, createActionClass, createGate, describeCreation, duplicateLabel, forceReasonCheck,
   forceReasonErrorText, formatElements, formatQueries, gateSyncNotice, originalityChipClass,
-  originalityMeta, parseCreateFailure, parseOriginalityDetail, parseOriginalityError,
-  reasonHintState, shouldSyncAfterGate, showsReviewConfirm, stashCreationResult,
-  toneChipStyle as dramaTone,
+  originalityCoverage, originalityMeta, parseCreateFailure, parseOriginalityDetail, parseOriginalityError,
+  reasonHintState, recheckErrorText, recheckRetrySeconds, recheckRetryText, shouldSyncAfterGate,
+  showsReviewConfirm, stashCreationResult, toneChipStyle as dramaTone,
 } from '@/lib/drama';
 import CreateNovelDialog from '@/components/CreateNovelDialog';
 
@@ -238,6 +239,10 @@ export default function InspirationDetailPage({ id }: { id: string }) {
   const [forceReason, setForceReason] = useState('');
   // R5：用户「碰过」理由（点过一次提交 / 失焦且为空）之后，空理由才由灰色提示转红
   const [reasonTouched, setReasonTouched] = useState(false);
+  // W290：unknown / unchecked 的「重新检查」（检查要 50–90 秒，必须让用户看到在跑）
+  const [rechecking, setRechecking] = useState(false);
+  const [recheckMsg, setRecheckMsg] = useState<{ kind: 'error' | 'warn' | 'ok'; text: string } | null>(null);
+  const [retryLeft, setRetryLeft] = useState(0);   // 429 倒计时：归零前按钮保持禁用
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   // 一键创建 422 + missing_fields → 「补全后创建」弹窗（复用 CreateNovelDialog）
   const [prefill, setPrefill] = useState<null | { missingFields: string[]; message: string }>(null);
@@ -291,6 +296,62 @@ export default function InspirationDetailPage({ id }: { id: string }) {
       return { ok: false, status: bodyStatus };
     }
   }, [id]);
+
+  /* -------- W290：重新检查（只对 unknown / unchecked） -------- */
+  // 429 倒计时：每秒减一，归零后按钮恢复可点
+  useEffect(() => {
+    if (retryLeft <= 0) return;
+    const t = setTimeout(() => setRetryLeft(s => Math.max(0, s - 1)), 1000);
+    return () => clearTimeout(t);
+  }, [retryLeft]);
+
+  // W291：路由离开 / 卸载时取消在途重查，并且之后不再 setState
+  const recheckAbortRef = useRef<AbortController | null>(null);
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => { mountedRef.current = false; recheckAbortRef.current?.abort(); };
+  }, [id]);
+
+  const doRecheck = useCallback(async () => {
+    if (rechecking || retryLeft > 0) return;
+    setRechecking(true); setRecheckMsg(null);
+    const ctl = new AbortController();
+    recheckAbortRef.current = ctl;
+    try {
+      // 150 秒超时由 api 层兜底；这里只管取消
+      const r = await api.inspirationRecheck(id, { signal: ctl.signal });
+      const st = String((r as any)?.originality_status || '');
+      if (!mountedRef.current) return;
+      // 就地刷新：先用响应里的状态换徽标与门禁，再静默重拉详情换抽屉内容（不整页刷新）
+      if (st) setD(prev => (prev ? { ...prev, originality_status: st } : prev));
+      try {
+        const item = await api.inspirationGet(id);
+        if (mountedRef.current) setD(item);
+      } catch { /* 详情拉不到就保留响应里的状态 */ }
+      if (!mountedRef.current) return;
+      notifyInspirationRefreshed();
+      setRecheckMsg({ kind: 'ok', text: `检查完成，结论：${originalityMeta(st).label}` });
+    } catch (e) {
+      // 取消（卸载 / 路由离开）：静默，不提示、不 setState
+      if ((e as any)?.aborted || !mountedRef.current) return;
+      if (Number((e as any)?.status) === 429) {
+        // 读 Retry-After 的秒数：按钮在这段时间内保持禁用并倒计时
+        const sec = recheckRetrySeconds(e as any) ?? 60;
+        setRetryLeft(sec);
+        setRecheckMsg({ kind: 'warn', text: recheckRetryText(sec) });
+      } else if ((e as any)?.timeout) {
+        // W291：超时不说「失败」（后端可能真的跑完并落库了），也不自动重试
+        setRecheckMsg({ kind: 'warn', text: RECHECK_TIMEOUT_TEXT });
+      } else {
+        const t = recheckErrorText((e as any)?.body);
+        setRecheckMsg({ kind: 'error', text: t.hit ? t.text : RECHECK_FAILED_TEXT });
+      }
+    } finally {
+      if (recheckAbortRef.current === ctl) recheckAbortRef.current = null;
+      if (mountedRef.current) setRechecking(false);
+    }
+  }, [id, rechecking, retryLeft]);
 
   /* -------- 一键创建（§5.4）：小说 / 漫剧两个独立入口 -------- */
   const doCreate = useCallback(async (target: 'novel' | 'drama', forceReason?: string) => {
@@ -447,6 +508,10 @@ export default function InspirationDetailPage({ id }: { id: string }) {
   // 原创徽标必须用 drama 的 toneChipStyle（它才有 bad → 红）；本文件其它 chip 仍用 inspiration 的那个。
   // 混用会让 blocked 徽标渲染成灰色（真实数据截图查出来的缺陷，见 verify/w254 报告 R7）。
   const oStyle = dramaTone(oMeta.tone as any);
+  // W290：只有 unknown / unchecked 给「重新检查」入口；blocked / review 走人工确认那条路
+  const showRecheck = canRecheck(originalityStatus);
+  // R13：passed = 机器没找到重合 ≠ 原创，给 tooltip
+  const isPassed = originalityStatus === 'passed';
   const oDetail = parseOriginalityDetail((d as any)?.originality);
   // 检索式按「格式化后还剩几行」判断：有原始数据但全是空条目时也算没有，不能渲染一个空区块
   const queryLines = formatQueries(oDetail.queries);
@@ -575,31 +640,67 @@ export default function InspirationDetailPage({ id }: { id: string }) {
     <div className="space-y-5 pb-16 lg:pb-0">
       {view}
 
-      {/* 原创风险徽标（点击展开详情）+ 重复标记 */}
+      {/* 原创风险徽标（点击展开详情）+ 重新检查（仅 unknown / unchecked）+ 重复标记 */}
       <div className="flex items-center gap-2 flex-wrap">
-        <button type="button" className={originalityChipClass()} style={{ background: oStyle.background, color: oStyle.color }}
-          aria-expanded={riskOpen} onClick={() => setRiskOpen(v => !v)}
-          title="查看原创风险详情">
-          <span className="badge-dot" style={{ backgroundColor: oStyle.color }} />
-          {oMeta.label}
-        </button>
+        <span className="relative inline-flex group">
+          <button type="button" className={originalityChipClass()} style={{ background: oStyle.background, color: oStyle.color }}
+            aria-expanded={riskOpen} onClick={() => setRiskOpen(v => !v)}
+            title={isPassed ? undefined : '查看原创风险详情'}
+            aria-label={isPassed ? `${oMeta.label}：${PASSED_TOOLTIP}` : undefined}>
+            <span className="badge-dot" style={{ backgroundColor: oStyle.color }} />
+            {oMeta.label}
+          </button>
+          {/* R13：passed 只是「机器没找到重合」，悬停 / 聚焦时展开说明（不能当原创证明） */}
+          {isPassed && (
+            <span role="tooltip"
+              className="pointer-events-none absolute left-0 top-full z-50 mt-1.5 hidden w-[260px] group-hover:block has-[:focus-visible]:block rounded-lg px-2.5 py-2 text-[11px] leading-4 whitespace-normal"
+              style={{ background: 'rgb(var(--ink-100))', border: '1px solid rgb(var(--ink-300))', color: 'rgb(var(--ink-600))' }}>
+              {PASSED_TOOLTIP}
+            </span>
+          )}
+        </span>
+        {showRecheck && (
+          // 次按钮样式（不与两个创建按钮抢视觉）；不换行、不挤压徽标
+          <button type="button" className="btn-ghost !py-1 !px-2 text-[11px] whitespace-nowrap shrink-0"
+            disabled={rechecking || retryLeft > 0}
+            title={rechecking ? '正在重新检查原创风险（可能要 50–90 秒）' : (retryLeft > 0 ? recheckRetryText(retryLeft) : '重新跑一次原创检查')}
+            onClick={doRecheck}>
+            {rechecking ? RECHECK_RUNNING_TEXT : (retryLeft > 0 ? recheckRetryText(retryLeft) : RECHECK_BUTTON_TEXT)}
+          </button>
+        )}
         {dupLabel && <span className="chip-soft chip !py-0.5">{dupLabel}</span>}
         <span className="text-[11px] text-ink-500">{riskOpen ? '收起详情' : '查看详情'}</span>
       </div>
+      {/* 重新检查的就地提示：单独一行，不挤徽标 */}
+      {recheckMsg && (
+        <div className="text-[11px]"
+          style={{ color: recheckMsg.kind === 'error' ? 'rgb(var(--status-error-fg))' : (recheckMsg.kind === 'warn' ? 'rgb(var(--status-warn-fg))' : 'rgb(var(--ink-500))') }}
+          role={recheckMsg.kind === 'error' ? 'alert' : undefined}>{recheckMsg.text}</div>
+      )}
 
       {riskOpen && (
         <div className="glass-panel p-4 space-y-2.5">
           <div className="text-[12.5px] font-semibold text-white">原创风险详情</div>
           <div className="flex items-center gap-3 flex-wrap text-[11px] text-ink-500">
-            <span>判定：{oDetail.status || originalityStatus}</span>
+            <span>判定：{originalityMeta(oDetail.status || originalityStatus).label}</span>
             {oDetail.riskLevel && <span>风险等级：{oDetail.riskLevel}</span>}
             {oDetail.score && <span>分数：{oDetail.score}</span>}
             <span>抓取时间：{oDetail.checkedAt ? formatDateTime(oDetail.checkedAt) : '—'}</span>
             <span>模型：{oDetail.model || '—'}</span>
             <span>模板版本：{oDetail.promptVersion || '—'}</span>
           </div>
+          {/* R13：本次检查覆盖了什么、没覆盖什么 */}
+          {oDetail.present && (
+            <div className="text-[11px] text-ink-500">{originalityCoverage(oDetail)}</div>
+          )}
+          {/* 失败原因原样显示（不许藏）；unknown 再补一句白话 */}
           {oDetail.error && (
-            <div className="text-[11.5px]" style={{ color: 'rgb(var(--status-error-fg))' }}>{oDetail.error}</div>
+            <div className="space-y-1">
+              <div className="text-[11.5px] break-words" style={{ color: 'rgb(var(--status-error-fg))' }}>失败原因：{oDetail.error}</div>
+              {originalityStatus === 'unknown' && (
+                <div className="text-[11.5px] text-ink-500">{RECHECK_UNKNOWN_HINT}</div>
+              )}
+            </div>
           )}
           {!oDetail.hasEvidence ? (
             <div className="text-[12px] text-ink-500">未执行外部检索</div>

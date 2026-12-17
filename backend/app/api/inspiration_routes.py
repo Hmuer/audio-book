@@ -337,6 +337,17 @@ def _run_public(r: InspirationRun) -> dict:
 # =====================================================================
 
 ORIGINALITY_FORCE_REASON_MAX = 200
+#: W288：同一条目两次显式重查的最小间隔（秒），防连点打爆外部检索
+ORIGINALITY_RECHECK_MIN_INTERVAL_SECONDS = 60.0
+#: 进程内重查登记（单 worker 部署够用；多 worker 下只能挡住本进程的并发）
+_recheck_inflight: set[int] = set()
+_recheck_last_at: dict[int, float] = {}
+
+
+def reset_recheck_state() -> None:
+    """测试用：清空重查限流/并发登记。"""
+    _recheck_inflight.clear()
+    _recheck_last_at.clear()
 
 
 def _validated_force_reason(req: CreateReq) -> str:
@@ -939,6 +950,99 @@ async def reject_item(item_id: int, user: User = Depends(get_current_user)):
         item.status = "rejected"
         await s.commit()
         return {"status": "rejected"}
+
+
+@router.post("/{item_id}/originality/recheck")
+async def recheck_originality(item_id: int, user: User = Depends(get_current_user)):
+    """W288：对 `unknown` / `unchecked` 的条目显式重查原创（含外部检索）。
+
+    存在的理由：自动检查失败会落 `unknown`，而闸门复用结论 24 小时，导致条目在
+    窗口内既建不了项目也不会自动重查。本接口是用户主动触发的合法重查，不是绕过
+    闸门的手段：
+
+    - 只允许有效结论为 unknown/unchecked 的条目；blocked/review 一律 409
+      （review 走建项目 force，blocked 只能人工改判）；
+    - 有人工证据的条目一律 409（人工优先，机器不许覆盖）；
+    - 同一进程内同一条目并发重查 409；两次重查间隔 60 秒，过密 429。
+    """
+    factory = get_session_factory()
+    async with factory() as s:
+        item = await _get_item_checked(s, item_id, user, writable=True)
+        if item.duplicate_of_id:
+            raise HTTPException(409, detail={
+                "detail": f"该灵感是重复条目，请使用 canonical 条目 {item.duplicate_of_id}",
+                "code": "ITEM_DUPLICATE", "item_id": item.id,
+                "duplicate_of_id": item.duplicate_of_id,
+            })
+        manual = await originality_mod.latest_manual_check(s, item.id)
+        if manual is not None:
+            raise HTTPException(409, detail={
+                "detail": "该灵感已有人工原创结论，机器不能覆盖；请走人工复核流程",
+                "code": "ORIGINALITY_RECHECK_NOT_ALLOWED",
+                "reason": "manual_evidence", "item_id": item.id,
+                "check_id": int(getattr(manual, "id", 0) or 0) or None,
+                "originality_status": str(getattr(manual, "status", "") or ""),
+            })
+        current = await originality_mod.latest_check(s, item.id)
+        effective = str(
+            getattr(current, "status", "")
+            or getattr(item, "originality_status", "")
+            or "unchecked"
+        )
+        if effective not in ("unknown", "unchecked"):
+            raise HTTPException(409, detail={
+                "detail": f"当前结论是 {effective}，只有 unknown/unchecked 可以重查",
+                "code": "ORIGINALITY_RECHECK_NOT_ALLOWED",
+                "reason": "status_not_recheckable", "item_id": item.id,
+                "originality_status": effective,
+                "check_id": int(getattr(current, "id", 0) or 0) or None,
+            })
+
+        now_mono = time.monotonic()
+        last = _recheck_last_at.get(item.id)
+        if last is not None and now_mono - last < ORIGINALITY_RECHECK_MIN_INTERVAL_SECONDS:
+            wait = int(ORIGINALITY_RECHECK_MIN_INTERVAL_SECONDS - (now_mono - last)) + 1
+            raise HTTPException(
+                429, headers={"Retry-After": str(wait)},
+                detail={
+                    "detail": f"重查过于频繁，请 {wait} 秒后再试",
+                    "code": "ORIGINALITY_RECHECK_TOO_FREQUENT",
+                    "item_id": item.id, "retry_after_seconds": wait,
+                },
+            )
+        if item.id in _recheck_inflight:
+            raise HTTPException(409, detail={
+                "detail": "该灵感的原创重查正在进行，请等待本次完成",
+                "code": "ORIGINALITY_RECHECK_IN_PROGRESS", "item_id": item.id,
+            })
+
+        _recheck_inflight.add(item.id)
+        try:
+            check = await originality_mod.check_item_originality(
+                s, item, gate_scope="recheck", refresh=True,
+            )
+            # 提交会把 ORM 属性过期，全部在 session 内取完再返回
+            status = str(getattr(check, "status", "") or "")
+            risk = str(getattr(check, "risk_level", "") or "")
+            check_id = int(getattr(check, "id", 0) or 0)
+            elapsed_ms = int(getattr(check, "latency_ms", 0) or 0)
+            candidates = originality_mod.candidates_from_check(check)
+            error = str(getattr(check, "error", "") or "")
+        finally:
+            _recheck_inflight.discard(item.id)
+            _recheck_last_at[item.id] = time.monotonic()
+
+    return {
+        "item_id": item_id,
+        "originality_status": status,
+        "risk_level": risk,
+        "check_id": check_id,
+        "elapsed_ms": elapsed_ms,
+        "candidates": candidates,
+        "error": error,
+        "gate_scope": "recheck",
+        "min_interval_seconds": int(ORIGINALITY_RECHECK_MIN_INTERVAL_SECONDS),
+    }
 
 
 @router.post("/{item_id}/regenerate", status_code=202)

@@ -11,14 +11,28 @@ const ORIGINALITY_META = {
   blocked: { label: '原创风险', tone: 'bad' },
   review: { label: '需人工确认', tone: 'warn' },
   unknown: { label: '未完成检查', tone: 'muted' },
-  unchecked: { label: '未检查', tone: 'muted' },
-  passed: { label: '通过', tone: 'ok' },
+  unchecked: { label: '未检查', tone: 'idle' },
+  passed: { label: '未发现重合', tone: 'neutral' },
 };
 function originalityMeta(status) {
   const key = String(status ?? '').trim();
   const hit = ORIGINALITY_META[key];
   if (hit) return { ...hit, known: true };
   return { label: key ? `${key}（unknown）` : '未知', tone: 'muted', known: false };
+}
+// --- mirror of lib/drama.ts toneChipStyle（只看原创徽标用得到的分支） ---
+function toneChipStyle(tone) {
+  if (tone === 'warn') return { background: 'rgba(var(--status-warn-bg),0.14)', color: 'rgb(var(--status-warn-fg))' };
+  if (tone === 'bad') return { background: 'rgba(var(--status-error-bg),0.12)', color: 'rgb(var(--status-error-fg))' };
+  if (tone === 'neutral') return { background: 'rgba(var(--ink-400),0.35)', color: 'rgb(var(--ink-700))' };
+  if (tone === 'idle') return { background: 'rgba(var(--ink-500),0.06)', color: 'rgb(var(--ink-500))' };
+  return { background: 'rgba(var(--status-muted-bg),0.12)', color: 'rgb(var(--status-muted-fg))' };
+}
+const PASSED_TOOLTIP = '机器仅在检索结果中比对，未发现重合不代表内容原创；正式使用前建议人工确认。';
+function originalityCoverage(d) {
+  const basis = Array.from(new Set((d.hits || []).map(h => String(h?.basis || '').trim()).filter(Boolean)));
+  const parts = [`检索 ${d.queries.length} 次`, `比对 ${d.hits.length} 个 URL`, `判定依据 ${basis.length ? basis.join(' / ') : '未提供'}`];
+  return `覆盖范围：${parts.join(' · ')}。未覆盖：检索库之外的内容。`;
 }
 function canCreateFromOriginality(status) {
   const key = String(status ?? '').trim();
@@ -96,7 +110,7 @@ function formatQueries(queries) {
 function createGate(status) {
   const key = String(status ?? '').trim();
   if (key === 'passed') return { disabled: false, tip: '' };
-  if (key === 'unchecked') return { disabled: false, tip: '首次创建时会自动做原创检查，未通过将被拦截' };
+  if (key === 'unchecked') return { disabled: false, tip: '首次创建时会自动做原创检查，发现风险将被拦截' };
   if (key === 'blocked') return { disabled: true, tip: '项目已因原创风险阻止创建' };
   if (key === 'unknown') return { disabled: true, tip: '原创检查未能完成，请先重跑检查' };
   if (key === 'review') return { disabled: false, tip: '该条目被判为需人工确认原创风险' };
@@ -175,19 +189,19 @@ test('徽标映射：五种状态各有文案与语气', () => {
   deepStrictEqual(originalityMeta('blocked'), { label: '原创风险', tone: 'bad', known: true });
   deepStrictEqual(originalityMeta('review'), { label: '需人工确认', tone: 'warn', known: true });
   deepStrictEqual(originalityMeta('unknown'), { label: '未完成检查', tone: 'muted', known: true });
-  deepStrictEqual(originalityMeta('unchecked'), { label: '未检查', tone: 'muted', known: true });
-  deepStrictEqual(originalityMeta('passed'), { label: '通过', tone: 'ok', known: true });
+  deepStrictEqual(originalityMeta('unchecked'), { label: '未检查', tone: 'idle', known: true });
+  deepStrictEqual(originalityMeta('passed'), { label: '未发现重合', tone: 'neutral', known: true });
 });
 
 // ---------- 2. unknown ≠ passed ----------
-test('unknown 与 unchecked 都不得显示成「通过」，且两者可辨', () => {
+test('unknown 与 unchecked 都不得显示成「未发现重合」，且两者可辨', () => {
   const unknown = originalityMeta('unknown');
   const unchecked = originalityMeta('unchecked');
   const passed = originalityMeta('passed');
-  ok(unknown.label !== '通过' && unchecked.label !== '通过', '都不能是「通过」');
+  ok(unknown.label !== '未发现重合' && unchecked.label !== '未发现重合', '都不能是「未发现重合」');
   ok(unknown.label !== unchecked.label, `两者必须可辨：${unknown.label} / ${unchecked.label}`);
-  strictEqual(passed.label, '通过');
-  // 未知取值不臆测成通过
+  strictEqual(passed.label, '未发现重合');
+  // 未知取值不臆测成「未发现重合」
   const weird = originalityMeta('high');
   strictEqual(weird.known, false);
   ok(weird.label.includes('high') && weird.label.includes('unknown'), weird.label);
@@ -330,7 +344,7 @@ test('R1：徽标类名带 whitespace-nowrap（文字不得换行溢出）', () 
 test('R2：六种取值的门禁结果（unchecked 必须可点）', () => {
   deepStrictEqual(createGate('passed'), { disabled: false, tip: '' });
   deepStrictEqual(createGate('unchecked'), {
-    disabled: false, tip: '首次创建时会自动做原创检查，未通过将被拦截',
+    disabled: false, tip: '首次创建时会自动做原创检查，发现风险将被拦截',
   });
   deepStrictEqual(createGate('blocked'), { disabled: true, tip: '项目已因原创风险阻止创建' });
   deepStrictEqual(createGate('unknown'), { disabled: true, tip: '原创检查未能完成，请先重跑检查' });
@@ -341,11 +355,12 @@ test('R2：六种取值的门禁结果（unchecked 必须可点）', () => {
   strictEqual(createGate(null).disabled, true);
 });
 
-test('R2：unchecked 徽标仍是灰色「未检查」，不是绿色「通过」', () => {
+test('R2：unchecked 徽标仍是灰色「未检查」，不是「未发现重合」也不是绿色', () => {
   const m = originalityMeta('unchecked');
   strictEqual(m.label, '未检查');
-  strictEqual(m.tone, 'muted');
-  ok(m.label !== '通过');
+  strictEqual(m.tone, 'idle');
+  ok(m.label !== '未发现重合');
+  ok(!toneChipStyle(m.tone).background.includes('success'), 'unchecked 不得用绿色');
 });
 
 test('R2：409 兜底覆盖三种真实 code 与重复条目', () => {
@@ -639,4 +654,164 @@ test('R10：评分卡标注「模型判断」+ 供给缺口 HelpTip，分数不�
   ok(/label === '供给缺口' \? <>供给缺口 <HelpTip title="供给缺口是什么">\{SCORE_GAP_TIP\}<\/HelpTip><\//.test(src), '供给缺口必须有 HelpTip');
   // 四项分数都还在
   for (const k of ['score_heat', 'score_competition', 'score_gap', 'score_feasibility']) ok(src.includes(k), k);
+});
+
+// ================= W290 R11 重新检查入口 =================
+
+// --- mirror of lib/drama.ts W290 ---
+function canRecheck(status) { const key = String(status ?? '').trim(); return key === 'unknown' || key === 'unchecked'; }
+const RECHECK_BUTTON_TEXT = '重新检查';
+const RECHECK_RUNNING_TEXT = '检查中…';
+const RECHECK_FAILED_TEXT = '检查失败，请重试';
+const RECHECK_UNKNOWN_HINT = '检索结果不足，无法判断，可重新检查';
+function recheckErrorText(body) {
+  const nested = (body?.detail && typeof body.detail === 'object') ? body.detail : null;
+  const code = String(nested?.code || body?.code || '');
+  const reason = String(nested?.reason || '');
+  if (code === 'ORIGINALITY_RECHECK_NOT_ALLOWED') {
+    return { hit: true, code, text: reason === 'manual_evidence' ? '该条目已有人工原创结论，机器不能覆盖' : '当前结论不允许重新检查' };
+  }
+  if (code === 'ORIGINALITY_RECHECK_IN_PROGRESS') return { hit: true, code, text: '检查正在进行中，请稍候' };
+  if (code === 'ITEM_DUPLICATE') return { hit: true, code, text: '这是重复条目，请到原条目上检查' };
+  return { hit: false, code, text: '' };
+}
+function recheckRetrySeconds(err) {
+  const h = Number(err?.retryAfter);
+  if (Number.isFinite(h) && h > 0) return Math.ceil(h);
+  const b = Number(err?.body?.detail?.retry_after_seconds ?? err?.body?.retry_after_seconds);
+  if (Number.isFinite(b) && b > 0) return Math.ceil(b);
+  return null;
+}
+function recheckRetryText(seconds) { return `请 ${Math.max(1, Math.ceil(Number(seconds) || 0))} 秒后再试`; }
+
+test('R11：只有 unknown / unchecked 显示「重新检查」，且是次按钮样式', () => {
+  strictEqual(canRecheck('unknown'), true);
+  strictEqual(canRecheck('unchecked'), true);
+  for (const st of ['blocked', 'review', 'passed', '', 'weird', null, undefined]) {
+    strictEqual(canRecheck(st), false, `${String(st)} 不得出现重新检查入口`);
+  }
+  const src = readFileSync(new URL('../src/components/InspirationDetailPage.tsx', import.meta.url), 'utf8');
+  ok(/const showRecheck = canRecheck\(originalityStatus\)/.test(src), '入口必须由 canRecheck 决定');
+  const s = src.indexOf('{showRecheck && (');
+  const block = src.slice(s, src.indexOf('{dupLabel &&', s));
+  ok(/btn-ghost/.test(block) && !/btn-primary/.test(block), '重新检查必须是次按钮（btn-ghost），不与创建按钮抢视觉');
+  ok(/whitespace-nowrap shrink-0/.test(block), '按钮不换行、不挤压徽标');
+  ok(/RECHECK_BUTTON_TEXT/.test(block) && /RECHECK_RUNNING_TEXT/.test(block), '常态与检查中文案');
+});
+
+test('R11：409 就地提示；429 读出 Retry-After 秒数并倒计时', () => {
+  strictEqual(recheckErrorText({ detail: { code: 'ORIGINALITY_RECHECK_NOT_ALLOWED', reason: 'status_not_recheckable' } }).text, '当前结论不允许重新检查');
+  strictEqual(recheckErrorText({ detail: { code: 'ORIGINALITY_RECHECK_NOT_ALLOWED', reason: 'manual_evidence' } }).text, '该条目已有人工原创结论，机器不能覆盖');
+  strictEqual(recheckErrorText({ detail: { code: 'ORIGINALITY_RECHECK_IN_PROGRESS' } }).text, '检查正在进行中，请稍候');
+  strictEqual(recheckErrorText({ detail: { code: 'ITEM_DUPLICATE' } }).hit, true);
+  strictEqual(recheckErrorText({ detail: { code: 'SOMETHING_ELSE' } }).hit, false);
+  strictEqual(recheckErrorText(null).hit, false);
+  // 秒数：Retry-After 头优先，其次错误体；都没有就返回 null
+  strictEqual(recheckRetrySeconds({ retryAfter: 7 }), 7);
+  strictEqual(recheckRetrySeconds({ retryAfter: 7, body: { detail: { retry_after_seconds: 30 } } }), 7);
+  strictEqual(recheckRetrySeconds({ retryAfter: null, body: { detail: { retry_after_seconds: 12 } } }), 12);
+  strictEqual(recheckRetrySeconds({}), null);
+  strictEqual(recheckRetryText(7), '请 7 秒后再试');
+  ok(recheckRetryText(60).includes('60'), '必须把秒数读出来');
+  // 源码层：429 分支、倒计时、按钮禁用
+  const src = readFileSync(new URL('../src/components/InspirationDetailPage.tsx', import.meta.url), 'utf8');
+  ok(/Number\(\(e as any\)\?\.status\) === 429/.test(src), '必须按 status 识别 429');
+  ok(/recheckRetrySeconds\(e as any\) \?\? 60/.test(src) && /setRetryLeft\(sec\)/.test(src), '必须读秒数并进入倒计时');
+  ok(/disabled=\{rechecking \|\| retryLeft > 0\}/.test(src), '检查中与倒计时期间按钮禁用');
+  ok(/setTimeout\(\(\) => setRetryLeft\(s => Math\.max\(0, s - 1\)\), 1000\)/.test(src), '每秒倒计时');
+  ok(/RECHECK_FAILED_TEXT/.test(src), '网络 / 500 显示「检查失败，请重试」');
+  // api 层：POST + 读 Retry-After 头
+  const api = readFileSync(new URL('../src/lib/api.ts', import.meta.url), 'utf8');
+  ok(/originality\/recheck`,\s*\{ method: 'POST'/.test(api), '必须 POST /originality/recheck');
+  ok(/res\.headers\.get\('Retry-After'\)/.test(api), '必须读 Retry-After 头');
+});
+
+test('R11：unknown 抽屉原样显示 error 并补一句白话', () => {
+  ok(RECHECK_UNKNOWN_HINT.includes('检索结果不足') && RECHECK_UNKNOWN_HINT.includes('重新检查'), RECHECK_UNKNOWN_HINT);
+  const src = readFileSync(new URL('../src/components/InspirationDetailPage.tsx', import.meta.url), 'utf8');
+  ok(/失败原因：\{oDetail\.error\}/.test(src), 'error 原文必须显示，不许藏');
+  ok(/originalityStatus === 'unknown' && \(/.test(src) && /\{RECHECK_UNKNOWN_HINT\}/.test(src), 'unknown 补白话解释');
+});
+
+// ================= W291 R12 重查超时兜底 =================
+
+const RECHECK_TIMEOUT_TEXT = '检查超时，可能仍在后台运行，稍后可刷新查看结果';
+const RECHECK_TIMEOUT_MS = 150000;
+
+test('R12：重查 150 秒超时——提示不说「失败」、不自动重试', () => {
+  ok(RECHECK_TIMEOUT_TEXT.includes('超时') && RECHECK_TIMEOUT_TEXT.includes('后台运行'), RECHECK_TIMEOUT_TEXT);
+  ok(!RECHECK_TIMEOUT_TEXT.includes('失败'), '超时不能说「失败」：后端可能真的跑完并落库了');
+  strictEqual(RECHECK_TIMEOUT_MS, 150000, '必须是 150 秒，不是 120');
+  const api = readFileSync(new URL('../src/lib/api.ts', import.meta.url), 'utf8');
+  ok(/export const RECHECK_TIMEOUT_MS = 150_000;/.test(api), 'api 层 150 秒常量');
+  ok(/const ctl = new AbortController\(\)/.test(api) && /signal: ctl\.signal/.test(api), '必须用 AbortController');
+  ok(/setTimeout\(\(\) => \{ timedOut = true; ctl\.abort\(\); \}, opts\.timeoutMs \?\? RECHECK_TIMEOUT_MS\)/.test(api), '到点 abort');
+  ok(/err\.timeout = true/.test(api) && /err\.aborted = true/.test(api), '超时与取消要分得清');
+  ok(/if \(opts\.signal\?\.aborted\)/.test(api), '外部取消要识别');
+  const src = readFileSync(new URL('../src/components/InspirationDetailPage.tsx', import.meta.url), 'utf8');
+  const s = src.indexOf('const doRecheck');
+  const block = src.slice(s, src.indexOf('/* -------- 一键创建', s));
+  ok(/\(e as any\)\?\.timeout/.test(block) && /setRecheckMsg\(\{ kind: 'warn', text: RECHECK_TIMEOUT_TEXT \}\)/.test(block), '超时走 warn 提示，不是失败');
+  // 不自动重试：doRecheck 里只发一次重查请求，也没有再调自己
+  strictEqual((block.match(/api\.inspirationRecheck\(/g) || []).length, 1, '不得自动重试');
+  ok(!/doRecheck\(/.test(block), 'doRecheck 不得递归调用自己');
+});
+
+test('R12：卸载 / 路由离开时取消在途请求，之后不再 setState', () => {
+  const src = readFileSync(new URL('../src/components/InspirationDetailPage.tsx', import.meta.url), 'utf8');
+  ok(/const recheckAbortRef = useRef<AbortController \| null>\(null\)/.test(src), '必须有 AbortController ref');
+  ok(/return \(\) => \{ mountedRef\.current = false; recheckAbortRef\.current\?\.abort\(\); \};/.test(src), '卸载 / 换 id 时 abort');
+  ok(/mountedRef\.current = true;/.test(src), '挂载时恢复标记');
+  ok(/api\.inspirationRecheck\(id, \{ signal: ctl\.signal \}\)/.test(src), '请求必须带上取消信号');
+  ok(/if \(\(e as any\)\?\.aborted \|\| !mountedRef\.current\) return;/.test(src), '取消后静默返回');
+  ok((src.match(/if \(!mountedRef\.current\) return;/g) || []).length >= 2, '成功路径也要防卸载后 setState');
+  ok(/if \(mountedRef\.current\) setRechecking\(false\);/.test(src), 'finally 里也要防卸载');
+});
+
+// ================= W293 R13 「通过」语义修正 =================
+
+test('R13：五种徽标的文案与颜色两两不同；passed 不是「通过」、不用绿色', () => {
+  const statuses = ['blocked', 'review', 'unknown', 'unchecked', 'passed'];
+  const metas = statuses.map(originalityMeta);
+  strictEqual(new Set(metas.map(m => m.label)).size, 5, '五种文案必须互不相同');
+  const colors = metas.map(m => { const s = toneChipStyle(m.tone); return `${s.background}|${s.color}`; });
+  strictEqual(new Set(colors).size, 5, `五种颜色必须互不相同：${colors.join(' / ')}`);
+  // passed：不是「通过 / 安全 / 原创」，不用绿色
+  const passed = originalityMeta('passed');
+  strictEqual(passed.label, '未发现重合');
+  ok(!['通过', '安全', '原创'].some(w => passed.label.includes(w)), passed.label);
+  const ps = toneChipStyle(passed.tone);
+  ok(!ps.background.includes('success') && !ps.color.includes('success'), 'passed 不得用绿色');
+  ok(ps.background.includes('--ink-400') && ps.color.includes('--ink-700'), 'passed 用中性灰蓝');
+  // 语义层：drama.ts 里 passed 确实指向 neutral，unchecked 指向 idle
+  const lib = readFileSync(new URL('../src/lib/drama.ts', import.meta.url), 'utf8');
+  ok(/passed: \{ label: '未发现重合', tone: 'neutral' \}/.test(lib), 'drama.ts passed → 未发现重合 / neutral');
+  ok(/unchecked: \{ label: '未检查', tone: 'idle' \}/.test(lib), 'drama.ts unchecked → idle');
+  ok(/export const PASSED_TOOLTIP = '机器仅在检索结果中比对，未发现重合不代表内容原创；正式使用前建议人工确认。';/.test(lib), 'tooltip 文案');
+});
+
+test('R13：passed 徽标有 tooltip；抽屉有覆盖范围说明', () => {
+  ok(PASSED_TOOLTIP.includes('未发现重合不代表内容原创') && PASSED_TOOLTIP.includes('人工确认'), PASSED_TOOLTIP);
+  for (const f of ['../src/components/InspirationPage.tsx', '../src/components/InspirationDetailPage.tsx']) {
+    const src = readFileSync(new URL(f, import.meta.url), 'utf8');
+    ok(/PASSED_TOOLTIP/.test(src), `${f} 必须用 PASSED_TOOLTIP`);
+    ok(/group-hover:block/.test(src) && /role="tooltip"/.test(src), `${f} 必须有可展开的 tooltip`);
+    ok(/const isPassed = /.test(src), `${f} 必须按 passed 判定`);
+  }
+  // 覆盖范围说明：给得出就说，给不出就写「未提供」，不编造
+  const d = parseOriginalityDetail({ queries: ['a', 'b', 'c'], hits: [{ url: 'u1' }, { url: 'u2', basis: 'fulltext' }] });
+  const text = originalityCoverage(d);
+  ok(text.includes('检索 3 次') && text.includes('比对 2 个 URL') && text.includes('判定依据 fulltext'), text);
+  ok(text.includes('未覆盖：检索库之外的内容'), text);
+  const none = originalityCoverage(parseOriginalityDetail({ queries: [], hits: [] }));
+  ok(none.includes('判定依据 未提供'), none);
+  const detailSrc = readFileSync(new URL('../src/components/InspirationDetailPage.tsx', import.meta.url), 'utf8');
+  ok(/\{originalityCoverage\(oDetail\)\}/.test(detailSrc), '抽屉必须渲染覆盖范围说明');
+  // 口径统一：抽屉的「判定」不再直接甩 passed 枚举
+  ok(/判定：\{originalityMeta\(oDetail\.status \|\| originalityStatus\)\.label\}/.test(detailSrc), '判定要显示中文标签');
+  // 全仓：灵感相关文案里不再把 passed 说成「通过」
+  for (const f of ['../src/components/InspirationPage.tsx', '../src/components/InspirationDetailPage.tsx', '../src/lib/inspiration.ts']) {
+    const src = readFileSync(new URL(f, import.meta.url), 'utf8');
+    ok(!/['「]通过['」]/.test(src), `${f} 不得再出现「通过」文案`);
+  }
 });

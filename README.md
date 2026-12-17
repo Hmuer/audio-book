@@ -1483,11 +1483,37 @@ acrawler 挑战页（`byted_acrawler`/`__ac_signature`/`__ac_nonce` + reload）�
    `inspiration_premises` 表未接线，留待该表落地。若 `is_current=1`、`elements_hash` 未变、
    `prompt_version` 与当前模板相同、且在 **24 小时**内 → 直接复用（日志一行
    `originality_reuse`），不重跑检索与判定；要素或模板版本变了、或超过 24 小时才重查。
+
+   **W289 查询构造**：六条查询不再是要素长句拼接，而是短关键词式（2–4 个词块、
+   词块 ≤14 字、关键词部分 ≤20 字、含平台后缀整体 ≤25 字）：
+   `{标题} 小说`、`{题材} {冲突词} 小说`、`{身份词} {规则词} 小说`、
+   `{独特组合} 设定`、`{冲突词} 短剧`、`{作品核心} 作品`；不足 6 条用专有名词/年代/
+   道具补齐，关键词为空则该条查询不出（不会退化成「小说」两个字）。原因：40–60 字
+   长句查询实测 **0 次 `web_search`**（模型直接作答，5/6 条零召回）；短查询 + 强指令
+   （`instructions` 要求先检索）+ `tool_choice:"required"` 实测 6/6 触发。每次调用若
+   `web_search_call` 仍为 0，先以 `检索：{查询}` 重试 **1 次**，仍为 0 记
+   `no_tool_call`（不再记成「搜了 0 结果」）。检索结果的标题先去掉站点后缀/章节尾巴
+   （`candidate_title`）再算标题相似度，否则同名作品被后缀稀释到 0.48、永远送不进判定。
+   **W289 送判路由**：判定只看得到被路由的候选。除「≥2 要素词面重合」外，标题
+   （`candidate_title` 后）相似度 ≥0.5 也送判——同名作品被站点后缀稀释后只有 0.48、
+   改名照搬（短剧《工科状元：金殿复试》→《工科生的金殿复试》）约 0.55，原 0.85 门槛
+   会让它们永远进不了判定；排名前 3 且简介有实质内容（≥100 字、非平台样板话术）的
+   候选同样送判，样板简介（`QQ阅读提供…在线阅读服务`）不送——判定要逐字 quote，
+   样板简介判了也只能给 low。**只放宽「判定能看到哪些证据」，`blocked≥3 要素 /
+   review≥2 / 逐字 quote` 的判据一个字没动。**
+   成本量级：并发 3、约 **60–70 秒/条、5–7 万 token/条**（旧长查询约 0.9 万 token
+   但一半以上查询是空检索）。
 3. **判定规则**：检索可用候选 <3、检索失败、判定失败 → `unknown`；命中一作品
    ≥3 个要素且有逐字 quote → `blocked/high`；恰好 2 个 → `review/medium`；否则
    `passed/low`。`high` 不接受模型自报，quote 必须逐字出现在候选 ≤300 字简介中，
    未知要素 code 丢弃；temperature 0，两次判定不一致降 `review`。**`unknown` 不放行，
-   页面文案与 `unchecked` 可辨，不显示「通过」。**
+   页面文案与 `unchecked` 可辨，不显示「通过」。** W288 起 `unknown` 的 `error` 不再
+   无故为空：候选不足写 `insufficient_candidates:<可用候选数>/<检索结果总数>`，附带
+   `zero_result_queries=<零召回查询数>/<查询数>`、`search_not_triggered=<未触发检索
+   查询数>/<查询数>`；查询计划本身不足 6 条时写 `query_plan_incomplete`。
+   **W289：0 次 `web_search_call` 的查询即使凑够 3 个可用候选也算检索失败**
+   （`SearchResult.no_tool_calls`），只会把结论推向 `unknown`，不会放宽任何阈值。
+   检索/判定异常仍写原有 error 文本。
 4. **入口拦截**：`POST /api/inspirations/{id}/create` 在真正新建项目前调用闸门；
    已有同类型项目仍走幂等分支，不重复收费。`blocked` → `ITEM_ORIGINALITY_HIGH`，
    `review` → `ITEM_ORIGINALITY_REVIEW`，`unknown` → `ORIGINALITY_UNKNOWN`，
@@ -1511,7 +1537,7 @@ acrawler 挑战页（`byted_acrawler`/`__ac_signature`/`__ac_nonce` + reload）�
    `source="manual"` 标记。
    注意：直连 `POST /api/drama/projects` 目前不过原创闸门，闸门入口只有灵感建项目这一条。
 5. **证据表**：`inspiration_originality_check`（与 `inspiration_item_sources` 分离），
-   逐次追加，`is_current=1` 为最新；字段含 `gate_scope`（premise/item/project/manual）、
+   逐次追加，`is_current=1` 为最新；字段含 `gate_scope`（premise/item/project/manual/auto/recheck）、
    `status/risk_level/score`、`elements_hash/elements_json`、`queries_json/hits_json`、
    `model/prompt_version/latency_ms/cost_cny/error`。命中作品标题/平台/链接/抓取时间/
    命中要素/双方 quote 都在 `hits_json`。
@@ -1544,6 +1570,27 @@ python scripts/mark_originality_risk.py --db /root/.novel-tts/data/app.db --appl
    进程重启会丢掉在跑的后台任务，对应条目停在 `unchecked`，建项目闸门仍会实时检查，
    不会漏拦。成本量级：每天 3 条 × 6 次检索（并发 3，约 2 波）≈ 5–6 分钟后台时间，
    不占用户等待。
+
+10. **`unknown` 的显式重查（W288）**：`POST /api/inspirations/{id}/originality/recheck`
+    （登录态、owner 校验）用于「自动检查落成 `unknown`、闸门又复用结论 24 小时」造成的
+    产品死路。规则：
+    - **只允许有效结论是 `unknown` / `unchecked`**（有效结论取当前 `is_current=1`
+      证据，没证据取条目的 `originality_status`）；`blocked`/`review` 一律 409
+      `ORIGINALITY_RECHECK_NOT_ALLOWED`（reason=`status_not_recheckable`），
+      **不发起外部检索、不写证据**；`review` 走建项目 `force`，`blocked` 只能人工改判。
+    - **有人工证据的条目一律 409**（reason=`manual_evidence`，带 `check_id`）；
+      重复条目 409 `ITEM_DUPLICATE`。
+    - 重查**跳过 24 小时复用**，跑完整检查（含外部检索），写新证据、旧行
+      `is_current=0`，`gate_scope="recheck"`。
+    - 同一进程内同一条目并发重查 → 409 `ORIGINALITY_RECHECK_IN_PROGRESS`；60 秒内
+      重复 → **429** `ORIGINALITY_RECHECK_TOO_FREQUENT`（带 `Retry-After` 与
+      `retry_after_seconds`）。限流状态在内存里，多 worker 部署只挡本进程，需要跨进程
+      限流时再上 Redis/DB。
+    - 返回 200：`{item_id, originality_status, risk_level, check_id, elapsed_ms,
+      candidates, error, gate_scope, min_interval_seconds}`；`candidates` 是本次可用
+      外部候选数（库内命中不算）。
+    - 已知边界：若检索对这条内容本身召回差（查询构造过长、搜索模型不触发 web_search），
+      重查会再次得到 `unknown`；接口负责「允许重试并如实报失败」，不保证每次重查都有结论。
 
 ### 来源退避（403 / 429 / 超时自动降频）
 
@@ -1631,6 +1678,7 @@ until 07:32 UTC+0, not asked`——搜索后端是 gateway 侧的共享额度池
 | `GET /api/inspirations/{id}` | 灵感详情（含来源证据） |
 | `PATCH /api/inspirations/{id}` | 编辑灵感 |
 | `POST /api/inspirations/{id}/reject` | 淘汰 |
+| `POST /api/inspirations/{id}/originality/recheck` | 对 `unknown`/`unchecked` 条目显式重查原创（W288，60 秒限流） |
 | `POST /api/inspirations/{id}/regenerate` | 重新生成 |
 | `POST /api/inspirations/{id}/create` | 一键创建小说/漫剧（`target_type=novel|drama`） |
 | `GET/POST /api/inspirations/sources`、`PATCH/DELETE .../{id}`、`POST .../{id}/test` | 来源 CRUD + 测试抓取 |

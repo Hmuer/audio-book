@@ -327,6 +327,91 @@ async function _inspirationCreate(
   return (await res.json()) as InspirationCreateResp;
 }
 
+/** W290：显式重查原创（只对 unknown / unchecked 有效）。429 的 `Retry-After` 头要读出来给界面倒计时。 */
+export interface InspirationRecheckResp {
+  item_id: number;
+  originality_status: string;
+  risk_level: string;
+  check_id: number;
+  elapsed_ms: number;
+  candidates: unknown;
+  error: string;
+  gate_scope?: string;
+  min_interval_seconds?: number;
+}
+
+/**
+ * W291：重查的客户端超时（毫秒）。真实检查单条 53–92 秒，W289 把长查询拆成短查询后可能更长；
+ * 150 秒留出余量，同时兜住真正挂死的请求。
+ */
+export const RECHECK_TIMEOUT_MS = 150_000;
+
+async function _inspirationRecheck(
+  id: number | string,
+  opts: { signal?: AbortSignal; timeoutMs?: number } = {},
+): Promise<InspirationRecheckResp> {
+  const token = getToken();
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  if (token) headers['Authorization'] = `Bearer ${token}`;
+  // 超时与取消要分得清：超时 → err.timeout=true（后端可能仍在跑，不能说「失败」）；
+  // 外部取消（组件卸载 / 路由离开）→ err.aborted=true（调用方静默处理）。
+  const ctl = new AbortController();
+  let timedOut = false;
+  const timer = setTimeout(() => { timedOut = true; ctl.abort(); }, opts.timeoutMs ?? RECHECK_TIMEOUT_MS);
+  const onOuterAbort = () => ctl.abort();
+  if (opts.signal) {
+    if (opts.signal.aborted) ctl.abort();
+    else opts.signal.addEventListener('abort', onOuterAbort);
+  }
+  try {
+    const res = await fetch(`${BASE}/api/inspirations/${id}/originality/recheck`, { method: 'POST', headers, signal: ctl.signal });
+    if (res.status === 401) {
+      clearToken();
+      if (_onAuthFail) _onAuthFail();
+      throw new Error('登录已失效，请重新登录');
+    }
+    if (!res.ok) {
+      let msg = `HTTP ${res.status}`;
+      let body: any = null;
+      try {
+        const j: any = await res.json();
+        body = j;
+        const d = j?.detail;
+        if (typeof d === 'string') msg += `: ${d}`;
+        else if (d && typeof d === 'object') {
+          const text = typeof d.message === 'string' ? d.message : (typeof d.detail === 'string' ? d.detail : '');
+          msg += text ? `: ${text}` : `: ${JSON.stringify(d)}`;
+        }
+      } catch { /* ignore */ }
+      const err = new Error(msg) as Error & { status?: number; body?: any; code?: string; retryAfter?: number | null };
+      err.status = res.status;
+      err.body = body;
+      err.code = String((body?.detail && typeof body.detail === 'object' ? body.detail.code : body?.code) || '');
+      // Retry-After：只认秒数形式（后端给的就是秒）；HTTP-date 形式解析不出就留给错误体兜底
+      const ra = res.headers.get('Retry-After');
+      const n = ra == null ? NaN : Number(ra);
+      err.retryAfter = Number.isFinite(n) && n > 0 ? Math.ceil(n) : null;
+      throw err;
+    }
+    return (await res.json()) as InspirationRecheckResp;
+  } catch (e) {
+    if (timedOut) {
+      const err = new Error('检查超时') as Error & { timeout?: boolean };
+      err.timeout = true;
+      throw err;
+    }
+    if (opts.signal?.aborted) {
+      const err = new Error('已取消') as Error & { aborted?: boolean };
+      err.aborted = true;
+      throw err;
+    }
+    throw e;
+  } finally {
+    clearTimeout(timer);
+    opts.signal?.removeEventListener('abort', onOuterAbort);
+  }
+}
+
 /* ---------- 内容可编辑：真实调用位 + 自测用 mock（默认关闭） ---------- */
 
 /** mock 总开关：默认关闭；仅自测时通过 URL `?drama_content_mock=1` 临时打开 */
@@ -1077,6 +1162,8 @@ export const api = {
   },
   /** W278：顶栏计数专用只读接口（后端未上线时 404/405，调用方降级到列表前 100 条） */
   inspirationStats: () => _fetch<InspirationStatsResp>('/api/inspirations/stats'),
+  /** W290：显式重查原创（unknown / unchecked）；409 / 429 按 status 与 Retry-After 处理。W291：150 秒超时 + 可取消 */
+  inspirationRecheck: (id: number | string, opts?: { signal?: AbortSignal; timeoutMs?: number }) => _inspirationRecheck(id, opts),
   // 当前生成状态（含运行中 run 的阶段/进度、熔断信息）
   inspirationStatus: () => _fetch<InspirationStatusResp>('/api/inspirations/status'),
   // 手动生成：202 立即返回；已有运行在跑时 409

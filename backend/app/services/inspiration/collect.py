@@ -794,21 +794,32 @@ async def _enrich_one(
 
 async def _call_web_search(
     client: httpx.AsyncClient, search: dict[str, str], query: str, *, timeout: float,
+    instructions: str | None = None,
+    force_search: bool = False,
 ) -> dict[str, Any]:
     """单次 magpie /responses 调用（OpenAI Responses 格式 web_search）。
 
     目标固定为 magpie 网关，不做 SSRF 校验；key 只用于 Authorization，不落日志。
     最小参数：model/input/tools/max_output_tokens，不照搬对话参数（thinking 等）。
+
+    W289：网关没有独立搜索接口，搜索仍由模型发起。`instructions` 用强指令把
+    「先调 web_search 再作答」写进系统提示，`force_search` 追加
+    `tool_choice="required"`。两者都为可选、默认关闭，灵感采源保持原有行为。
     """
+    body: dict[str, Any] = {
+        "model": search["model"],
+        "input": query,
+        "tools": [{"type": "web_search"}],
+        "max_output_tokens": 1200,
+    }
+    if instructions:
+        body["instructions"] = instructions
+    if force_search:
+        body["tool_choice"] = "required"
     try:
         resp = await client.post(
             f"{search['base_url']}/responses",
-            json={
-                "model": search["model"],
-                "input": query,
-                "tools": [{"type": "web_search"}],
-                "max_output_tokens": 1200,
-            },
+            json=body,
             headers={"Authorization": f"Bearer {search['api_key']}"},
             timeout=timeout,
         )
