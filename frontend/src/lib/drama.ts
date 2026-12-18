@@ -1878,6 +1878,163 @@ export function formatElements(elements: Record<string, any> | null | undefined)
   }));
 }
 
+/* ---------- W337：候选作品判定 / 同名信号 / 检查诊断 ---------- */
+
+/** 后端 originality.py 的要素码 → 中文名（E2 已被后端移除，历史数据里可能出现，原样回退） */
+export const HIT_ELEMENT_LABEL: Record<string, string> = {
+  E1: '身份/主角设定',
+  E3: '核心冲突',
+  E4: '世界规则/金手指',
+  E5: '关键道具',
+  E6: '独特组合',
+};
+
+export function hitElementLabel(code: unknown): string {
+  const raw = String(code ?? '').trim();
+  const upper = raw.toUpperCase();
+  return HIT_ELEMENT_LABEL[upper] || ORIGINALITY_ELEMENT_LABEL[raw] || raw;
+}
+
+/** 单个候选的机器判定（low/medium/high）；未知值原样显示，不猜 */
+export const HIT_RISK_LABEL: Record<string, string> = {
+  low: '未发现实质重合',
+  medium: '需人工确认',
+  high: '有实质性重合',
+};
+
+export function hitRiskLabel(risk: unknown): string {
+  const key = String(risk ?? '').trim().toLowerCase();
+  if (!key) return '未提供';
+  return HIT_RISK_LABEL[key] || String(risk).trim();
+}
+
+export interface HitElementEvidence { label: string; quote: string }
+
+export interface OriginalityHitView {
+  title: string;
+  platform: string;
+  url: string;
+  risk: string;
+  riskLabel: string;
+  /** matched_elements 的中文标签（没有引文时也能看出命中了哪个要素） */
+  matchedElements: string[];
+  /** evidence[].element + evidence[].quote（逐字引文） */
+  elementEvidence: HitElementEvidence[];
+  /** 历史证据行只有 quote / our_quote / their_quote，兼容显示 */
+  legacyQuotes: { our: string; their: string; quote: string };
+  hasElementEvidence: boolean;
+  /** 后端 W336：同名作品信号（结构化；老证据靠 collision_kind 也认） */
+  titleCollision: boolean;
+  collisionTitle: string;
+  collisionKind: string;
+}
+
+export function parseOriginalityHit(hit: unknown): OriginalityHitView {
+  const raw = (hit && typeof hit === 'object' ? hit : {}) as Record<string, any>;
+  const matched = Array.isArray(raw.matched_elements)
+    ? raw.matched_elements.map((c: any) => hitElementLabel(c)).filter(Boolean)
+    : [];
+  const evidence = Array.isArray(raw.evidence)
+    ? raw.evidence
+      .filter((e: any) => e && typeof e === 'object')
+      .map((e: any) => ({ label: hitElementLabel(e.element), quote: String(e.quote ?? '').trim() }))
+      .filter((e: HitElementEvidence) => !!e.quote)
+    : [];
+  const kind = String(raw.collision_kind ?? '').trim();
+  return {
+    title: String(raw.title ?? raw.name ?? '').trim() || '（无标题）',
+    platform: String(raw.platform ?? raw.source ?? '').trim() || '—',
+    url: typeof raw.url === 'string' ? raw.url : '',
+    risk: String(raw.risk ?? '').trim(),
+    riskLabel: hitRiskLabel(raw.risk),
+    matchedElements: matched,
+    elementEvidence: evidence,
+    legacyQuotes: {
+      our: typeof raw.our_quote === 'string' ? raw.our_quote : '',
+      their: typeof raw.their_quote === 'string' ? raw.their_quote : '',
+      quote: typeof raw.quote === 'string' ? raw.quote : '',
+    },
+    // 字段不存在就不算同名（防御式：后端未上线时不该凭空显示标签）
+    hasElementEvidence: matched.length > 0 || evidence.length > 0,
+    titleCollision: raw.title_collision === true || kind !== '',
+    collisionTitle: String(raw.collision_title ?? '').trim(),
+    collisionKind: kind,
+  };
+}
+
+export interface OriginalityHitsView {
+  views: OriginalityHitView[];
+  total: number;
+  withEvidence: number;
+  collisions: OriginalityHitView[];
+}
+
+export function summarizeHits(hits: unknown): OriginalityHitsView {
+  const arr = Array.isArray(hits) ? hits : [];
+  const views = arr.map(parseOriginalityHit);
+  return {
+    views,
+    total: views.length,
+    withEvidence: views.filter(v => v.hasElementEvidence).length,
+    collisions: views.filter(v => v.titleCollision),
+  };
+}
+
+export const CANDIDATES_HEADING = '检索到的候选作品';
+export const OUR_ELEMENTS_HEADING = '我方要素（判定依据）';
+export const NO_ELEMENT_EVIDENCE_TEXT = '无要素证据';
+export const NO_ELEMENT_EVIDENCE_HINT = '检索到了这条候选，但没有逐字重合证据支持';
+export const CHECK_DIAGNOSIS_HEADING = '检查诊断';
+export const FAILURE_REASON_HEADING = '失败原因';
+
+/** 列表上方汇总：检测到 N 条同名作品：平台《标题》 */
+export function collisionSummaryText(view: OriginalityHitsView): string {
+  if (!view.collisions.length) return '';
+  const names = view.collisions
+    .map(c => `${c.platform}《${c.title}》`)
+    .join('、');
+  return `检测到 ${view.collisions.length} 条同名作品：${names}`;
+}
+
+export interface CheckDiagnosis { heading: string; tone: 'error' | 'neutral'; text: string }
+
+/**
+ * `error` 字段的显示口径（W337）：
+ * - status=unknown 才叫「失败原因」（红），原文显示；
+ * - 其它状态改叫「检查诊断」（中性），把后端机器串翻成人话；
+ * - 认不出的片段原样保留，不丢信息、不藏。
+ */
+export function parseCheckDiagnosis(raw: unknown, status: unknown): CheckDiagnosis {
+  const text = String(raw ?? '').trim();
+  const failed = String(status ?? '').trim() === 'unknown';
+  if (!text) return { heading: failed ? FAILURE_REASON_HEADING : CHECK_DIAGNOSIS_HEADING, tone: failed ? 'error' : 'neutral', text: '' };
+  if (failed) return { heading: FAILURE_REASON_HEADING, tone: 'error', text };
+
+  const parts: string[] = [];
+  let rest = text;
+  const take = (re: RegExp, render: (m: RegExpMatchArray) => string) => {
+    const m = rest.match(re);
+    if (!m) return;
+    parts.push(render(m));
+    rest = rest.replace(m[0], ' ');
+  };
+
+  take(/title_collision:([^\s;；，,]+)/, m => {
+    const platforms = String(m[1] || '').split('/').filter(Boolean).join(' / ');
+    return platforms ? `检测到同名作品（平台：${platforms}）` : '检测到同名作品';
+  });
+  take(/evidence=fulltext:(\d+)\/snippet:(\d+)/, m => `证据构成：正文 ${m[1]} 篇 / 摘要 ${m[2]} 条`);
+  take(/insufficient_candidates:(\d+)\/(\d+)/, m => `候选不足：可用 ${m[1]} / 共 ${m[2]} 条`);
+  take(/zero_result_queries=(\d+)\/(\d+)/, m => `无结果的检索式 ${m[1]}/${m[2]} 条`);
+  if (/judge_inconsistent/.test(rest)) {
+    parts.push('两次判定结果不一致');
+    rest = rest.replace(/judge_inconsistent/g, ' ');
+  }
+  const leftover = rest.replace(/[;；,，]+/g, ' ').replace(/\s+/g, ' ').trim();
+  if (leftover) parts.push(leftover);
+  return { heading: CHECK_DIAGNOSIS_HEADING, tone: 'neutral', text: parts.join('；') };
+}
+
 /** 检索式 → 每条一行纯文本（去掉方括号与引号）；空条目直接丢掉 */
 export function formatQueries(queries: any): string[] {
   const arr = Array.isArray(queries) ? queries : (queries == null ? [] : [queries]);

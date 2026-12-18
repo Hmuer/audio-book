@@ -15,7 +15,10 @@ import {
   RECHECK_BUTTON_TEXT, RECHECK_FAILED_TEXT, RECHECK_RUNNING_TEXT, RECHECK_TIMEOUT_TEXT, RECHECK_UNKNOWN_HINT,
   REVIEW_CONFIRM_DESC, REVIEW_CONFIRM_TITLE, REVIEW_REASON_PLACEHOLDER, SCORE_GAP_TIP, SCORE_MODEL_NOTE,
   canRecheck, confirmActionClass, confirmKindOf, confirmSubmitText, confirmTargetHint, createActionClass, createGate, describeCreation, duplicateLabel, forceReasonCheck,
-  forceReasonErrorText, formatElements, formatQueries, gateSyncNotice, needsHumanConfirm, originalityChipClass,
+  CANDIDATES_HEADING, CHECK_DIAGNOSIS_HEADING, NO_ELEMENT_EVIDENCE_HINT, NO_ELEMENT_EVIDENCE_TEXT,
+  OUR_ELEMENTS_HEADING, collisionSummaryText, formatElements, formatQueries,
+  forceReasonErrorText, gateSyncNotice, needsHumanConfirm, originalityChipClass,
+  parseCheckDiagnosis, summarizeHits,
   originalityCoverage, originalityMeta, parseCreateFailure, parseOriginalityDetail, parseOriginalityError,
   reasonHintState, recheckErrorText, recheckRetrySeconds, recheckRetryText, shouldSyncAfterGate,
   originalityChipStyle, stashCreationResult,
@@ -742,43 +745,103 @@ export default function InspirationDetailPage({ id }: { id: string }) {
           {oDetail.present && (
             <div className="text-[11px] text-ink-500">{originalityCoverage(oDetail)}</div>
           )}
-          {/* 失败原因原样显示（不许藏）；unknown 再补一句白话 */}
-          {oDetail.error && (
-            <div className="space-y-1">
-              <div className="text-[11.5px] break-words" style={{ color: 'rgb(var(--status-error-fg))' }}>失败原因：{oDetail.error}</div>
-              {originalityStatus === 'unknown' && (
-                <div className="text-[11.5px] text-ink-500">{RECHECK_UNKNOWN_HINT}</div>
-              )}
-            </div>
-          )}
+          {/* W337：只有 unknown 才叫「失败原因」（红）；其它状态改叫「检查诊断」（中性），
+              把后端的机器串翻成人话，但认不出的片段仍原样显示，不藏信息。 */}
+          {oDetail.error && (() => {
+            const diag = parseCheckDiagnosis(oDetail.error, oDetail.status || originalityStatus);
+            return (
+              <div className="space-y-1">
+                <div className="text-[11.5px] break-words"
+                  style={{ color: diag.tone === 'error' ? 'rgb(var(--status-error-fg))' : 'rgb(var(--ink-500))' }}>
+                  {diag.heading}：{diag.text}
+                </div>
+                {originalityStatus === 'unknown' && (
+                  <div className="text-[11.5px] text-ink-500">{RECHECK_UNKNOWN_HINT}</div>
+                )}
+              </div>
+            );
+          })()}
           {!oDetail.hasEvidence ? (
             <div className="text-[12px] text-ink-500">未执行外部检索</div>
           ) : (
             <>
-              {oDetail.hits.length > 0 && (
-                <div className="space-y-1.5">
-                  <div className="text-[11.5px] text-white">命中作品</div>
-                  {oDetail.hits.map((h: any, i: number) => (
-                    <div key={i} className="surface !p-2.5 space-y-1 text-[11.5px]" style={{ borderRadius: 'var(--radius-sm)' }}>
-                      <div className="text-white">{String(h?.title || h?.name || '（无标题）')}</div>
-                      <div className="text-ink-500">
-                        平台：{String(h?.platform || h?.source || '—')}
-                        {h?.url ? <> · <a className="underline underline-offset-2" href={String(h.url)} target="_blank" rel="noreferrer">{String(h.url)}</a></> : null}
-                      </div>
-                      {(h?.quote || h?.our_quote || h?.their_quote) && (
-                        <div className="space-y-0.5 text-ink-600">
-                          {h?.our_quote && <div>我方：{String(h.our_quote)}</div>}
-                          {h?.their_quote && <div>对方：{String(h.their_quote)}</div>}
-                          {h?.quote && !h?.our_quote && !h?.their_quote && <div>{String(h.quote)}</div>}
-                        </div>
+              {oDetail.hits.length > 0 && (() => {
+                // W337：这是「检索召回」，不是「命中」。每条候选给各自的判定与要素证据；
+                // 同名信号（后端 W336 的 title_collision）是可选字段，没有就不渲染。
+                const hitsView = summarizeHits(oDetail.hits);
+                const collisionText = collisionSummaryText(hitsView);
+                return (
+                  <div className="space-y-1.5" data-originality-hits>
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <span className="text-[11.5px] text-white">
+                        {CANDIDATES_HEADING}（{hitsView.total} 条）
+                      </span>
+                      {hitsView.withEvidence > 0 && hitsView.withEvidence < hitsView.total && (
+                        <span className="text-[10.5px] text-ink-500">
+                          其中 {hitsView.withEvidence} 条有要素证据
+                        </span>
                       )}
                     </div>
-                  ))}
-                </div>
-              )}
+                    {collisionText && (
+                      <div className="text-[11px] leading-5 break-words" style={{ color: 'rgb(var(--status-warn-fg))' }}
+                        data-title-collision-summary>
+                        {collisionText}
+                      </div>
+                    )}
+                    {hitsView.views.map((h, i) => (
+                      <div key={i} className="surface !p-2.5 space-y-1 text-[11.5px]"
+                        style={{ borderRadius: 'var(--radius-sm)' }} data-hit-index={i}>
+                        <div className="flex items-center gap-1.5 flex-wrap">
+                          <span className="text-white">{h.title}</span>
+                          {h.titleCollision && (
+                            <span className="chip !py-0 !px-1.5 text-[10px] !h-[16px] !leading-[16px]"
+                              style={{
+                                background: 'rgba(var(--status-warn-bg),0.14)',
+                                color: 'rgb(var(--status-warn-fg))',
+                                border: '1px solid rgba(var(--status-warn-bg),0.42)',
+                              }}
+                              data-hit-collision>
+                              同名作品
+                            </span>
+                          )}
+                          <span className="text-[10.5px] text-ink-500" data-hit-risk>判定：{h.riskLabel}</span>
+                        </div>
+                        <div className="text-ink-500">
+                          平台：{h.platform}
+                          {h.url ? <> · <a className="underline underline-offset-2" href={h.url} target="_blank" rel="noreferrer">{h.url}</a></> : null}
+                        </div>
+                        {h.elementEvidence.length > 0 ? (
+                          <ul className="space-y-0.5 text-ink-600" data-hit-evidence>
+                            {h.elementEvidence.map((ev, j) => (
+                              <li key={j} className="break-words">
+                                <span className="text-ink-500">{ev.label}：</span>{ev.quote}
+                              </li>
+                            ))}
+                          </ul>
+                        ) : h.matchedElements.length > 0 ? (
+                          <div className="text-ink-600 break-words" data-hit-evidence>
+                            <span className="text-ink-500">要素：</span>{h.matchedElements.join('、')}
+                            <span className="text-ink-500">（无引文）</span>
+                          </div>
+                        ) : (h.legacyQuotes.our || h.legacyQuotes.their || h.legacyQuotes.quote) ? (
+                          <div className="space-y-0.5 text-ink-600" data-hit-evidence>
+                            {h.legacyQuotes.our && <div>我方：{h.legacyQuotes.our}</div>}
+                            {h.legacyQuotes.their && <div>对方：{h.legacyQuotes.their}</div>}
+                            {h.legacyQuotes.quote && !h.legacyQuotes.our && !h.legacyQuotes.their && <div>{h.legacyQuotes.quote}</div>}
+                          </div>
+                        ) : (
+                          <div className="text-[10.5px] text-ink-500" data-hit-no-evidence>
+                            {NO_ELEMENT_EVIDENCE_TEXT}：{NO_ELEMENT_EVIDENCE_HINT}
+                          </div>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                );
+              })()}
               {Object.keys(oDetail.elements).length > 0 && (
                 <div className="space-y-1">
-                  <div className="text-[11.5px] text-white">命中要素</div>
+                  <div className="text-[11.5px] text-white">{OUR_ELEMENTS_HEADING}</div>
                   <ul className="space-y-0.5 text-[11.5px] text-ink-600">
                     {formatElements(oDetail.elements).map((el, i) => (
                       <li key={i} className="break-words">

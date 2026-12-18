@@ -743,7 +743,9 @@ test('R11：409 就地提示；429 读出 Retry-After 秒数并倒计时', () =>
 test('R11：unknown 抽屉原样显示 error 并补一句白话', () => {
   ok(RECHECK_UNKNOWN_HINT.includes('检索结果不足') && RECHECK_UNKNOWN_HINT.includes('重新检查'), RECHECK_UNKNOWN_HINT);
   const src = readFileSync(new URL('../src/components/InspirationDetailPage.tsx', import.meta.url), 'utf8');
-  ok(/失败原因：\{oDetail\.error\}/.test(src), 'error 原文必须显示，不许藏');
+  // W337：unknown 仍是「失败原因」红色；其它状态改叫「检查诊断」中性小字
+  ok(/parseCheckDiagnosis\(oDetail\.error/.test(src), 'error 走统一诊断口径');
+  ok(/diag\.tone === 'error'/.test(src), '只有失败态用红字');
   ok(/originalityStatus === 'unknown' && \(/.test(src) && /\{RECHECK_UNKNOWN_HINT\}/.test(src), 'unknown 补白话解释');
 });
 
@@ -1096,3 +1098,190 @@ test('R16：确认区提交按钮文案与「将创建」小字随目标类型�
 });
 
 
+
+// ================= W337 R21：候选作品 / 同名信号 / 检查诊断 =================
+// 镜像（与 lib/drama.ts 同源）
+const NO_ELEMENT_EVIDENCE_TEXT = '无要素证据';
+const NO_ELEMENT_EVIDENCE_HINT = '检索到了这条候选，但没有逐字重合证据支持';
+const CANDIDATES_HEADING = '检索到的候选作品';
+const OUR_ELEMENTS_HEADING = '我方要素（判定依据）';
+const CHECK_DIAGNOSIS_HEADING = '检查诊断';
+const HIT_ELEMENT_LABEL = {
+  E1: '身份/主角设定', E3: '核心冲突', E4: '世界规则/金手指', E5: '关键道具', E6: '独特组合',
+};
+function hitElementLabel(code) {
+  const raw = String(code ?? '').trim();
+  return HIT_ELEMENT_LABEL[raw.toUpperCase()] || ORIGINALITY_ELEMENT_LABEL[raw] || raw;
+}
+const HIT_RISK_LABEL = { low: '未发现实质重合', medium: '需人工确认', high: '有实质性重合' };
+function hitRiskLabel(risk) {
+  const key = String(risk ?? '').trim().toLowerCase();
+  if (!key) return '未提供';
+  return HIT_RISK_LABEL[key] || String(risk).trim();
+}
+function parseOriginalityHit(hit) {
+  const raw = (hit && typeof hit === 'object') ? hit : {};
+  const matched = Array.isArray(raw.matched_elements) ? raw.matched_elements.map(hitElementLabel).filter(Boolean) : [];
+  const evidence = Array.isArray(raw.evidence)
+    ? raw.evidence.filter(e => e && typeof e === 'object')
+      .map(e => ({ label: hitElementLabel(e.element), quote: String(e.quote ?? '').trim() }))
+      .filter(e => !!e.quote)
+    : [];
+  const kind = String(raw.collision_kind ?? '').trim();
+  return {
+    title: String(raw.title ?? raw.name ?? '').trim() || '（无标题）',
+    platform: String(raw.platform ?? raw.source ?? '').trim() || '—',
+    url: typeof raw.url === 'string' ? raw.url : '',
+    riskLabel: hitRiskLabel(raw.risk),
+    matchedElements: matched,
+    elementEvidence: evidence,
+    legacyQuotes: {
+      our: typeof raw.our_quote === 'string' ? raw.our_quote : '',
+      their: typeof raw.their_quote === 'string' ? raw.their_quote : '',
+      quote: typeof raw.quote === 'string' ? raw.quote : '',
+    },
+    hasElementEvidence: matched.length > 0 || evidence.length > 0,
+    titleCollision: raw.title_collision === true || kind !== '',
+    collisionTitle: String(raw.collision_title ?? '').trim(),
+    collisionKind: kind,
+  };
+}
+function summarizeHits(hits) {
+  const arr = Array.isArray(hits) ? hits : [];
+  const views = arr.map(parseOriginalityHit);
+  return { views, total: views.length, withEvidence: views.filter(v => v.hasElementEvidence).length,
+           collisions: views.filter(v => v.titleCollision) };
+}
+function collisionSummaryText(view) {
+  if (!view.collisions.length) return '';
+  return `检测到 ${view.collisions.length} 条同名作品：${view.collisions.map(c => `${c.platform}《${c.title}》`).join('、')}`;
+}
+function parseCheckDiagnosis(raw, status) {
+  const text = String(raw ?? '').trim();
+  const failed = String(status ?? '').trim() === 'unknown';
+  if (!text) return { heading: failed ? '失败原因' : '检查诊断', tone: failed ? 'error' : 'neutral', text: '' };
+  if (failed) return { heading: '失败原因', tone: 'error', text };
+  const parts = []; let rest = text;
+  const take = (re, render) => { const m = rest.match(re); if (!m) return; parts.push(render(m)); rest = rest.replace(m[0], ' '); };
+  take(/title_collision:([^\s;；，,]+)/, m => {
+    const p = String(m[1] || '').split('/').filter(Boolean).join(' / ');
+    return p ? `检测到同名作品（平台：${p}）` : '检测到同名作品';
+  });
+  take(/evidence=fulltext:(\d+)\/snippet:(\d+)/, m => `证据构成：正文 ${m[1]} 篇 / 摘要 ${m[2]} 条`);
+  take(/insufficient_candidates:(\d+)\/(\d+)/, m => `候选不足：可用 ${m[1]} / 共 ${m[2]} 条`);
+  take(/zero_result_queries=(\d+)\/(\d+)/, m => `无结果的检索式 ${m[1]}/${m[2]} 条`);
+  if (/judge_inconsistent/.test(rest)) { parts.push('两次判定结果不一致'); rest = rest.replace(/judge_inconsistent/g, ' '); }
+  const leftover = rest.replace(/[;；,，]+/g, ' ').replace(/\s+/g, ' ').trim();
+  if (leftover) parts.push(leftover);
+  return { heading: '检查诊断', tone: 'neutral', text: parts.join('；') };
+}
+
+const HITS_FIXTURE = [
+  // 1 同名作品 + 要素证据
+  { url: 'https://example.com/a', title: '剑骨焚天', platform: '懒人听书', risk: 'low',
+    matched_elements: ['E1', 'E3'], evidence: [{ element: 'E1', quote: '少年以剑骨为祭' }],
+    title_collision: true, collision_kind: 'exact', collision_title: '剑骨焚天' },
+  // 2 无任何要素证据
+  { url: 'https://example.com/b', title: '万古焚天', platform: '喜马拉雅', risk: 'low', matched_elements: [], evidence: [] },
+  // 3 medium + 历史 quote 形态
+  { url: 'https://example.com/c', title: '旧证据行', platform: '起点', risk: 'medium', our_quote: '剑骨为祭', their_quote: '以骨铸剑' },
+];
+
+test('W337：候选卡片给各自的机器判定（low/medium/high → 中文），未知原样', () => {
+  strictEqual(hitRiskLabel('low'), '未发现实质重合');
+  strictEqual(hitRiskLabel('medium'), '需人工确认');
+  strictEqual(hitRiskLabel('high'), '有实质性重合');
+  strictEqual(hitRiskLabel(''), '未提供');
+  strictEqual(hitRiskLabel('weird'), 'weird', '未知值原样显示，不猜');
+  const v = summarizeHits(HITS_FIXTURE);
+  strictEqual(v.views[0].riskLabel, '未发现实质重合');
+  strictEqual(v.views[2].riskLabel, '需人工确认');
+});
+
+test('W337：有要素证据 → 列出要素中文标签 + 对应 quote；只有 matched 无 quote 也要标出来', () => {
+  const v = summarizeHits(HITS_FIXTURE);
+  strictEqual(v.views[0].elementEvidence[0].label, '身份/主角设定');
+  strictEqual(v.views[0].elementEvidence[0].quote, '少年以剑骨为祭');
+  strictEqual(v.views[0].matchedElements.join('、'), '身份/主角设定、核心冲突');
+  strictEqual(v.views[0].hasElementEvidence, true);
+  // matched_elements 有、evidence 为空 → 仍算「有要素证据」，但界面写「（无引文）」
+  const onlyMatched = parseOriginalityHit({ matched_elements: ['E4'], evidence: [] });
+  strictEqual(onlyMatched.elementEvidence.length, 0);
+  strictEqual(onlyMatched.hasElementEvidence, true);
+  // 都没有 → 无要素证据
+  const none = parseOriginalityHit({ title: 'x' });
+  strictEqual(none.hasElementEvidence, false);
+  strictEqual(none.elementEvidence.length, 0);
+  strictEqual(NO_ELEMENT_EVIDENCE_TEXT, '无要素证据');
+});
+
+test('W337：同名作品要醒目（warn 黄），字段缺失时不渲染、不报错', () => {
+  const v = summarizeHits(HITS_FIXTURE);
+  strictEqual(v.collisions.length, 1);
+  strictEqual(v.collisions[0].collisionTitle, '剑骨焚天');
+  strictEqual(collisionSummaryText(v), '检测到 1 条同名作品：懒人听书《剑骨焚天》');
+  // 字段不存在 → 不算同名
+  const plain = parseOriginalityHit({ title: 'x', platform: 'p' });
+  strictEqual(plain.titleCollision, false);
+  // 老证据只有 collision_kind → 也认
+  strictEqual(parseOriginalityHit({ collision_kind: 'contains' }).titleCollision, true);
+  // 无同名 → 汇总为空串
+  strictEqual(collisionSummaryText(summarizeHits([{ title: 'x' }])), '');
+  // 页面：标签用 warn 系，不用 error 红
+  const src = readFileSync(new URL('../src/components/InspirationDetailPage.tsx', import.meta.url), 'utf8');
+  const seg = src.slice(src.indexOf('{h.titleCollision && ('), src.indexOf('data-hit-risk'));
+  ok(/status-warn-bg/.test(seg) && /status-warn-fg/.test(seg), '同名标签用 warn 黄系');
+  ok(!/status-error/.test(seg), '同名标签不要红');
+});
+
+test('W337：「命中作品」→「检索到的候选作品（N 条）」；「命中要素」→「我方要素（判定依据）」', () => {
+  const src = readFileSync(new URL('../src/components/InspirationDetailPage.tsx', import.meta.url), 'utf8');
+  ok(!src.includes('命中作品'), '旧标题必须消失');
+  ok(!src.includes('>命中要素<'), '旧要素标题必须消失');
+  ok(/\{CANDIDATES_HEADING\}（\{hitsView\.total\} 条）/.test(src), '标题带条数');
+  ok(/\{OUR_ELEMENTS_HEADING\}/.test(src), '我方要素（判定依据）');
+  ok(/其中 \{hitsView\.withEvidence\} 条有要素证据/.test(src), '部分有证据时补小字');
+  strictEqual(CANDIDATES_HEADING, '检索到的候选作品');
+  strictEqual(OUR_ELEMENTS_HEADING, '我方要素（判定依据）');
+});
+
+test('W337：诊断口径 —— unknown 才叫失败原因（红），其它叫检查诊断（中性）+ 人话', () => {
+  const unk = parseCheckDiagnosis('insufficient_candidates:2/5;zero_result_queries=5/6', 'unknown');
+  strictEqual(unk.heading, '失败原因');
+  strictEqual(unk.tone, 'error');
+  strictEqual(unk.text, 'insufficient_candidates:2/5;zero_result_queries=5/6', 'unknown 原样显示，不改写');
+
+  const note = parseCheckDiagnosis('evidence=fulltext:2/snippet:1', 'passed');
+  strictEqual(note.heading, '检查诊断');
+  strictEqual(note.tone, 'neutral');
+  strictEqual(note.text, '证据构成：正文 2 篇 / 摘要 1 条');
+
+  const collide = parseCheckDiagnosis('title_collision:懒人听书', 'review');
+  strictEqual(collide.text, '检测到同名作品（平台：懒人听书）');
+  ok(!collide.text.includes('title_collision:'), '不把机器串原样抛给用户');
+
+  const mixed = parseCheckDiagnosis('title_collision:懒人听书/喜马拉雅;evidence=fulltext:2/snippet:1', 'passed');
+  ok(mixed.text.includes('检测到同名作品（平台：懒人听书 / 喜马拉雅）'));
+  ok(mixed.text.includes('证据构成：正文 2 篇 / 摘要 1 条'));
+
+  const inconsistent = parseCheckDiagnosis('judge_inconsistent', 'review');
+  strictEqual(inconsistent.text, '两次判定结果不一致');
+
+  // 认不出的片段保留（不丢信息），但仍中性
+  const other = parseCheckDiagnosis('no_llm:TimeoutError', 'passed');
+  strictEqual(other.tone, 'neutral');
+  strictEqual(other.text, 'no_llm:TimeoutError');
+
+  // 空 → 不渲染
+  strictEqual(parseCheckDiagnosis('', 'passed').text, '');
+  strictEqual(CHECK_DIAGNOSIS_HEADING, '检查诊断');
+});
+
+test('W337：页面里诊断不再一律挂红', () => {
+  const src = readFileSync(new URL('../src/components/InspirationDetailPage.tsx', import.meta.url), 'utf8');
+  const i = src.indexOf('parseCheckDiagnosis(oDetail.error');
+  const seg = src.slice(i, i + 700);
+  ok(/diag\.tone === 'error'/.test(seg), '按 tone 决定红/中性');
+  ok(/status-error-fg/.test(seg) && /ink-500/.test(seg), '两档颜色都在');
+  ok(/\{diag\.heading\}：\{diag\.text\}/.test(seg), '标题随状态切换');
+});
