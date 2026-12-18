@@ -18,6 +18,13 @@ os.environ.setdefault("LLM_API_KEY", "test")
 os.environ.setdefault("SEED_ADMIN_USER", "admin")
 os.environ.setdefault("SEED_ADMIN_PASS", "admin")
 
+# W332：测试不许写生产 app.log。`app/main.py` 在 import 时就按 `settings.LOG_FILE`
+# 挂文件 handler，所以必须**在 import backend 之前**把它指到临时目录；
+# 否则用例里故意制造的坏数据（如 fields_json 解析失败告警）会混进线上日志，
+# 事后排查时被当成真实生产告警。
+_TEST_LOG_DIR = Path(tempfile.mkdtemp(prefix="pytest-logs-"))
+os.environ["LOG_FILE"] = str(_TEST_LOG_DIR / "app.log")
+
 # E-1：记录「权威 settings 对象」，供用例结束后还原（见 _restore_config_settings）。
 # 背景：`importlib.reload(backend.app.core.config)` 会重新执行模块体，把
 # `cfgmod.settings` 换成一个**新对象**；而 routes / build / project / session 等模块

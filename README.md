@@ -1461,7 +1461,7 @@ PASS/FAIL；脚本以 `mode=ro` 打开 SQLite，不写库、不启应用、不�
 默认采集 9 个源、串行且源间 ≥1.2s：起点月票总榜 / 新书榜 / 分类月票（catid21，月份取
 批次日期）、红果热播 AI 短剧榜、百度实时热搜、爱奇艺漫剧榜（4 子榜）、爱奇艺短剧榜
 （12 子榜，热搜为空壳）、红果 sitemap 日差分（第 8 源）、红果「体裁×题材」路径切片
-日差分（第 9 源，试水 12 路径）。后两者口径见下文「疑似上新」与「题材级疑似上新」两节。
+日差分（第 9 源，试水 12 路径）。后两者口径见下文「sitemap 新出现条目」与「题材级切片新出现」两节。
 源由 `snapshots.SOURCE_BLUEPRINTS` 注册表生成，新增源只加一条 `SourceBlueprint`；
 子榜 id 每天从 `.rtab__sub__link` 现取，**禁止硬编码**。多请求/跨天状态的源用
 `SourceBlueprint(..., runner=...)` 挂自己的执行器（当前是 `hongguo_sitemap` 与
@@ -1497,16 +1497,22 @@ zongyimi 复诊（2026-12-16）：http/https、带/不带 UA、域名与解析 I
 10 次全部 TCP 连接超时（10s，无 HTTP 状态码）。结论为当前不可用，疑似站点下线或网络层
 封锁，本机无法区分；不纳入默认快照源。
 
-### 红果 sitemap 日差分（W267）：「疑似上新」，不是上新量
+### 红果 sitemap 日差分（W267/W332）：两个口径分开叫 ——「新出现条目」与「近一日更新」
 
 第 8 源 `hongguo_sitemap` 解决「上新速度」：每天拉红果 sitemap 的 33 个分片，取全集
 detail ID 与上一日做差集，新出现的 ID 写入 `inspiration_snapshots`
 （`source_key='hongguo_sitemap_new'`，`fields_json = {detail_url, id, series_id,
 genre, detail_status}`）。**口径必须读对**：
 
-> 这是「sitemap 新出现条目数（疑似上新）」，**不是平台上新量**。三条局限写死在文档和
-> 页面文案里：①「新出现」可能是回填/下架重上/反爬抖动，不等于新发布；②不含题材
-> （详情页被字节跳动 acrawler JS 墙拦，`genre=null`、`detail_blocked=true`）；
+> 这里有两个数，**必须分开叫，谁都不许叫「上新」**：
+> - `new(appeared)` = **sitemap 新出现条目**：两次全集的差集。它会被分片窗口位移与上游
+>   批量重写放大 —— W331 查实，12-18 的 11,246 条里，id 号段比昨日最大 id 还大的只有
+>   **52 条（0.5%）**，其余是回补。
+> - `new(lastmod)` = **近一日更新/新增条目**：`<lastmod>` 晚于「上次抓取时刻」的条目。
+>   注意红果的 lastmod 是**批量写时间戳**（12-18 那 11,246 条只落在 86 秒内、46 个取值），
+>   所以它测的是「上游批量作业写过多少条」，同样不是「新上架多少部」。
+> 三条局限写死在文档和页面文案里：①「新出现」可能是回填/下架重上/反爬抖动，不等于新发布；
+> ②不含题材（详情页被字节跳动 acrawler JS 墙拦，`genre=null`、`detail_blocked=true`）；
 > ③与平台自称在架量无法对齐（分类页可见面仅 800×85，sitemap 有 68.7 万 detail ID）。
 
 实现要点：
@@ -1519,8 +1525,17 @@ genre, detail_status}`）。**口径必须读对**：
 - 成本：34 次请求/日（index + 33 分片，约 18MB gzip / 169MB 解压，串行 ≥1.2s）；
   详情页每 run **最多探 3 个**（1.5s 间隔），命中 JS 墙即熔断，不为凑字段重试，
   不下载封面、不存正文/整页 HTML。
-- 新增上限 200：超出按 ID 升序截断，run 记 `truncated=true`；`item_key =
-  sha256('hongguo:' + detail_url)[:16]`。
+- 新增上限 200（**没调大**）：超出时按 **ID 降序取最新 200 个**（W332 修：旧实现是
+  `new_ids[:200]`，而 `new_ids` 升序 → 落库的永远是最小的 200 个 id，也就是最老的回补
+  条目，方向反了）。不按 `lastmod` 排序的原因同上：lastmod 是批量写时间戳，同一秒几百条，
+  按它排等于随机挑。run 记 `truncated=true`；`item_key = sha256('hongguo:' + detail_url)[:16]`。
+- 运行摘要：`inspiration_snapshot_runs.error` 复用成一行 note（不改 schema），形如
+  `sitemap total=… new(appeared)=… new(lastmod)=… basis=prev_crawl|prev_day|no_prev gone=…
+  selected=… truncated=… shards=…/… prev=… gap=… detail=ok|challenge`。
+  `gone=` 是当天消失的 ID 数（同样会被窗口位移影响，突增说明上游大批下架或生成异常）。
+  `lastmod` 切点：优先用上次抓取时刻（`runs-<上一日>.json` 里的 `fetched_at`，精确到秒；
+  老状态文件没有该字段时退回文件 mtime），拿不到时刻就退「上一日 00:00」并按天算，这时
+  `basis=prev_day`、数值是**上界**。
 - 跨天状态：`$DATA_DIR/snapshots/hongguo_sitemap/` 下 `ids-YYYY-MM-DD.json.gz`
   （约 5MB/日）+ `runs-YYYY-MM-DD.json`（总 ID 数/sha256/新增数/truncated/每分片
   状态/探测记录），**只留 3 天**、**不进 git 仓库**。状态缺失或损坏 → 该次 run 判
@@ -1548,7 +1563,7 @@ acrawler 挑战页（`byted_acrawler`/`__ac_signature`/`__ac_nonce` + reload）�
 `<title>`/meta/题材，故题材维度另派一单用红果「体裁×题材」**路径式**分类页
 切片差分来做，本源不承担。定时化时这 34 次/日需运维确认。
 
-### 红果「体裁×题材」路径切片日差分（W300）：题材级「疑似上新」
+### 红果「体裁×题材」路径切片日差分（W300）：题材级「切片新出现」
 
 第 9 源 `hongguo_cat` 回答「某个题材最近有没有新面孔」。做法：对红果分类页的
 **路径式**切片 `/category/{体裁}/{题材}`（robots 允许，query 式筛选被 Disallow），
@@ -1559,7 +1574,7 @@ detail_url, series_id, rank_in_slice, page}`）。
 
 **口径必须读对，写死在代码注释与页面文案里**：
 
-> 这是「该题材**切片前 120 名**里的新面孔数（疑似上新）」，**不是该题材全部新增**，
+> 这是「该题材**切片前 120 名**里的新面孔数（切片新出现）」，**不是该题材全部新增**，
 > 更不是全站题材新增。站点每个切片硬上限 800 条（`page=35` → 404），5 页只看到
 > 榜单面；12 个切片的数字**不能相加**（同一部剧会同时出现在多个题材/体裁下，
 > `item_key` 故意按路径构造，各记各的）。
@@ -1653,7 +1668,7 @@ taxonomy 实测 81，差 4 无法复现，不影响本单）的估算：85×5=42
 **当前数据现状与页面预期**：截至 2026-12-17 只有 1 天快照（875 行），所以
 `turnover_top_n` / `new_faces` / `rank_churn` 全为 null，页面应显示「数据不足」；
 第二天 05:15 采集后自动变为真实值。红果「题材×体裁」路径切片（W300）的
-`hongguo_cat_new` 是「疑似上新」条目流，不含名次，暂不并入本接口。
+`hongguo_cat_new` 是「切片新出现」条目流，不含名次，暂不并入本接口。
 
 ### 原创闸门与存量语义（W250）
 

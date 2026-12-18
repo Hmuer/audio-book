@@ -565,7 +565,10 @@ async def build_demand_map(session, days: int = DEFAULT_DAYS) -> dict[str, Any]:
         try:
             fields = json.loads(raw[4] or "{}")
         except (TypeError, ValueError):
-            logger.warning("[demand_map] 跳过 fields_json 解析失败的快照: %s/%s", source_key, day)
+            logger.warning(
+                "[demand_map] 跳过 fields_json 解析失败的快照: %s/%s item=%s type=%s",
+                source_key, day, item_key, type(raw[4]).__name__,
+            )
             continue
         if not isinstance(fields, dict):
             fields = {}

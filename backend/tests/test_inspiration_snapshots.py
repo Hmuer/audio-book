@@ -701,7 +701,8 @@ async def test_second_day_diff_only_new_ids_with_genre_from_detail(
 
 
 @pytest.mark.asyncio
-async def test_new_ids_truncated_to_200_ascending(tmp_path, monkeypatch):
+async def test_new_ids_truncated_keeps_newest(tmp_path, monkeypatch):
+    """W332：截断时保留**最新**的 200 个（旧实现留最小 id = 最老的回补条目，方向反了）。"""
     spec = _sitemap_spec()
     save_sitemap_state(tmp_path, DAY - timedelta(days=1), list(range(1, 11)), {})
     mapping, _, _ = _sitemap_mapping(spec, list(range(1, 311)), shard_size=155)
@@ -712,7 +713,11 @@ async def test_new_ids_truncated_to_200_ascending(tmp_path, monkeypatch):
     meta = result.meta or {}
     assert meta["new_ids"] == 300 and meta["truncated"] is True
     assert meta["selected"] == SITEMAP_NEW_LIMIT == len(result.rows) == 200
-    assert result.rows[0].fields["series_id"] == "11", "截断按 ID 升序，不随机丢"
+    kept = [r.fields["series_id"] for r in result.rows]
+    assert kept == sorted(kept, key=int), "落库仍按 ID 升序，不随机丢"
+    assert kept[0] == "111" and kept[-1] == "310", "丢的是最老的 11…110 这 100 个"
+    assert "11" not in kept, "最老的一批不进库"
+    assert meta["detail_probes"], "详情探测拿到的也该是最新那批"
 
 
 @pytest.mark.asyncio

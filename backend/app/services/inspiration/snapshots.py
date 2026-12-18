@@ -627,7 +627,13 @@ def parse_iqiyi_snapshot(
 # ---------------------------------------------------------------------------
 # W267：红果 sitemap 日差分
 #
-# 口径（写死，别改口）：这是「sitemap 新出现条目数（疑似上新）」，不是上新量。
+# 口径（写死，别改口，W331/W332 查实后定的）：
+#   new(appeared) = 「sitemap 新出现条目」——两次全集的差集。**不是上新量**：
+#     11,246 条里 id 号段比昨日最大 id 还大的只有 52 条（真新剧上界 0.5%），
+#     其余是分片窗口位移/上游批量重写带来的回补。
+#   new(lastmod)  = 「近一日更新/新增条目」——`<lastmod>` 晚于上次抓取时刻的条目。
+#     注意 lastmod 是**批量写时间戳**：12-18 这 11,246 条只落在 86 秒内（46 个取值），
+#     所以它测的是「上游批量作业写过多少条」，不是「新上架多少部」。
 #   ① 「新出现」可能是回填/重新上架/反爬抖动，不等于新发布；
 #   ② 详情页被字节跳动 acrawler JS 墙拦，本源不含题材（genre 恒 null）；
 #   ③ 与平台自称在架量无法对齐（分类页可见面仅 800×85，sitemap 有 68 万 ID）。
@@ -672,6 +678,55 @@ def parse_sitemap_locs(content: bytes | str) -> list[str]:
     """取出 XML 里的全部 <loc>（分片索引与分片正文通用）。"""
     text = content.decode("utf-8", "replace") if isinstance(content, bytes) else content
     return [html_lib.unescape(m.strip()) for m in _LOC_RE.findall(text) if m.strip()]
+
+
+_URL_BLOCK_RE = re.compile(r"<url>(.*?)</url>", re.S)
+_LASTMOD_RE = re.compile(r"<lastmod>(.*?)</lastmod>", re.S)
+
+
+def normalize_lastmod(raw: str) -> str:
+    """`<lastmod>` → 可比较的 ISO 串（带时区，秒级）；不合法一律空串（不猜）。"""
+    text = html_lib.unescape(raw or "").strip()
+    if not text:
+        return ""
+    try:
+        # 分片里是 2026-12-17T11:21:24+08:00；个别源可能只有日期
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return ""
+    if parsed.tzinfo is None:
+        parsed = parsed.astimezone()
+    return parsed.isoformat(timespec="seconds")
+
+
+def parse_sitemap_detail_urls(content: bytes | str) -> tuple[dict[str, str], int]:
+    """分片正文 → ({detail series_id: lastmod}, player URL 数)。
+
+    与 `parse_sitemap_detail_ids` 的区别：这里**保留每个 URL 的 `<lastmod>`**
+    （W331 查实：分片里每个 loc 都带 lastmod，旧解析器把它丢了，于是只能算差集，
+    差集会把「窗口位移」当成上新）。`<lastmod>` 缺失/不合法 → 值为空串，下游不吃它。
+    """
+    text = content.decode("utf-8", "replace") if isinstance(content, bytes) else content
+    blocks = _URL_BLOCK_RE.findall(text)
+    if not blocks:  # 兼容没有 <url> 包裹的 XML / 测试 fixture
+        ids, players = parse_sitemap_detail_ids(text)
+        return {sid: "" for sid in ids}, players
+    lastmods: dict[str, str] = {}
+    players = 0
+    for block in blocks:
+        loc_m = _LOC_RE.search(block)
+        if not loc_m:
+            continue
+        loc = html_lib.unescape(loc_m.group(1).strip())
+        if _PLAYER_PATH_RE.search(loc):
+            players += 1
+            continue
+        id_m = _DETAIL_ID_RE.search(loc)
+        if not id_m:
+            continue
+        lm_m = _LASTMOD_RE.search(block)
+        lastmods[id_m.group(1)] = normalize_lastmod(lm_m.group(1)) if lm_m else ""
+    return lastmods, players
 
 
 def parse_sitemap_detail_ids(content: bytes | str) -> tuple[list[str], int]:
@@ -885,7 +940,7 @@ async def fetch_hongguo_sitemap(
     client: httpx.AsyncClient, spec: SourceSpec, *, day: date, timeout: float,
     state_dir: str | Path | None = None,
 ) -> SourceResult:
-    """红果 sitemap 日差分 runner：拉 33 分片 → 与上一日全集求差 → 疑似上新。
+    """红果 sitemap 日差分 runner：拉 33 分片 → 全集差集（新出现） + lastmod 口径（近一日更新）。
 
     失败语义：任一分片非 2xx 即整源 failed，**不落半批、不写状态**——否则
     残缺全集会让次日差分把存量误判成「新出现」。
@@ -896,6 +951,7 @@ async def fetch_hongguo_sitemap(
     http_status: int | None = None
     total_bytes = 0
     ids_all: set[str] = set()
+    lastmods: dict[str, str] = {}
     current = "index"
     meta: dict[str, Any] = {"kind": "sitemap_diff", "index_url": spec.url}
     try:
@@ -922,20 +978,48 @@ async def fetch_hongguo_sitemap(
                 raise _http_failure(r, label=f"{spec.key} {current} HTTP")
             body = _enforce_sitemap_size(r)
             total_bytes += len(body)
-            det_ids, players = parse_sitemap_detail_ids(body)
-            ids_all.update(det_ids)
+            det_map, players = parse_sitemap_detail_urls(body)
+            ids_all.update(det_map)
+            # 跨分片重复出现的 id 保留「较晚」的 lastmod（页面里有重复时取最新一次写入）
+            for sid, lm in det_map.items():
+                if lm and lm > lastmods.get(sid, ""):
+                    lastmods[sid] = lm
             ok_shards += 1
             shard_meta.append({
                 "n": idx + 1, "url": shard, "status": r.status_code,
-                "bytes": len(body), "detail_ids": len(det_ids),
+                "bytes": len(body), "detail_ids": len(det_map),
                 "player_urls": players, "ms": int((time.monotonic() - began) * 1000),
             })
 
         previous_day, previous_ids, corrupt = find_previous_sitemap_state(sitemap_state_dir(state_dir), day)
         gap_days = (day - previous_day).days if previous_day else None
         new_ids = new_ids_since(ids_all, previous_ids)
+        # W331：消失量是判断「new_ids 可信度」的关键对照（sitemap 是有限窗口，
+        # 每天既有新增也有轮换出去），只报 new 会把人吓一跳。
+        gone_ids = (
+            len(set(previous_ids) - set(ids_all)) if previous_ids is not None else None
+        )
+        # 口径（W332，写死别改口）：
+        #   new(appeared)：sitemap 全集差集 —— 「本次抓取里出现、上次抓取里没有的条目」，
+        #                  会被分片窗口位移放大，**不是上新量**（W331 查实：11,246 里真新剧上界 52）。
+        #   new(lastmod) ：`<lastmod>` 晚于「上次抓取时刻」的条目 —— 「上次抓完以后被上游写入/更新过的条目」。
+        #                  lastmod 秒级、带 +08:00，所以用精确到秒的切点；没有上次抓取时刻时
+        #                  退回「上一日 00:00」（按天），这时是**上界**，在 note 里标 basis=prev_day。
+        prev_crawl_at = sitemap_prev_crawl_at(sitemap_state_dir(state_dir), previous_day)
+        if prev_crawl_at:
+            lastmod_cutoff = prev_crawl_at
+            lastmod_basis = "prev_crawl"
+        elif previous_day is not None:
+            lastmod_cutoff = f"{previous_day.isoformat()}T00:00:00+08:00"
+            lastmod_basis = "prev_day"
+        else:
+            lastmod_cutoff = None
+            lastmod_basis = "no_prev"
+        new_by_lastmod = count_lastmod_since(lastmods, lastmod_cutoff)
+        lastmod_missing = sum(1 for sid in ids_all if not lastmods.get(sid))
+
         truncated = len(new_ids) > SITEMAP_NEW_LIMIT
-        selected = new_ids[:SITEMAP_NEW_LIMIT]
+        selected = pick_newest_sitemap_ids(new_ids, SITEMAP_NEW_LIMIT)
 
         detail_probes: list[dict[str, Any]] = []
         detail_blocked = False
@@ -999,7 +1083,10 @@ async def fetch_hongguo_sitemap(
             "shard_count": len(shards), "ok_shards": ok_shards,
             "failed_shards": 0, "total_bytes": total_bytes,
             "total_ids": len(ordered_ids), "set_sha256": ids_sha256(ordered_ids),
-            "new_ids": len(new_ids), "truncated": truncated,
+            "new_ids": len(new_ids), "removed_ids": gone_ids, "truncated": truncated,
+            "new_by_lastmod": new_by_lastmod, "lastmod_basis": lastmod_basis,
+            "lastmod_cutoff": lastmod_cutoff, "lastmod_missing": lastmod_missing,
+            "fetched_at": fetched_at.isoformat(timespec="seconds"),
             "selected": len(selected),
             "previous_date": previous_day.isoformat() if previous_day else None,
             "gap_days": gap_days, "state_missing": previous_ids is None,
@@ -1011,7 +1098,7 @@ async def fetch_hongguo_sitemap(
             source_key=spec.key, status="ok" if rows else "empty", rows=rows,
             http_status=http_status, latency_ms=latency, fetched_at=fetched_at,
             url=spec.url, snapshot_date=day, state_ids=ordered_ids, meta=meta,
-            record_key=spec.record_key,
+            run_note=sitemap_run_note(meta), record_key=spec.record_key,
         )
     except Exception as e:  # noqa: BLE001 - 单源失败不影响其它源
         latency = int((time.monotonic() - started) * 1000)
@@ -1048,10 +1135,10 @@ def save_sitemap_sidecars(results: Sequence[SourceResult],
 
 
 # ---------------------------------------------------------------------------
-# W300：红果「体裁×题材」路径切片差分（题材级疑似上新）
+# W300：红果「体裁×题材」路径切片差分（题材级「切片新出现条目」）
 #
 # 口径（写死在代码与报告里，别拿它当别的意思）：
-#   - 这不是「某题材全部新增」，而是**该题材切片前 N 条里的新面孔数（疑似上新）**；
+#   - 这不是「某题材全部新增」，而是**该题材切片前 N 条里的新面孔数（切片新出现）**；
 #   - 站点每个切片硬上限 800 条（page=35 → 404），5 页只看到前 120 名；
 #   - 只能看榜单面，看不到全量供给，12 个路径的新增也**不能相加**成「全站题材新增」。
 #
@@ -1130,6 +1217,84 @@ def cat_item_key(genre: str, topic: str, sid: str) -> str:
     """item_key 带上路径：同一部剧出现在多个题材切片时，各算各的「该题材新面孔」。"""
     raw = f"hongguo_cat:{genre}/{topic}:{sid}".encode("utf-8")
     return hashlib.sha256(raw).hexdigest()[:16]
+
+
+def sitemap_prev_crawl_at(state_dir: str | Path, day: date | None) -> str | None:
+    """上一次 sitemap 抓取时刻（ISO，带时区）。
+
+    优先读 runs-<day>.json 里的 `fetched_at`（本改动起写入）；没有就退回该文件 mtime
+    —— 文件就是抓取时写的，mtime 与实际抓取时刻误差在秒级，足够做 lastmod 的切点。
+    """
+    if day is None:
+        return None
+    path = sitemap_meta_path(state_dir, day)
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text("utf-8"))
+    except (OSError, ValueError):
+        data = {}
+    raw = data.get("fetched_at") if isinstance(data, dict) else None
+    if raw:
+        try:
+            parsed = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
+            if parsed.tzinfo is None:
+                parsed = parsed.astimezone()
+            return parsed.isoformat(timespec="seconds")
+        except ValueError:
+            pass
+    try:
+        return datetime.fromtimestamp(path.stat().st_mtime).astimezone().isoformat(
+            timespec="seconds"
+        )
+    except OSError:
+        return None
+
+
+def count_lastmod_since(lastmods: dict[str, str], cutoff: str | None) -> int | None:
+    """lastmod 严格晚于切点（字符串比较；两侧都是带时区的 ISO、同一时区偏移）。"""
+    if not cutoff:
+        return None
+    return sum(1 for lm in lastmods.values() if lm and lm > cutoff)
+
+
+def pick_newest_sitemap_ids(new_ids: Sequence[str], limit: int) -> list[str]:
+    """截断时保留**最新**的一批：按 id 降序取前 `limit` 个，返回仍按 id 升序。
+
+    两个坑都实测过（W331/W332）：
+    1. 旧实现是 `new_ids[:limit]`，而 `new_ids` 升序 → 落库的永远是最小的 200 个 id，
+       也就是最老的回补条目，方向正好相反。
+    2. 也不能按 `lastmod` 排序：红果的 lastmod 是**批量写时间戳**，12-18 这批 11,246 个
+       新增条目只落在 86 秒内、46 个不同取值（11:21:07–11:22:33），按它排等于在同一个
+       批量里随机挑 200 个（实测只能捞到 52 个真新剧候选里的 2 个）。id 号段单调，
+       才代表「作品出现的先后」，所以用 id 做排序键。
+    """
+    if len(new_ids) <= limit:
+        return list(new_ids)
+    picked = sorted(new_ids, key=_id_sort_key, reverse=True)[:limit]
+    return _sorted_ids(picked)
+
+
+def sitemap_run_note(meta: dict[str, Any]) -> str:
+    """sitemap 运行摘要一行（≤512 字符），落 `inspiration_snapshot_runs.error`。
+
+    runs 表没有 meta 列（不改 schema），复用 `error` 列：截断、以及「今天消失多少 ID」
+    在库里也必须看得见 —— 只看 `new_ids` 会被窗口轮换/采样抖动骗（W331）。
+    """
+    prev = meta.get("previous_date") or "-"
+    gone = "n/a" if meta.get("removed_ids") is None else meta.get("removed_ids")
+    lm = meta.get("new_by_lastmod")
+    return (
+        f"sitemap total={meta.get('total_ids', 0)} "
+        f"new(appeared)={meta.get('new_ids', 0)} "
+        f"new(lastmod)={'n/a' if lm is None else lm} "
+        f"basis={meta.get('lastmod_basis') or '-'} gone={gone} "
+        f"selected={meta.get('selected', 0)} "
+        f"truncated={int(bool(meta.get('truncated')))} "
+        f"shards={meta.get('ok_shards', 0)}/{meta.get('shard_count', 0)} "
+        f"prev={prev} gap={meta.get('gap_days')} "
+        f"detail={'challenge' if meta.get('detail_blocked') else 'ok'}"
+    )[:512]
 
 
 def cat_state_base(state_dir: str | Path | None = None) -> Path:
@@ -1383,13 +1548,13 @@ def _source_blueprints() -> tuple[SourceBlueprint, ...]:
         SourceBlueprint("iqiyi_short", _IQIYI_SHORT_URL, "iqiyi",
                         {"User-Agent": _DESKTOP_UA}, parse_iqiyi_snapshot,
                         discover=parse_iqiyi_subboards, filter_by_board=True),
-        # 第 8 源：红果 sitemap 日差分（疑似上新）。parser=None，逻辑全在 runner 里，
+        # 第 8 源：红果 sitemap 日差分（sitemap 新出现条目 + lastmod 近一日更新）。
         # 因为它是「多请求 + 跨天状态」而不是单页榜单。
         SourceBlueprint("hongguo_sitemap", _HONGGUO_SITEMAP_INDEX, "hongguo",
                         {"User-Agent": _DESKTOP_UA}, None,
                         runner=fetch_hongguo_sitemap,
                         record_key="hongguo_sitemap_new"),
-        # 第 9 源：红果「体裁×题材」路径切片日差分（题材级疑似上新）。
+        # 第 9 源：红果「体裁×题材」路径切片日差分（题材级「切片新出现」）。
         # 与 hongguo_sitemap 相互独立：sitemap 看全量 ID 面，本源只看 12 个切片的
         # 前 5 页（120 名/路径）；独立状态、独立入库源名，互不覆盖。
         SourceBlueprint("hongguo_cat", (
