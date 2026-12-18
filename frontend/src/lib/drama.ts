@@ -319,11 +319,12 @@ export function isBudgetExhausted(spent: number | null | undefined, budget: numb
  * 从 axios/fetch 错误里解析 HTTP 状态与可读 detail。
  * api.ts 的 _fetch 会把 status / detail 挂到 Error 上；其它错误退化为 0 + message。
  */
-export function dramaErrInfo(e: unknown): { status: number; detail: string } {
+export function dramaErrInfo(e: unknown): { status: number; detail: string; code: string } {
   const err = e as any;
   const status = Number(err?.status) || 0;
   const raw = String(err?.detail || err?.message || e || '未知错误');
-  return { status, detail: raw.replace(/^HTTP \d+:\s*/, '') };
+  // W326：错误码优先判断（后端错误体 detail.code），文案只做兜底
+  return { status, detail: raw.replace(/^HTTP \d+:\s*/, ''), code: String(err?.code || '') };
 }
 
 /** 409 的中文语义化说明（乐观锁 / 未配置视频模型 / 阶段已在运行） */

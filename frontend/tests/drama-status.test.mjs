@@ -143,7 +143,8 @@ function dramaErrInfo(e) {
   const err = e;
   const status = Number(err?.status) || 0;
   const raw = String(err?.detail || err?.message || e || '未知错误');
-  return { status, detail: raw.replace(/^HTTP \d+:\s*/, '') };
+  // W326：带上 code，调用方先按错误码判断
+  return { status, detail: raw.replace(/^HTTP \d+:\s*/, ''), code: String(err?.code || '') };
 }
 function explainConflict(detail) {
   const d = String(detail || '');

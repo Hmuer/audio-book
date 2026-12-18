@@ -78,6 +78,22 @@ export function errToLog(e: unknown): { message: string; name?: string; cause?: 
 let _onFrozen: ((reason: string) => void) | null = null;
 export function setFrozenListener(fn: ((reason: string) => void) | null) { _onFrozen = fn; }
 
+/**
+ * W326：从任意错误体里取「人能读」的文案。
+ * 顺序：detail.detail → detail.message → 顶层 message；都没有 → 空串（调用方给中文兜底）。
+ * 任何形状都不返回裸 JSON 字符串。
+ */
+function readableErrorText(body: any): string {
+  const d = body?.detail;
+  if (typeof d === 'string') return d;
+  if (d && typeof d === 'object' && !Array.isArray(d)) {
+    const text = [d.detail, d.message, body?.message]
+      .find((x: any) => typeof x === 'string' && x.trim());
+    if (typeof text === 'string') return text;
+  }
+  return '';
+}
+
 async function _fetch<T>(path: string, init?: RequestInit): Promise<T> {
   const token = getToken();
   const headers: Record<string, string> = {};
@@ -97,7 +113,11 @@ async function _fetch<T>(path: string, init?: RequestInit): Promise<T> {
     // token 失效/过期 → 清掉本地，触发登录跳转
     clearToken();
     if (_onAuthFail) _onAuthFail();
-    throw new Error('登录已失效，请重新登录');
+    // W326：把 status 挂上，调用方按状态判断，不再靠「文案里有没有登录/401」
+    const authErr = new Error('登录已失效，请重新登录') as Error & { status?: number; code?: string };
+    authErr.status = 401;
+    authErr.code = 'UNAUTHORIZED';
+    throw authErr;
   }
   if (!res.ok) {
     let msg = `HTTP ${res.status}`;
@@ -137,9 +157,19 @@ async function _fetch<T>(path: string, init?: RequestInit): Promise<T> {
         }).join('；');
         rawDetail = msg.replace(/^HTTP \d+:\s*/, '');
       } else if (d && typeof d === 'object') {
-        if (typeof d.message === 'string') msg += `: ${d.message}`;
-        else msg += `: ${JSON.stringify(d)}`;
-        if (typeof d.logid === 'string') logid = d.logid;
+        // W326：后端错误体常见 {detail: {code, detail}} / {message} / {code, message}。
+        // 按 detail.detail → detail.message → 顶层 message 取可读文案；
+        // 任何形状都不把裸 JSON 甩给用户（用户明确讨厌这种报错）。
+        const nested = d as Record<string, any>;
+        const readable = readableErrorText(j);
+        if (readable) {
+          msg += `: ${readable}`;
+          rawDetail = readable;
+        } else {
+          msg += ': 请求失败（后端未给出可读原因）';
+          rawDetail = '';
+        }
+        if (typeof nested.logid === 'string') logid = nested.logid;
       }
     } catch {}
     if (logid) msg += ` (logid=${logid})`;
@@ -294,9 +324,8 @@ async function _inspirationCreate(
     try {
       const j: any = await res.json();
       const d = j?.detail;
-      if (typeof d === 'string') msg = d;
-      else if (d && typeof d === 'object' && typeof d.message === 'string') msg = d.message;
-      else if (d) msg = JSON.stringify(d);
+      const readable = readableErrorText(j);
+      if (readable) msg = readable;
       if (Array.isArray(j?.missing_fields)) missing = j.missing_fields.map(String);
       throw new InspirationCreateValidationError(msg, missing, j);
     } catch (e) {
@@ -314,9 +343,8 @@ async function _inspirationCreate(
       if (typeof d === 'string') msg += `: ${d}`;
       else if (d && typeof d === 'object') {
         // W273：统一错误体 {detail: {code, message | detail}} —— 优先可读文案，不把 JSON 甩给用户
-        const text = typeof d.message === 'string' ? d.message
-          : (typeof d.detail === 'string' ? d.detail : '');
-        msg += text ? `: ${text}` : `: ${JSON.stringify(d)}`;
+        const text = readableErrorText(j);
+        msg += text ? `: ${text}` : ': 请求失败（后端未给出可读原因）';
       }
     } catch { /* ignore */ }
     const err = new Error(msg) as Error & { status?: number; body?: any; code?: string };
@@ -381,8 +409,8 @@ async function _inspirationRecheck(
         const d = j?.detail;
         if (typeof d === 'string') msg += `: ${d}`;
         else if (d && typeof d === 'object') {
-          const text = typeof d.message === 'string' ? d.message : (typeof d.detail === 'string' ? d.detail : '');
-          msg += text ? `: ${text}` : `: ${JSON.stringify(d)}`;
+          const text = readableErrorText(j);
+          msg += text ? `: ${text}` : ': 请求失败（后端未给出可读原因）';
         }
       } catch { /* ignore */ }
       const err = new Error(msg) as Error & { status?: number; body?: any; code?: string; retryAfter?: number | null };

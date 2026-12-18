@@ -126,7 +126,8 @@ async def test_stage_dependency_chain(_isolate_data_dir, admin_token, monkeypatc
         # 未生成大纲 → script 422「请先生成大纲与设定」
         r = await c.post(f"/api/drama/projects/{proj['id']}/stage/script", json={"reason_code": "test", "reason": "自动化测试", "episode_id": ep["id"]})
         assert r.status_code == 422
-        assert "请先生成大纲与设定" in r.json()["detail"]
+        assert r.json()["detail"]["code"] == "STAGE_PREREQUISITE_MISSING"
+        assert "请先生成大纲与设定" in r.json()["detail"]["detail"]
 
         # 生成 outline 后（直接写 outline_json 模拟）script on draft → 202
         from backend.app.db.session import get_session_factory

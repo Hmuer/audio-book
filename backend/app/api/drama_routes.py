@@ -313,7 +313,7 @@ async def unfreeze_drama_project(
 @router.get("/projects")
 async def list_projects(
     page: int = Query(default=1, ge=1),
-    page_size: int = Query(default=20, ge=1, le=100),
+    page_size: int = Query(default=20, ge=1),
     status: str | None = Query(default=None),
     genre_major: str | None = Query(default=None),
     q: str | None = Query(default=None),
@@ -332,8 +332,10 @@ async def list_projects(
             like = f"%{q}%"
             stmt = stmt.where(DramaProject.title.like(like) | DramaProject.logline.like(like))
         total = (await s.execute(select(func.count()).select_from(stmt.subquery()))).scalar_one()
+        page_size = min(page_size, 100)   # W324：超上限静默截断，不 422
         rows = (await s.execute(
-            stmt.order_by(DramaProject.updated_at.desc()).offset((page - 1) * page_size).limit(page_size)
+            stmt.order_by(DramaProject.updated_at.desc())
+            .offset((page - 1) * page_size).limit(page_size)
         )).scalars().all()
         ids = [r.id for r in rows]
         done_map: dict[str, int] = {}
@@ -526,7 +528,7 @@ def _parse_when(value: str, *, end: bool = False) -> datetime:
 
 @router.get("/authorizations")
 async def list_authorizations(
-    limit: int = Query(50, ge=1, le=200),
+    limit: int = Query(50, ge=1),
     offset: int = Query(0, ge=0),
     action: str | None = Query(None, max_length=32),
     drama_id: str | None = Query(None, max_length=64),
@@ -535,7 +537,7 @@ async def list_authorizations(
     since: str | None = Query(None, max_length=40),
     until: str | None = Query(None, max_length=40),
     page: int | None = Query(None, ge=1),                 # 前端兼容别名（= offset 分页）
-    page_size: int | None = Query(None, ge=1, le=200),    # 前端兼容别名（= limit）
+    page_size: int | None = Query(None, ge=1),              # 前端兼容别名（= limit）
     user: User = Depends(get_current_user),
 ):
     """只读审计：人工操作记录（W320）。
@@ -545,8 +547,9 @@ async def list_authorizations(
     - **不接受理由全文搜索**（避免把敏感理由当查询条件），只支持 action/项目/操作者/时间过滤；
     - **只读**：本路由没有任何 PATCH/PUT/DELETE 写入口，append-only 由测试锁定。
     """
+    limit = min(int(limit), 200)       # W324：超上限静默截断，不 422
     if page_size is not None:
-        limit = int(page_size)
+        limit = min(int(page_size), 200)
     if page is not None:
         offset = (int(page) - 1) * limit
     factory = get_session_factory()
@@ -769,10 +772,11 @@ async def list_episodes(
     drama_id: str,
     volume_seq: int | None = Query(default=None, ge=1),
     offset: int = Query(default=0, ge=0),
-    limit: int = Query(default=50, ge=1, le=200),
+    limit: int = Query(default=50, ge=1),
     user: User = Depends(get_current_user),
 ):
     """集分页（契约冻结）：total/items；volume_seq 为空表示全项目。"""
+    limit = min(limit, 200)   # W324：超上限静默截断，不 422
     factory = get_session_factory()
     async with factory() as s:
         await _get_checked(s, drama_id, user)
@@ -1160,32 +1164,41 @@ _STAGE_ORDER = ("outline", "volumes", "episode_outline", "script", "assets",
 _PROJECT_STAGES = ("outline", "volumes", "episode_outline")
 
 
+def _stage_422(message: str) -> HTTPException:
+    """W324：阶段前置条件不满足的 422 统一错误码。
+
+    `detail` 仍是**原中文文案**（前端兜底文案与日志都在用），另带机器可判的 `code`。
+    """
+    return HTTPException(422, detail={
+        "code": "STAGE_PREREQUISITE_MISSING", "detail": message})
+
+
 async def _check_stage_dep(session, project: DramaProject, ep: DramaEpisode, stage: str) -> None:
     """阶段依赖链校验（§7.4，7 步）：outline → script → assets → shots → tts → video → compose。"""
     if stage == "script":
         if not (project.outline_json or "").strip():
-            raise HTTPException(422, "请先生成大纲与设定")
+            raise _stage_422("请先生成大纲与设定")
         if ep.status != "draft":
-            raise HTTPException(422, f"script 阶段需集状态为 draft，当前为 {ep.status}")
+            raise _stage_422(f"script 阶段需集状态为 draft，当前为 {ep.status}")
     elif stage == "assets":
         if ep.status != "scripted":
-            raise HTTPException(422, f"assets 阶段需集状态为 scripted，当前为 {ep.status}")
+            raise _stage_422(f"assets 阶段需集状态为 scripted，当前为 {ep.status}")
     elif stage == "shots":
         if ep.status != "assets_ready":
-            raise HTTPException(422, f"shots 阶段需集状态为 assets_ready，当前为 {ep.status}")
+            raise _stage_422(f"shots 阶段需集状态为 assets_ready，当前为 {ep.status}")
     elif stage == "tts":
         if ep.status != "shots_ready":
-            raise HTTPException(422, f"tts 阶段需集状态为 shots_ready，当前为 {ep.status}")
+            raise _stage_422(f"tts 阶段需集状态为 shots_ready，当前为 {ep.status}")
     elif stage == "video":
         pid, _mid, _prov = get_active("video")
         if not pid:
             raise HTTPException(409, "未配置视频模型")
         if ep.status != "voiced":
-            raise HTTPException(422, "video 阶段需集状态为 voiced")
+            raise _stage_422("video 阶段需集状态为 voiced")
     elif stage == "compose":
         if ep.status not in ("voiced", "video_ready"):
-            raise HTTPException(
-                422, "compose 阶段需集状态为 voiced（图文版）或 video_ready（完整版）"
+            raise _stage_422(
+                "compose 阶段需集状态为 voiced（图文版）或 video_ready（完整版）"
             )
 
 
@@ -1225,7 +1238,7 @@ async def submit_stage(
                         notice = "该项目为旧结构：生成大纲后需重新生成本集剧本，旧分镜将被覆盖"
             elif stage in ("volumes", "episode_outline"):
                 if not (project.outline_json or "").strip():
-                    raise HTTPException(422, "请先生成大纲与设定")
+                    raise _stage_422("请先生成大纲与设定")
             running = (await s.execute(
                 select(DramaGenerationTask.id).where(
                     DramaGenerationTask.drama_id == drama_id,
@@ -1729,8 +1742,9 @@ async def drama_status(user: User = Depends(get_current_user)):
 
 @router.get("/projects/{drama_id}/tasks")
 async def list_tasks(drama_id: str, page: int = Query(default=1, ge=1),
-                     page_size: int = Query(default=20, ge=1, le=100),
+                     page_size: int = Query(default=20, ge=1),
                      user: User = Depends(get_current_user)):
+    page_size = min(page_size, 100)   # W324：超上限静默截断，不 422
     factory = get_session_factory()
     async with factory() as s:
         await _get_checked(s, drama_id, user)

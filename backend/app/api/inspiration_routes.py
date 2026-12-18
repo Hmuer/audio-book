@@ -462,6 +462,14 @@ def _run_scope(user: User):
     return user.id
 
 
+MAX_PAGE_SIZE = 100
+
+
+def _clamp_page_size(page_size: int) -> int:
+    """分页上限 100：超出静默截断，保证列表/顶栏计数不因前端多传而 422。"""
+    return min(page_size, MAX_PAGE_SIZE)
+
+
 # =====================================================================
 # 列表 / 状态
 # =====================================================================
@@ -469,7 +477,7 @@ def _run_scope(user: User):
 @router.get("")
 async def list_inspirations(
     page: int = Query(default=1, ge=1),
-    page_size: int = Query(default=20, ge=1, le=100),
+    page_size: int = Query(default=20, ge=1),
     status: str | None = Query(default=None),
     genre_major: str | None = Query(default=None),
     q: str | None = Query(default=None),
@@ -479,6 +487,7 @@ async def list_inspirations(
     include_duplicates: bool = Query(default=False),
     user: User = Depends(get_current_user),
 ):
+    page_size = _clamp_page_size(page_size)
     factory = get_session_factory()
     async with factory() as s:
         stmt = select(InspirationItem)
@@ -656,9 +665,10 @@ async def retry_run(run_id: str, user: User = Depends(get_current_user)):
 @router.get("/runs")
 async def list_runs(
     page: int = Query(default=1, ge=1),
-    page_size: int = Query(default=20, ge=1, le=100),
+    page_size: int = Query(default=20, ge=1),
     user: User = Depends(get_current_user),
 ):
+    page_size = _clamp_page_size(page_size)
     factory = get_session_factory()
     async with factory() as s:
         stmt = select(InspirationRun)

@@ -1113,6 +1113,10 @@ NOVEL_TTS_HOME="${NOVEL_TTS_HOME:-$HOME/.novel-tts}" \
   `tracks_by_scene` 写进 `scenes_json.snapshot`，**不改镜数/镜号/时长/提示词、不新增表列**；
   关闭时保持 `p0-none` 且不写 `tracks_by_scene`，落库与基线一致。`shadow` 档（提示词注入）**未启用**
   （`record_only` 的 hint 必须为空）；`image_prompt_version` 紧凑后缀留给 shadow 档，本单不写。
+- **分页与阶段错误码（W324）**：列表接口的 `page_size`（projects/tasks，上限 100）与
+  `limit`（episodes 上限 200、authorizations 上限 200）**超上限静默截断**并在响应回显实际值，
+  不再 422；`<=0`/非数字仍然是 422。阶段前置条件失败统一返回
+  `detail={"code": "STAGE_PREREQUISITE_MISSING", "detail": "<原中文文案>"}`（`未知阶段` 仍是参数错误、裸文案）。
 - **删除项目的级联（W241）**：`DELETE /api/drama/projects/{id}` 显式删除项目拥有的全部从属表
   （SQLite 未开 FK，DDL 的 `ON DELETE CASCADE` 不生效）：`drama_episodes / drama_volumes /
   drama_shots / drama_assets / drama_asset_states / drama_shot_candidates / drama_facts /
@@ -1873,6 +1877,10 @@ until 07:32 UTC+0, not asked`——搜索后端是 gateway 侧的共享额度池
 | `GET /api/inspirations/runs`、`GET/POST .../{run_id}`、`POST .../{run_id}/retry` | 运行记录 + 重试 |
 | `POST /api/inspirations/reset-circuit` | 重置熔断 |
 | `POST /api/drama/projects`、`GET /api/drama/projects/{id}` | 漫剧草稿创建/查询 |
+
+`GET /api/inspirations` 与 `GET /api/inspirations/runs` 的分页参数 `page_size` 默认 20、
+上限 100：**传 >100 时静默按 100 返回**并在响应回显实际 `page_size`（W325，避免前端多传
+导致 422、顶栏计数不显示）；`<=0` 或非数字仍 422。
 
 所有 `INSPIRATION_*` 配置项在「系统 → 设置 → 灵感」分组中管理。
 

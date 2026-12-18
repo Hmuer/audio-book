@@ -29,13 +29,10 @@ export default function LoginPage() {
     try {
       await login(username.trim(), password);
     } catch (e: any) {
-      const msg = String(e?.message || e);
+      // W326：原来 if (401/密码/用户名) { '登录失败' } else { '登录失败' } 两个分支完全相同，
+      // 是死逻辑；登录失败统一一句话，不暴露账号是否存在。
       setShake(true); setTimeout(() => setShake(false), 400);
-      if (msg.includes('401') || msg.includes('密码') || msg.includes('用户名')) {
-        setErr('登录失败');
-      } else {
-        setErr('登录失败');
-      }
+      setErr('登录失败');
     } finally {
       setBusy(false);
     }

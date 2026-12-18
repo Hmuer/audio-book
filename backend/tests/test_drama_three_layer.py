@@ -353,7 +353,8 @@ async def test_project_stage_submit_requires_outline(_isolate_data_dir, admin_to
         proj = await _create(c, target=3)
         r = await c.post(f"/api/drama/projects/{proj['id']}/stage/volumes", json={"reason_code": "test", "reason": "自动化测试", })
         assert r.status_code == 422
-        assert "请先生成大纲" in r.json()["detail"]
+        assert r.json()["detail"]["code"] == "STAGE_PREREQUISITE_MISSING"
+        assert "请先生成大纲" in r.json()["detail"]["detail"]
 
         from backend.app.db.session import get_session_factory
         async with get_session_factory()() as s:

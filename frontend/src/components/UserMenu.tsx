@@ -100,9 +100,10 @@ export function ChangePasswordModal({ onClose }: { onClose: () => void }) {
       setTimeout(() => onClose(), 1500);
     } catch (e: any) {
       const msg = String(e?.message || e);
-      if (msg.includes('400') && msg.includes('原密码')) {
+      // W326：先按 status 判断；文案匹配只做兜底（_fetch 已带 status）
+      if (e?.status === 400 || (msg.includes('400') && msg.includes('原密码'))) {
         setErr('原密码不正确');
-      } else if (msg.includes('401') || msg.includes('登录')) {
+      } else if (e?.status === 401 || msg.includes('401') || msg.includes('登录')) {
         setErr('登录已失效，请重新登录');
         setTimeout(() => onClose(), 1500);
       } else {

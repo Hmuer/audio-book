@@ -740,8 +740,12 @@ export default function DramaWorkbenchPage({ id, vol, ep, stage, globalTab }: {
         push('error', '无法提交该阶段', explainConflict(info.detail));
         loadProject().catch(() => {});
       } else if (info.status === 422) {
-        // 旧项目/未生成大纲：后端返回「请先生成大纲与设定」→ 引导到大纲 Tab
-        if (info.detail.includes('大纲')) {
+        // 旧项目/未生成大纲：后端返回「请先生成大纲与设定」→ 引导到大纲 Tab。
+        // W326：先按 code 判断（STAGE_PREREQUISITE_MISSING），文案匹配只做后端未上线时的兜底。
+        if (info.code === 'STAGE_PREREQUISITE_MISSING') {
+          setTab('outline');
+          push('error', '请先生成大纲与设定', '大纲是项目级设定，生成后才能生成每集剧本');
+        } else if (info.detail.includes('大纲')) {
           setTab('outline');
           push('error', '请先生成大纲与设定', '大纲是项目级设定，生成后才能生成每集剧本');
         } else {
