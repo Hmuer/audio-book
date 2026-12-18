@@ -155,7 +155,11 @@ class FakeLLM:
                     idx=i, scene_no=f"{idx}-1",
                     scene_desc=f"第 {i} 镜：主角在冷柜前侧身观察",
                     asset_ids=[char_id], scene_asset_id=scene_id,
-                    emotion="tense", camera_move="static", duration_sec=5,
+                    # W348：景别/机位多样性是硬闸门，假 LLM 必须产出合格样本
+                    emotion="tense",
+                    camera_move=("push_in" if i % 2 else "static"),
+                    shot_size=("中景", "全景", "近景")[i % 3],
+                    duration_sec=5,
                     # W201：台词密度下限 = 5s×2.5×0.7≈9 字/镜，给足量避免纠偏重试
                     lines=[ShotLine(speaker_asset_id=char_id,
                                     text="冷柜里那口气还没散，准考证夹在我手上发烫。")],

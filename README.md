@@ -1125,6 +1125,16 @@ NOVEL_TTS_HOME="${NOVEL_TTS_HOME:-$HOME/.novel-tts}" \
   ⑥ 镜头语言增强失败写 `risk_warn_json.degraded`（项目 `qa_flags.degraded`、
   `fixed_language_episodes`、`episode_brief.degraded` 可见）；⑦ 批量 `season_text` 也允许
   镜头语言增强（`allow_director=True`，仅 LibTV 可用时真正调用）。
+- **差一项变硬闸门（W348）**：新增三条 L0——`g0_shot_size_variety`（一集不同景别 ≥3 种）、
+  `g0_camera_variety`（机位 ≥2 种且至少 1 种非 static）、`g0_desc_duplicate`（`scene_desc`
+  去空白标点取前 40 字后重复），文案带数量与镜号并进纠偏；三者对**合并场镜 + 导演增强后的
+  落库镜**判定（`check_after_llm(view="persisted")`，与 `shots_for_persist` 同一纯函数），
+  只看 LLM 原始字段会与 `drama_shots` 实际值不一致。`shotSize` 全空（如 `shot` 模式模型未填）
+  只 L1 不判死；`scene` 模式的 legacy 兜底按场正文取景别（缺省中景），因此非 LibTV 环境同样
+  要求场正文写出景别。同时 **修正 W346 轮次口径**：`g0_dialogue_rounds`
+  由「按场独立计数 + `3×ceil(场时长/30)` 倍额」改为**滑动 30 秒窗口**（1 秒步长、台词按镜时长
+  均分、speaker 变更算一轮），与 W347 度量口径一致；3/5/6/18/27 集「每场 ≤3 轮但窗口 4 轮」由此拦截。
+  风格项失败而时长已达标时，纠偏只要求改场次编排，**不再要求补满镜数**。
 - **全季文本：单集失败不终止整季（W343）**：`season_text` 里**集级**（script/shots）失败只把该集标为
   `status=failed` + `error`（游标记 `failed_episodes`），其余集继续生成；整季任务置 `blocked`
   （`SeasonTextPartial`，可续跑）。非集级（outline/卷纲/集纲）失败仍整季 `failed`，预算耗尽仍暂停。

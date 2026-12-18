@@ -13,6 +13,7 @@ import logging
 import math
 import re
 from dataclasses import dataclass, field
+from types import SimpleNamespace
 
 from sqlalchemy import select
 
@@ -1149,6 +1150,19 @@ async def _generate_script_once(
                 else:
                     reason = ("LibTV 通道未启用，镜头语言未执行，本集分镜为固定景别兜底")
                 await mark_shot_language_degraded(project.id, episode_id, reason)
+            # W348：对**真正会落库的镜**（合并场镜 + 导演增强后的景别/机位）再判一次
+            # 风格三项。只看 LLM 原始字段会与 drama_shots 实际值不一致（scene 模式
+            # 合场、导演 route 改写景别），而用户核对的是落库结果。
+            persisted_rows = shots_for_persist(result, character_ids=char_ids)
+            precheck.raise_for_l0(
+                precheck.check_after_llm(
+                    SimpleNamespace(shots=persisted_rows), idx=idx,
+                    target_duration_sec=target_sec, view="persisted",
+                ),
+                header=f"第{idx}集分镜落库前自检未通过",
+                where_idx=idx, actual_seconds=actual_total,
+                target_seconds=target_sec,
+            )
             return result
         except precheck.PrecheckBlocked as e:
             last = e
@@ -1235,12 +1249,14 @@ def _schema_correction(err: Exception) -> str:
 
 
 def _precheck_issue_lines(blocked: precheck.PrecheckBlocked) -> str:
-    """把每条 L0 的量化原因逐条写回 prompt（W346：轮次/字数纠偏要带数字）。"""
+    """把每条 L0 的量化原因逐条写回 prompt（W346/W348：纠偏要带数字与镜号）。
+
+    W348 新增景别/机位/描述重复三条，统一逐条透传——白名单容易再漏，
+    文案本身就是 `where + msg`，超长时整体截断。
+    """
     rows = []
-    for item in (getattr(blocked, "issues", None) or []):
-        rule = str(item.get("rule") or "")
-        if rule in ("g0_duration_sum", "g0_dialogue_rounds", "g0_line_chars"):
-            rows.append(f"- {item.get('where')}：{item.get('msg')}")
+    for item in (getattr(blocked, "issues", None) or [])[:8]:
+        rows.append(f"- {item.get('where')}：{item.get('msg')}")
     return ("\n逐条原因：\n" + "\n".join(rows)) if rows else ""
 
 
@@ -1259,13 +1275,36 @@ def _precheck_correction(
     low = int(target_sec * 0.9)
     high = int(target_sec * 1.1)
     shot_seconds = max(1, int(shot_seconds))
+    rules = {str(i.get("rule") or "") for i in (getattr(blocked, "issues", None) or [])}
+    detail = _precheck_issue_lines(blocked)
+
+    # 只有「明确带规则清单、且不含时长项」才走风格分支；规则缺失（调用方自行构造的
+    # PrecheckBlocked）时退回按时长分叉，避免把「超长」误说成「已达标」。
+    if rules and "g0_duration_sum" not in rules:
+        # W348：时长已达标、只有风格/台词项不合格（景别/机位/重复/轮次/字数）。
+        # 这种情形**不能**要求「补满镜数」——那会推着模型加镜、破坏已合格的时长。
+        style_rules = {"g0_shot_size_variety", "g0_camera_variety", "g0_desc_duplicate"}
+        merged_note = ""
+        if rules & style_rules:
+            merged_note = (
+                "（下列镜号是**合并/导演增强后的落库分镜号**：scene 模式每一场合并为一个镜，"
+                "请按场次改写取景与机位，不要新增镜数）\n"
+            )
+        return (
+            "\n\n【上次输出未通过校验，必须修正后重发】\n"
+            f"总时长约 {actual or target_sec} 秒已达标——**不要改镜数与总时长**，"
+            "只按下列问题逐条修正；景别、机位、台词轮次都是**场次编排**问题，"
+            "改的是每场拍什么，不是删掉内容。\n"
+            f"{merged_note}"
+            f"具体原因：{blocked}"
+            f"{detail}\n"
+        )
 
     if actual > target_sec:
         # 超长分支：明确要求删减，给出可执行的镜数区间
         keep_min = max(6, int(math.ceil(low / float(shot_seconds))))
         keep_max = max(keep_min, int(math.floor(high / float(shot_seconds))))
         advice_low = max(6, keep_min - 2)
-        detail = _precheck_issue_lines(blocked)
         return (
             "\n\n【上次输出未通过校验，必须修正后重发】\n"
             f"上一版 {actual} 秒（约 {units} 镜），**超出**本集目标 {target_sec} 秒；"
@@ -1276,7 +1315,6 @@ def _precheck_correction(
             f"{detail}\n"
         )
 
-    detail = _precheck_issue_lines(blocked)
     return (
         "\n\n【上次输出未通过校验，必须修正后重发】\n"
         f"上次仅生成约 {units} 场/镜，合计 {actual} 秒；本集目标 {target_sec} 秒，"

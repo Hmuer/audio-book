@@ -290,11 +290,15 @@ class MockLLMProvider(BaseLLMProvider):
             char = char_ids[0]
             scene = scene_ids[0]
             prop = prop_ids[0] if prop_ids else None
+            # W348：场正文写景别（落库景别由场正文决定）；三场分别 全景/中景/近景，
+            # 机位 static + pull_out（≥8 秒才生效），满足景别 ≥3 / 机位 ≥2 的硬闸门。
+            scene_sizes = ("全景", "中景", "近景")
             scenes = [
                 {
                     "scene_no": f"{idx}-{i}", "scene_asset_id": scene, "time": "夜",
                     "characters": char_ids[:1],
-                    "content": f"第 {i} 场：林昭在老宅与沈砚对峙，局势逐步收紧。",
+                    "content": f"{scene_sizes[i - 1]}：第 {i} 场：林昭在老宅与沈砚对峙，"
+                               "局势逐步收紧。",
                 }
                 for i in range(1, 4)
             ]
@@ -308,7 +312,7 @@ class MockLLMProvider(BaseLLMProvider):
                     "asset_ids": asset_ids,
                     "scene_asset_id": scene,
                     "emotion": "tense",
-                    "camera_move": "push_in" if i % 2 else "static",
+                    "camera_move": "pull_out" if i >= 5 else "static",
                     "duration_sec": max(3, round(duration / 6)),
                     "lines": [{"speaker_asset_id": char, "text": f"第 {i} 句台词。",
                                "emotion": "tense"}],

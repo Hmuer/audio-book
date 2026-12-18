@@ -372,14 +372,19 @@ def _script_result(total_sec: int):
     shots = []
     scenes = []
     k = 0
+    sizes = ("全景", "近景", "特写")
+    cams = ("static", "pull_out", "static")
     for i in range(1, n_scenes + 1):
+        size, cam = sizes[i % 3], cams[i % 3]
+        # W348：场正文写景别、机位按场给，保证合场后的落库值满足多样性闸门
         scenes.append(SceneBlock(scene_no=f"1-{i}", characters=[1], time="日",
-                                 content=f"第{i}场"))
+                                 content=f"{size}：第{i}场"))
         for _ in range(2):
             dur = base + (1 if k < remainder else 0)
             k += 1
             shots.append(ShotSpec(idx=k, scene_no=f"1-{i}", duration_sec=dur,
-                                  scene_desc=f"镜{k}", lines=[ShotLine(text="台词")]))
+                                  scene_desc=f"镜{k}", lines=[ShotLine(text="台词")],
+                                  camera_move=cam, shot_size=size))
     return ScriptResult(
         idx=1, title="第1集", target_duration_sec=180,
         beats=["起", "承", "转"], scenes=scenes, shots=shots,
