@@ -12,7 +12,7 @@ const ORIGINALITY_META = {
   review: { label: '需人工确认', tone: 'warn' },
   unknown: { label: '未完成检查', tone: 'muted' },
   unchecked: { label: '未检查', tone: 'idle' },
-  passed: { label: '未发现重合', tone: 'neutral' },
+  passed: { label: '已查·未发现重合', tone: 'neutral' },
 };
 function originalityMeta(status) {
   const key = String(status ?? '').trim();
@@ -203,7 +203,7 @@ test('徽标映射：五种状态各有文案与语气', () => {
   deepStrictEqual(originalityMeta('review'), { label: '需人工确认', tone: 'warn', known: true });
   deepStrictEqual(originalityMeta('unknown'), { label: '未完成检查', tone: 'muted', known: true });
   deepStrictEqual(originalityMeta('unchecked'), { label: '未检查', tone: 'idle', known: true });
-  deepStrictEqual(originalityMeta('passed'), { label: '未发现重合', tone: 'neutral', known: true });
+  deepStrictEqual(originalityMeta('passed'), { label: '已查·未发现重合', tone: 'neutral', known: true });
 });
 
 // ---------- 2. unknown ≠ passed ----------
@@ -211,9 +211,9 @@ test('unknown 与 unchecked 都不得显示成「未发现重合」，且两者�
   const unknown = originalityMeta('unknown');
   const unchecked = originalityMeta('unchecked');
   const passed = originalityMeta('passed');
-  ok(unknown.label !== '未发现重合' && unchecked.label !== '未发现重合', '都不能是「未发现重合」');
+  ok(unknown.label !== '已查·未发现重合' && unchecked.label !== '已查·未发现重合', '都不能是「未发现重合」');
   ok(unknown.label !== unchecked.label, `两者必须可辨：${unknown.label} / ${unchecked.label}`);
-  strictEqual(passed.label, '未发现重合');
+  strictEqual(passed.label, '已查·未发现重合');
   // 未知取值不臆测成「未发现重合」
   const weird = originalityMeta('high');
   strictEqual(weird.known, false);
@@ -372,7 +372,7 @@ test('R2：unchecked 徽标仍是灰色「未检查」，不是「未发现重�
   const m = originalityMeta('unchecked');
   strictEqual(m.label, '未检查');
   strictEqual(m.tone, 'idle');
-  ok(m.label !== '未发现重合');
+  ok(m.label !== '已查·未发现重合');
   ok(!toneChipStyle(m.tone).background.includes('success'), 'unchecked 不得用绿色');
 });
 
@@ -792,14 +792,14 @@ test('R13：五种徽标的文案与颜色两两不同；passed 不是「通过�
   strictEqual(new Set(colors).size, 5, `五种颜色必须互不相同：${colors.join(' / ')}`);
   // passed：不是「通过 / 安全 / 原创」，不用绿色
   const passed = originalityMeta('passed');
-  strictEqual(passed.label, '未发现重合');
+  strictEqual(passed.label, '已查·未发现重合');
   ok(!['通过', '安全', '原创'].some(w => passed.label.includes(w)), passed.label);
   const ps = toneChipStyle(passed.tone);
   ok(!ps.background.includes('success') && !ps.color.includes('success'), 'passed 不得用绿色');
   ok(/--ink-(400|500|600)/.test(ps.background) && ps.color.includes('--ink-700'), 'passed 用中性灰蓝');
   // 语义层：drama.ts 里 passed 确实指向 neutral，unchecked 指向 idle
   const lib = readFileSync(new URL('../src/lib/drama.ts', import.meta.url), 'utf8');
-  ok(/passed: \{ label: '未发现重合', tone: 'neutral' \}/.test(lib), 'drama.ts passed → 未发现重合 / neutral');
+  ok(/passed: \{ label: '已查·未发现重合', tone: 'neutral' \}/.test(lib), 'drama.ts passed → 未发现重合 / neutral');
   ok(/unchecked: \{ label: '未检查', tone: 'idle' \}/.test(lib), 'drama.ts unchecked → idle');
   ok(/export const PASSED_TOOLTIP = '机器仅在检索结果中比对，未发现重合不代表内容原创；正式使用前建议人工确认。';/.test(lib), 'tooltip 文案');
 });

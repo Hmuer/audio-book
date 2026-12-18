@@ -1685,7 +1685,7 @@ export const ORIGINALITY_META: Record<string, { label: string; tone: Tone }> = {
   review: { label: '需人工确认', tone: 'warn' },
   unknown: { label: '未完成检查', tone: 'muted' },
   unchecked: { label: '未检查', tone: 'idle' },
-  passed: { label: '未发现重合', tone: 'neutral' },
+  passed: { label: '已查·未发现重合', tone: 'neutral' },
 };
 
 /** passed 徽标的 tooltip：机器只比对了检索结果，不能当原创证明 */
