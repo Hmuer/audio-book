@@ -16,7 +16,7 @@ import {
   REVIEW_CONFIRM_DESC, REVIEW_CONFIRM_TITLE, REVIEW_REASON_PLACEHOLDER, SCORE_GAP_TIP, SCORE_MODEL_NOTE,
   canRecheck, confirmActionClass, confirmKindOf, confirmSubmitText, confirmTargetHint, createActionClass, createGate, describeCreation, duplicateLabel, forceReasonCheck,
   CANDIDATES_HEADING, CHECK_DIAGNOSIS_HEADING, NO_ELEMENT_EVIDENCE_HINT, NO_ELEMENT_EVIDENCE_TEXT,
-  OUR_ELEMENTS_HEADING, collisionSummaryText, formatElements, formatQueries,
+  OUR_ELEMENTS_HEADING, collisionSummaryText, formatElements, formatQueryItems,
   forceReasonErrorText, gateSyncNotice, needsHumanConfirm, originalityChipClass,
   parseCheckDiagnosis, summarizeHits,
   originalityCoverage, originalityMeta, parseCreateFailure, parseOriginalityDetail, parseOriginalityError,
@@ -552,7 +552,7 @@ export default function InspirationDetailPage({ id }: { id: string }) {
   const confirmDesc = confirmKind === 'review' ? REVIEW_CONFIRM_DESC : MACHINE_PASSED_CONFIRM_DESC;
   const oDetail = parseOriginalityDetail((d as any)?.originality);
   // 检索式按「格式化后还剩几行」判断：有原始数据但全是空条目时也算没有，不能渲染一个空区块
-  const queryLines = formatQueries(oDetail.queries);
+  const queryLines = formatQueryItems(oDetail.queries);
   const gate = createGate(originalityStatus);
   const createBlocked = gate.disabled;
   const dupLabel = duplicateLabel(d as any);
@@ -854,9 +854,15 @@ export default function InspirationDetailPage({ id }: { id: string }) {
               {queryLines.length > 0 ? (
                 <div className="space-y-1">
                   <div className="text-[11.5px] text-white">检索式</div>
-                  <ul className="space-y-0.5 text-[11.5px] text-ink-600">
+                  <ul className="space-y-1 text-[11.5px] text-ink-600">
                     {queryLines.map((q, i) => (
-                      <li key={i} className="break-words">{q}</li>
+                      <li key={i} className="break-words">
+                        {q.text}
+                        {/* W339：同一检索词会发多条变体（search_terms），用一行小字交代，别把整块吃掉 */}
+                        {q.variants && (
+                          <div className="text-[10.5px] text-ink-500 mt-0.5" data-query-variants>{q.variants}</div>
+                        )}
+                      </li>
                     ))}
                   </ul>
                 </div>

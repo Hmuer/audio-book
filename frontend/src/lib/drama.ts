@@ -1988,12 +1988,21 @@ export const CHECK_DIAGNOSIS_HEADING = '检查诊断';
 export const FAILURE_REASON_HEADING = '失败原因';
 
 /** 列表上方汇总：检测到 N 条同名作品：平台《标题》 */
+export const COLLISION_PREVIEW = 3;
+
+/**
+ * W339：汇总行只用结构化 `collision_title` + `platform`，不用候选的完整标题。
+ * 例：检测到 1 条同名作品：剑骨焚天（www.lanrentingshu.com）
+ * 超过 3 条逐条列前 3，后接「等 N 条」。
+ */
 export function collisionSummaryText(view: OriginalityHitsView): string {
-  if (!view.collisions.length) return '';
-  const names = view.collisions
-    .map(c => `${c.platform}《${c.title}》`)
+  const n = view.collisions.length;
+  if (!n) return '';
+  const shown = view.collisions.slice(0, COLLISION_PREVIEW)
+    .map(c => `${c.collisionTitle || c.title}（${c.platform}）`)
     .join('、');
-  return `检测到 ${view.collisions.length} 条同名作品：${names}`;
+  const tail = n > COLLISION_PREVIEW ? ` 等 ${n} 条` : '';
+  return `检测到 ${n} 条同名作品：${shown}${tail}`;
 }
 
 export interface CheckDiagnosis { heading: string; tone: 'error' | 'neutral'; text: string }
@@ -2036,9 +2045,57 @@ export function parseCheckDiagnosis(raw: unknown, status: unknown): CheckDiagnos
 }
 
 /** 检索式 → 每条一行纯文本（去掉方括号与引号）；空条目直接丢掉 */
-export function formatQueries(queries: any): string[] {
+export interface QueryLine {
+  /** 主行：真实检索词（对象形态优先 query / text） */
+  text: string;
+  /** 变体行文案（无 search_terms 时为空串） */
+  variants: string;
+}
+
+/** 变体最多列 3 条；更多用「（含 …）」收口，避免一整屏的检索词 */
+export const QUERY_VARIANT_PREVIEW = 3;
+
+export function queryVariantText(terms: unknown): string {
+  const list = Array.isArray(terms)
+    ? terms.map(t => String(t ?? '').trim()).filter(Boolean)
+    : [];
+  if (!list.length) return '';
+  const head = list.slice(0, QUERY_VARIANT_PREVIEW).join(' ｜ ');
+  return list.length > QUERY_VARIANT_PREVIEW
+    ? `另发 ${list.length} 条变体（含 ${head}）`
+    : `另发 ${list.length} 条变体：${head}`;
+}
+
+/**
+ * W339：真实后端 `queries_json` 每行是对象
+ * `{query, search_terms[], layer, latency_ms, result_count, ...}`。
+ * 旧数据是纯字符串数组，两种都要能渲染。
+ */
+export function formatQueryItems(queries: any): QueryLine[] {
   const arr = Array.isArray(queries) ? queries : (queries == null ? [] : [queries]);
-  return arr.map(q => oneLevelText(q)).filter(t => t !== '' && t !== EMPTY_VALUE_TEXT);
+  const out: QueryLine[] = [];
+  for (const q of arr) {
+    if (q && typeof q === 'object' && !Array.isArray(q)) {
+      const obj = q as Record<string, any>;
+      // 只认「检索词」语义的字段；layer/ok 这类元数据不能当检索词显示
+      const main = [obj.query, obj.text, obj.q, obj.query_text]
+        .map(v => String(v ?? '').trim()).find(Boolean)
+        || oneLevelText(q);
+      const text = String(main ?? '').trim();
+      if (!text || text === EMPTY_VALUE_TEXT) continue;
+      out.push({ text, variants: queryVariantText(obj.search_terms) });
+      continue;
+    }
+    const text = oneLevelText(q);
+    if (!text || text === EMPTY_VALUE_TEXT) continue;
+    out.push({ text, variants: '' });
+  }
+  return out;
+}
+
+/** 兼容旧调用：只要主行文本 */
+export function formatQueries(queries: any): string[] {
+  return formatQueryItems(queries).map(q => q.text);
 }
 
 /**

@@ -108,10 +108,36 @@ function formatElements(elements) {
   const obj = (elements && typeof elements === 'object' && !Array.isArray(elements)) ? elements : {};
   return Object.entries(obj).map(([k, v]) => ({ label: ORIGINALITY_ELEMENT_LABEL[k] || k, value: oneLevelText(v) }));
 }
-function formatQueries(queries) {
-  const arr = Array.isArray(queries) ? queries : (queries == null ? [] : [queries]);
-  return arr.map(q => oneLevelText(q)).filter(t => t !== '' && t !== EMPTY_VALUE_TEXT);
+const QUERY_VARIANT_PREVIEW = 3;
+function queryVariantText(terms) {
+  const list = Array.isArray(terms) ? terms.map(t => String(t ?? '').trim()).filter(Boolean) : [];
+  if (!list.length) return '';
+  const head = list.slice(0, QUERY_VARIANT_PREVIEW).join(' ｜ ');
+  return list.length > QUERY_VARIANT_PREVIEW
+    ? `另发 ${list.length} 条变体（含 ${head}）`
+    : `另发 ${list.length} 条变体：${head}`;
 }
+function formatQueryItems(queries) {
+  const arr = Array.isArray(queries) ? queries : (queries == null ? [] : [queries]);
+  const out = [];
+  for (const q of arr) {
+    if (q && typeof q === 'object' && !Array.isArray(q)) {
+      // 只认「检索词」语义的字段；layer/ok 这类元数据不能当检索词显示
+      const main = [q.query, q.text, q.q, q.query_text]
+        .map(v => String(v ?? '').trim()).find(Boolean)
+        || oneLevelText(q);
+      const text = String(main ?? '').trim();
+      if (!text || text === EMPTY_VALUE_TEXT) continue;
+      out.push({ text, variants: queryVariantText(q.search_terms) });
+      continue;
+    }
+    const text = oneLevelText(q);
+    if (!text || text === EMPTY_VALUE_TEXT) continue;
+    out.push({ text, variants: '' });
+  }
+  return out;
+}
+function formatQueries(queries) { return formatQueryItems(queries).map(q => q.text); }
 function createGate(status) {
   const key = String(status ?? '').trim();
   if (key === 'passed') return { disabled: false, tip: '' };
@@ -1152,9 +1178,13 @@ function summarizeHits(hits) {
   return { views, total: views.length, withEvidence: views.filter(v => v.hasElementEvidence).length,
            collisions: views.filter(v => v.titleCollision) };
 }
+const COLLISION_PREVIEW = 3;
 function collisionSummaryText(view) {
-  if (!view.collisions.length) return '';
-  return `检测到 ${view.collisions.length} 条同名作品：${view.collisions.map(c => `${c.platform}《${c.title}》`).join('、')}`;
+  const n = view.collisions.length;
+  if (!n) return '';
+  const shown = view.collisions.slice(0, COLLISION_PREVIEW)
+    .map(c => `${c.collisionTitle || c.title}（${c.platform}）`).join('、');
+  return `检测到 ${n} 条同名作品：${shown}${n > COLLISION_PREVIEW ? ` 等 ${n} 条` : ''}`;
 }
 function parseCheckDiagnosis(raw, status) {
   const text = String(raw ?? '').trim();
@@ -1219,7 +1249,7 @@ test('W337：同名作品要醒目（warn 黄），字段缺失时不渲染、�
   const v = summarizeHits(HITS_FIXTURE);
   strictEqual(v.collisions.length, 1);
   strictEqual(v.collisions[0].collisionTitle, '剑骨焚天');
-  strictEqual(collisionSummaryText(v), '检测到 1 条同名作品：懒人听书《剑骨焚天》');
+  strictEqual(collisionSummaryText(v), '检测到 1 条同名作品：剑骨焚天（懒人听书）');
   // 字段不存在 → 不算同名
   const plain = parseOriginalityHit({ title: 'x', platform: 'p' });
   strictEqual(plain.titleCollision, false);
@@ -1284,4 +1314,69 @@ test('W337：页面里诊断不再一律挂红', () => {
   ok(/diag\.tone === 'error'/.test(seg), '按 tone 决定红/中性');
   ok(/status-error-fg/.test(seg) && /ink-500/.test(seg), '两档颜色都在');
   ok(/\{diag\.heading\}：\{diag\.text\}/.test(seg), '标题随状态切换');
+});
+
+// ================= W339 R22：检索式对象形态 + 同名汇总收敛 =================
+test('W339：queries 是对象时渲染真实检索词（query / text），不再全是「（结构复杂，无法展开）」', () => {
+  const REAL = [
+    { latency_ms: 15718, layer: 'L1', ok: true, query: '剑骨焚天 小说', raw_result_count: 42,
+      result_count: 5, retried: false,
+      search_terms: ['剑骨焚天 小说', '《剑骨焚天》作者 简介 起点', '剑骨焚天 苏斩 小说 作者', '"剑骨焚天" 小说 完整版 章节 阅读'],
+      tokens: 6722, web_search_calls: 4 },
+    { latency_ms: 16646, layer: 'L2', ok: true, query: '青云宗外门弟子 天生剑骨 剑骨可 小说',
+      result_count: 5, search_terms: ['青云宗 外门弟子 天生剑骨 小说', '"天生剑骨" 青云宗 外门弟子 剑骨'] },
+  ];
+  const items = formatQueryItems(REAL);
+  strictEqual(items.length, 2);
+  strictEqual(items[0].text, '剑骨焚天 小说');
+  strictEqual(items[1].text, '青云宗外门弟子 天生剑骨 剑骨可 小说');
+  ok(!items.some(i => i.text === COMPLEX_TEXT), '不能退化成「结构复杂」');
+  // 4 条变体 → 超过 3 条用「（含 …）」
+  strictEqual(items[0].variants, '另发 4 条变体（含 剑骨焚天 小说 ｜ 《剑骨焚天》作者 简介 起点 ｜ 剑骨焚天 苏斩 小说 作者）');
+  // 2 条变体 → 逐条列出
+  strictEqual(items[1].variants, '另发 2 条变体：青云宗 外门弟子 天生剑骨 小说 ｜ "天生剑骨" 青云宗 外门弟子 剑骨');
+  // 页面：变体是小字一行、旧区块没被删
+  const src = readFileSync(new URL('../src/components/InspirationDetailPage.tsx', import.meta.url), 'utf8');
+  ok(/formatQueryItems\(oDetail\.queries\)/.test(src), '页面用 formatQueryItems');
+  ok(/data-query-variants/.test(src), '变体行有独立元素与小字样式');
+  ok(/text-\[10\.5px\] text-ink-500 mt-0\.5/.test(src), '变体比主行小一档');
+  ok(/\{q\.text\}/.test(src), '主行渲染检索词');
+});
+
+test('W339：旧数据（纯字符串数组）与混合形态仍正常渲染', () => {
+  const items = formatQueryItems(['剑骨焚天 小说', { query: '青云宗 外门弟子' }, '']);
+  strictEqual(items.length, 2);
+  strictEqual(items[0].text, '剑骨焚天 小说');
+  strictEqual(items[0].variants, '');
+  strictEqual(items[1].text, '青云宗 外门弟子');
+  // 旧字符串数组的行为保持：空串跳过
+  deepStrictEqual(formatQueries(['a', '', 'b']), ['a', 'b']);
+  // text 字段兜底；没有检索词字段时退回旧的 oneLevelText（扁平对象是「键：值」）
+  strictEqual(formatQueryItems([{ text: '某检索词' }])[0].text, '某检索词');
+  strictEqual(formatQueryItems([{ layer: 'L1', ok: true }])[0].text, 'layer：L1；ok：true');
+  // 嵌套结构（无任何检索词字段）才回退占位
+  strictEqual(formatQueryItems([{ meta: { a: { b: 1 } } }])[0].text, COMPLEX_TEXT);
+  strictEqual(formatQueryItems([{ query: 'x', search_terms: [] }])[0].variants, '');
+});
+
+test('W339：同名汇总用 collision_title + platform，不用候选完整标题', () => {
+  const hits = [
+    { title: '剑骨焚天有声小说全集（共127集） - 清禾言蹊、喜马拉雅演播 - 懒人听书',
+      platform: 'www.lanrentingshu.com', title_collision: true, collision_title: '剑骨焚天' },
+  ];
+  strictEqual(collisionSummaryText(summarizeHits(hits)),
+    '检测到 1 条同名作品：剑骨焚天（www.lanrentingshu.com）');
+  // 标签仍然用原名（卡片上不变）
+  strictEqual(summarizeHits(hits).views[0].collisionTitle, '剑骨焚天');
+});
+
+test('W339：同名多条最多列 3 条，多的写「等 N 条」；collision_title 缺失回退候选标题', () => {
+  const many = Array.from({ length: 5 }, (_, i) => ({
+    title: `候选标题 ${i + 1}`, platform: `平台 ${i + 1}`, title_collision: true, collision_title: `同名 ${i + 1}`,
+  }));
+  strictEqual(collisionSummaryText(summarizeHits(many)),
+    '检测到 5 条同名作品：同名 1（平台 1）、同名 2（平台 2）、同名 3（平台 3） 等 5 条');
+  // 缺失 collision_title → 回退候选标题
+  const fallback = [{ title: '候选原名', platform: '平台A', title_collision: true }];
+  strictEqual(collisionSummaryText(summarizeHits(fallback)), '检测到 1 条同名作品：候选原名（平台A）');
 });
