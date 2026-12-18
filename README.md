@@ -1730,6 +1730,22 @@ taxonomy 实测 81，差 4 无法复现，不影响本单）的估算：85×5=42
    **W289：0 次 `web_search_call` 的查询即使凑够 3 个可用候选也算检索失败**
    （`SearchResult.no_tool_calls`），只会把结论推向 `unknown`，不会放宽任何阈值。
    检索/判定异常仍写原有 error 文本。
+   **W336 标题硬信号（同名即撞车，确定性规则、不经过 LLM）**：候选标题先过
+   `title_key()` 归一化（去书名号、站点/章节尾巴、`有声小说|全集|第X章` 这类平台后缀、
+   「(共127集)」「(作者)」注记），再与本条**灵感标题与 `elements.title_core` 两路**
+   比较：整名一致 → `exact`；一方是另一方子串且短边 ≥4 字 → `contains`。短边剥掉
+   题材泛词后只剩空/单字（`_GENERIC_TITLE_TOKENS`，「规则怪谈」「重生」「修仙系统」
+   这类前缀）不算撞名，长标题近名（《穿成异界废柴后我靠脑洞封神》vs《我在界靠脑洞封神了》）
+   也不算——避免「同题材」被误杀。命中 → 结论**至少 `review/medium/score 2.0`**，
+   不可能再是 `passed`；**故意不取 `blocked`**：`gate_item` 里 `blocked` 永远 409、
+   `force`/`allow_review` 都越不过，而「同名不同故事」（同名 IP 改编、同名不同题材）
+   是会长久出现的形态，blocked 会把正常建项锁死；review 才能走第 4 条的
+   `force=true + force_reason`（≤200 字、留痕）放行。`unknown` 不动（保住重查通道）。
+   24 小时复用路径同样离线复算：老 `passed` 证据命中同名时 append-only 追加一条
+   `review` 证据并切 `is_current`，历史行不动；已翻好的 review 再被闸门试探不会
+   重复追加（幂等）。背景：W292 的要素判定只看六要素，item 23《剑骨焚天》与懒人听书
+   同名作品（`www.lanrentingshu.com/book/88031533`）实质撞车，却因只有 1 个要素被判
+   `passed/low`，理由还写着「未出现…实质性要素」。
 4. **入口拦截**：`POST /api/inspirations/{id}/create` 在真正新建项目前调用闸门；
    已有同类型项目仍走幂等分支，不重复收费。`blocked` → `ITEM_ORIGINALITY_HIGH`，
    `review` → `ITEM_ORIGINALITY_REVIEW`，`unknown` → `ORIGINALITY_UNKNOWN`，
@@ -1767,6 +1783,12 @@ taxonomy 实测 81，差 4 无法复现，不影响本单）的估算：85×5=42
    `evidence_basis: {"fulltext": N, "snippet": M}`（从证据 `error` 的
    `evidence=fulltext:N/snippet:M` 解析，旧证据回退 `hits_json.evidence_source`，
    解析不到返回 `null`，不报错、不加表列）。
+   **W336 结构化撞名字段**：`originality` 追加 `title_collision`
+   `{count, summary, items}`（无撞名为 `null`；`summary` 形如
+   `同名作品：剑骨焚天（www.lanrentingshu.com）`，`items` 每行带
+   `url/title/platform/matched_title/kind`，`title` 是候选原始串）。`hits_json` 里被命中的
+   候选行同时打 `title_collision: true` + `collision_kind` + `collision_title`。`error`
+   里的 `title_collision:<平台>` 只给日志与排障，**前端不得从诊断串里抠信息**。
 5. **证据表**：`inspiration_originality_check`（与 `inspiration_item_sources` 分离），
    逐次追加，`is_current=1` 为最新；字段含 `gate_scope`（premise/item/project/manual/auto/recheck）、
    `status/risk_level/score`、`elements_hash/elements_json`、`queries_json/hits_json`、
@@ -1792,6 +1814,21 @@ cd backend
 python scripts/mark_originality_risk.py --db /root/.novel-tts/data/app.db          # dry-run
 python scripts/mark_originality_risk.py --db /root/.novel-tts/data/app.db --apply  # 写库
 ```
+
+   **W336 存量重判**（同名口径上线后翻已存在的 `passed`）：`scripts/originality_title_impact.py`
+   默认只读复算并逐条打印「会翻的 / 不动的」与撞名证据；`--apply` 才写库，规则是
+   **只翻非人工的 `passed`**（`model` 带 `-manual`、`gate_scope=manual`、`hits_json` 带
+   `manual:true` 三处判定的任意一处成立即跳过并在输出里列出），append-only 写新证据
+   （`gate_scope=recheck`、旧 `is_current` 置 0）、同步 item 的 `originality_status/updated_at`，
+   写库前备份 `<db>.<YYYYMMDD-HHMMSS>.preauth-title`，重跑 0 变更。迁移写出的证据行
+   `error` 只带 `title_collision:<平台>`、**不带** `evidence=fulltext:N/snippet:M` 串
+   （证据统计从 `hits_json.evidence_source` 回退算，与旧行一致；运行时复用路径仍保留旧串）：
+
+   ```bash
+   cd backend
+   python scripts/originality_title_impact.py --db /root/.novel-tts/data/app.db          # dry-run
+   python scripts/originality_title_impact.py --db /root/.novel-tts/data/app.db --apply  # 写库
+   ```
 
 9. **生成后自动检查（W283）**：每日生成流程在 `progress.finish`（run 置 success）之后，
    把本轮新条目交给后台任务逐条串行检查：只查 `duplicate_of_id IS NULL` 且仍为

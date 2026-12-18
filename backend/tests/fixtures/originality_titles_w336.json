@@ -1,0 +1,482 @@
+{
+ "note": "W336 标题硬信号真实夹具（生产库只读导出 2026-12-18）：23 条灵感的标题/title_core/当前状态/候选标题；pre_w336_check_status 是该条目最早一条证据的状态（重判前的机器结论）。",
+ "items": [
+  {
+   "item_id": 1,
+   "title": "弹幕判官",
+   "title_core": "弹幕判官",
+   "status": "review",
+   "check_status": "review",
+   "hits": [],
+   "pre_w336_check_status": "review"
+  },
+  {
+   "item_id": 2,
+   "title": "天庭备用功力",
+   "title_core": "天庭备用功力",
+   "status": "blocked",
+   "check_status": "blocked",
+   "hits": [
+    {
+     "source": "",
+     "url": "https://m.qidian.com/book/1042256511/",
+     "title": "没钱修什么仙？",
+     "platform": "起点中文网"
+    }
+   ],
+   "pre_w336_check_status": "blocked"
+  },
+  {
+   "item_id": 3,
+   "title": "工科状元：金殿复试",
+   "title_core": "工科状元：金殿复试",
+   "status": "blocked",
+   "check_status": "blocked",
+   "hits": [
+    {
+     "source": "",
+     "url": "https://www.zongyimi.com/drama/subject/667855502138/",
+     "title": "工科生的金殿复试",
+     "platform": "www.zongyimi.com"
+    }
+   ],
+   "pre_w336_check_status": "blocked"
+  },
+  {
+   "item_id": 4,
+   "title": "对门暗战",
+   "title_core": "对门暗战",
+   "status": "blocked",
+   "check_status": "blocked",
+   "hits": [],
+   "pre_w336_check_status": "blocked"
+  },
+  {
+   "item_id": 5,
+   "title": "千秋契",
+   "title_core": "千秋契",
+   "status": "blocked",
+   "check_status": "blocked",
+   "hits": [],
+   "pre_w336_check_status": "review"
+  },
+  {
+   "item_id": 6,
+   "title": "川味人间：1984从接盘川菜馆开始",
+   "title_core": "川味人间：1984从接盘川菜馆开始",
+   "status": "blocked",
+   "check_status": "blocked",
+   "hits": [
+    {
+     "source": "",
+     "url": "https://m.qidian.com/book/1044818845/",
+     "title": "1984：从川菜馆开始",
+     "platform": "起点中文网"
+    }
+   ],
+   "pre_w336_check_status": "blocked"
+  },
+  {
+   "item_id": 7,
+   "title": "现代渡劫：妖修也要考编",
+   "title_core": "现代渡劫：妖修也要考编",
+   "status": "blocked",
+   "check_status": "blocked",
+   "hits": [
+    {
+     "source": "",
+     "url": "https://m.qidian.com/book/1049898328/",
+     "title": "请勿高考时渡劫",
+     "platform": "起点中文网"
+    }
+   ],
+   "pre_w336_check_status": "blocked"
+  },
+  {
+   "item_id": 8,
+   "title": "天庭备用功力",
+   "title_core": "天庭备用功力",
+   "status": "blocked",
+   "check_status": "blocked",
+   "hits": [],
+   "pre_w336_check_status": "blocked"
+  },
+  {
+   "item_id": 9,
+   "title": "九块九工作餐背后",
+   "title_core": "九块九工作餐背后",
+   "status": "blocked",
+   "check_status": "blocked",
+   "hits": [
+    {
+     "source": "",
+     "url": "https://www.zongyimi.com/drama/subject/700579855264/",
+     "title": "九块九工作餐，牵出企业一笔旧账",
+     "platform": "www.zongyimi.com"
+    }
+   ],
+   "pre_w336_check_status": "blocked"
+  },
+  {
+   "item_id": 10,
+   "title": "天庭法力贷：我在修仙界当老赖",
+   "title_core": "天庭法力贷：我在修仙界当老赖",
+   "status": "blocked",
+   "check_status": "blocked",
+   "hits": [],
+   "pre_w336_check_status": "blocked"
+  },
+  {
+   "item_id": 11,
+   "title": "请勿高考时渡劫",
+   "title_core": "请勿高考时渡劫",
+   "status": "blocked",
+   "check_status": "blocked",
+   "hits": [],
+   "pre_w336_check_status": "blocked"
+  },
+  {
+   "item_id": 12,
+   "title": "天庭备用功力",
+   "title_core": "天庭备用功力",
+   "status": "blocked",
+   "check_status": "blocked",
+   "hits": [],
+   "pre_w336_check_status": "blocked"
+  },
+  {
+   "item_id": 13,
+   "title": "请勿高考时渡劫",
+   "title_core": "请勿高考时渡劫",
+   "status": "blocked",
+   "check_status": "blocked",
+   "hits": [],
+   "pre_w336_check_status": "blocked"
+  },
+  {
+   "item_id": 14,
+   "title": "没钱修什么仙",
+   "title_core": "没钱修什么仙",
+   "status": "blocked",
+   "check_status": "blocked",
+   "hits": [],
+   "pre_w336_check_status": "review"
+  },
+  {
+   "item_id": 15,
+   "title": "请勿高考时渡劫",
+   "title_core": "请勿高考时渡劫",
+   "status": "blocked",
+   "check_status": "blocked",
+   "hits": [],
+   "pre_w336_check_status": "blocked"
+  },
+  {
+   "item_id": 16,
+   "title": "千秋契·玉符万年",
+   "title_core": "千秋契·玉符万年",
+   "status": "blocked",
+   "check_status": "blocked",
+   "hits": [],
+   "pre_w336_check_status": "blocked"
+  },
+  {
+   "item_id": 17,
+   "title": "烟火人间",
+   "title_core": "老居民楼拆迁风波中五户人家的烟火气",
+   "status": "unknown",
+   "check_status": "unknown",
+   "hits": [
+    {
+     "source": "",
+     "url": "https://www.vsread.com/index.php/article/showread?t=1&id=1026472&pn2=1&pn=1",
+     "title": "【柳岸·曾经】昨天那事（小说）_江山文学网",
+     "platform": "www.vsread.com"
+    },
+    {
+     "source": "",
+     "url": "https://read.douban.com/reader/column/78700190/chapter/814545087/",
+     "title": "第12章 个别户 - 隐市 - 似非而是 | 豆瓣阅读",
+     "platform": "豆瓣"
+    }
+   ],
+   "pre_w336_check_status": "unknown"
+  },
+  {
+   "item_id": 18,
+   "title": "规则怪谈：我在副本里当管理员",
+   "title_core": "规则怪谈副本管理员",
+   "status": "review",
+   "check_status": "review",
+   "hits": [
+    {
+     "source": "",
+     "url": "https://book.qq.com/book-read/61571524/2",
+     "title": "规则怪谈：我在副本里当管理员_第2章 规则解释权归我在线阅读-QQ阅读",
+     "platform": "book.qq.com"
+    },
+    {
+     "source": "",
+     "url": "https://read.novel.qq.com/detail/1061571524",
+     "title": "规则怪谈：我在副本里当管理员最新章节全文无弹窗在线阅读-幻言网",
+     "platform": "read.novel.qq.com"
+    },
+    {
+     "source": "",
+     "url": "https://book.qq.com/book-detail/58639125?g_f=5000001",
+     "title": "惊悚游戏：我的化身正在打穿世界_(晨冻)小说最新章节全文免费在线阅读下载-QQ阅读",
+     "platform": "book.qq.com"
+    },
+    {
+     "source": "",
+     "url": "https://book.qq.com/book-detail/61571524",
+     "title": "规则怪谈：我在副本里当管理员_(蛋米粒)小说最新章节全文免费在线阅读下载-QQ阅读",
+     "platform": "book.qq.com"
+    },
+    {
+     "source": "",
+     "url": "https://webapp.castbox.fm/channel/%E3%80%8A%E8%A7%84%E5%88%99%E6%80%AA%E8%B0%88%EF%BC%9A%E6%88%91%E5%9C%A8%E8%AF%A1%E5%BC%82%E5%89%AF%E6%9C%AC%E9%87%8C%E5%BD%93%E7%AE%A1%E7%90%86%E5%91%98%E3%80%8B-id7395850?country=cn",
+     "title": "《规则怪谈：我在诡异副本里当管理员》 | Listen Free on Castbox.",
+     "platform": "webapp.castbox.fm"
+    }
+   ],
+   "pre_w336_check_status": "passed"
+  },
+  {
+   "item_id": 19,
+   "title": "穿成异界废柴后我靠脑洞封神",
+   "title_core": "穿成异界废柴后靠脑洞封神",
+   "status": "blocked",
+   "check_status": "blocked",
+   "hits": [
+    {
+     "source": "",
+     "url": "https://xiaoshuo.qq.com/read/1054539838/77?source=m_jump",
+     "title": "灵曦启程 第77章_读者现身-QQ阅读男生网",
+     "platform": "xiaoshuo.qq.com"
+    },
+    {
+     "source": "",
+     "url": "https://book.qq.com/book-chapter/55603268",
+     "title": "人在斗破，我的系统专薅剧情羊毛_封九阴小说人在斗破，我的系统专薅剧情羊毛全部章节列表-QQ阅读",
+     "platform": "book.qq.com"
+    },
+    {
+     "source": "",
+     "url": "https://gdj.shaanxi.gov.cn/ztzl/wlstczpt/wlstxmk/202509/t20250901_3561305.html",
+     "title": "网络视听项目库-陕西省广播电视局",
+     "platform": "gdj.shaanxi.gov.cn"
+    },
+    {
+     "source": "",
+     "url": "https://book.douban.com/review/17795991/",
+     "title": "简评（全知读者视角）书评",
+     "platform": "豆瓣"
+    },
+    {
+     "source": "",
+     "url": "https://www.sanmin.com.tw/search?k=%e8%b3%9e%e5%91%b3%e4%b8%96%e7%95%8c01&pd=400-599&fa=Jeong%20Su%20Uil-%e4%bd%9c%ef%bc%9b%e4%b9%9d%e6%97%a5%e6%9b%a6-%e7%b9%aa",
+     "title": "賞味世界01 - 三民網路書店",
+     "platform": "www.sanmin.com.tw"
+    },
+    {
+     "source": "",
+     "url": "https://book.qq.com/book-detail/61497856",
+     "title": "全宗门都按剧本送机缘_(凡尘孤客)小说最新章节全文免费在线阅读下载-QQ阅读",
+     "platform": "book.qq.com"
+    }
+   ],
+   "pre_w336_check_status": "blocked"
+  },
+  {
+   "item_id": 20,
+   "title": "烽火侦察兵",
+   "title_core": "烽火侦察兵",
+   "status": "blocked",
+   "check_status": "blocked",
+   "hits": [
+    {
+     "source": "",
+     "url": "https://read.douban.com/reader/column/73816714/chapter/701914554/?dcs=chapters&dcm=chapter-list",
+     "title": "棋手与棋子 - 将星不落 - 石桥听雨眠 | 豆瓣阅读",
+     "platform": "豆瓣"
+    },
+    {
+     "source": "",
+     "url": "https://read.douban.com/column/70495526/?works_id=633468206&pos=15&widget_id=8877ed14ba1964132164918cb1125dfd&widget_type=recently-updated-list&dcs=original-featured&dcm=recently-updated-list",
+     "title": "第79路军传奇 - Kavenma芬芳 - 历史小说 - 原创 | 豆瓣阅读",
+     "platform": "豆瓣"
+    },
+    {
+     "source": "",
+     "url": "https://book.qq.com/book-detail/54561626?g_f=5000001",
+     "title": "抗战：重整山河_(长风)小说最新章节全文免费在线阅读下载-QQ阅读",
+     "platform": "book.qq.com"
+    },
+    {
+     "source": "",
+     "url": "https://www.douyin.com/shipin/7620004838071666723",
+     "title": "我是来这开会的你们凭什么-抖音",
+     "platform": "www.douyin.com"
+    },
+    {
+     "source": "",
+     "url": "http://e.dangdang.com/products/1901388370.html",
+     "title": "甲午战争【全本_书评_在线阅读】-当当云阅读",
+     "platform": "e.dangdang.com"
+    },
+    {
+     "source": "",
+     "url": "https://book.qq.com/kol/3122139ef32de763",
+     "title": "御长风（长风）小说全文在线阅读下载-QQ阅读",
+     "platform": "book.qq.com"
+    },
+    {
+     "source": "",
+     "url": "https://book.douban.com/review/17077580/#comments",
+     "title": "烽火里的少年志，才是孩子该读的红色启蒙（“烽火少年”：侦察兵小侯(魔法象·故事森林)）书评",
+     "platform": "豆瓣"
+    }
+   ],
+   "pre_w336_check_status": "blocked"
+  },
+  {
+   "item_id": 21,
+   "title": "记忆回廊：第七号证词",
+   "title_core": "记忆回廊：第七号证词",
+   "status": "review",
+   "check_status": "review",
+   "hits": [
+    {
+     "source": "",
+     "url": "https://ncode.syosetu.com/n8633mt",
+     "title": "脳髄回廊",
+     "platform": "ncode.syosetu.com"
+    },
+    {
+     "source": "",
+     "url": "https://book.qq.com/book-read/60332918/11",
+     "title": "忘了你以后_第11章 鉴定台前的对峙在线阅读-QQ阅读",
+     "platform": "book.qq.com"
+    },
+    {
+     "source": "",
+     "url": "https://www.licaizhoukan.com/xiaoshuo/1344815/270319761.html",
+     "title": "我死后，葬礼成了亲戚们的秀场第42章 第七个名字_我死后，葬礼成了亲戚们的秀场_用户81631509_理财周刊网",
+     "platform": "www.licaizhoukan.com"
+    },
+    {
+     "source": "",
+     "url": "https://www.goodreads.com/book/show/166517679-the-unreconstructed-m-in-the-original-science-fiction-stories---january",
+     "title": "The Unreconstructed M In The Original Science Fiction Stories - January, 1957 by Philip K. Dick | Goodreads",
+     "platform": "www.goodreads.com"
+    },
+    {
+     "source": "",
+     "url": "https://book.qq.com/book-read/60332918/4",
+     "title": "忘了你以后_第4章 档案室的旧照片在线阅读-QQ阅读",
+     "platform": "book.qq.com"
+    }
+   ],
+   "pre_w336_check_status": "review"
+  },
+  {
+   "item_id": 22,
+   "title": "读心后我成了全城白月光",
+   "title_core": "读心后我成了全城白月光",
+   "status": "passed",
+   "check_status": "passed",
+   "hits": [
+    {
+     "source": "",
+     "url": "https://book.qq.com/book-read/58786453/14",
+     "title": "三十而立爱意乘风_第14章 身世揭晓！暗流背后的豪门棋局在线阅读-QQ阅读",
+     "platform": "book.qq.com"
+    },
+    {
+     "source": "",
+     "url": "https://pogee.ai/zh-hant/character-detail/0e102a0508a94e2f9ad294ec48e3eac9/marriage-of-convenience",
+     "title": "與沈宇鎮聊天 — 先婚後愛 AI角色 | Pogee",
+     "platform": "pogee.ai"
+    },
+    {
+     "source": "",
+     "url": "https://book.qq.com/book-detail/57576145",
+     "title": "静默杀机_(荷叶1980)小说最新章节全文免费在线阅读下载-QQ阅读",
+     "platform": "book.qq.com"
+    },
+    {
+     "source": "",
+     "url": "https://book.qq.com/book-read/58316897/6",
+     "title": "总裁的青梅不认账_第6章 身份的裂痕在线阅读-QQ阅读",
+     "platform": "book.qq.com"
+    },
+    {
+     "source": "",
+     "url": "https://xiaoshuo.qq.com/read/1057576145/1",
+     "title": "静默杀机 第1章_真话静音-QQ阅读男生网",
+     "platform": "xiaoshuo.qq.com"
+    }
+   ],
+   "pre_w336_check_status": "passed"
+  },
+  {
+   "item_id": 23,
+   "title": "剑骨焚天",
+   "title_core": "剑骨焚天",
+   "status": "review",
+   "check_status": "review",
+   "hits": [
+    {
+     "source": "",
+     "url": "https://www.lanrentingshu.com/book/88031533",
+     "title": "剑骨焚天有声小说全集（共127集） - 清禾言蹊、喜马拉雅演播 - 懒人听书",
+     "platform": "www.lanrentingshu.com"
+    },
+    {
+     "source": "",
+     "url": "https://book.qq.com/book-detail/55633747",
+     "title": "断剑鸣：清寒问道记_(凌霜)小说最新章节全文免费在线阅读下载-QQ阅读",
+     "platform": "book.qq.com"
+    },
+    {
+     "source": "",
+     "url": "https://duanjubaike.net/manju/info-7625868130631289918.html",
+     "title": "AI漫剧《废柴剑尊：重生即逆袭》-短剧百科",
+     "platform": "duanjubaike.net"
+    },
+    {
+     "source": "",
+     "url": "https://duanjubaike.org/zh-Hans/drama/142384",
+     "title": "十年师恩一场局 - 短剧 - 短剧百科",
+     "platform": "duanjubaike.org"
+    },
+    {
+     "source": "",
+     "url": "https://duanjubaike.net/manju/info-7668607886225837080.html",
+     "title": "AI漫剧《剑骨还你，我不欠了》-短剧百科",
+     "platform": "duanjubaike.net"
+    },
+    {
+     "source": "",
+     "url": "https://book.qq.com/book-read/55633747/1",
+     "title": "断剑鸣：清寒问道记_第1章 剑骨初鸣在线阅读-QQ阅读",
+     "platform": "book.qq.com"
+    },
+    {
+     "source": "",
+     "url": "https://www.lanrentingshu.com/book/40014490",
+     "title": "剑骨被夺后，废柴师妹她杀回来了|重生|爽文|修仙有声小说全集（共89集） - 小脑虎么么、喜马拉雅演播 - 懒人听书",
+     "platform": "www.lanrentingshu.com"
+    },
+    {
+     "source": "",
+     "url": "https://book.qq.com/kol/bbeb90e71dec3457",
+     "title": "剑骨谢寅焚天（会摔跤的熊猫）小说全文在线阅读下载-QQ阅读",
+     "platform": "book.qq.com"
+    }
+   ],
+   "pre_w336_check_status": "passed"
+  }
+ ]
+}

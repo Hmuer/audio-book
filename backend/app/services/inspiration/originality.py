@@ -298,6 +298,255 @@ def candidate_title(title: Any) -> str:
     return s.strip(" -—·:|｜")
 
 
+# ---------------------------------------------------------------------------
+# W336：标题硬信号（同名作品本身就是撞车，不能只靠 LLM 比要素）
+# ---------------------------------------------------------------------------
+#: 撞名的两种形态：整名一致 / 一方包含另一方（短边另需 ≥ TITLE_COLLISION_MIN_CHARS）。
+TITLE_KEY_EXACT = "exact"
+TITLE_KEY_CONTAINS = "contains"
+#: 包含关系里较短一方的最小字数：「剑骨」这种两字名太泛，不按同名算。
+TITLE_COLLISION_MIN_CHARS = 4
+
+#: 标题尾部噪声。有声书/短剧站点把「有声小说」「全集」「第X章」「在线阅读」整串拼进
+#: 标题，不切掉就比不出同名（如懒人听书《剑骨焚天有声小说全集（共127集）》）。
+_TITLE_TAIL_CUT_RE = re.compile(
+    r"有声小说|有声书|广播剧|评书|演播|播讲|全集|共\d+[集章]|"
+    r"第[0-9零一二三四五六七八九十百千两]+[章节回卷集]|"
+    r"在线收听|在线播放|全文无弹窗|连载|更新至|完结|TXT下载|手机版"
+)
+#: 括号注记（（共127集）/（作者）/【全本】）：比对同名时连内容一起丢掉。
+_BRACKET_NOTE_RE = re.compile(r"[（(【\[][^）)】\]]*[）)】\]]")
+
+#: 题材/玩法泛词：整名只剩这些词、或包含关系里的短边只剩这些词时不算同名，
+#: 否则「规则怪谈」「重生」这类题材前缀会把同题材的长标题全部误杀。
+_GENERIC_TITLE_TOKENS = frozenset({
+    "规则怪谈", "怪谈", "无限流", "重生", "穿书", "穿越", "系统", "签到", "开局",
+    "末世", "末日", "废土", "修仙", "仙侠", "玄幻", "奇幻", "都市", "古言", "现言",
+    "战神", "赘婿", "神医", "龙王", "霸总", "甜宠", "虐恋", "火葬场", "白月光",
+    "爽文", "逆袭", "反派", "女配", "炮灰", "读心", "灵异", "悬疑", "盗墓",
+    "宫斗", "宅斗", "种田", "美食", "娱乐圈", "副本", "诡异", "恐怖", "惊悚",
+    "星际", "机甲", "江湖", "武侠", "兵王", "特种兵", "谍战", "年代", "校园",
+    "学霸", "考编", "小说", "有声", "全集", "合集", "短剧", "漫剧", "故事",
+})
+
+#: 撞名结论。**故意取 review 而不是 blocked**：`gate_item` 里 blocked 永远 409、
+#: `allow_review` 也越不过，被规则误杀后只能改库；review 才能走既有的
+#: 「force + override_reason（≤200 字，落库留痕）」放行，人确认「同名不同故事」
+#: 之后照样能建项目。命中即 review，`passed` 不可能再出现（W336 的核心口径）。
+#:
+#: 「同名不同故事」的兜底路径（照代码现状写，别照着想当然）：
+#: 1) 建项目时 `force=true` + `override_reason`：`gate_item` 对 review 放行并返回
+#:    证据，调用方把决定写进项目（`api/inspiration_routes.py` 的 create 入口）；
+#: 2) 人工证据（`model=w250-manual`/`gate_scope=manual`，见 `scripts/mark_originality_risk.py`）
+#:    可以把结论定成 review 或 blocked——但**人工写 blocked 会把自己锁死**，要放行只能
+#:    写 review；人工 review 之后机器撞名仍是 review，两边同级，闸门按 review 放行。
+#: 3) `drama_authorizations` 的 `qa_unblock` 是**下游漫剧质检**的放行通道，不作用在
+#:    本闸门：项目还没建出来，那条路走不到。别把它当兜底。
+TITLE_COLLISION_STATUS = "review"
+TITLE_COLLISION_RISK = "medium"
+#: 撞名是单一信号（要素重合数未必 ≥2），分数记 review 档的 2.0。
+TITLE_COLLISION_SCORE = 2.0
+
+
+def title_key(title: Any) -> str:
+    """比对同名用的标题归一化：去书名号/站点尾巴/平台后缀/括号注记，再 normalize_text。
+
+    与 `candidate_title` 的区别：这里只服务「同名判定」，所以额外切掉
+    `有声小说|全集|第X章` 这类平台后缀，并去掉「(共127集)」「(作者)」注记。
+    """
+    s = str(title or "").strip()
+    for ch in "《》〈〉「」『』":
+        s = s.replace(ch, "")
+    m = _TITLE_SITE_CUT_RE.search(s)
+    if m:
+        s = s[:m.start()]
+    m = _TITLE_TAIL_CUT_RE.search(s)
+    if m:
+        s = s[:m.start()]
+    s = _BRACKET_NOTE_RE.sub("", s)
+    return normalize_text(s)
+
+
+def _generic_only(key: str) -> bool:
+    """剥掉首尾的题材泛词后剩不下实义字 → 只是题材词，不算同名。
+
+    先按整名查表再剥词：「规则怪谈」本身就在泛词表里，若先剥尾词「怪谈」只
+    会剩「规则」两字，反被判成实义——这正是 W336 首版把题材前缀当同名的那类
+    误杀，所以整名命中要第一时间短路。
+    """
+    rest = str(key or "")
+    for _ in range(8):
+        if not rest:
+            return True
+        if rest in _GENERIC_TITLE_TOKENS:
+            return True
+        peeled = False
+        for tok in _GENERIC_TITLE_TOKENS:
+            if rest.startswith(tok) and rest != tok:
+                rest = rest[len(tok):]
+                peeled = True
+                break
+            if rest.endswith(tok) and rest != tok:
+                rest = rest[: -len(tok)]
+                peeled = True
+                break
+        if not peeled:
+            break
+    return len(rest) <= 1 or rest in _GENERIC_TITLE_TOKENS
+
+
+def title_collision_kind(a: Any, b: Any) -> str:
+    """两条标题是否同一个作品名：`exact` / `contains` / ""（不算撞名）。"""
+    ka, kb = title_key(a), title_key(b)
+    if not ka or not kb:
+        return ""
+    if ka == kb:
+        # 整名一致不设长度下限（排除空标题/单字），哪怕它本身是个题材词：
+        # 「就叫这个名字」是最强的撞名信号，泛词误杀的风险只在包含关系里。
+        return TITLE_KEY_EXACT if len(ka) >= 2 else ""
+    short, long = (ka, kb) if len(ka) <= len(kb) else (kb, ka)
+    if len(short) < TITLE_COLLISION_MIN_CHARS or short not in long:
+        return ""
+    if _generic_only(short):
+        return ""
+    return TITLE_KEY_CONTAINS
+
+
+def own_titles(item: Any, elements: OriginalityElements) -> list[str]:
+    """本条自己的作品名：灵感标题 + 要素里的 `title_core`，两路都要比。
+
+    标题带副标题而 title_core 是浓缩名时（item18「规则怪谈：我在副本里当管理员」
+    vs title_core「规则怪谈副本管理员」），撞名可能只对上其中一路。
+    """
+    out: list[str] = []
+    for raw in (str(_item_get(item, "title", "") or ""),
+                str(getattr(elements, "title_core", "") or "")):
+        raw = raw.strip()
+        if raw and raw not in out:
+            out.append(raw)
+    return out
+
+
+def title_collisions(own: list[str], hits: list[Any]) -> list[dict[str, Any]]:
+    """候选里与本条同名的那些。
+
+    `hits` 既可以是 `Candidate`，也可以是 `to_public()` 的 dict——复用路径只能拿到
+    库里存下的 dict，所以两种都要吃。库内命中（source=library）不参与：那条通道
+    已经是要素重合 ≥3 的 hard block，不看标题。
+    """
+    rows: list[dict[str, Any]] = []
+    for hit in hits:
+        if isinstance(hit, dict):
+            if str(hit.get("source") or "") == "library":
+                continue
+            url = str(hit.get("url") or "")
+            title = str(hit.get("title") or "")
+            platform = str(hit.get("platform") or "")
+        else:
+            url = str(getattr(hit, "url", "") or "")
+            title = str(getattr(hit, "title", "") or "")
+            platform = str(getattr(hit, "platform", "") or "")
+        if not url or not title:
+            continue
+        kind, matched = "", ""
+        for mine in own:
+            found = title_collision_kind(mine, title)
+            if found == TITLE_KEY_EXACT:
+                kind, matched = found, mine
+                break
+            if found and not kind:
+                kind, matched = found, mine
+        if not kind:
+            continue
+        rows.append({
+            "url": url, "title": title,
+            "platform": platform or platform_of(url),
+            "matched_title": matched, "kind": kind,
+        })
+    return rows
+
+
+def title_collision_note(rows: list[dict[str, Any]]) -> str:
+    """`error` 里的撞名摘要：`title_collision:<平台>`（多平台用 / 连接）。
+
+    只给日志/排障用，前端不许从这里抠信息——结构化字段见
+    `title_collision_rows()` / `title_collision_summary()`。
+    """
+    platforms: list[str] = []
+    for row in rows:
+        p = str(row.get("platform") or "") or "unknown"
+        if p not in platforms:
+            platforms.append(p)
+    return "title_collision:" + "/".join(platforms)
+
+
+def title_collision_summary(rows: list[dict[str, Any]]) -> str:
+    """给人看的撞名一句话：`同名作品：<作品名>（<平台>）`（多条用；连接，截断 300 字）。
+
+    作品名取「对本条哪一路标题撞上」（`matched_title`），比候选的 SEO 长标题好读
+    得多；候选原始标题仍完整保留在证据行 `title` 里，前端要展示长串自己取。
+    """
+    parts = [
+        f"同名作品：{r.get('matched_title') or r.get('title') or ''}"
+        f"（{r.get('platform') or '未知平台'}）"
+        for r in rows[:3] if str(r.get("matched_title") or r.get("title") or "")
+    ]
+    if not parts:
+        return ""
+    text = "；".join(parts)
+    if len(rows) > 3:
+        text += f"；等 {len(rows)} 条"
+    return text[:300]
+
+
+def mark_title_collisions(
+    hits: list[dict[str, Any]], rows: list[dict[str, Any]],
+) -> None:
+    """把撞名标记写到证据行上（只加 JSON 键，不改表结构）。
+
+    结构化：`title_collision: true` + `collision_kind`（exact/contains）+
+    `collision_title`（对本条哪一路标题撞上的）；候选原始 `title`/`platform`/`url`
+    原样保留，前端按结构渲染，不解析 `error`。
+    """
+    for row in rows:
+        for hit in hits:
+            if isinstance(hit, dict) and str(hit.get("url") or "") == row["url"]:
+                hit["title_collision"] = True
+                hit["collision_kind"] = row["kind"]
+                hit["collision_title"] = row["matched_title"]
+                break
+
+
+def title_collision_rows(check: Any) -> list[dict[str, Any]]:
+    """从证据里取结构化撞名行（前端/路由用，不解析 error 字符串）。
+
+    两种证据都认：新证据带 `title_collision: true`；W336 之前的老证据靠
+    `collision_kind` 也行（脚本重判时会补 true）。
+    """
+    try:
+        hits = json.loads(str(getattr(check, "hits_json", "") or "[]"))
+    except (TypeError, ValueError):
+        return []
+    rows: list[dict[str, Any]] = []
+    if not isinstance(hits, list):
+        return rows
+    for hit in hits:
+        if not isinstance(hit, dict):
+            continue
+        kind = str(hit.get("collision_kind") or "")
+        if not (hit.get("title_collision") or kind):
+            continue
+        url = str(hit.get("url") or "")
+        rows.append({
+            "url": url,
+            "title": str(hit.get("title") or ""),
+            "platform": str(hit.get("platform") or "") or platform_of(url),
+            "kind": kind or TITLE_KEY_EXACT,
+            "matched_title": str(hit.get("collision_title") or ""),
+        })
+    return rows
+
+
 def _bigrams(text: str) -> set[str]:
     text = normalize_text(text)
     return {text[i:i + 2] for i in range(len(text) - 1)} if len(text) >= 2 else set()
@@ -1336,6 +1585,22 @@ def parse_evidence_basis(check: Any) -> dict[str, int] | None:
     return {"fulltext": full, "snippet": snip} if seen_source else None
 
 
+def title_collision_info(check: Any) -> dict[str, Any] | None:
+    """check 级结构化撞名块：`{count, summary, items}`（没撞名返回 None）。
+
+    `summary` 就是给人看的那句话（`同名作品：<标题>（<平台>）`），前端直接渲染，
+    不用再从 `error` 里的 `title_collision:...` 诊断串解析。
+    """
+    rows = title_collision_rows(check)
+    if not rows:
+        return None
+    return {
+        "count": len(rows),
+        "summary": title_collision_summary(rows),
+        "items": rows,
+    }
+
+
 def machine_passed(check: Any) -> bool:
     """这条证据是否是「机器判 passed」（非人工来源）。"""
     if check is None:
@@ -1596,6 +1861,23 @@ def candidates_from_check(check: Any) -> int:
     )
 
 
+def _cached_hits(check: Any) -> list[dict[str, Any]]:
+    """复用路径读库里存的证据行（hits_json）；解析失败当空，不抛。"""
+    try:
+        rows = json.loads(str(getattr(check, "hits_json", "") or "[]"))
+    except (TypeError, ValueError):
+        return []
+    return [r for r in rows if isinstance(r, dict)] if isinstance(rows, list) else []
+
+
+def _cached_queries(check: Any) -> list[dict[str, Any]]:
+    try:
+        rows = json.loads(str(getattr(check, "queries_json", "") or "[]"))
+    except (TypeError, ValueError):
+        return []
+    return [r for r in rows if isinstance(r, dict)] if isinstance(rows, list) else []
+
+
 async def check_item_originality(
     s, item: Any, *, gate_scope: str = "item", force: bool = False,
     refresh: bool = False,
@@ -1616,6 +1898,8 @@ async def check_item_originality(
     t0 = time.monotonic()
     elements, extract_err = await extract_elements(item, llm=llm, model=model)
     hash_value = elements_hash(elements)
+    # W336：本条的作品名（灵感标题 + title_core），同名判定在复用/新检索两条路上都要过
+    mine = own_titles(item, elements)
     # W283：不论 force，有效期内同要素/同模板的结论一律复用，不再发外部检索。
     # 生成后自动检查（gate_scope=auto）已把「生成时一次」的结论落库，建项目时直接
     # 复用它，避免同一条目一天内被查两次。`force` 只保留 API 兼容语义（原来它顺带
@@ -1631,6 +1915,43 @@ async def check_item_originality(
         if not floor_status or status_severity(current.status) >= status_severity(
             floor_status
         ):
+            # W336：复用路径也要过同名规则。W336 之前落的证据里没有这条硬信号，
+            # 缓存命中同名的 passed/review 一律按新口径补一条 **append-only** 证据：
+            # 不覆盖历史、不再发检索/LLM，下一次闸门/自动检查就按 review 走。
+            cached_rows = title_collisions(mine, _cached_hits(current))
+            cached_status = str(getattr(current, "status", "") or "")
+            # 已经按新口径落过 review 的证据不再重复写（否则每次建项目试探都多一行）
+            already_flagged = bool(
+                cached_status == TITLE_COLLISION_STATUS
+                and title_collision_rows(current)
+            )
+            if cached_rows and cached_status in ("passed", "review") and not already_flagged:
+                flagged = _cached_hits(current)
+                mark_title_collisions(flagged, cached_rows)
+                # 保留老证据里的取证统计（徽标「正文/摘要」仍能算出来）
+                old_err = str(getattr(current, "error", "") or "")
+                _basis = _EVIDENCE_BASIS_RE.search(old_err)
+                _note = title_collision_note(cached_rows)
+                if _basis and _basis.group(0) not in _note:
+                    _note = f"{_note}；{_basis.group(0)}"
+                logger.info(
+                    "[inspiration] originality_title_collision_on_reuse item=%s "
+                    "check_id=%s live=%s hit_count=%s %s",
+                    int(item.id), int(getattr(current, "id", 0) or 0),
+                    current.status, len(cached_rows),
+                    title_collision_note(cached_rows),
+                )
+                return await _persist_check(
+                    s, item, gate_scope=gate_scope,
+                    status=TITLE_COLLISION_STATUS, risk=TITLE_COLLISION_RISK,
+                    score=TITLE_COLLISION_SCORE, elements=elements,
+                    hash_value=hash_value, queries=_cached_queries(current),
+                    hits=flagged,
+                    model=str(getattr(current, "model", "") or model),
+                    latency_ms=int((time.monotonic() - t0) * 1000),
+                    error=_note,
+                    floor_status=floor_status, floor_check_id=floor_check_id,
+                )
             checked_at = getattr(current, "checked_at", None)
             age_hours = (
                 ((now or _now()) - checked_at).total_seconds() / 3600.0
@@ -1661,6 +1982,8 @@ async def check_item_originality(
         )
     # 零成本库内检查（B1）：要素重合 ≥3 直接判重，不发起外部检索。
     # 标题/文本通道只作为候选证据，仍交给外部检索+LLM 复核（避免同名不同故事误杀）。
+    # 外部检索那条路径另有 W336「同名硬信号」：标题归一化后一致/包含即 review，
+    # 同理不用 blocked——blocked 在本闸门里没有放行通道（见 TITLE_COLLISION_STATUS）。
     library_hits = await _library_elements_hits(s, item, elements)
     if library_hits:
         return await _persist_check(
@@ -1703,6 +2026,16 @@ async def check_item_originality(
         verified, judge_ok=judge_ok, candidate_count=len(usable),
         search_ok=search_ok, inconsistent=inconsistent,
     )
+    # W336：同名硬信号在判定表之外单独生效——LLM 只比「我们自己写的要素」，同名
+    # 作品它根本不看（item23「剑骨焚天」就这样 passed）。命中即 review：既不允许
+    # passed，又保留「force + override_reason」的人工放行（见常量注释）。
+    # unknown 不因撞名改成 review：unknown 本身已 fail-closed，要保住重查通道。
+    title_rows = title_collisions(mine, usable)
+    title_note = ""
+    if title_rows and status in ("passed", "review"):
+        status, risk, score = (TITLE_COLLISION_STATUS, TITLE_COLLISION_RISK,
+                               TITLE_COLLISION_SCORE)
+        title_note = title_collision_note(title_rows)
     # W288：unknown 必须能看出原因（此前候选不足时 error 为空，界面/日志无从判断）。
     unknown_note = (
         _unknown_reason(len(usable), sr.queries, planned=len(queries),
@@ -1710,6 +2043,8 @@ async def check_item_originality(
         if status == "unknown" else ""
     )
     hits = [c.to_public() for c in usable]
+    if title_rows:
+        mark_title_collisions(hits, title_rows)
     for row in verified:
         for hit in hits:
             if hit["url"] == row["url"]:
@@ -1725,7 +2060,8 @@ async def check_item_originality(
         elements=elements, hash_value=hash_value, queries=sr.queries, hits=hits,
         model=model, latency_ms=int((time.monotonic() - t0) * 1000),
         error="；".join(
-            ([unknown_note] if unknown_note else [])
+            ([title_note] if title_note else [])
+            + ([unknown_note] if unknown_note else [])
             + sr.errors + ([judge_err] if judge_err else [])
             + ([_fetch_note(outcome.fetch_stats)] if outcome.fetch_stats else [])
         )[:1000],

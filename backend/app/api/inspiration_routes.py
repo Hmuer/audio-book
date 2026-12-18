@@ -932,6 +932,8 @@ async def get_item(item_id: int, user: User = Depends(get_current_user)):
                 "hits": _json_any(check.hits_json, []),
                 "error": check.error,
                 "evidence_basis": originality_mod.parse_evidence_basis(check),
+                # W336：同名硬信号的结构化呈现（前端按结构渲染，不解析 error）
+                "title_collision": originality_mod.title_collision_info(check),
             }
             needs_human_confirm = originality_mod.needs_human_confirm(
                 check, getattr(item, "originality_status", ""),
