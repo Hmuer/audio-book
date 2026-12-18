@@ -36,6 +36,7 @@ from ...db.models import (
 from ...db.session import get_session_factory
 from . import auto_originality
 from . import backoff as backoff_mod
+from . import cells_target
 from . import collect as collect_mod
 from . import dedupe as dedupe_mod
 from . import distill as distill_mod
@@ -678,12 +679,16 @@ async def run_pipeline(
                 src = api_sources[i % len(api_sources)]
                 sid = int(src.get("id") or 0)
                 api_queries.setdefault(sid, []).append(q.query)
+    # W327：run 元信息只塞现有 `query_plan_json`（不改 schema）；`queries` 键保持原样，
+    # 追加 target_source / target_cells 供「本轮是格子驱动还是退回画像路径」可观测。
+    plan_meta: dict[str, Any] = {
+        "date": run_date.isoformat(),
+        "queries": [q.to_dict() for q in plan],
+        "target_source": None,
+        "target_cells": [],
+    }
     await progress.set(
-        "collect", query_plan_json=json.dumps(
-            {"date": run_date.isoformat(),
-             "queries": [q.to_dict() for q in plan]},
-            ensure_ascii=False,
-        ),
+        "collect", query_plan_json=json.dumps(plan_meta, ensure_ascii=False),
         log="[collect] query 矩阵：" + "；".join(q.query for q in plan),
     )
 
@@ -723,6 +728,53 @@ async def run_pipeline(
         # 不设来源/条数门槛：单来源、少量信号都能继续；0 条才无法提炼
         raise InspirationError("本次没有采集到任何信号，请检查来源是否可用")
     existing_keys = await _topic_dedupe_keys()
+
+    # 2.5 选格（W327）：先看需求地图哪个格是空槽，再顺着空槽造选题。
+    # 有候选 → 生成侧只接收格子信号（不调 tagging/score，完全不读榜单条目内容）；
+    # 无候选 → 退回现有画像路径，并在 run 记录标 target_source="fallback"。
+    target_plan = await cells_target.select_target_cells(
+        days=cells_target.TARGET_DAYS,
+        limit=max(cells_target.DEFAULT_LIMIT, items_per_run * 2 + 2),
+    )
+    targets = [
+        cells_target.TargetCell.from_candidate(c) for c in target_plan["candidates"]
+    ]
+    plan_meta["target_source"] = "cells" if targets else "fallback"
+    plan_meta["target_cells"] = [
+        cells_target.TargetCell.from_candidate(c).to_json()
+        for c in target_plan["candidates"]
+    ]
+    await progress.set(
+        "tagging", progress=45, query_plan_json=json.dumps(plan_meta, ensure_ascii=False),
+        log=(
+            "[target] 选格命中 " + "、".join(t.cell_id for t in targets)
+            + f"（共 {len(targets)} 个空槽，target_source=cells）"
+            if targets else
+            f"[target] 选格无候选（{target_plan.get('fallback_reason')}），"
+            "退回榜单画像路径（target_source=fallback）"
+        ),
+    )
+    if targets:
+        await progress.set(
+            "score", progress=75,
+            log="[score] 跳过：格子驱动路径不使用榜单画像打分（目标格来自需求地图）",
+        )
+        accepted, entries, last_error = await _distill_targets(
+            targets, llm, items_per_run=items_per_run, genre_pref=genre_pref,
+            recent_items=recent_items, existing_keys=existing_keys,
+        )
+        if not accepted:
+            raise InspirationError(
+                f"本轮 {len(entries)} 个目标格全部提炼失败或与近 "
+                f"{dedupe_mod.CROSS_DAY_DAYS} 天重复"
+                + (f"：{last_error}" if last_error else "")
+            )
+        return await _finish(
+            run_id, owner_user_id, run_date, entries, accepted,
+            cells_count=len(targets), scored=None,
+            regenerate_from_item_id=regenerate_from_item_id,
+            progress=progress, run_id_label="cells",
+        )
 
     # 3. tagging（45–55）：唯一读标题/简介的 LLM 调用，输出必须落在封闭词表
     await progress.set("tagging", progress=45, log="[tagging] 爽点标签批分类")
@@ -830,11 +882,84 @@ async def run_pipeline(
             + (f"：{last_error}" if last_error else "")
         )
 
+    return await _finish(
+        run_id, owner_user_id, run_date, entries, accepted,
+        cells_count=len(candidates), scored=scored,
+        regenerate_from_item_id=regenerate_from_item_id,
+        progress=progress, run_id_label="signals",
+    )
+
+
+async def _distill_targets(
+    targets: list[cells_target.TargetCell],
+    llm: BaseLLMProvider,
+    *,
+    items_per_run: int,
+    genre_pref: str,
+    recent_items: list[dict[str, Any]],
+    existing_keys: set[str],
+    max_attempts: int = 6,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], Exception | None]:
+    """格子驱动路径：逐目标空槽提炼（跨天去重口径与画像路径一致）。"""
+    accepted: list[dict[str, Any]] = []
+    entries: list[dict[str, Any]] = []
+    last_error: Exception | None = None
+    for target in targets[:max_attempts]:
+        try:
+            distilled = await distill_mod.distill(
+                target, llm, genre_pref=genre_pref,
+                target_block=cells_target.render_target_block(target),
+                **_llm_kwargs(),
+            )
+        except InspirationError as e:
+            last_error = e
+            logger.warning("[inspiration] 目标格 %s 提炼失败：%s", target.cell_id, e)
+            continue
+
+        row = _distill_to_row(distilled)
+        row["_local_index"] = len(accepted)
+        match = find_cross_day_duplicate(row, recent_items + accepted)
+        dkey = dedupe_mod.topic_dedupe_key(distilled.genre_major, distilled.theme)
+        if match is not None or dkey in existing_keys:
+            pointer: tuple[str, int] | None = None
+            if match is not None:
+                if "_local_index" in match:
+                    pointer = ("local", int(match["_local_index"]))
+                else:
+                    pointer = ("db", int(match["id"]))
+            entries.append({
+                "distilled": distilled, "cell": target, "status": "new",
+                "duplicate_of": pointer,
+            })
+            continue
+
+        accepted.append(row)
+        entries.append({
+            "distilled": distilled, "cell": target, "status": "new",
+            "duplicate_of": None,
+        })
+        existing_keys.add(dkey)
+        if len(accepted) >= items_per_run:
+            break
+    return accepted, entries, last_error
+
+
+async def _finish(
+    run_id: str, owner_user_id: int | None, run_date: date,
+    entries: list[dict[str, Any]], accepted: list[dict[str, Any]],
+    *,
+    cells_count: int,
+    scored: Any,
+    regenerate_from_item_id: int | None,
+    progress: _Progress,
+    run_id_label: str,
+) -> int:
+    """两条生成路径共用收尾：distill 收尾日志 → 单事务入库 → 完成 → 原创检查。"""
     await progress.set(
         "distill", progress=90,
         log=(
-            f"[distill] 可见 {len(accepted)} 条（候选 {len(candidates)} 格，"
-            f"重复 {len(entries) - len(accepted)} 条）"
+            f"[distill] 可见 {len(accepted)} 条（候选 {cells_count} 格，"
+            f"重复 {len(entries) - len(accepted)} 条，路径 {run_id_label}）"
         ),
     )
 
@@ -853,8 +978,8 @@ async def run_pipeline(
     # 检索很贵（约 100 秒/条）且失败会写 unknown，绝不能让生成 run 等它。
     auto_originality.schedule_run(run_id)
     logger.info(
-        "[inspiration] 运行成功 run_id=%s item_id=%s items=%s",
-        run_id, item_id, len(entries),
+        "[inspiration] 运行成功 run_id=%s item_id=%s items=%s path=%s",
+        run_id, item_id, len(entries), run_id_label,
     )
     return item_id
 
@@ -903,7 +1028,12 @@ def _build_item(
         recommended_type=distilled.recommended_type,
         audience=distilled.audience,
         audience_detail=(distilled.audience_detail or "")[:256] or None,
-        genre_major=((distilled.genre_major or "") if cell is None else cell.genre_major)[:64],
+        # W327：格子驱动路径的 TargetCell.genre_major 可能为空（题材撞不到题库），
+        # 此时用模型输出兜底；画像路径的 DemandCell.genre_major 恒非空，行为不变。
+        genre_major=(
+            (distilled.genre_major or "") if cell is None
+            else (cell.genre_major or distilled.genre_major or "")
+        )[:64],
         genre_minor=(distilled.genre_minor or "")[:64],
         theme=(distilled.theme or "")[:2048],
         hook=(distilled.hook or "")[:1024],

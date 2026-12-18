@@ -1295,6 +1295,32 @@ NOVEL_TTS_HOME="${NOVEL_TTS_HOME:-$HOME/.novel-tts}" \
 每轮 1–3 条，`INSPIRATION_ITEMS_PER_RUN=3`；同轮每个一级题材、每个故事引擎最多 1 条），
 含公共选题字段 + 可执行的小说 payload 与漫剧 payload，支持一键创建小说项目或漫剧草稿。
 
+### 选格驱动生成（W327）
+
+W248 起生成侧已经只接收「需求格画像」（无书名/简介），但格子本身由当天榜单信号聚合，
+路径上仍是「看榜单什么火 → 提炼个类似的」。W327 改成 **先选需求空槽、再顺着空槽造原创前提**
+（`backend/app/services/inspiration/cells_target.py`）：
+
+- 生成前先读需求地图（与 `GET /api/demand-map` 同一套计算，不另写统计），按三信号筛候选格：
+  **有人在看**＝`samples ≥ 5` 或 `heat_median` 非空；**新货少**＝`new_faces` 严格低于同 form
+  中位数；**不是红海**＝`turnover_top_n` 不高于同 form 中位数（高于中位数但 `new_faces` 也低时
+  视为「老货轮换、新货进不来」，仍算缺口）；
+- 中位数**只在同 form 内**、`samples ≥ 3` 且该指标非 null 的格子间计算；可比格子 < 3 个则该
+  form 整体排除。任一指标 `null` 一律判「样本不足」排除，**不用 0 或估算替代**；`未归类` 格子
+  （taxonomy 没对齐的残余桶）既不入选、也不参与中位数；
+- 命中候选 → 生成侧**完全不读榜单条目内容**（跳过 tagging / score 两次 LLM 调用），提示词里
+  只有形态、题材 L1/L2、三信号数值、同 form 中位数，以及**按该格实际数值生成的反证条件**；
+  并要求「不得提及、复述、影射任何已有作品」，`recommended_type` 与形态一致（漫剧/短剧→drama、
+  小说→novel）；
+- 没有候选 → 退回原有画像路径，并在 `inspiration_runs.query_plan_json` 记
+  `target_source="fallback"`（有候选记 `"cells"`，同时写 `target_cells` 快照），运行详情可核对；
+  两条路径的阶段序列一致（tagging/score 在格子路径记「跳过」），`stage_timings_json` 仍是
+  六个阶段键；
+- 每条的 `inspiration_items.demand_cell_id`：格子路径写 `form|l1|l2` 稳定 id（如
+  `manju|言情`，截断 32 字符），画像路径仍是既有的 `c_<hash>`；
+- 格子路径**不产生来源证据行**（`inspiration_item_sources` 为空）：选题不是从某条作品提炼来的，
+  没有可引用的原始条目，这也是本改造的原创性收益。
+
 ### 调度
 
 - 进程内调度器每 30 秒检查一次，每天 `INSPIRATION_DAILY_TIME`（默认 `05:00`，
@@ -1914,7 +1940,7 @@ until 07:32 UTC+0, not asked`——搜索后端是 gateway 侧的共享额度池
 | `inspiration_runs.llm_model` | 本次运行使用的模型名，供灵感详情「生成信息」展示 |
 | `inspiration_runs.regenerate_from_item_id` | 「重新生成」时指向被替代的旧条目 |
 | `inspiration_runs.query_plan_json` | W248 每轮 query 矩阵（`{date, queries:[{query,channel,window,genre}]}`），供指标脚本复算周覆盖 |
-| `inspiration_items.demand_cell_id` | W248 该条目来自哪个需求格（题材×主标签×受众×渠道） |
+| `inspiration_items.demand_cell_id` | W248 该条目来自哪个需求格（题材×主标签×受众×渠道）；W327 格子驱动路径写 `form|l1|l2`（如 `manju|言情`） |
 | `inspiration_items.duplicate_of_id` | W248 跨天三通道命中的更早条目 id；保留最早、不删条，`status` 仍为 `new`（`superseded` 只表示被重新生成覆盖） |
 | `inspiration_sources.last_error_kind` | 最近一次失败的机器可读类型（W143）：`timeout`/`http_429`/`no_tool_call`/`no_sources`/`provider_quota`…；失败但未分类落 `other`，**成功清空为 `''`**。手动「测试抓取」与自动采集两条路径都写它；`GET /api/inspirations/sources` 的 `last_error_kind` **优先读本列**，为空且来源当前非 `ok` 时才回退退避 JSON（兼容升级前的老数据）；列类型 `VARCHAR(32) NULL`，无默认值，旧库启动自动补列、存量行保持 NULL（不按错误文本猜类型） |
 

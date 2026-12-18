@@ -200,11 +200,14 @@ async def test_download_gate_only_blocks_current_blocking_report(
         assert r2.json()["status"] == "ok"
         assert r2.json()["report"]["report_id"] == "qa_block"
 
-        # 换成新 compose_key：旧阻断报告不得误拦新成片；本集在切点前（2026-12-17 创建），
-        # 无报告按 legacy「历史未检」放行（切点后的新片才会判 incomplete）
+        # 换成新 compose_key：旧阻断报告不得误拦新成片；本集在切点前创建，
+        # 无报告按 legacy「历史未检」放行（切点后的新片才会判 incomplete）。
+        # 切点用固定日期（LEGACY_CUTOFF=2026-12-18），所以这里必须显式把 created_at
+        # 固定到切点之前——不能指望"测试运行当天恰好还没过切点"（2026-12-18 起该假设失效）。
         async with get_session_factory()() as s:
             row = await s.get(DramaEpisode, ep.id)
             row.compose_key = f"drama/d_qa/compose/ep{ep.id[:8]}_full_v2.mp4"
+            row.created_at = datetime(2026, 12, 10, tzinfo=UTC)
             await s.commit()
         r3 = await c.post(f"/api/drama/episodes/{ep.id}/download-ticket",
                           params={"variant": "full"})

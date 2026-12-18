@@ -131,6 +131,7 @@ DISTILL_PROMPT = """你是资深网文/漫剧主编。请根据下面一个「�
 10. protagonist_json 含 identity/desire/obstacle/golden_finger 四要素。
 
 {genre_pref}
+{target_block}
 
 严格只输出 JSON，不要输出任何其它文字/注释/markdown。
 
@@ -195,10 +196,16 @@ def render_distill_prompt(
     *,
     genre_pref: str = "",
     genre_map: str = "",
+    target_block: str = "",
 ) -> str:
-    """渲染提炼 prompt。cell 为 `DemandCell.to_view()`（无标题/摘录/链接）。"""
+    """渲染提炼 prompt。cell 为 `DemandCell.to_view()`（无标题/摘录/链接）。
+
+    W327：`target_block` 是「目标需求格」段落（`cells_target.render_target_block`），
+    只含形态/题材/三信号/反证条件，同样不含任何作品信息；空串 = 原画像路径。
+    """
     return DISTILL_PROMPT.format(
         genre_map=genre_map or render_genre_map(),
         genre_pref=genre_pref,
+        target_block=target_block,
         cell_json=json.dumps(cell, ensure_ascii=False),
     )

@@ -358,10 +358,13 @@ async def distill(
     *,
     model: str | None = None,
     genre_pref: str = "",
+    target_block: str = "",
 ) -> DistilledInspiration:
     """LLM 提炼（硬校验失败重试 2 次，指数退避 2s/8s）。
 
     W248：输入是需求格画像（无标题/简介/链接）；渲染后先做标题零泄漏扫描。
+    W327：`target_block` 是「目标需求格」段落（形态/题材/三信号/反证条件），
+    基线 prompt 同样带上它，避免静态段落被当成泄漏。
     W79 追加一道「尺度是否按内容推断」的自检：命中占位符/整组旧默认/越界/缺少
     inference_notes 时，**前几次**照常重试；最后一次仍不合格就放行但标记
     `inference_missing`（不把占位符落库，也不因一个数字废掉整次付费运行）。
@@ -369,12 +372,14 @@ async def distill(
     genre_map = render_genre_map()
     prompt = render_distill_prompt(
         cell.to_view(), genre_map=genre_map, genre_pref=genre_pref,
+        target_block=target_block,
     )
     assert_no_title_leak(
         prompt,
         [s.title for s in cell.signals],
         baseline_prompt=render_distill_prompt(
             _empty_cell_view(), genre_map=genre_map, genre_pref=genre_pref,
+            target_block=target_block,
         ),
     )
     extra = {"model": model} if model else {}

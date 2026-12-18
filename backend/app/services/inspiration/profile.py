@@ -73,6 +73,10 @@ LLM_CELL_KEYS: frozenset[str] = frozenset({
     "id", "genre_major", "tags", "audience", "audience_channel", "story_engine",
     "count", "source_count", "avg_heat_percentile", "new_ratio", "votes_sum",
     "queries", "newness_mix",
+    # W327：格子驱动路径的目标格视图新增键（见 inspiration/cells_target.py
+    # TargetCell.to_view()；tests/test_inspiration_isolation.py 断言两者同集）
+    "form", "form_label", "genre_l1", "genre_l2", "genre_name",
+    "demand_signals", "form_median", "quality_note", "refutation",
 })
 
 _PUNCT_RE = re.compile(
