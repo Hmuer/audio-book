@@ -40,8 +40,6 @@ EMOTIONS = tuple(EMOTION_MAP.keys())
 CAMERA_MOVES = tuple(CAMERA_MAP.keys())
 _RETRY_DELAYS = (2.0, 8.0)
 _PRECHECK_RETRY_LIMIT = 2
-#: 最终时长不足时允许落库并按实际回写的最大偏差（仅 10%–15% 灰色区间）
-_DURATION_FALLBACK_TOLERANCE = 0.15
 
 
 def _shot_count(duration_sec: int, shot_seconds: int, max_shots: int) -> int:
@@ -1153,7 +1151,12 @@ async def _generate_script_once(
             # W348：对**真正会落库的镜**（合并场镜 + 导演增强后的景别/机位）再判一次
             # 风格三项。只看 LLM 原始字段会与 drama_shots 实际值不一致（scene 模式
             # 合场、导演 route 改写景别），而用户核对的是落库结果。
-            persisted_rows = shots_for_persist(result, character_ids=char_ids)
+            # W350：台词确定性修复（动作过滤 + 叙事包装句拆分）也必须在闸门**之前**
+            # 完成——拆分会让一个 30 秒窗口多一轮（ep29 实证），否则「存下来就超标」。
+            persisted_rows, _ = rows_for_persist(
+                result, character_ids=char_ids,
+                character_names=[a.name for a in characters],
+            )
             precheck.raise_for_l0(
                 precheck.check_after_llm(
                     SimpleNamespace(shots=persisted_rows), idx=idx,
@@ -1167,14 +1170,8 @@ async def _generate_script_once(
         except precheck.PrecheckBlocked as e:
             last = e
             if precheck_retries >= _PRECHECK_RETRY_LIMIT:
-                # 重试耗尽：仅在「时长不足 10%–15%」灰色区间允许落库，
-                # 由 persist_script 按实际时长回写并留 warning
-                if e.allows_duration_fallback(_DURATION_FALLBACK_TOLERANCE) and e.result:
-                    logger.warning(
-                        "[drama] 剧本时长偏差在容忍区间，按实际落库 episode=%s：%s",
-                        (episode_id or "")[:8], e,
-                    )
-                    return e.result  # 最终成功/落库那次由 persist_script 记用量
+                # W350：取消 10%–15% 的“按实际落库”兜底——±5% 以外一律失败，
+                # 由单集隔离 + resume-failed 重跑（不再把超标内容存进库）。
                 await _record_script_retry_usage(
                     project.id, episode_id, owner_user_id,
                     chars=len(prompt_now) + 2000, reason="precheck_l0_final",
@@ -1242,7 +1239,8 @@ def _schema_correction(err: Exception) -> str:
         "上次返回的 JSON 未通过结构/语义校验，逐条原因：\n"
         + "\n".join(lines)
         + "\n只修正上述字段，其它字段保持原样；重发前逐条自查："
-          "beats 每条不超过 60 字（超了要删减或并入相邻 beat，不能只换措辞）；"
+          "beats 每条不超过 120 字（超了要**拆成两条拍**，保留「谁/因为什么/做了什么/结果」，"
+          "不得删掉动机）；"
           "carry_over 必须承接上集钩子、不得为空。\n"
     )
     return text[:1800]
@@ -1272,8 +1270,9 @@ def _precheck_correction(
     needed = min(max_shots, max(6, int(math.ceil(target_sec / max(1, shot_seconds)))))
     actual = int(blocked.actual_seconds or 0)
     units = max(1, int(round(actual / max(1, shot_seconds)))) if actual else 0
-    low = int(target_sec * 0.9)
-    high = int(target_sec * 1.1)
+    # W350：口径统一到 ±5%（90 秒 → 85.5–94.5）；不再有 10%–15% 灰色兜底。
+    low = target_sec * 0.95
+    high = target_sec * 1.05
     shot_seconds = max(1, int(shot_seconds))
     rules = {str(i.get("rule") or "") for i in (getattr(blocked, "issues", None) or [])}
     detail = _precheck_issue_lines(blocked)
@@ -1305,11 +1304,13 @@ def _precheck_correction(
         keep_min = max(6, int(math.ceil(low / float(shot_seconds))))
         keep_max = max(keep_min, int(math.floor(high / float(shot_seconds))))
         advice_low = max(6, keep_min - 2)
+        keep_text = (f"{keep_min} 个" if keep_min == keep_max
+                     else f"{keep_min}–{keep_max} 个")
         return (
             "\n\n【上次输出未通过校验，必须修正后重发】\n"
             f"上一版 {actual} 秒（约 {units} 镜），**超出**本集目标 {target_sec} 秒；"
-            f"必须**减少**到 {low}–{high} 秒。\n"
-            f"做法：把镜数**降到** {keep_min}–{keep_max} 个（建议先删到 {advice_low}–{keep_min} 个），"
+            f"必须**减少**到 {low:g}–{high:g} 秒（目标 {target_sec} 秒 ±5%）。\n"
+            f"做法：把镜数**降到** {keep_text}（建议先删到 {advice_low}–{keep_min} 个），"
             f"并保证单镜不超过 30 秒；**不得再增加镜数**，也不得把删掉的台词塞回其它镜。\n"
             f"具体原因：{blocked}"
             f"{detail}\n"
@@ -1319,7 +1320,7 @@ def _precheck_correction(
         "\n\n【上次输出未通过校验，必须修正后重发】\n"
         f"上次仅生成约 {units} 场/镜，合计 {actual} 秒；本集目标 {target_sec} 秒，"
         f"至少需要 {needed} 场/镜（按每 {shot_seconds} 秒一个计），"
-        f"总时长要落在 {low}–{high} 秒之间。\n"
+        f"总时长要落在 {low:g}–{high:g} 秒之间（目标 {target_sec} 秒 ±5%）。\n"
         f"请务必补满到 {needed} 场/镜，不得少于 {needed} 个；不足时长会再次被拒绝。\n"
         f"具体原因：{blocked}"
         f"{detail}\n"
@@ -1520,29 +1521,36 @@ def filter_action_lines(
     return kept, dropped
 
 
+def rows_for_persist(result, *, character_ids: set[int] | None = None,
+                     character_names: list[str] | None = None):
+    """生成**最终落库行**：合场/拆段之后再做确定性台词修复（W350）。
+
+    顺序很重要：`split_wrapped_lines` 会把「叙事包装句」拆成旁白+台词，**多出一行**，
+    可能让某个 30 秒窗口从 3 轮变 4 轮（W349 ep29 实证：日志 06:34:53
+    `ep_48393 shot_idx=2`）。W348 的落库视图闸门早于这次修复，所以修完又超标、
+    仍然存进库。这里把修复前移进「行构造」，生成端闸门与 `persist_script` 写库都
+    走同一个函数——闸门判的就是最后写进去的台词。
+
+    返回 `(rows, notes)`；notes[i] = {"dropped": [...], "wrapped": [...]} 供落库记 warning。
+    """
+    rows = shots_for_persist(result, character_ids=character_ids)
+    names = list(character_names or [])
+    notes: list[dict] = []
+    for spec in rows:
+        kept, dropped = filter_action_lines(spec.lines, names)
+        kept, wrapped = split_wrapped_lines(kept)
+        spec.lines = kept
+        notes.append({"dropped": dropped, "wrapped": wrapped})
+    return rows, notes
+
+
 async def persist_script(
     drama_id: str, owner_user_id: int | None, episode_id: str, result: ScriptResult,
 ) -> int:
     """整批落库：episode 元信息 + script_json / scenes_json + 整批替换分镜 + LLM 记账。"""
     factory = get_session_factory()
-    # 兜底：最终时长不足时，只有落在 10%–15% 灰色区间才按实际回写本集 script 目标；
-    # 不改项目 duration_target_sec，也不静默吞掉超过 15% 的缺口（之前 G0 已拦截）。
-    target_sec = int(result.target_duration_sec or 0)
-    actual_total = sum(int(sh.duration_sec or 0) for sh in (result.shots or []))
-    duration_adjusted = None
-    if target_sec > 0 and 0 < actual_total < target_sec:
-        deviation = (target_sec - actual_total) / float(target_sec)
-        if 0.10 < deviation <= _DURATION_FALLBACK_TOLERANCE:
-            duration_adjusted = {
-                "from": target_sec, "to": actual_total,
-                "deviation": round(deviation, 4),
-            }
-            result.target_duration_sec = actual_total
-            logger.warning(
-                "[drama] 剧本实际时长 %d 秒 < 目标 %d 秒（偏差 %.1f%%），"
-                "按实际回写本集目标并留痕 episode=%s",
-                actual_total, target_sec, deviation * 100, episode_id[:8],
-            )
+    # W350：取消「时长不足 10%–15% 按实际落库」的灰色兜底——用户线是 90±5%，
+    # 缺口超过 5% 一律由 G0 拦截重试，落库阶段不再改写目标时长。
     async with factory() as s:
         episode = await s.get(DramaEpisode, episode_id)
         if episode is None:
@@ -1560,7 +1568,6 @@ async def persist_script(
             "hook": result.hook,
             "asset_refs": result.asset_refs.model_dump(),
             "target_duration_sec": int(result.target_duration_sec),
-            **({"_duration_adjusted": duration_adjusted} if duration_adjusted else {}),
             "_sources": {
                 "idx": "user",
                 "target_duration_sec": "user",
@@ -1602,7 +1609,11 @@ async def persist_script(
         )).scalars().all()
         char_names = [a.name for a in character_rows]
         char_ids = {int(a.id) for a in character_rows}
-        rows = shots_for_persist(result, character_ids=char_ids)
+        # W350：落库行 = 合场/拆段 + 台词确定性修复（与生成端闸门同一函数），
+        # 保证「判过的」就是「写进去的」。
+        rows, line_notes = rows_for_persist(
+            result, character_ids=char_ids, character_names=char_names,
+        )
         # W304：生成时分镜数快照（每场声明镜数 + 期望镜数 + 版本）随 scenes_json 落盘；
         # 之后对账只读这份快照，不再从当前脚本重算。零迁移：存 JSON 内部字段。
         declared_by_scene: dict[str, int] = {}
@@ -1629,9 +1640,9 @@ async def persist_script(
             target_duration_sec=int(result.target_duration_sec or 0),
         )
         for i, spec in enumerate(rows, 1):
-            kept, dropped = filter_action_lines(spec.lines, char_names)
-            kept, wrapped = split_wrapped_lines(kept)
-            spec.lines = kept
+            meta = line_notes[i - 1] if i - 1 < len(line_notes) else {}
+            dropped = list(meta.get("dropped") or [])
+            wrapped = list(meta.get("wrapped") or [])
             warns = speaker_binding_warnings(spec, scene_chars, scene_chars_by_asset)
             shot_preflight = [
                 x for x in precheck.warnings_of(g0_issues)

@@ -22,8 +22,8 @@ CAMERA_MOVES = ("static", "push_in", "pull_out", "pan", "tilt", "shake")
 
 #: 实测正常语速约 5 字/秒；超过 6 字/秒才认为台词塞不下
 MAX_CHARS_PER_SECOND = 6.0
-#: G0 时长合计允许偏差
-DURATION_SUM_TOLERANCE = 0.10
+#: G0 时长合计允许偏差（W350：与用户线一致，90 秒 ±5% = 85.5–94.5）
+DURATION_SUM_TOLERANCE = 0.05
 #: G3 整集时长允许偏差
 BATCH_DURATION_TOLERANCE = 0.15
 #: W346：对白轮次——30 秒时段内最多 3 轮（一问一答/一次发言算一轮）
@@ -131,18 +131,6 @@ class PrecheckBlocked(ValueError):
         self.actual_seconds = actual_seconds
         self.target_seconds = target_seconds
         self.result = None  # script 阶段挂上本次 LLM 结果，供容忍兜底复用
-
-    def allows_duration_fallback(self, tolerance: float = 0.15) -> bool:
-        """仅「时长合计不足」单条 L0，且在 tolerance 内，允许落库并按实际回写。"""
-        rules = {str(i.get("rule")) for i in self.issues}
-        if rules != {"g0_duration_sum"}:
-            return False
-        actual = self.actual_seconds
-        target = self.target_seconds
-        if not actual or not target or actual >= target:
-            return False
-        return (target - actual) / float(target) <= float(tolerance)
-
 
 def raise_for_l0(
     issues: list[dict], *, header: str = "生成前自检未通过", where_idx: int = 0,
@@ -295,7 +283,8 @@ def check_after_llm(result, *, idx: int, target_duration_sec: int,
             and abs(total - target) / float(target) > DURATION_SUM_TOLERANCE):
         issues.append(_issue(
             f"第{idx}集·镜合计", "g0_duration_sum", "L0",
-            f"各镜时长合计 {total} 秒，与目标 {target} 秒偏差超过 10%",
+            f"各镜时长合计 {total} 秒，与目标 {target} 秒偏差超过 ±5%"
+            f"（必须落在 {target * 0.95:.1f}–{target * 1.05:.1f} 秒）",
         ))
 
     for i, shot in enumerate(shots, 1):

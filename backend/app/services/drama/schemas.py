@@ -20,6 +20,9 @@ SCENE_TYPES = ("interior", "exterior")
 PROP_TYPES = ("key", "ambience")
 GENDERS = ("male", "female", "unknown")
 CREATION_MODES = ("original", "adaptation")
+#: W350：beats 单项字数上限。规则 18 要求每拍写「谁/因为什么/做了什么/结果」，
+#: 60 字与内容要求互相打架（W349 最高频失败）；放宽到 120 字，超限要求拆成两拍。
+BEAT_MAX_CHARS = 120
 
 _SCENE_NO_RE = re.compile(r"^\d+-\d+$")
 
@@ -568,9 +571,13 @@ class ScriptResult(BaseModel):
         items = [_text(x, "beats 单项") for x in (v or [])]
         if not 3 <= len(items) <= 12:
             raise ValueError(f"beats 需 3–12 条（当前 {len(items)} 条）")
-        for item in items:
-            if len(item) > 60:
-                raise ValueError(f"beats 单项超过 60 字：{item[:20]}…")
+        for i, item in enumerate(items, 1):
+            if len(item) > BEAT_MAX_CHARS:
+                raise ValueError(
+                    f"beats 第 {i} 条 {len(item)} 字，超过上限 {BEAT_MAX_CHARS} 字"
+                    f"（约 {item[:16]}…）：请**拆成两条拍**分别写清动机与结果，"
+                    "不得删除「谁/因为什么/做了什么/结果」中的任何一项"
+                )
         return items
 
     @field_validator("atmosphere")

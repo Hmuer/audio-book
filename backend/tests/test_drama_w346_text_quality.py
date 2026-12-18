@@ -55,7 +55,7 @@ def test_correction_over_duration_asks_to_reduce():
     )
     assert "减少" in text and "降到" in text
     assert "补满" not in text and "不得少于" not in text
-    assert "100" in text and "81" in text and "99" in text
+    assert "100" in text and "85.5" in text and "94.5" in text
 
 
 def test_correction_under_duration_keeps_fill_up():

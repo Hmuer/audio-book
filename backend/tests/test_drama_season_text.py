@@ -283,8 +283,8 @@ async def test_schema_failure_retry_carries_correction_hint(
                 self.prompts.append(prompt)
                 if not self._blew_up:
                     self._blew_up = True
-                    # 触发真实的 pydantic ValidationError（beats 单项超过 60 字）
-                    schema.model_validate({"idx": 1, "beats": ["林晚" * 40]})
+                    # 触发真实的 pydantic ValidationError（W350：beats 单项 >120 字）
+                    schema.model_validate({"idx": 1, "beats": ["林晚" * 61]})
             return await super().chat_structured(prompt, schema, **kw)
 
     fake = _BadFirstScriptLLM(drama_id=project.id)
