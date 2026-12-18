@@ -1327,6 +1327,56 @@ async def submit_season_text_endpoint(
         raise HTTPException(404, str(e)) from e
 
 
+@router.post("/projects/{drama_id}/season-text/resume-failed", status_code=202)
+async def resume_failed_season_text_endpoint(
+    drama_id: str, user: User = Depends(get_current_user),
+):
+    """W343：从失败集续跑（最小入口）。
+
+    语义：上一轮 `season_text` 有**集级失败**（单集剧本失败不影响其它集）时，
+    复位同一任务从失败集继续；没有失败集 → 409；没有全季任务 → 404。
+    """
+    _drama_enabled()
+    factory = get_session_factory()
+    async with factory() as s:
+        await _get_checked(s, drama_id, user)
+        latest = (await s.execute(
+            select(DramaGenerationTask).where(
+                DramaGenerationTask.drama_id == drama_id,
+                DramaGenerationTask.stage == "season_text",
+            ).order_by(
+                DramaGenerationTask.created_at.desc(),
+                DramaGenerationTask.id.desc(),
+            ).limit(1)
+        )).scalar_one_or_none()
+        if latest is None:
+            raise HTTPException(404, "没有全季文本任务，请先提交 season-text")
+        progress = jload(latest.progress_json, {}) or {}
+        cursor = progress.get("season_text") if isinstance(progress, dict) else None
+        failed = (cursor or {}).get("failed_episodes") if isinstance(cursor, dict) else None
+        if not isinstance(failed, list) or not failed:
+            # 兜底：没有游标清单时按集状态收（failed 集）
+            rows = list((await s.execute(
+                select(DramaEpisode).where(
+                    DramaEpisode.drama_id == drama_id,
+                    DramaEpisode.status == "failed",
+                ).order_by(DramaEpisode.idx)
+            )).scalars().all())
+            failed = [{
+                "episode_id": str(e.id), "episode_idx": int(e.idx or 0),
+                "phase": "script", "reason": str(e.error or "")[:200],
+            } for e in rows]
+        if not failed:
+            raise HTTPException(409, detail={
+                "code": "NO_FAILED_EPISODES",
+                "detail": "上一轮没有失败集，无需从失败集续跑",
+            })
+    from ..services.drama.season_text import submit_season_text
+
+    res = await submit_season_text(drama_id, user.id, mode="resume")
+    return {**res, "failed_episodes": failed}
+
+
 # =====================================================================
 # 7.5 分镜编辑（HITL 乐观锁）
 # =====================================================================

@@ -57,8 +57,20 @@ class SeasonTextPaused(RuntimeError):
     """可恢复暂停（预算/需要人工确认）：任务置 blocked，游标保留。"""
 
 
+class SeasonTextPartial(SeasonTextPaused):
+    """W343：部分集文本失败——其余集已继续完成，任务置 blocked 可续跑。
+
+    与 `SeasonTextFailure` 的区别：整季不再因为**单集**失败而停摆；
+    失败集写 `failed_episodes` 游标 + 集 `status=failed/error`，resume 从这些集重试。
+    """
+
+
 class SeasonTextFailure(RuntimeError):
-    """文本单元失败：任务置 failed，游标记录 failed，后续依赖单元不再执行。"""
+    """文本单元失败：任务置 failed，游标记录 failed，后续依赖单元不再执行。
+
+    只有**非集级**单元（outline / volume_outline / episode_outline）失败才整季抛错；
+    集级的 script/shots 失败改走 `SeasonTextPartial`（W343）。
+    """
 
 
 class SeasonTextConfirmRequired(RuntimeError):
@@ -460,9 +472,13 @@ def _completed_ids(state: SeasonState) -> set[str]:
     }
 
 
-def plan_units(state: SeasonState, *, restart_done: set[str] | None = None) -> list[Unit]:
-    """按依赖顺序列出待执行单元；restart 模式下每个单元强制重跑一次。"""
+def plan_units(
+    state: SeasonState, *, restart_done: set[str] | None = None,
+    skip_episode_ids: set[str] | None = None,
+) -> list[Unit]:
+    """按依赖顺序列出待执行单元；restart 模式强制重跑；skip 跳过本轮已失败的集。"""
     restart_done = restart_done or set()
+    skip_episodes = {str(x) for x in (skip_episode_ids or set())}
 
     def _needed(unit: Unit, done_in_db: bool) -> bool:
         if unit.key in restart_done:
@@ -484,6 +500,10 @@ def plan_units(state: SeasonState, *, restart_done: set[str] | None = None) -> l
         ):
             units.append(Unit("episode_outline", volume_index=seq))
         for ep in vol_eps:
+            if str(ep.id) in skip_episodes:
+                # W343：本轮已判失败的集不再重试（避免同一 runner 内死循环）；
+                # resume 会开新一轮 runner，skip 集自然清空、失败集重新排队。
+                continue
             complete = _script_ok(ep) and _shots_ok(state, ep)
             if complete and not restart_done:
                 continue
@@ -612,6 +632,29 @@ async def _run_unit(
     raise SeasonTextFailure(f"unknown_phase:{unit.phase}")
 
 
+async def _mark_episode_failed(episode_id: str, reason: str) -> None:
+    """W343：把失败集标成 `status=failed` + `error`（列表/详情可见；resume 成功后覆盖）。"""
+    factory = get_session_factory()
+    async with factory() as s:
+        ep = await s.get(DramaEpisode, episode_id)
+        if ep is None:
+            return
+        ep.status = "failed"
+        ep.error = str(reason or "")[:MAX_REASON_CHARS]
+        ep.updated_at = _utcnow()
+        await s.commit()
+
+
+def _partial_summary(failed_episodes: list[dict]) -> str:
+    parts = []
+    for item in failed_episodes:
+        idx = item.get("episode_idx")
+        reason = str(item.get("reason") or "")
+        parts.append(f"第{idx}集：{reason[:120]}")
+    head = f"{len(failed_episodes)} 集文本生成失败（其余已完成，可从失败集续跑）："
+    return head + "；".join(parts)
+
+
 async def _mark_continuity_unknown(episode_id: str, error: str) -> None:
     """事实抽取失败：按契约标 continuity_unknown，不阻塞剧本单元。"""
     factory = get_session_factory()
@@ -721,7 +764,33 @@ async def run_season_text(
     if "usage_start_id" not in meta:
         meta = await _write_meta(task_id, usage_start_id=await _latest_usage_id(drama_id))
     restart_done: list[str] = list(meta.get("restart_done") or [])
+    # W343：本轮已失败的集（仅内存，resume 新 runner 自动清空 → 失败集重新尝试）
+    skip_episode_ids: set[str] = set()
+    failed_episodes: list[dict] = []
+    last_failed: dict | None = None
     started_at = time.monotonic()
+
+    async def handle_episode_failure(unit: Unit, reason: str) -> bool:
+        """W343：集级（script/shots）失败 → 记账 + 标集失败 + 跳过，返回 True 继续下一单元。"""
+        nonlocal last_failed
+        if unit.phase not in ("script", "shots") or not unit.episode_id:
+            return False
+        failed_episodes.append({
+            "episode_id": str(unit.episode_id),
+            "episode_idx": unit.episode_idx,
+            "phase": unit.phase,
+            "reason": reason[:MAX_REASON_CHARS],
+        })
+        skip_episode_ids.add(str(unit.episode_id))
+        await _mark_episode_failed(str(unit.episode_id), reason)
+        last_failed = _failed(cursor, unit.episode_id, unit.phase, reason)
+        cursor["failed"] = last_failed
+        await _write_cursor(task_id, cursor)
+        logger.warning(
+            "[drama.season_text] episode failed, continue task=%s idx=%s: %s",
+            task_id[:8], unit.episode_idx, reason[:160],
+        )
+        return True
 
     while True:
         state = await _load_state(drama_id)
@@ -731,7 +800,10 @@ async def run_season_text(
             raise SeasonTextFailure("project_missing")
 
         restart_mode = str(meta.get("mode") or "") == "restart"
-        units = plan_units(state, restart_done=set(restart_done) if restart_mode else None)
+        units = plan_units(
+            state, restart_done=set(restart_done) if restart_mode else None,
+            skip_episode_ids=skip_episode_ids,
+        )
         if not units:
             completed = sorted(
                 (str(ep.id) for ep in state.episodes if str(ep.id) in _completed_ids(state)),
@@ -746,9 +818,19 @@ async def run_season_text(
                 "volume_index": None,
                 "episode_id": None,
                 "completed_episodes": completed,
-                "failed": None,
+                "failed": last_failed,
                 "updated_at": _now_iso(),
             }
+            if failed_episodes:
+                cursor["failed_episodes"] = list(failed_episodes)
+            await _write_cursor(task_id, cursor)
+            if failed_episodes:
+                summary = _partial_summary(failed_episodes)
+                logger.warning(
+                    "[drama.season_text] partial task=%s drama=%s failed=%d completed=%d",
+                    task_id[:8], drama_id[:8], len(failed_episodes), len(completed),
+                )
+                raise SeasonTextPartial(summary)
             await _write_cursor(task_id, cursor, status="success")
             logger.info(
                 "[drama.season_text] done task=%s drama=%s episodes=%d elapsed=%.1fs",
@@ -781,8 +863,11 @@ async def run_season_text(
         try:
             await _run_unit(unit, state, get_llm(), owner_user_id)
         except SeasonTextFailure as e:
+            reason = str(e)
+            if await handle_episode_failure(unit, reason):
+                continue
             cursor["failed"] = _failed(
-                cursor, unit.episode_id, unit.phase, str(e),
+                cursor, unit.episode_id, unit.phase, reason,
             )
             await _write_cursor(task_id, cursor)
             raise
@@ -792,6 +877,10 @@ async def run_season_text(
                 BUDGET_EXCEEDED_REASON if isinstance(e, DramaBudgetExceeded)
                 else f"{type(e).__name__}: {e}"
             )
+            if not isinstance(e, DramaBudgetExceeded) and await handle_episode_failure(
+                unit, reason,
+            ):
+                continue
             cursor["failed"] = _failed(
                 cursor, unit.episode_id, unit.phase, reason,
             )

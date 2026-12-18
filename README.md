@@ -1113,6 +1113,12 @@ NOVEL_TTS_HOME="${NOVEL_TTS_HOME:-$HOME/.novel-tts}" \
   `tracks_by_scene` 写进 `scenes_json.snapshot`，**不改镜数/镜号/时长/提示词、不新增表列**；
   关闭时保持 `p0-none` 且不写 `tracks_by_scene`，落库与基线一致。`shadow` 档（提示词注入）**未启用**
   （`record_only` 的 hint 必须为空）；`image_prompt_version` 紧凑后缀留给 shadow 档，本单不写。
+- **全季文本：单集失败不终止整季（W343）**：`season_text` 里**集级**（script/shots）失败只把该集标为
+  `status=failed` + `error`（游标记 `failed_episodes`），其余集继续生成；整季任务置 `blocked`
+  （`SeasonTextPartial`，可续跑）。非集级（outline/卷纲/集纲）失败仍整季 `failed`，预算耗尽仍暂停。
+  续跑入口：`POST /api/drama/projects/{id}/season-text/resume-failed`（活跃失败集 → 复用同一任务从
+  失败集开始，已完成集不重复调用；无失败集 409 `NO_FAILED_EPISODES`、无任务 404）。原有
+  `POST /projects/{id}/season-text`（`mode=resume`）同样可从 failed/blocked 任务续跑。
 - **分页与阶段错误码（W324）**：列表接口的 `page_size`（projects/tasks，上限 100）与
   `limit`（episodes 上限 200、authorizations 上限 200）**超上限静默截断**并在响应回显实际值，
   不再 422；`<=0`/非数字仍然是 422。阶段前置条件失败统一返回

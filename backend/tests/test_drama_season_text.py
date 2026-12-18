@@ -18,6 +18,7 @@ from backend.app.services.drama import queue as drama_queue
 from backend.app.services.drama.season_text import (
     SEASON_TEXT_STAGE,
     SeasonTextFailure,
+    SeasonTextPartial,
     run_season_text,
     submit_season_text,
 )
@@ -135,10 +136,10 @@ async def test_queue_claims_season_task_and_run_stage_rejects(
 
 
 @pytest.mark.asyncio
-async def test_script_failure_stops_dependent_episodes_not_other_projects(
+async def test_script_failure_continues_season_and_other_projects(
     _isolate_data_dir, db_session, monkeypatch,
 ):
-    """A 项目第 2 集剧本失败：停本集 shots 与后续集；独立 B 项目照常完成。"""
+    """A 项目第 2 集剧本失败：W343 起**只停本集**，后续集继续；独立 B 项目照常完成。"""
     project_a = await seed_project(
         db_session, episodes_target=3, duration_target_sec=30, title="失败项目",
     )
@@ -154,20 +155,24 @@ async def test_script_failure_stops_dependent_episodes_not_other_projects(
     monkeypatch.setattr(ai_factory, "get_llm", lambda: holder["llm"])
 
     task_a = (await submit_season_text(project_a.id, 1))["task_id"]
-    with pytest.raises(SeasonTextFailure):
+    # W343：集级失败改为 partial（任务 blocked、可续跑），不再整季 failed
+    with pytest.raises(SeasonTextPartial):
         await run_season_text(task_a, project_a.id, 1)
 
     eps_a = await episodes_of(project_a.id)
     assert eps_a[0].text_status == "scripted"
     assert eps_a[1].text_status != "scripted"
-    assert eps_a[2].text_status != "scripted", "失败集之后不得被伪写为 scripted"
-    assert 3 not in fake_a.script_calls, "失败后不得继续写后续集"
+    assert eps_a[1].status == "failed" and "mock_llm_timeout" in (eps_a[1].error or "")
+    assert eps_a[2].text_status == "scripted", "失败集之后的集必须继续生成（W343）"
+    assert 3 in fake_a.script_calls, "失败后必须继续写后续集（W343）"
 
     cursor_a = _cursor(await _task(task_a))
     assert cursor_a["failed"]["phase"] == "script"
     assert cursor_a["failed"]["episode_id"] == eps_a[1].id
     assert "mock_llm_timeout" in cursor_a["failed"]["reason"]
-    assert cursor_a["completed_episodes"] == [eps_a[0].id]
+    assert [x["episode_idx"] for x in cursor_a["failed_episodes"]] == [2]
+    assert eps_a[0].id in cursor_a["completed_episodes"]
+    assert eps_a[2].id in cursor_a["completed_episodes"]
 
     holder["llm"] = fake_b
     task_b = (await submit_season_text(project_b.id, 1))["task_id"]
