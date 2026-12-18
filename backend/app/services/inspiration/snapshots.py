@@ -47,6 +47,13 @@ PARSE_VERSION = "snap-v1"
 DEFAULT_TIMEOUT = 20.0
 MIN_SOURCE_INTERVAL = 1.2
 
+#: 「空返回」判定（W329）：2026-12-18 iqiyi_short 曾出现 25ms / 0 条的「空壳」
+#: （正常是 21s / 590 条），典型症状是响应体只有几十字节。榜单页正常都在 100KB 以上，
+#: 小体量 200 一律当「空壳」而不是「今天没内容」。
+MIN_ROOT_BYTES = 4096
+#: 空壳重试间隔（秒）：对端瞬时降级时重试一次能自愈，也不至于把源站打疼。
+EMPTY_RETRY_DELAY = 2.5
+
 # 与现有采集器一致的起点移动端 UA/选择器；不另写一套解析。
 _QIDIAN_MOBILE_UA = (
     "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) "
@@ -1413,19 +1420,50 @@ def build_sources(day: date, *, keys: list[str] | None = None) -> list[SourceSpe
     return specs
 
 
+def classify_empty_result(
+    *, root_bytes: int, boards: list["Board"], rows: list["SnapshotRow"],
+    multi_board: bool = False,
+) -> tuple[str, bool]:
+    """空返回分档（W329）：`(kind, retryable)`；有行返回 `("", False)`。
+
+    - `empty_body`：响应体小到不可能含榜单内容（<`MIN_ROOT_BYTES`）——多是 CDN/风控空壳；
+    - `no_boards`：多子榜源（`multi_board`）只抓到入口页本身、一个子榜都没发现
+      （`discover` 失败时 `fetch_source` 会退化成 `[Board("", "", root_url)]`，
+      页面结构变了就是指这种）——空壳或页面结构变了；
+    - `parse_empty`：内容体量正常却解析 0 条——解析器该修（确定性，重试无用）。
+
+    前两档判「疑似临时抖动」→ 重试一次；`parse_empty` 不重试。
+    """
+    if rows:
+        return "", False
+    if root_bytes < MIN_ROOT_BYTES:
+        return "empty_body", True
+    if multi_board and len(boards) <= 1:
+        return "no_boards", True
+    return "parse_empty", False
+
+
 async def fetch_source(
     client: httpx.AsyncClient, spec: SourceSpec, *, day: date, timeout: float,
 ) -> SourceResult:
-    """单源采集：多子榜串行抓取；任一子榜失败则整源 failed，不落半批数据。"""
+    """单源采集：多子榜串行抓取；任一子榜失败则整源 failed，不落半批数据。
+
+    W329：空返回不再静默——分 `empty_body` / `no_boards` / `parse_empty` 三档写进
+    run 的 error/run_note，并对疑似抖动的那两档重试一次（间隔 ≥`EMPTY_RETRY_DELAY`）。
+    解析器问题（`parse_empty`）不重试：那是确定性故障，重试只会多打源站。
+    """
     started = time.monotonic()
     fetched_at = _fetched_at_now()
-    http_status: int | None = None
-    raw_hash: str | None = None
     current_board = ""
-    try:
+    last_status: int | None = None
+
+    async def _attempt() -> dict[str, Any]:
+        """一次完整抓取（根页 + 各子榜串行）；返回本次的观测值与行。"""
+        nonlocal current_board, last_status
         resp = await _safe_get(client, spec.url, headers=spec.headers, timeout=timeout)
         http_status = resp.status_code
-        if resp.status_code >= 400:
+        last_status = http_status
+        if http_status >= 400:
             raise _http_failure(resp, label=f"{spec.key} HTTP")
         root_body = _enforce_size(resp)
         root_hash = hashlib.sha256(root_body).hexdigest()
@@ -1451,6 +1489,7 @@ async def fetch_source(
                     client, board_url, headers=spec.headers, timeout=timeout,
                 )
                 status = board_resp.status_code
+                last_status = status
                 if status >= 400:
                     raise _http_failure(board_resp, label=f"{spec.key} {current_board} HTTP")
                 body = _enforce_size(board_resp)
@@ -1474,17 +1513,63 @@ async def fetch_source(
                 for meta in metas:
                     if not any(m.get("list_id") == meta.get("list_id") for m in bucket):
                         bucket.append(meta)
-        latency = int((time.monotonic() - started) * 1000)
         for row in rows:
-            row.latency_ms = latency
+            row.latency_ms = int((time.monotonic() - started) * 1000)
+        return {
+            "rows": rows, "boards": boards, "root_bytes": len(root_body),
+            "root_url": root_url, "http_status": http_status,
+        }
+
+    try:
+        info = await _attempt()
+        multi_board = bool(spec.discover)
+        kind, retryable = classify_empty_result(
+            root_bytes=info["root_bytes"], boards=info["boards"], rows=info["rows"],
+            multi_board=multi_board,
+        )
+        retried = 0
+        if retryable:
+            retried = 1
+            await asyncio.sleep(EMPTY_RETRY_DELAY)
+            info = await _attempt()
+            first_kind = kind
+            kind, _ = classify_empty_result(
+                root_bytes=info["root_bytes"], boards=info["boards"], rows=info["rows"],
+                multi_board=multi_board,
+            )
+        else:
+            first_kind = kind
+        rows = info["rows"]
+        latency = int((time.monotonic() - started) * 1000)
+        note: str | None = None
+        if not rows:
+            # 空返回必须留痕：以后一眼能分清「空壳 / 没子榜 / 解析器坏了」。
+            note = (
+                f"empty:{kind or 'unknown'} root_bytes={info['root_bytes']} "
+                f"boards={len(info['boards'])} retried={retried} "
+                f"http={info['http_status']} elapsed_ms={latency}"
+            )[:512]
+        elif retried:
+            note = (
+                f"retry_recovered:{first_kind} attempts=2 "
+                f"root_bytes={info['root_bytes']} boards={len(info['boards'])} "
+                f"elapsed_ms={latency}"
+            )[:512]
         return SourceResult(
             source_key=spec.key, status="ok" if rows else "empty", rows=rows,
-            http_status=http_status, latency_ms=latency, fetched_at=fetched_at,
-            url=root_url, snapshot_date=day,
+            http_status=info["http_status"], latency_ms=latency,
+            fetched_at=fetched_at, url=info["root_url"], snapshot_date=day,
+            run_note=note,
+            meta={
+                "boards": len(info["boards"]),
+                "root_bytes": info["root_bytes"],
+                "retried": retried,
+                "empty_kind": kind or None,
+            },
         )
     except Exception as e:  # noqa: BLE001 - 单源失败不能影响其它源
         latency = int((time.monotonic() - started) * 1000)
-        status = getattr(e, "status", None) or http_status
+        status = getattr(e, "status", None) or last_status
         kind = getattr(e, "kind", "") or type(e).__name__
         prefix = f"[{current_board}] " if current_board else ""
         return SourceResult(
