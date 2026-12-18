@@ -371,6 +371,19 @@ export function parseDramaRoute(hash: string): DramaRoute | null {
     return { name: 'drama-workbench', id: decodeURIComponent(mGlobal[1]), globalTab: decodeURIComponent(mGlobal[2]) };
   }
 
+  // W344：新深链接 #/drama/:id/ep/:idx（不带卷号）；旧 /vol/x/ep/y 继续可用
+  const mEpShort = h.match(/^\/drama\/([^/]+)\/ep\/(\d+)(?:\/([^/]+))?$/);
+  if (mEpShort) {
+    const ep = Number(mEpShort[2]);
+    if (!Number.isFinite(ep) || ep < 1) return null;
+    return {
+      name: 'drama-workbench',
+      id: decodeURIComponent(mEpShort[1]),
+      ep,
+      ...(mEpShort[3] ? { stage: decodeURIComponent(mEpShort[3]) } : {}),
+    };
+  }
+
   const mEp = h.match(/^\/drama\/([^/]+)\/vol\/(\d+)\/ep\/(\d+)(?:\/([^/]+))?$/);
   if (mEp) {
     const vol = Number(mEp[2]);
@@ -395,8 +408,9 @@ export function buildWorkbenchHash(
   const base = `#/drama/${encodeURIComponent(id)}`;
   if (!pos) return base;
   if (pos.globalTab) return `${base}/global/${encodeURIComponent(pos.globalTab)}`;
-  if (pos.vol && pos.ep) {
-    return `${base}/vol/${pos.vol}/ep/${pos.ep}${pos.stage ? `/${encodeURIComponent(pos.stage)}` : ''}`;
+  // W344：集内定位统一用短式 /ep/:idx（卷号不再是必需）；卷号只用于列表内部分组
+  if (pos.ep) {
+    return `${base}/ep/${pos.ep}${pos.stage ? `/${encodeURIComponent(pos.stage)}` : ''}`;
   }
   return base;
 }
@@ -889,6 +903,8 @@ export interface OverviewRow {
   cursor: OverviewCursor | null;
   /** 可比率；无则 null */
   comparableRatio: number | null;
+  /** W344：非失败集的进度列（已生成 / 未生成 / 待重生成；都不匹配为空串） */
+  progressLabel: string;
   /** 契约字段是否仍缺失（老数据 / ctx 缺失时后端返回 null） */
   pendingContract: boolean;
 }
@@ -907,6 +923,10 @@ export function overviewRow(ep: Record<string, any> | null | undefined): Overvie
   const c = (e.cursor && typeof e.cursor === 'object') ? e.cursor : null;
   const ratio = e.comparable_ratio;
   const num = Number(e.episode_number);
+  const stalled = pickStr(e.stalled_at_episode);
+  // W344：后端的 failure 是「整季任务」级字段，会出现在每一集的 brief 上。
+  // 只有停点指向本集（或没有停点可判断）时才算本集失败，否则其它集不能显示同一条原因。
+  const ownFailure = f && (!stalled || stalled === String(e.id || '')) ? f : null;
 
   return {
     id: String(e.id || ''),
@@ -919,8 +939,11 @@ export function overviewRow(ep: Record<string, any> | null | undefined): Overvie
     textLabel: labelOf(TEXT_STATE_LABEL, textState),
     mediaLabel: labelOf(MEDIA_STATE_LABEL, mediaState),
     stageLabel: labelOf(OVERVIEW_STAGE_LABEL, currentStage),
-    failure: f ? { phase: pickStr(f.phase), reason: pickStr(f.reason), since: pickStr(f.since) } : null,
-    stalledAtEpisodeId: pickStr(e.stalled_at_episode),
+    failure: ownFailure
+      ? { phase: pickStr(ownFailure.phase), reason: pickStr(ownFailure.reason), since: pickStr(ownFailure.since) }
+      : null,
+    stalledAtEpisodeId: stalled,
+    progressLabel: overviewProgressLabel(textState, mediaState),
     cursor: c ? {
       phase: pickStr(c.phase),
       volumeIndex: (typeof c.volume_index === 'number' && Number.isFinite(c.volume_index)) ? c.volume_index : null,
@@ -931,6 +954,35 @@ export function overviewRow(ep: Record<string, any> | null | undefined): Overvie
     comparableRatio: (typeof ratio === 'number' && Number.isFinite(ratio)) ? ratio : null,
     pendingContract: !textState || !mediaState,
   };
+}
+
+
+/** 全季总览「失败原因」列的互补文案：非本集失败时显示自己的进度（W344） */
+export function overviewProgressLabel(textState: string, mediaState: string): string {
+  const t = String(textState || '');
+  const m = String(mediaState || '');
+  // 成片/视频已就绪 → 已生成
+  if (m === 'ready' || m === 'composed') return '已生成';
+  // 有坏产物/降级优先于「剧本已出」：否则会掩盖需要重做的集
+  if (m === 'partial' || m === 'failed' || m === 'blocked' || t === 'degraded' || t === 'failed') return '待重生成';
+  // 剧本已出（text ready）也算「已生成」：真实项目里 1–26 集就是这样，还没跑媒体
+  if (t === 'ready' || t === 'scripted') return '已生成';
+  if (!t && !m) return '';
+  if (t === 'not_started' || t === 'paused' || t === 'draft') return '未生成';
+  return '';
+}
+
+/**
+ * W344：单集显示标题。
+ * 「第 N 集」是集号占位，不是标题；未生成/未命名的集显示「第 N 集（未命名）」，
+ * 集号本身在界面上另有一处显示，两者不混。
+ */
+export function episodeDisplayTitle(title: unknown, idx: unknown): string {
+  const n = Number(idx) || 0;
+  const raw = String(title ?? '').trim();
+  const isPlaceholder = !raw || /^第\s*\d+\s*集$/.test(raw);
+  if (isPlaceholder) return `第 ${n || '?'} 集（未命名）`;
+  return raw;
 }
 
 /** 「阶段：原因（自 时间）」；缺项自动省略，无 failure 返回空串 */

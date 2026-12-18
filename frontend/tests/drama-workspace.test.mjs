@@ -16,6 +16,18 @@ function parseDramaRoute(hash) {
   if (mBase) return { name: 'drama-workbench', id: decodeURIComponent(mBase[1]) };
   const mGlobal = h.match(/^\/drama\/([^/]+)\/global\/([^/]+)$/);
   if (mGlobal) return { name: 'drama-workbench', id: decodeURIComponent(mGlobal[1]), globalTab: decodeURIComponent(mGlobal[2]) };
+  // W344：短式 #/drama/:id/ep/:idx（不带卷号）
+  const mEpShort = h.match(/^\/drama\/([^/]+)\/ep\/(\d+)(?:\/([^/]+))?$/);
+  if (mEpShort) {
+    const ep = Number(mEpShort[2]);
+    if (!Number.isFinite(ep) || ep < 1) return null;
+    return {
+      name: 'drama-workbench',
+      id: decodeURIComponent(mEpShort[1]),
+      ep,
+      ...(mEpShort[3] ? { stage: decodeURIComponent(mEpShort[3]) } : {}),
+    };
+  }
   const mEp = h.match(/^\/drama\/([^/]+)\/vol\/(\d+)\/ep\/(\d+)(?:\/([^/]+))?$/);
   if (mEp) {
     const vol = Number(mEp[2]);
@@ -35,8 +47,9 @@ function buildWorkbenchHash(id, pos) {
   const base = `#/drama/${encodeURIComponent(id)}`;
   if (!pos) return base;
   if (pos.globalTab) return `${base}/global/${encodeURIComponent(pos.globalTab)}`;
-  if (pos.vol && pos.ep) {
-    return `${base}/vol/${pos.vol}/ep/${pos.ep}${pos.stage ? `/${encodeURIComponent(pos.stage)}` : ''}`;
+  // W344：集内定位统一用短式 /ep/:idx
+  if (pos.ep) {
+    return `${base}/ep/${pos.ep}${pos.stage ? `/${encodeURIComponent(pos.stage)}` : ''}`;
   }
   return base;
 }
@@ -133,8 +146,8 @@ test('路由：非漫剧 hash 不匹配', () => {
 });
 
 test('buildWorkbenchHash：卷集 / 阶段 / 全局 Tab / 兜底', () => {
-  strictEqual(buildWorkbenchHash('dp1', { vol: 3, ep: 120, stage: 'shots' }), '#/drama/dp1/vol/3/ep/120/shots');
-  strictEqual(buildWorkbenchHash('dp1', { vol: 2, ep: 5 }), '#/drama/dp1/vol/2/ep/5');
+  strictEqual(buildWorkbenchHash('dp1', { vol: 3, ep: 120, stage: 'shots' }), '#/drama/dp1/ep/120/shots');
+  strictEqual(buildWorkbenchHash('dp1', { vol: 2, ep: 5 }), '#/drama/dp1/ep/5');
   strictEqual(buildWorkbenchHash('dp1', { globalTab: 'outline' }), '#/drama/dp1/global/outline');
   strictEqual(buildWorkbenchHash('dp1'), '#/drama/dp1');
   // 缺卷或缺集时不生成半截地址
@@ -143,8 +156,13 @@ test('buildWorkbenchHash：卷集 / 阶段 / 全局 Tab / 兜底', () => {
 
 test('路由往返：build → parse 一致', () => {
   const h = buildWorkbenchHash('dp x', { vol: 7, ep: 140, stage: 'tts' });
+  strictEqual(h, '#/drama/dp%20x/ep/140/tts');
   const r = parseDramaRoute(h);
-  deepStrictEqual(r, { name: 'drama-workbench', id: 'dp x', vol: 7, ep: 140, stage: 'tts' });
+  // W344：短式不带卷号；卷由集号反查，不写进深链接
+  deepStrictEqual(r, { name: 'drama-workbench', id: 'dp x', ep: 140, stage: 'tts' });
+  // 旧式 /vol/x/ep/y 仍能解析（老链接/书签不失效）
+  deepStrictEqual(parseDramaRoute('#/drama/dp1/vol/3/ep/120/shots'),
+    { name: 'drama-workbench', id: 'dp1', vol: 3, ep: 120, stage: 'shots' });
 });
 
 // ============ 2. 集状态过滤 ============

@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import OutlineTab, { AssetGroup } from '@/components/DramaOutlineTab';
-import EpisodeDrawer from '@/components/DramaEpisodeDrawer';
+
 import DramaVolumesPanel from '@/components/DramaVolumesPanel';
 import DramaPromptPanel, { PromptSummary } from '@/components/DramaPromptPanel';
 import DramaShotChips from '@/components/DramaShotChips';
@@ -35,6 +35,7 @@ import {
   stepStatusText,
   stageReachedIndex, taskStatusMeta, toneChipStyle, videoStatusMeta,
   isProjectStage, assetKindLabel, roleTypeLabel, sourceLabel, isFieldLocked, stageActionLabel,
+  episodeDisplayTitle, episodeProgressMeta, overviewProgressLabel,
   GLOBAL_TABS, EPISODE_TABS, WORKSPACES, buildWorkbenchHash, resolvePromptView,
   takeCreationResult, type CreationSummary,
   type GlobalTabKey, type EpisodeTabKey, type WorkspaceKey,
@@ -309,6 +310,41 @@ function AudioOnce({ shotId, revision }: { shotId: number; revision: string }) {
   );
 }
 
+/** W344：资产网格卡片 —— 只放缩略图 + 名称 + 状态；全部字段在弹窗里 */
+function AssetTile({ asset, aspect, onOpen }: { asset: DramaAsset; aspect: string; onOpen: () => void }) {
+  const ready = asset.status === 'imaged' && !!asset.image_path;
+  const { url, failed } = useMediaUrl('asset-image', asset.id, `${asset.status}:${asset.image_seed}`, ready);
+  const box = aspect === '16:9' ? 'aspect-[16/9]' : 'aspect-[3/4]';
+  return (
+    <button type="button" onClick={onOpen} data-asset-tile={asset.id}
+      className="glass-panel !p-2 text-left space-y-1.5 hover:border-ink-400 focus-ring"
+      style={{ borderRadius: 'var(--radius-md)' }}>
+      <div className={`${box} w-full overflow-hidden grid place-items-center surface`}
+        style={{ borderRadius: 'var(--radius-sm)' }}>
+        {!ready ? (
+          <span className="text-[20px] font-semibold text-ink-500" aria-hidden>
+            {(asset.name || '?').trim().slice(0, 1) || '?'}
+          </span>
+        ) : failed ? (
+          <span className="text-[11px]" style={{ color: 'rgb(var(--status-error-fg))' }}>加载失败</span>
+        ) : url ? (
+          <img src={url} alt={asset.name} className="w-full h-full object-cover" />
+        ) : (
+          <div className="skeleton w-full h-full" />
+        )}
+      </div>
+      <div className="text-[12px] text-white truncate" title={asset.name}>{asset.name || '（未命名）'}</div>
+      <div className="flex items-center gap-1.5 min-w-0">
+        <span className="text-[10.5px] text-ink-500 shrink-0">{assetKindLabel(asset.kind)}</span>
+        <span className="text-[10.5px] shrink-0"
+          style={{ color: ready ? 'rgb(var(--status-success-fg))' : (asset.status === 'failed' ? 'rgb(var(--status-error-fg))' : 'rgb(var(--ink-500))') }}>
+          {ready ? '有图' : asset.status === 'failed' ? '失败' : '未出图'}
+        </span>
+      </div>
+    </button>
+  );
+}
+
 // ---------------- 确认弹窗（portal） ----------------
 function ConfirmDialog({ open, title, desc, confirmText = '确认', danger, onConfirm, onCancel }: {
   open: boolean; title: string; desc?: string; confirmText?: string; danger?: boolean;
@@ -421,8 +457,20 @@ export default function DramaWorkbenchPage({ id, vol, ep, stage, globalTab }: {
   const [error, setError] = useState('');
   const [epLoading, setEpLoading] = useState(false);
   const [epId, setEpId] = useState<string>('');
-  // 默认停在第一阶段（大纲设定）：未生成大纲时后续阶段都不可执行
-  const [tab, setTab] = useState<TabKey>(STEPS[0].stage);
+  // W344：进入单集上下文时默认「剧本」；hash 指定了别的 stage 则以 hash 为准（深链接不打断）。
+  // 全局工作区仍从大纲开始。
+  const [tab, setTab] = useState<TabKey>(() => {
+    const fromHash = EPISODE_TABS.some(t => t.key === stage) ? stage as TabKey : null;
+    if (fromHash) return fromHash;
+    return globalTab ? STEPS[0].stage : 'script';
+  });
+  // W344：本季集列表抽屉 / 顶栏全集下拉
+  const [seasonListOpen, setSeasonListOpen] = useState(false);
+  const [epMenuOpen, setEpMenuOpen] = useState(false);
+  // 配音阶段开关（settings.DRAMA_TTS_ENABLED）：null = 还没读到，不臆测
+  const [ttsEnabled, setTtsEnabled] = useState<boolean | null>(null);
+  // W344：资产卡片弹窗（网格 → 弹窗看全部详情）
+  const [assetModalId, setAssetModalId] = useState<number | null>(null);
   // 双工作区：全局（项目级）与单集制作；URL 带 globalTab 时落在全局工作区
   const [workspace, setWorkspace] = useState<WorkspaceKey>(globalTab ? 'global' : 'episode');
   const [gtab, setGtab] = useState<GlobalTabKey>(
@@ -862,6 +910,61 @@ export default function DramaWorkbenchPage({ id, vol, ep, stage, globalTab }: {
     }
   };
 
+  /* ---------------- W344：选集与设置的 hooks ----------------
+     必须在下面任何「提前 return」（loading / 加载失败）之前，否则 hook 数量会随渲染变化（React #310）。 */
+  const sortedEpisodes = useMemo(
+    () => [...(project?.episodes || [])].sort((a, b) => a.idx - b.idx),
+    [project],
+  );
+
+  const stepEpisode = useCallback(async (delta: number) => {
+    const list = [...(project?.episodes || [])].sort((a, b) => a.idx - b.idx);
+    if (!list.length) return;
+    const at = Math.max(0, list.findIndex(e => e.id === epId));
+    const next = list[Math.min(list.length - 1, Math.max(0, at + delta))];
+    if (!next || next.id === epId) return;
+    await switchEpisode(next.id);
+    setVolSeq(undefined);            // 短式深链接 /ep/:idx 不带卷号
+    syncHash({ ep: next.idx, stage: tab });
+  }, [project, epId, switchEpisode, syncHash, tab]);
+
+  // 键盘 ←/→ 切集：输入框 / 下拉 / 可编辑区域里不抢键；弹窗打开时不切
+  useEffect(() => {
+    if (workspace !== 'episode') return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
+      const t = e.target as HTMLElement | null;
+      if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT' || t.isContentEditable)) return;
+      if (typeof document !== 'undefined' && document.querySelector('[role="dialog"], [data-block-keys]')) return;
+      e.preventDefault();
+      void stepEpisode(e.key === 'ArrowLeft' ? -1 : 1);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [workspace, stepEpisode]);
+
+  // 资产弹窗：ESC 关闭（弹窗内可滚动、可点遮罩关闭）
+  useEffect(() => {
+    if (assetModalId == null) return;
+    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') setAssetModalId(null); };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [assetModalId]);
+
+  // 配音开关：读 settings 的 DRAMA_TTS_ENABLED；读不到就保持 null（不猜、不隐藏）
+  useEffect(() => {
+    let on = true;
+    api.settingsGet().then((items: any) => {
+      if (!on) return;
+      const hit = (Array.isArray(items) ? items : []).find((x: any) => String(x?.key || x?.name || '') === 'DRAMA_TTS_ENABLED');
+      if (!hit) { setTtsEnabled(null); return; }
+      const v = hit.value ?? hit.current_value ?? hit.val;
+      setTtsEnabled(typeof v === 'boolean' ? v : String(v).toLowerCase() === 'true');
+    }).catch(() => { if (on) setTtsEnabled(null); });
+    return () => { on = false; };
+  }, []);
+
   /* ---------------- 渲染前判空 ---------------- */
   if (loading) {
     return (
@@ -905,6 +1008,9 @@ export default function DramaWorkbenchPage({ id, vol, ep, stage, globalTab }: {
   const activeTask = project.queue || [];
   const epStatus = String(currentEp?.status || '');
   const canComposeFull = epStatus === 'video_ready' || epStatus === 'composed' || epStatus === 'exported';
+  const epPosition = sortedEpisodes.findIndex(e => e.id === (currentEp?.id || epId));
+  const canPrev = epPosition > 0;
+  const canNext = epPosition >= 0 && epPosition < sortedEpisodes.length - 1;
 
   // W316：该阶段已有产物、又提交一次 = 整集重跑（花钱）→ 先问理由。
   // compose 是免费 ffmpeg，不在此列。
@@ -1061,7 +1167,11 @@ export default function DramaWorkbenchPage({ id, vol, ep, stage, globalTab }: {
             <button className="btn-ghost !py-1 !px-2.5 text-[11px] shrink-0" onClick={() => setTab('outline')}>去生成大纲</button>
           </div>
         )}
-        {(epDetail?.title || currentEp?.title) && <div className="text-[13.5px] text-white">{epDetail?.title || currentEp?.title}</div>}
+        {currentEp && (
+          <div className="text-[13.5px] text-white" data-episode-title>
+            {episodeDisplayTitle(epDetail?.title || currentEp.title, currentEp.idx)}
+          </div>
+        )}
         {epDetail?.synopsis && <div className="text-[12.5px] text-ink-600 leading-6 whitespace-pre-wrap">{epDetail.synopsis}</div>}
         {epDetail?.prev_summary && (
           <div className="text-[11.5px] text-ink-500 leading-6">
@@ -1136,6 +1246,7 @@ export default function DramaWorkbenchPage({ id, vol, ep, stage, globalTab }: {
     </div>
   );
 
+  const modalAsset = assetModalId == null ? null : ((project.assets || []).find((a: DramaAsset) => a.id === assetModalId) || null);
   const tabAssets = (
     <div className="space-y-4">
       <div className="glass-panel p-4 sm:p-5">
@@ -1170,98 +1281,83 @@ export default function DramaWorkbenchPage({ id, vol, ep, stage, globalTab }: {
         )}
       </div>
 
-      {/* 角色 */}
+      {/* W344：角色 / 场景 / 道具 —— 网格卡片（缩略图 + 名称），点开弹窗看全部详情 */}
       {characters.length > 0 && (
         <AssetGroup title="角色" count={characters.length}>
           {characters.map(a => (
-            <AssetCard
-              key={a.id} asset={a} aspect={project.aspect_ratio} voices={voices}
-              onContentSaved={() => { void loadAll(); }}
-              onReload={() => loadProject()}
-              frozen={frozen}
-              askAuth={askAuth}
-              onRegen={() => askAuth({
-                action: 'manual_rerun_image',
-                title: `${a.status === 'imaged' && a.image_path ? '重新生成' : '生成'}「${a.name}」定妆图？`,
-                consequence: `${singleGenAction(a.status === 'imaged' && !!a.image_path, '定妆图', { overwrite: false }).confirm} 不影响其他资产。`,
-                confirmText: a.status === 'imaged' && a.image_path ? '重新生成' : '生成',
-                run: async payload => {
-                  const r = await api.dramaRegenAssetImage(a.id, payload);
-                  push('info', '已提交重新出图', '稍后刷新查看');
-                  setTimeout(() => { loadProject().catch(() => {}); }, 2500);
-                  return r;
-                },
-              })}
-              onSaveVoice={async v => {
-                try {
-                  await api.dramaPatchAsset(a.id, { voice_id: v || '' });
-                  push('success', `已绑定音色：${v || '默认'}`);
-                  loadProject();
-                } catch (e) { push('error', '保存音色失败', errMsg(e)); }
-              }}
-              push={push}
-            />
+            <AssetTile key={a.id} asset={a} aspect={project.aspect_ratio} onOpen={() => setAssetModalId(a.id)} />
           ))}
         </AssetGroup>
       )}
 
-      {/* 场景 */}
       {scenes.length > 0 && (
         <AssetGroup title="场景" count={scenes.length}>
           {scenes.map(a => (
-            <AssetCard
-              key={a.id} asset={a} aspect={project.aspect_ratio} voices={voices}
-              onContentSaved={() => { void loadAll(); }}
-              onReload={() => loadProject()}
-              frozen={frozen}
-              askAuth={askAuth}
-              onRegen={() => askAuth({
-                action: 'manual_rerun_image',
-                title: `${a.status === 'imaged' && a.image_path ? '重新生成' : '生成'}「${a.name}」场景图？`,
-                consequence: `${singleGenAction(a.status === 'imaged' && !!a.image_path, '场景图', { overwrite: false }).confirm} 不影响其他资产。`,
-                confirmText: a.status === 'imaged' && a.image_path ? '重新生成' : '生成',
-                run: async payload => {
-                  const r = await api.dramaRegenAssetImage(a.id, payload);
-                  push('info', '已提交重新出图', '稍后刷新查看');
-                  setTimeout(() => { loadProject().catch(() => {}); }, 2500);
-                  return r;
-                },
-              })}
-              onSaveVoice={async () => { /* 场景无音色 */ }}
-              push={push}
-            />
+            <AssetTile key={a.id} asset={a} aspect={project.aspect_ratio} onOpen={() => setAssetModalId(a.id)} />
           ))}
         </AssetGroup>
       )}
 
-      {/* 道具（后端 W231 起同样出定妆图：单件特写） */}
       {props.length > 0 && (
         <AssetGroup title="道具" count={props.length} note="道具也出定妆图（单件特写）">
           {props.map(a => (
-            <AssetCard
-              key={a.id} asset={a} aspect={project.aspect_ratio} voices={[]}
-              onContentSaved={() => { void loadAll(); }}
-              onReload={() => loadProject()}
-              frozen={frozen}
-              askAuth={askAuth}
-              onRegen={() => askAuth({
-                action: 'manual_rerun_image',
-                title: `${a.status === 'imaged' && a.image_path ? '重新生成' : '生成'}「${a.name}」定妆图？`,
-                consequence: `${singleGenAction(a.status === 'imaged' && !!a.image_path, '定妆图', { overwrite: false }).confirm} 不影响其他资产。`,
-                confirmText: a.status === 'imaged' && a.image_path ? '重新生成' : '生成',
-                run: async payload => {
-                  const r = await api.dramaRegenAssetImage(a.id, payload);
-                  push('info', '已提交重新出图', '稍后刷新查看');
-                  setTimeout(() => { loadProject().catch(() => {}); }, 2500);
-                  return r;
-                },
-              })}
-              onSaveVoice={async () => { /* 道具无音色 */ }}
-              push={push}
-            />
+            <AssetTile key={a.id} asset={a} aspect={project.aspect_ratio} onOpen={() => setAssetModalId(a.id)} />
           ))}
         </AssetGroup>
       )}
+
+      {/* 资产详情弹窗：数据与编辑能力一个不少（原平铺卡片的全部内容都在这里） */}
+      {modalAsset && (() => {
+        const isScene = modalAsset.kind === 'scene';
+        const kindLabel = isScene ? '场景图' : '定妆图';
+        const hasImg = modalAsset.status === 'imaged' && !!modalAsset.image_path;
+        return (
+          <div className="fixed inset-0 z-[80] grid place-items-center p-4" role="dialog" aria-modal="true"
+            aria-label={`${assetKindLabel(modalAsset.kind)}详情`} data-asset-modal
+            style={{ background: 'rgba(0,0,0,0.62)' }} onMouseDown={() => setAssetModalId(null)}>
+            <div className="w-full max-w-[720px] max-h-[calc(100vh-24px)] overflow-y-auto p-3 animate-scale-in"
+              style={{ background: 'rgb(var(--ink-50))', border: '1px solid rgb(var(--ink-300))', borderRadius: 'var(--radius-lg)' }}
+              onMouseDown={e => e.stopPropagation()}>
+              <div className="flex items-center gap-2 mb-2 px-1">
+                <span className="text-[13px] font-semibold text-white truncate">{assetKindLabel(modalAsset.kind)} · {modalAsset.name}</span>
+                <span className="flex-1" />
+                <button type="button" className="btn-ghost !py-0.5 !px-2 text-[11px]"
+                  onClick={() => setAssetModalId(null)}>关闭</button>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div className="sm:col-span-2">
+                  <AssetCard asset={modalAsset} aspect={project.aspect_ratio} voices={isScene ? [] : voices}
+                    onContentSaved={() => { void loadAll(); }}
+                    onReload={() => loadProject()}
+                    frozen={frozen}
+                    askAuth={askAuth}
+                    onRegen={() => askAuth({
+                      action: 'manual_rerun_image',
+                      title: `${hasImg ? '重新生成' : '生成'}「${modalAsset.name}」${kindLabel}？`,
+                      consequence: `${singleGenAction(hasImg, kindLabel, { overwrite: false }).confirm} 不影响其他资产。`,
+                      confirmText: hasImg ? '重新生成' : '生成',
+                      run: async payload => {
+                        const r = await api.dramaRegenAssetImage(modalAsset.id, payload);
+                        push('info', '已提交重新出图', '稍后刷新查看');
+                        setTimeout(() => { loadProject().catch(() => {}); }, 2500);
+                        return r;
+                      },
+                    })}
+                    onSaveVoice={async v => {
+                      if (isScene) return;
+                      try {
+                        await api.dramaPatchAsset(modalAsset.id, { voice_id: v || '' });
+                        push('success', `已绑定音色：${v || '默认'}`);
+                        loadProject();
+                      } catch (e) { push('error', '保存音色失败', errMsg(e)); }
+                    }}
+                    push={push} />
+                </div>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
     </div>
   );
 
@@ -1798,16 +1894,56 @@ export default function DramaWorkbenchPage({ id, vol, ep, stage, globalTab }: {
           ))}
           <span className="flex-1" />
           {workspace === 'episode' && (
-            <EpisodeDrawer
-              dramaId={id}
-              currentVol={volSeq}
-              currentEp={currentEp?.idx}
-              onSelect={async ({ vol: v, ep: eIdx, epId }) => {
-                setVolSeq(v);
-                await switchEpisode(epId);
-                syncHash({ vol: v, ep: eIdx, stage: tab });
-              }}
-            />
+            <div className="flex items-center gap-1.5 flex-wrap">
+              <button type="button" className="btn-ghost !py-1 !px-2 text-[11.5px]"
+                aria-expanded={seasonListOpen} aria-controls="season-ep-list"
+                onClick={() => setSeasonListOpen(v => !v)}>
+                {seasonListOpen ? '收起集列表' : '本季集列表'}
+              </button>
+              <button type="button" className="btn-ghost !py-1 !px-2 text-[11.5px]"
+                disabled={!canPrev} title="上一集（←）" aria-label="上一集"
+                onClick={() => void stepEpisode(-1)}>‹</button>
+              <div className="relative">
+                <button type="button" className="btn-ghost !py-1 !px-2.5 text-[11.5px] max-w-[320px] truncate"
+                  aria-haspopup="listbox" aria-expanded={epMenuOpen}
+                  title={currentEp ? episodeDisplayTitle(currentEp.title, currentEp.idx) : '尚未选择集'}
+                  onClick={() => setEpMenuOpen(v => !v)}>
+                  {currentEp ? `${currentEp.idx}. ${episodeDisplayTitle(currentEp.title, currentEp.idx)}` : '选择集'}
+                </button>
+                {epMenuOpen && (
+                  <>
+                    <div className="fixed inset-0 z-40" onClick={() => setEpMenuOpen(false)} />
+                    <div className="absolute right-0 mt-1 z-50 w-[320px] max-h-[320px] overflow-y-auto p-1.5"
+                      role="listbox" aria-label="选择集"
+                      style={{ background: 'rgb(var(--ink-100))', border: '1px solid rgb(var(--ink-300))',
+                               borderRadius: 'var(--radius-md)', boxShadow: '0 20px 50px -16px rgba(0,0,0,0.85)' }}>
+                      {sortedEpisodes.map(e => {
+                        const m = episodeProgressMeta(e as any);
+                        const st = toneChipStyle(m.tone);
+                        const active = e.id === (currentEp?.id || epId);
+                        return (
+                          <button key={e.id} type="button" role="option" aria-selected={active}
+                            className="w-full text-left px-2 py-1.5 flex items-center gap-2 text-[12px] hover:bg-ink-200"
+                            style={{ borderRadius: 'var(--radius-xs)', background: active ? 'rgba(var(--brand-600),0.14)' : undefined }}
+                            onClick={() => {
+                              setEpMenuOpen(false);
+                              if (!active) { void switchEpisode(e.id).then(() => { setVolSeq(undefined); syncHash({ ep: e.idx, stage: tab }); }); }
+                            }}>
+                            <span className="badge-dot shrink-0" style={{ background: st.color }} />
+                            <span className="text-ink-500 tabular-nums w-10 shrink-0">#{e.idx}</span>
+                            <span className="text-ink-800 truncate flex-1 min-w-0">{episodeDisplayTitle(e.title, e.idx)}</span>
+                            <span className="text-[10.5px] shrink-0" style={{ color: st.color }}>{m.label}</span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </>
+                )}
+              </div>
+              <button type="button" className="btn-ghost !py-1 !px-2 text-[11.5px]"
+                disabled={!canNext} title="下一集（→）" aria-label="下一集"
+                onClick={() => void stepEpisode(1)}>›</button>
+            </div>
           )}
         </div>
 
@@ -1823,8 +1959,11 @@ export default function DramaWorkbenchPage({ id, vol, ep, stage, globalTab }: {
               }} />
             <div className="flex items-center gap-2 flex-wrap">
               {currentEp ? (
-                <span className="text-[11px] text-ink-500">
-                  第 {currentEp.idx} 集 · <Chip {...episodeStatusMeta(epStatus)} />
+                <span className="text-[11px] text-ink-500 flex items-center gap-1.5 flex-wrap">
+                  {/* 集号与标题分开：集号在前，标题单独一段，不互相冒充 */}
+                  <span className="tabular-nums">第 {currentEp.idx} 集</span>
+                  <span className="text-ink-700 truncate max-w-[360px]">{episodeDisplayTitle(epDetail?.title || currentEp.title, currentEp.idx)}</span>
+                  <Chip {...episodeStatusMeta(epStatus)} />
                   {epDetail && epDetail.status !== 'draft' && epDetail.video_status === 'pending_model' && (
                     <span className="ml-1.5"><Chip {...videoStatusMeta('pending_model')} /></span>
                   )}
@@ -1841,6 +1980,53 @@ export default function DramaWorkbenchPage({ id, vol, ep, stage, globalTab }: {
           </>
         )}
       </div>
+
+      {/* W344：本季集列表（左抽屉，可收起；每行：集号 / 标题 / 状态） */}
+      {workspace === 'episode' && seasonListOpen && (
+        <div className="fixed inset-0 z-[70]" data-season-list>
+          <div className="absolute inset-0" style={{ background: 'rgba(0,0,0,0.45)' }} onClick={() => setSeasonListOpen(false)} />
+          <aside id="season-ep-list" role="dialog" aria-label="本季集列表"
+            className="absolute left-0 top-0 bottom-0 w-[280px] max-w-[85vw] flex flex-col"
+            style={{ background: 'rgb(var(--ink-50))', borderRight: '1px solid rgb(var(--ink-300))' }}>
+            <div className="px-3.5 py-3 flex items-center gap-2 shrink-0"
+              style={{ borderBottom: '1px solid rgb(var(--ink-300))' }}>
+              <span className="text-[13px] font-semibold text-white">本季集列表</span>
+              <span className="text-[10.5px] text-ink-500">{sortedEpisodes.length} 集</span>
+              <span className="flex-1" />
+              <button type="button" className="btn-ghost !py-0.5 !px-2 text-[11px]"
+                onClick={() => setSeasonListOpen(false)}>收起</button>
+            </div>
+            <div className="flex-1 overflow-y-auto py-1">
+              {sortedEpisodes.map(e => {
+                const m = episodeProgressMeta(e as any);
+                const st = toneChipStyle(m.tone);
+                const active = e.id === (currentEp?.id || epId);
+                return (
+                  <button key={e.id} type="button"
+                    className="w-full text-left px-3 py-2 flex items-center gap-2 hover:bg-ink-200/60"
+                    style={{ background: active ? 'rgba(var(--brand-600),0.14)' : undefined,
+                             borderBottom: '1px solid rgba(var(--ink-300),0.4)' }}
+                    aria-current={active ? 'true' : undefined}
+                    onClick={() => {
+                      setSeasonListOpen(false);
+                      if (!active) { void switchEpisode(e.id).then(() => { setVolSeq(undefined); syncHash({ ep: e.idx, stage: tab }); }); }
+                    }}>
+                    <span className="badge-dot shrink-0" style={{ background: st.color }} />
+                    <span className="text-[11px] text-ink-500 tabular-nums w-10 shrink-0">#{e.idx}</span>
+                    <span className="text-[12px] truncate flex-1 min-w-0" style={{ color: active ? 'rgb(var(--color-white))' : 'rgb(var(--ink-800))' }}>
+                      {episodeDisplayTitle(e.title, e.idx)}
+                    </span>
+                    <span className="text-[10px] shrink-0" style={{ color: st.color }}>{m.label}</span>
+                  </button>
+                );
+              })}
+              {sortedEpisodes.length === 0 && (
+                <div className="px-3 py-6 text-center text-[11.5px] text-ink-500">还没有集</div>
+              )}
+            </div>
+          </aside>
+        </div>
+      )}
 
       {/* 阶段 Tab + 内容（桌面左 2/3）+ 右栏 */}
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-5 items-start">
@@ -1901,7 +2087,12 @@ export default function DramaWorkbenchPage({ id, vol, ep, stage, globalTab }: {
             {/* 旁白音色：speaker=0 的台词使用；修改后 PATCH 项目，下次配音生效 */}
             <div className="pt-2">
               <div className="text-[11px] text-ink-500 mb-1">旁白音色</div>
-              {narratorUnavailable ? (
+              {ttsEnabled === false ? (
+                // W344：配音阶段关闭时这个字段不产生任何效果，不能留着让人以为能选
+                <div className="text-[11.5px] text-ink-500 leading-5" data-tts-disabled>
+                  配音：未启用（当前不合成旁白/对白，成片使用视频自带声音）
+                </div>
+              ) : narratorUnavailable ? (
                 <div className="text-[11.5px] text-ink-600 leading-5">
                   {project.narrator_voice_id
                     ? <span className="font-mono">{project.narrator_voice_id}</span>

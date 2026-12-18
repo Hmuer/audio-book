@@ -141,7 +141,7 @@ test('W316：四类付费/放行动作都走 askAuth，不再用无理由的确�
   ok(/runStageWithAuth\(stage\)/.test(page) && /runStageWithAuth\(primaryStage\)/.test(page),
     '桌面与移动端阶段按钮都走守卫');
   // 定妆图 / 场景图（付费出图）
-  ok(/api\.dramaRegenAssetImage\(a\.id, payload\)/.test(page), '资产重出图带授权体');
+  ok(/api\.dramaRegenAssetImage\((a|modalAsset)\.id, payload\)/.test(page), '资产重出图带授权体');
   ok(/api\.dramaRegenAssetImage\(asset\.id, payload\)/.test(page), '单张出图带授权体');
 });
 

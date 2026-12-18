@@ -144,7 +144,7 @@ export default function DramaSeasonOverview({ episodes }: { episodes: DramaEpiso
                 <th className="px-3 py-2 font-medium w-28 whitespace-nowrap">文本状态</th>
                 <th className="px-3 py-2 font-medium w-32 whitespace-nowrap">媒体状态</th>
                 <th className="px-3 py-2 font-medium w-28 whitespace-nowrap">当前阶段</th>
-                <th className="px-3 py-2 font-medium whitespace-nowrap">失败原因</th>
+                <th className="px-3 py-2 font-medium whitespace-nowrap" title="失败集显示原因；其它集显示自己的进度">失败原因 / 状态</th>
                 <th className="px-3 py-2 font-medium w-28 whitespace-nowrap hidden lg:table-cell">停在第几集</th>
                 <th className="px-3 py-2 font-medium w-44 whitespace-nowrap hidden xl:table-cell">游标位置</th>
               </tr>
@@ -167,9 +167,13 @@ export default function DramaSeasonOverview({ episodes }: { episodes: DramaEpiso
                     <td className="px-3 py-2"><StateCell raw={r.mediaState} label={r.mediaLabel} /></td>
                     <td className="px-3 py-2 text-ink-600">{r.stageLabel}</td>
                     <td className="px-3 py-2 min-w-0">
-                      {failureText
-                        ? <span className="block truncate" style={{ color: 'rgb(var(--status-error-fg))' }} title={failureText}>{failureText}</span>
-                        : <span className="text-ink-500">—</span>}
+                      {failureText ? (
+                        <span className="block truncate" style={{ color: 'rgb(var(--status-error-fg))' }} title={failureText}>{failureText}</span>
+                      ) : r.progressLabel ? (
+                        <span className="text-ink-500" title="该集自身的状态">{r.progressLabel}</span>
+                      ) : (
+                        <span className="text-ink-500">—</span>
+                      )}
                     </td>
                     <td className="px-3 py-2 text-ink-600 hidden lg:table-cell">
                       {r.stalledAtEpisodeId ? epLabel(r.stalledAtEpisodeId) : '—'}
