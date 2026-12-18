@@ -265,10 +265,22 @@ async def get_content(target_type: str, target_id: str, response: Response,
                            target_type, tid, type(e).__name__, e)
             stale = None
         response.headers["ETag"] = cur["etag"]
-        return {
+        payload = {
             "target_type": target_type, "target_id": tid,
             "drama_id": drama, "stale": stale, **cur,
         }
+        if target_type == "episode_script":
+            # W346：可读剧本投影（分场正文 + 逐镜台词），只读字段，不进版本/不影响保存
+            try:
+                from ..services.drama import script_view
+
+                payload["script_text"] = await script_view.render_episode_script(
+                    s, drama, tid,
+                )
+            except Exception as e:  # noqa: BLE001 - 投影失败不能拖垮读内容
+                logger.warning("[drama.content] script_text 投影失败 %s: %s: %s",
+                               tid, type(e).__name__, e)
+        return payload
 
 
 # ---------------------------------------------------------------------------

@@ -67,8 +67,22 @@ def episode_brief(ep, ctx: "EpisodeBriefContext | None" = None) -> dict:
         "comparable_ratio": _comparable_ratio(ep, ctx),
         # W304：三态完备性（incomplete/blocked/unknown/pass）+ 缺件清单；页面红条与列表标记用
         "qa_state": _qa_state(ep, ctx),
+        # W346：降级可见（镜头语言未生效等）；无标记返回 None，页面不显示
+        "degraded": _degraded_view(ep),
     }
     return brief
+
+
+def _degraded_view(ep) -> dict | None:
+    """W346：集风险字段里的降级标记（`risk_warn_json.degraded`），无则 None。"""
+    try:
+        data = json.loads(getattr(ep, "risk_warn_json", None) or "{}")
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    degraded = data.get("degraded")
+    return degraded if isinstance(degraded, dict) and degraded else None
 
 
 # ---------------------------------------------------------------------------

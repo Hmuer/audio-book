@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 from pathlib import Path
 
@@ -26,6 +27,10 @@ MAX_CHARS_PER_SECOND = 6.0
 DURATION_SUM_TOLERANCE = 0.10
 #: G3 整集时长允许偏差
 BATCH_DURATION_TOLERANCE = 0.15
+#: W346：对白轮次——30 秒时段内最多 3 轮（一问一答/一次发言算一轮）
+DIALOGUE_ROUNDS_PER_30S = 3
+#: W346：每镜台词字数硬上限（字/秒兜底；语速 L1 仍是 6.0）
+MAX_LINE_CHARS_PER_SECOND = 4.5
 
 _PNG = b"\x89PNG\r\n\x1a\n"
 _JPEG = b"\xff\xd8\xff"
@@ -223,12 +228,50 @@ def check_after_llm(result, *, idx: int, target_duration_sec: int) -> list[dict]
             ))
 
         chars = _line_text(shot)
+        # W346：每镜台词字数硬上限（4.5 字/秒）——配音塞不下时提前拦，不等 L1 告警
+        char_cap = int(duration * MAX_LINE_CHARS_PER_SECOND)
+        if chars > char_cap:
+            issues.append(_issue(
+                where, "g0_line_chars", "L0",
+                f"台词 {chars} 字 / {duration} 秒，超过 {MAX_LINE_CHARS_PER_SECOND:g} 字/秒"
+                f"上限 {char_cap} 字（超出 {chars - char_cap} 字），请删减或拆到其它镜",
+            ))
         rate = chars / float(duration)
         if rate > MAX_CHARS_PER_SECOND:
             issues.append(_issue(
                 where, "g0_speech_rate", "L1",
                 f"台词 {chars} 字 / {duration} 秒 = {rate:.1f} 字/秒，超过 "
                 f"{MAX_CHARS_PER_SECOND:.0f} 字/秒，配音可能超长",
+            ))
+    # W346：对白轮次闸门——按场聚合（一场=一个空间/时段），30 秒最多 3 轮。
+    # 超限只要求「拆场不拆镜」：长镜保留，把多余轮次分到下一场，镜数/时长不变。
+    groups: dict[str, list] = {}
+    for i, shot in enumerate(shots, 1):
+        key = str(getattr(shot, "scene_no", "") or "") or f"__solo_{i}"
+        groups.setdefault(key, []).append(shot)
+    for scene_no, members in groups.items():
+        total = sum(max(1, int(getattr(m, "duration_sec", 5) or 5)) for m in members)
+        if total <= 0:
+            continue
+        allowed = max(
+            DIALOGUE_ROUNDS_PER_30S,
+            DIALOGUE_ROUNDS_PER_30S * int(math.ceil(total / 30.0)),
+        )
+        rounds = 0
+        prev_speaker: int | None = None
+        for m in members:
+            for line in (getattr(m, "lines", None) or []):
+                speaker = int(getattr(line, "speaker_asset_id", 0) or 0)
+                if speaker != prev_speaker:
+                    rounds += 1
+                    prev_speaker = speaker
+        if rounds > allowed:
+            where = f"第{idx}集·{scene_no} 场"
+            issues.append(_issue(
+                where, "g0_dialogue_rounds", "L0",
+                f"本场 {total} 秒内对白 {rounds} 轮，超过上限 {allowed} 轮"
+                f"（超出 {rounds - allowed} 轮）；请**拆场不拆镜**：把超出的对话分到下一场，"
+                "镜数与单镜时长不变",
             ))
     return issues
 

@@ -1113,6 +1113,18 @@ NOVEL_TTS_HOME="${NOVEL_TTS_HOME:-$HOME/.novel-tts}" \
   `tracks_by_scene` 写进 `scenes_json.snapshot`，**不改镜数/镜号/时长/提示词、不新增表列**；
   关闭时保持 `p0-none` 且不写 `tracks_by_scene`，落库与基线一致。`shadow` 档（提示词注入）**未启用**
   （`record_only` 的 hint 必须为空）；`image_prompt_version` 紧凑后缀留给 shadow 档，本单不写。
+- **文本层质量修复（W346）**：① `_precheck_correction` 按 `actual>target` 分叉——超长要求
+  **减少**到 81–99 秒并把镜数**降到** 15–19 个，不足才“补满”；② 卷纲失效窗口改按
+  `episode.volume_id`（旧数据退回 `(seq-1)*size < idx <= seq*size`），第 2 卷不再波及第 1 卷；
+  历史 pending 用 `scripts/recompute_volume_invalidation.py`（默认 dry-run，`--apply` 才写，
+  首次生成误建的按 `keep_all` 收口）清理；③ 新增 L0 `g0_dialogue_rounds`（30 秒内对白 ≤3 轮，
+  超限要求「拆场不拆镜」）与 `g0_line_chars`（每镜台词 ≤ duration×4.5 字）；④ 集纲/剧本提示加
+  「动机与因果」硬约束（首次出现的金手指/道具/商业行为必须有动机，禁止无铺垫奇观），并对
+  `unmotivated_spectacle` 做 L1 观测（写 `risk_warn_json`，不拦）；⑤ `GET /api/drama/content/
+  episode_script/{id}` 增加只读 `script_text`（按场合并分场正文 + 逐镜台词，不改表/不影响保存）；
+  ⑥ 镜头语言增强失败写 `risk_warn_json.degraded`（项目 `qa_flags.degraded`、
+  `fixed_language_episodes`、`episode_brief.degraded` 可见）；⑦ 批量 `season_text` 也允许
+  镜头语言增强（`allow_director=True`，仅 LibTV 可用时真正调用）。
 - **全季文本：单集失败不终止整季（W343）**：`season_text` 里**集级**（script/shots）失败只把该集标为
   `status=failed` + `error`（游标记 `failed_episodes`），其余集继续生成；整季任务置 `blocked`
   （`SeasonTextPartial`，可续跑）。非集级（outline/卷纲/集纲）失败仍整季 `failed`，预算耗尽仍暂停。

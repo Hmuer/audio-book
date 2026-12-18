@@ -611,7 +611,10 @@ async def _run_unit(
             scenes=ctx["scenes"], props=ctx["props"], prev_hook=hook,
             context=ep_ctx, episode_id=str(ep.id),
             owner_user_id=owner_user_id,
-            allow_director=False,
+            # W346：批量路径也要触发镜头语言增强（仅 LibTV 通道可用时真正调用；
+            # 失败会写集降级标记，不阻断剧本）。此前 allow_director=False 是
+            # 「导演增强 0 次」的直接原因。
+            allow_director=True,
         )
         await script_mod.persist_script(
             state.project.id, owner_user_id, str(ep.id), result,

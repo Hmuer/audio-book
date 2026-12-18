@@ -147,9 +147,18 @@ async def compute_affected(s, drama_id: str, target_type: str,
         size = _volume_size()
         own_ep_ids, later_ep_ids = [], []
         for e in eps:
-            if int(e.idx) <= seq * size:
-                own_ep_ids.append(e.id)
+            idx = int(getattr(e, "idx", 0) or 0)
+            # W346：优先按集真实归属（volume_id）；老数据没有 volume_id 才退回区间。
+            # 旧实现用 `idx <= seq*size` 会把**前面各卷**的集也算进本卷：
+            # 第 2 卷首次生成时会误判「卷纲重写」，把第 1 卷已出剧本的 1–20 集也标待重生成。
+            vid = str(getattr(e, "volume_id", "") or "")
+            if vid:
+                belongs = vid == str(vol.id)
             else:
+                belongs = (seq - 1) * size < idx <= seq * size
+            if belongs:
+                own_ep_ids.append(e.id)
+            elif idx > seq * size:
                 later_ep_ids.append(e.id)
         plan["episode_ids"] = own_ep_ids + later_ep_ids
         plan["shot_ids"] = shot_ids(

@@ -828,7 +828,9 @@ async def project_qa_flags(session, project_ids: Iterable[str]) -> dict[str, dic
         return out
     eps = (await session.execute(
         select(DramaEpisode.id, DramaEpisode.drama_id, DramaEpisode.compose_key,
-               DramaEpisode.status, DramaEpisode.scenes_json).where(
+               DramaEpisode.status, DramaEpisode.scenes_json,
+               # W346：降级可见（镜头语言未生效等）
+               DramaEpisode.idx, DramaEpisode.risk_warn_json).where(
             DramaEpisode.drama_id.in_(ids))
     )).all()
     if not eps:
@@ -842,11 +844,24 @@ async def project_qa_flags(session, project_ids: Iterable[str]) -> dict[str, dic
     # W315：单镜判坏（只取两列，不读文件）
     qa_rows = (await session.execute(
         select(DramaShot.episode_id, DramaShot.id, DramaShot.idx,
-               DramaShot.image_qa_json, DramaShot.image_status).where(
+               DramaShot.image_qa_json, DramaShot.image_status,
+               # W346：镜头语言是否走了「旧数据回退 · 固定景别」兜底
+               DramaShot.shot_language_json).where(
             DramaShot.episode_id.in_(ep_ids))
     )).all()
     defects_by_ep: dict[str, list] = {}
-    for ep_id, sid, idx, qa, st in qa_rows:
+    fixed_language_eps: set[str] = set()
+    for ep_id, sid, idx, qa, st, lang_json in qa_rows:
+        try:
+            lang = json.loads(lang_json or "{}")
+        except (TypeError, ValueError):
+            lang = {}
+        purpose = ""
+        if isinstance(lang, dict):
+            normalized = lang.get("normalized") if isinstance(lang.get("normalized"), dict) else {}
+            purpose = json.dumps(normalized, ensure_ascii=False)
+        if ("旧数据回退" in purpose) or ("固定景别" in purpose):
+            fixed_language_eps.add(str(ep_id))
         defect = shot_defect(type("_S", (), {
             "id": sid, "idx": idx, "image_qa_json": qa, "image_status": st,
         })())
@@ -871,6 +886,15 @@ async def project_qa_flags(session, project_ids: Iterable[str]) -> dict[str, dic
         report = progress.get("qa_report") if isinstance(progress, dict) else None
         if isinstance(report, dict) and str(report.get("compose_key") or "") == ep_key:
             report_by_ep.setdefault(str(ep_id), report)
+    degraded_by_project: dict[str, list[str]] = {pid: [] for pid in ids}
+    for e in eps:
+        try:
+            risk = json.loads(getattr(e, "risk_warn_json", None) or "{}")
+        except (TypeError, ValueError):
+            risk = {}
+        degraded = risk.get("degraded") if isinstance(risk, dict) else None
+        if isinstance(degraded, dict) and degraded:
+            degraded_by_project.setdefault(str(e.drama_id), []).append(str(e.id))
     for e in eps:
         st, _items = episode_qa_status(
             scenes_json=e.scenes_json, shot_count=shot_count.get(str(e.id), 0),
@@ -885,4 +909,19 @@ async def project_qa_flags(session, project_ids: Iterable[str]) -> dict[str, dic
         bucket[st] = bucket.get(st, 0) + 1
         if st in ("incomplete", "blocked"):
             bucket["attention"] = True
+    # W346：降级可见（页面能提示「本集分镜为固定景别兜底」）
+    idx_by_ep = {str(e.id): int(getattr(e, "idx", 0) or 0) for e in eps}
+    ep_drama = {str(e.id): str(e.drama_id) for e in eps}
+    for pid in ids:
+        deg_ids = sorted(set(degraded_by_project.get(pid) or []),
+                         key=lambda x: idx_by_ep.get(x, 0))
+        fixed_ids = sorted({eid for eid in fixed_language_eps
+                            if ep_drama.get(eid) == pid},
+                           key=lambda x: idx_by_ep.get(x, 0))
+        bucket = out.get(pid)
+        if bucket is None:
+            continue
+        bucket["degraded"] = len(deg_ids)
+        bucket["degraded_episodes"] = deg_ids
+        bucket["fixed_language_episodes"] = len(fixed_ids)
     return out

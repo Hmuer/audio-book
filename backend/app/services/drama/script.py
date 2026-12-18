@@ -839,6 +839,61 @@ async def _dedupe_shot_descs(
 _TEXT_LINT_RETRY_LIMIT = 2
 
 
+async def mark_shot_language_degraded(
+    drama_id: str, episode_id: str | None, reason: str,
+) -> None:
+    """W346：镜头语言增强失败/未生效 → 写集风险字段，页面可见（不阻断生成）。"""
+    if not episode_id:
+        return
+    from datetime import UTC, datetime
+
+    try:
+        factory = get_session_factory()
+        async with factory() as s:
+            ep = await s.get(DramaEpisode, str(episode_id))
+            if ep is None:
+                return
+            data = jload(getattr(ep, "risk_warn_json", None), {})
+            if not isinstance(data, dict):
+                data = {}
+            data["degraded"] = {
+                "shot_language": {
+                    "status": "degraded",
+                    "reason": str(reason or "")[:500],
+                    "at": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    "message": "本集分镜为固定景别兜底（镜头语言未生效）",
+                }
+            }
+            ep.risk_warn_json = jdump(data)
+            await s.commit()
+    except Exception as e:  # noqa: BLE001 - 降级标记失败不能影响剧本生成
+        logger.warning("[drama] 镜头语言降级标记写入失败 ep=%s: %s: %s",
+                       str(episode_id)[:8], type(e).__name__, e)
+        return
+    logger.warning("[drama] 镜头语言降级 ep=%s：%s", str(episode_id)[:8], reason[:160])
+
+
+async def clear_shot_language_degraded(drama_id: str, episode_id: str | None) -> None:
+    """增强成功时清掉旧的降级标记，避免历史失败长期挂在页面上。"""
+    if not episode_id:
+        return
+    try:
+        factory = get_session_factory()
+        async with factory() as s:
+            ep = await s.get(DramaEpisode, str(episode_id))
+            if ep is None:
+                return
+            data = jload(getattr(ep, "risk_warn_json", None), {})
+            if not isinstance(data, dict) or "degraded" not in data:
+                return
+            data.pop("degraded", None)
+            ep.risk_warn_json = jdump(data)
+            await s.commit()
+    except Exception as e:  # noqa: BLE001 - 清标记失败不阻断生成
+        logger.warning("[drama] 镜头语言降级标记清除失败 ep=%s: %s: %s",
+                       str(episode_id)[:8], type(e).__name__, e)
+
+
 async def generate_script(
     llm, project: DramaProject, idx: int, prev_summary: str, *,
     outline: dict | None = None,
@@ -1070,9 +1125,29 @@ async def _generate_script_once(
                             character_ids=char_ids,
                             character_names={int(a.id): a.name for a in characters},
                         )
+                    if result._director:
+                        await clear_shot_language_degraded(project.id, episode_id)
+                    else:
+                        # enhance_episode 内部失败返回 {}（不抛）——同样必须可见
+                        await mark_shot_language_degraded(
+                            project.id, episode_id,
+                            "镜头语言增强返回空（抓正文/解析失败，回退固定景别）",
+                        )
                 except Exception as e:  # noqa: BLE001
                     logger.warning("[drama] 导演增强异常，降级: %s: %s",
                                    type(e).__name__, e)
+                    await mark_shot_language_degraded(
+                        project.id, episode_id,
+                        f"导演增强异常（{type(e).__name__}: {e}）",
+                    )
+            elif allow_director and episode_id is not None:
+                # 未执行也要可见（W346）：未启用 / 非 LibTV 通道 → 固定景别兜底
+                if not bool(getattr(settings, "DRAMA_SHOT_LANGUAGE_ENABLED", True)):
+                    reason = ("镜头语言未启用（DRAMA_SHOT_LANGUAGE_ENABLED=false），"
+                              "本集分镜为固定景别兜底")
+                else:
+                    reason = ("LibTV 通道未启用，镜头语言未执行，本集分镜为固定景别兜底")
+                await mark_shot_language_degraded(project.id, episode_id, reason)
             return result
         except precheck.PrecheckBlocked as e:
             last = e
@@ -1123,23 +1198,57 @@ async def _generate_script_once(
     raise RuntimeError(f"剧本生成失败：{type(last).__name__}: {last}") from last
 
 
+def _precheck_issue_lines(blocked: precheck.PrecheckBlocked) -> str:
+    """把每条 L0 的量化原因逐条写回 prompt（W346：轮次/字数纠偏要带数字）。"""
+    rows = []
+    for item in (getattr(blocked, "issues", None) or []):
+        rule = str(item.get("rule") or "")
+        if rule in ("g0_duration_sum", "g0_dialogue_rounds", "g0_line_chars"):
+            rows.append(f"- {item.get('where')}：{item.get('msg')}")
+    return ("\n逐条原因：\n" + "\n".join(rows)) if rows else ""
+
+
 def _precheck_correction(
     blocked: precheck.PrecheckBlocked, *, shot_seconds: int, target_sec: int,
     max_shots: int, idx: int,
 ) -> str:
-    """把上次失败的具体数量塞回 prompt，避免原样重发。"""
+    """把上次失败的具体数量塞回 prompt，避免原样重发。
+
+    W346：按 `actual > target` 分叉——超长必须**减少**镜数/时长；不足才补满。
+    之前只写「不足」分支，第 27 集 100 秒三次重试都被要求「补满到 18 镜」→ 原地踏步。
+    """
     needed = min(max_shots, max(6, int(math.ceil(target_sec / max(1, shot_seconds)))))
     actual = int(blocked.actual_seconds or 0)
     units = max(1, int(round(actual / max(1, shot_seconds)))) if actual else 0
     low = int(target_sec * 0.9)
     high = int(target_sec * 1.1)
+    shot_seconds = max(1, int(shot_seconds))
+
+    if actual > target_sec:
+        # 超长分支：明确要求删减，给出可执行的镜数区间
+        keep_min = max(6, int(math.ceil(low / float(shot_seconds))))
+        keep_max = max(keep_min, int(math.floor(high / float(shot_seconds))))
+        advice_low = max(6, keep_min - 2)
+        detail = _precheck_issue_lines(blocked)
+        return (
+            "\n\n【上次输出未通过校验，必须修正后重发】\n"
+            f"上一版 {actual} 秒（约 {units} 镜），**超出**本集目标 {target_sec} 秒；"
+            f"必须**减少**到 {low}–{high} 秒。\n"
+            f"做法：把镜数**降到** {keep_min}–{keep_max} 个（建议先删到 {advice_low}–{keep_min} 个），"
+            f"并保证单镜不超过 30 秒；**不得再增加镜数**，也不得把删掉的台词塞回其它镜。\n"
+            f"具体原因：{blocked}"
+            f"{detail}\n"
+        )
+
+    detail = _precheck_issue_lines(blocked)
     return (
         "\n\n【上次输出未通过校验，必须修正后重发】\n"
         f"上次仅生成约 {units} 场/镜，合计 {actual} 秒；本集目标 {target_sec} 秒，"
         f"至少需要 {needed} 场/镜（按每 {shot_seconds} 秒一个计），"
         f"总时长要落在 {low}–{high} 秒之间。\n"
         f"请务必补满到 {needed} 场/镜，不得少于 {needed} 个；不足时长会再次被拒绝。\n"
-        f"具体原因：{blocked}\n"
+        f"具体原因：{blocked}"
+        f"{detail}\n"
     )
 
 

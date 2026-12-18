@@ -8,6 +8,7 @@ from sqlalchemy import func, select
 
 from backend.app.ai import factory as ai_factory
 from backend.app.db.models import (
+    DramaEpisode,
     DramaGenerationTask,
     DramaQueueItem,
     DramaShot,
@@ -70,13 +71,15 @@ async def test_submit_is_idempotent_and_identity_fixed(
 
 
 @pytest.mark.asyncio
-async def test_full_season_text_runs_without_media_or_gvlm(
+async def test_full_season_text_runs_without_media_and_marks_gvlm_degraded(
     _isolate_data_dir, db_session, monkeypatch,
 ):
+    """W346：批量路径会**尝试**镜头语言增强（LibTV 可用时），但绝不产生媒体调用；
+    增强失败只写降级标记，不阻断剧本。"""
     project = await seed_project(
         db_session, episodes_target=2, duration_target_sec=30,
     )
-    # 即使项目有 LibTV 画布（libtv_ready=True），season_text 也必须跳过 GVLM
+    # 项目有 LibTV 画布 → libtv_ready=True → 批量路径也应尝试 GVLM（W346）
     project.libtv_project_uuid = "fake_canvas"
     await db_session.commit()
 
@@ -109,7 +112,18 @@ async def test_full_season_text_runs_without_media_or_gvlm(
             )) for e in eps
         }
     assert all(v >= 1 for v in n_shots.values()), "每集至少落一镜"
-    assert all(v == 0 for v in guards.values()), f"season_text 触发了媒体/GVLM: {guards}"
+    # 媒体一律零调用；GVLM 允许被尝试，且失败必须落降级标记（不静默）
+    assert guards["image"] == guards["video"] == guards["assets"] == 0
+    assert guards["shots"] == guards["tts"] == 0
+    assert guards["gvlm"] == len(eps), f"每集应尝试一次镜头语言增强：{guards}"
+    async with get_session_factory()() as s:
+        degraded = []
+        for e in eps:
+            row = await s.get(DramaEpisode, e.id)
+            data = json.loads(getattr(row, "risk_warn_json", None) or "{}")
+            degraded.append(((data.get("degraded") or {}).get("shot_language") or {}))
+        assert all(d.get("status") == "degraded" for d in degraded)
+        assert all("固定景别兜底" in str(d.get("message") or "") for d in degraded)
 
     # 成功后再次 resume：复用且不再调用任何 LLM
     again = await submit_season_text(project.id, 1)

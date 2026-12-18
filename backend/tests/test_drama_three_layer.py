@@ -324,6 +324,8 @@ async def test_project_detail_is_slim(_isolate_data_dir, admin_token):
             "stalled_at_episode", "failure", "cursor", "comparable_ratio",
             # P0 终检三态（W304）：集简报透出 qa_state 供列表/工作台标记
             "qa_state",
+            # W346：降级可见（镜头语言未生效等；无标记为 None）
+            "degraded",
         }
         assert old_fields <= set(items[0]), items[0]
         assert new_fields <= set(items[0]), items[0]

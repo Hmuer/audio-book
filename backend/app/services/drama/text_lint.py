@@ -5,7 +5,7 @@
   便于在生成阶段（LLM 结果刚拿到、还没落库）就拦负责人。
 - 规则码固定（前端/报表按 code 聚合）：
   `duplicate_scene_desc` `narrator_dialogue` `fragmented_line` `unknown_speaker`
-  `asset_not_referenced` `duration_mismatch` `beat_overlap`。
+  `asset_not_referenced` `duration_mismatch` `beat_overlap` `unmotivated_spectacle`。
 - level：`block` = 应交由生成阶段带纠偏重试；`warn` = 只告警（不阻断）。
 - 落库：`persist_lint` 写 `drama_episodes.risk_warn_json`（key=`text_lint`）
   与当前任务 progress（key=`text_lint`），互不覆盖 risk.py 自己的结构。
@@ -41,6 +41,16 @@ _DIALOGUE_MARKS = ("你", "您", "吗？", "吗?", "呢", "吧", "啊", "呀")
 _INTERJECTIONS = ("哟", "哎", "哼", "哈", "嘿", "喂", "呃", "唉", "呸", "嘻", "切")
 #: 句末标点（含引号收尾）
 _TERMINAL = tuple("。！？…!?」』”\"")
+#: W346：无铺垫奇观词（首次出现必须有动机，见 SCRIPT_PROMPT 规则 18/19）
+_SPECTACLE_RE = re.compile(
+    r"买下.{0,8}街|整条街|黑卡|一个亿|十个亿|包下.{0,6}店|收购.{0,8}公司|"
+    r"买下.{0,6}店|送你一家公司"
+)
+#: 动机/前因标记（同一段里出现即视为有铺垫）
+_MOTIVE_RE = re.compile(
+    r"因为|为了|之所以|打算|目的|借口|试探|调查|查清|查账|旧账|报复|复仇|盯上|"
+    r"奉命|受雇|还债|救人|炫富|试探他|试探她"
+)
 
 
 def _text(value: Any) -> str:
@@ -62,6 +72,47 @@ def _issue(code: str, level: str, where: str, message: str,
     if detail:
         out["detail"] = detail
     return out
+
+
+# ---------------------------------------------------------------------------
+# 规则：动机（W346 L1 观测，不拦）
+# ---------------------------------------------------------------------------
+
+def lint_motivation(*, beats: Iterable[str] = (), scenes: Iterable[dict] = (),
+                    shots: Iterable[dict] = ()) -> list[dict]:
+    """无铺垫奇观设定 → L1 告警（`unmotivated_spectacle`，不阻断生成）。
+
+    判据（确定性）：同一段文本里出现奇观词（黑卡/买下整条街/一个亿…），
+    且**找不到任何动机/前因标记**（因为/为了/试探/调查/旧账…）→ 命中。
+    只看 beats、分场正文、分镜画面描述；同段有动机即不报。
+    """
+    issues: list[dict] = []
+    texts: list[tuple[str, str]] = []
+    for i, beat in enumerate(list(beats or []), 1):
+        texts.append((f"beats 第{i}拍", _text(beat)))
+    for scene in list(scenes or []):
+        if not isinstance(scene, dict):
+            continue
+        no = str(scene.get("scene_no") or "")
+        texts.append((f"场 {no or '?'}", _text(scene.get("content"))))
+    for shot in list(shots or []):
+        if not isinstance(shot, dict):
+            continue
+        idx = int(shot.get("idx") or 0)
+        texts.append((f"镜{idx or '?'}", _text(shot.get("scene_desc"))))
+    for where, text in texts:
+        if not text:
+            continue
+        m = _SPECTACLE_RE.search(text)
+        if not m or _MOTIVE_RE.search(text):
+            continue
+        issues.append(_issue(
+            "unmotivated_spectacle", "warn", where,
+            f"出现无铺垫的奇观设定「{m.group(0)}」：首次出现的金手指/道具/商业行为必须"
+            "先给出合乎人设与处境的动机，再落行为与台词",
+            excerpt=text[:80], spectacle=m.group(0),
+        ))
+    return issues
 
 
 # ---------------------------------------------------------------------------
@@ -443,6 +494,22 @@ async def lint_episode_db(drama_id: str, episode_id: str | None = None) -> dict:
             } for r in rows]
             issues.extend(lint_shots(shots, asset_dicts, episode_idx=int(ep.idx or 0),
                                      target_duration_sec=ep_target))
+            # W346：集纲/分场/分镜的「无铺垫奇观」L1 观测（只告警，进 risk_warn_json）
+            try:
+                script_obj = json.loads(ep.script_json or "{}")
+            except (TypeError, ValueError):
+                script_obj = {}
+            beats = script_obj.get("beats") if isinstance(script_obj, dict) else None
+            try:
+                from . import scenes as scenes_mod
+
+                scene_blocks = scenes_mod.load_scenes(ep.scenes_json)
+            except Exception:  # noqa: BLE001 - 解析失败不阻断体检
+                scene_blocks = []
+            issues.extend(lint_motivation(
+                beats=beats if isinstance(beats, list) else [],
+                scenes=scene_blocks, shots=shots,
+            ))
             meta[str(ep.id)] = int(ep.idx or 0)
     return {"issues": issues, "summary": summarize(issues), "episodes": meta}
 
