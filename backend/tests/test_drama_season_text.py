@@ -16,6 +16,7 @@ from backend.app.db.models import (
 from backend.app.db.session import get_session_factory
 from backend.app.services.drama import pipeline
 from backend.app.services.drama import queue as drama_queue
+from backend.app.services.drama import season_text as season_text_mod
 from backend.app.services.drama.season_text import (
     SEASON_TEXT_STAGE,
     SeasonTextFailure,
@@ -194,6 +195,109 @@ async def test_script_failure_continues_season_and_other_projects(
     cursor_b = _cursor(await _task(task_b))
     assert cursor_b["completed_episodes"], "独立项目（不依赖失败集）必须继续完成"
     assert all(v == 0 for v in guards.values())
+
+
+@pytest.mark.asyncio
+async def test_restart_requeues_completed_season(
+    _isolate_data_dir, db_session, monkeypatch,
+):
+    """W347 回归锁：全季已完成后 restart **必须**重排全部单元并真正重写。
+
+    缺陷现场：`plan_units` 曾用 `bool(restart_done)` 判断重启模式，而 restart
+    首轮 `restart_done` 是空集合 → 已完成单元全按 done_in_db 跳过 → 排出 0 个
+    单元、任务直接 success、一集不重写（静默 no-op）。
+    """
+    project = await seed_project(
+        db_session, episodes_target=2, duration_target_sec=30,
+    )
+    install_no_media_guards(monkeypatch)
+    no_retry_sleep(monkeypatch)
+    fake = FakeLLM(drama_id=project.id)
+    monkeypatch.setattr(ai_factory, "get_llm", lambda: fake)
+
+    task_id = (await submit_season_text(project.id, 1))["task_id"]
+    await run_season_text(task_id, project.id, 1)
+    assert (await _task(task_id)).status == "success"
+
+    state = await season_text_mod._load_state(project.id)
+    units = season_text_mod.plan_units(state, restart=True)
+    assert units, "restart 对已完成季必须排出单元（不能 0 个）"
+    phases = {u.phase for u in units}
+    assert {"outline", "volume_outline", "episode_outline", "script", "shots"} <= phases
+    assert sorted(u.episode_idx for u in units if u.phase == "script") == [1, 2]
+
+    # 端到端：restart 真的再跑一轮（每集都会重新调用剧本生成）
+    before = list(fake.script_calls)
+    body = await submit_season_text(
+        project.id, 1, mode="restart", confirm_rewrite=True,
+    )
+    await run_season_text(body["task_id"], project.id, 1)
+    assert len(fake.script_calls) == len(before) + 2, "restart 必须真正重写每一集"
+    assert (await _task(body["task_id"])).status == "success"
+
+
+@pytest.mark.asyncio
+async def test_resume_skips_completed_season(
+    _isolate_data_dir, db_session, monkeypatch,
+):
+    """W347 回归锁：resume（非 restart）对已完成单元仍然跳过，不得误重跑。"""
+    project = await seed_project(
+        db_session, episodes_target=2, duration_target_sec=30,
+    )
+    install_no_media_guards(monkeypatch)
+    no_retry_sleep(monkeypatch)
+    fake = FakeLLM(drama_id=project.id)
+    monkeypatch.setattr(ai_factory, "get_llm", lambda: fake)
+
+    task_id = (await submit_season_text(project.id, 1))["task_id"]
+    await run_season_text(task_id, project.id, 1)
+
+    state = await season_text_mod._load_state(project.id)
+    assert season_text_mod.plan_units(state) == []
+    assert season_text_mod.plan_units(state, restart=False) == []
+    # resume 复用一个已成功的任务 → 不产生任何新的 LLM 调用
+    again = await submit_season_text(project.id, 1)
+    assert again["reused"] is True and again["status"] == "success"
+    assert fake.script_calls == [1, 2]
+
+
+@pytest.mark.asyncio
+async def test_schema_failure_retry_carries_correction_hint(
+    _isolate_data_dir, db_session, monkeypatch,
+):
+    """W347：schema 校验失败的重试必须把具体违规塞回下一次 prompt（不是原样重发）。"""
+    project = await seed_project(
+        db_session, episodes_target=1, duration_target_sec=30,
+    )
+    install_no_media_guards(monkeypatch)
+    no_retry_sleep(monkeypatch)
+
+    class _BadFirstScriptLLM(FakeLLM):
+        def __init__(self, **kw):
+            super().__init__(**kw)
+            self.prompts: list[str] = []
+            self._blew_up = False
+
+        async def chat_structured(self, prompt, schema, **kw):
+            if schema.__name__ == "ScriptResult":
+                self.prompts.append(prompt)
+                if not self._blew_up:
+                    self._blew_up = True
+                    # 触发真实的 pydantic ValidationError（beats 单项超过 60 字）
+                    schema.model_validate({"idx": 1, "beats": ["林晚" * 40]})
+            return await super().chat_structured(prompt, schema, **kw)
+
+    fake = _BadFirstScriptLLM(drama_id=project.id)
+    monkeypatch.setattr(ai_factory, "get_llm", lambda: fake)
+
+    task_id = (await submit_season_text(project.id, 1))["task_id"]
+    await run_season_text(task_id, project.id, 1)
+
+    assert len(fake.prompts) >= 2, "校验失败后必须重试"
+    assert "必须修正后重发" not in fake.prompts[0], "首轮不应带纠偏段"
+    assert "必须修正后重发" in fake.prompts[1], "重试必须带纠偏提示，不能原样重发"
+    assert "beats" in fake.prompts[1] or "整体" in fake.prompts[1]
+
 
 def _client(token):
     from httpx import ASGITransport, AsyncClient

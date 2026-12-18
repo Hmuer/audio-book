@@ -1058,7 +1058,8 @@ async def _generate_script_once(
                 schema=ScriptResult,
                 system_prompt=SCRIPT_SYSTEM,
                 temperature=0.7,
-                max_retries=1,
+                # W347：provider 内重试 1 → 2；schema 失败另由外层纠偏提示兜底
+                max_retries=2,
                 drama_id=str(getattr(project, "id", "") or ""),
                 episode_id=episode_id,
                 owner_user_id=owner_user_id,
@@ -1193,9 +1194,44 @@ async def _generate_script_once(
             )
             logger.warning("[drama] 剧本校验失败（第 %d 次重试）: %s", attempt + 1,
                            type(e).__name__)
+            # W347：把具体违规塞回下一次 prompt，避免原样重发白花钱
+            correction = (correction + _schema_correction(e))[-6000:]
+            logger.warning("[drama] 校验失败纠偏提示已附下一次 prompt ep=%s: %s",
+                           (episode_id or "")[:8], str(e)[:200].replace("\n", " "))
             await asyncio.sleep(_RETRY_DELAYS[attempt])
     assert last is not None
     raise RuntimeError(f"剧本生成失败：{type(last).__name__}: {last}") from last
+
+
+def _schema_correction(err: Exception) -> str:
+    """W347：把 schema/语义校验的**具体违规**塞回下一轮 prompt。
+
+    原样重发同一 prompt 几乎不可能改对（例：`beats 单项 78 字 > 60`、
+    `carry_over 不能为空`），既浪费钱又把整集判死。这里把 pydantic 的逐条
+    错误（字段路径 + 原因）与语义错误文本拼成纠偏段，附在下一次生成前。
+    """
+    lines: list[str] = []
+    errors = getattr(err, "errors", None)
+    if callable(errors):
+        try:
+            for item in list(errors())[:6]:
+                loc = ".".join(str(x) for x in (item.get("loc") or ()))
+                msg = str(item.get("msg") or "").strip()
+                if msg:
+                    lines.append(f"- {loc or '整体'}：{msg}")
+        except Exception:  # noqa: BLE001 - 纠偏段拼装失败不能影响重试
+            lines = []
+    if not lines:
+        lines.append(f"- {type(err).__name__}: {str(err).strip()[:400]}")
+    text = (
+        "\n\n【上一版未通过输出校验，必须修正后重发】\n"
+        "上次返回的 JSON 未通过结构/语义校验，逐条原因：\n"
+        + "\n".join(lines)
+        + "\n只修正上述字段，其它字段保持原样；重发前逐条自查："
+          "beats 每条不超过 60 字（超了要删减或并入相邻 beat，不能只换措辞）；"
+          "carry_over 必须承接上集钩子、不得为空。\n"
+    )
+    return text[:1800]
 
 
 def _precheck_issue_lines(blocked: precheck.PrecheckBlocked) -> str:

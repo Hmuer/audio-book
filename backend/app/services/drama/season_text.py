@@ -473,17 +473,22 @@ def _completed_ids(state: SeasonState) -> set[str]:
 
 
 def plan_units(
-    state: SeasonState, *, restart_done: set[str] | None = None,
+    state: SeasonState, *, restart: bool = False,
+    restart_done: set[str] | None = None,
     skip_episode_ids: set[str] | None = None,
 ) -> list[Unit]:
     """按依赖顺序列出待执行单元；restart 模式强制重跑；skip 跳过本轮已失败的集。"""
+    # W347：restart 必须是显式布尔——此前用 `bool(restart_done)` 判断，
+    # 而 restart 首轮 restart_done 为空集合（falsy），已完成单元全按 done_in_db
+    # 跳过，全季已完成时会排出 0 个单元并直接 success（静默 no-op）。
+    # `restart_done` 现在只负责「本轮已重跑过的单元不重复跑」。
     restart_done = restart_done or set()
     skip_episodes = {str(x) for x in (skip_episode_ids or set())}
 
     def _needed(unit: Unit, done_in_db: bool) -> bool:
         if unit.key in restart_done:
             return False
-        return (not done_in_db) or bool(restart_done)
+        return restart or (not done_in_db)
 
     units: list[Unit] = []
     if _needed(Unit("outline"), _outline_ok(state)):
@@ -505,7 +510,7 @@ def plan_units(
                 # resume 会开新一轮 runner，skip 集自然清空、失败集重新排队。
                 continue
             complete = _script_ok(ep) and _shots_ok(state, ep)
-            if complete and not restart_done:
+            if complete and not restart:
                 continue
             if _needed(
                 Unit("script", episode_id=str(ep.id), episode_idx=int(ep.idx)),
@@ -804,7 +809,8 @@ async def run_season_text(
 
         restart_mode = str(meta.get("mode") or "") == "restart"
         units = plan_units(
-            state, restart_done=set(restart_done) if restart_mode else None,
+            state, restart=restart_mode,
+            restart_done=set(restart_done) if restart_mode else None,
             skip_episode_ids=skip_episode_ids,
         )
         if not units:
