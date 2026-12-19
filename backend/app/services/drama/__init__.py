@@ -314,6 +314,11 @@ def _failure_view(ep, ctx: EpisodeBriefContext | None) -> dict | None:
 
     集级是事实来源（单集重跑失败会刷新 `episode.error`），季游标只是整季批次记录；
     旧游标绝不能覆盖新事实，否则总览与详情会各说各的（第 23 集实测 122 秒 vs 110 秒）。
+
+    W364：**非 failed 集不再无条件回传季级 failure**。季级游标只用于「整季任务当前
+    blocked 且游标点的这一集确实还没出文本」——否则一整批旧记录会挂到 30 集上：
+    面板显示「已就绪/0 失败」却又说「失败 1 集：第 23 集（110 秒，±10%）」，而详情页
+    根本没有这条失败。判定用集自己的 `status/error/text_status`，不靠批次记录。
     """
     ep_error = str(getattr(ep, "error", "") or "").strip()
     ep_failed = str(getattr(ep, "status", "") or "") == "failed"
@@ -333,11 +338,25 @@ def _failure_view(ep, ctx: EpisodeBriefContext | None) -> dict | None:
     failed = (ctx.season_cursor or {}).get("failed") if ctx is not None else None
     if not isinstance(failed, dict):
         return None
+    # W364：只有「季任务正 blocked + 游标点的正是这一集 + 这一集还没出文本」才回传季级原因。
+    if str(getattr(ctx, "season_status", "") or "") != "blocked":
+        return None
+    if str(failed.get("episode_id") or "") != str(getattr(ep, "id", "") or ""):
+        return None
+    if _episode_text_done(ep):
+        return None
     return {
         "phase": failed.get("phase"),
         "reason": failed.get("reason"),
         "since": failed.get("since"),
     }
+
+
+def _episode_text_done(ep) -> bool:
+    """本集文本是否已完成（`text_status` 或 `status` 到达 TEXT_READY 即算完成）。"""
+    text_status = str(getattr(ep, "text_status", "") or "")
+    status = str(getattr(ep, "status", "") or "")
+    return text_status in TEXT_READY or status in TEXT_READY
 
 
 def _cursor_view(ctx: EpisodeBriefContext | None) -> dict | None:

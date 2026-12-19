@@ -176,9 +176,11 @@ def test_current_stage_covers_episode_by_phase_and_volume():
 def test_failure_cursor_and_stalled_episode():
     failed = {"episode_id": "ep_2", "phase": "script", "reason": "mock_llm_timeout",
               "since": "2026-12-15T02:10:00Z"}
-    ctx = _ctx(season_status="failed", season_cursor=_cursor(
+    # W364：季级游标只在「任务 blocked + 游标点的就是这一集 + 该集还没出文本」时生效，
+    # 所以这里把被点名的集做成未完成态（status/text_status=draft）。
+    ctx = _ctx(season_status="blocked", season_cursor=_cursor(
         phase="script", episode_id="ep_2", failed=failed))
-    brief = episode_brief(_ep(), ctx)
+    brief = episode_brief(_ep(id="ep_2", status="draft", text_status="draft"), ctx)
     assert brief["stalled_at_episode"] == "ep_2"
     assert brief["failure"] == {"phase": "script", "reason": "mock_llm_timeout",
                                 "since": "2026-12-15T02:10:00Z"}

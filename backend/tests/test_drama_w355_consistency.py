@@ -64,11 +64,16 @@ def test_brief_failure_prefers_episode_error_over_stale_season_cursor():
     assert "110" not in json.dumps(brief["failure"], ensure_ascii=False)
 
 
-def test_brief_failure_falls_back_to_season_cursor_when_episode_not_failed():
-    ep = _ep(status="draft", error=None)
+def test_brief_failure_falls_back_to_season_cursor_when_episode_unfinished():
+    """W364 收紧：非 failed 集只有在「季任务 blocked + 游标点名这一集 + 文本确实没出」
+    时回退季游标；文本已就绪的集不得再挂这条旧失败（W363 现场：30 集 scripted 全挂同一条）。
+    """
+    ep = _ep(status="draft", text_status="draft", error=None)
     brief = episode_brief(ep, _ctx())
     assert brief["failure"]["reason"] == "各镜时长合计 110 秒，与目标 90 秒偏差超过 10%"
     assert brief["error"] is None
+    ready = _ep(status="scripted", text_status="scripted", error=None)
+    assert episode_brief(ready, _ctx())["failure"] is None
 
 
 def test_overview_failure_reason_equals_detail_error_verbatim():

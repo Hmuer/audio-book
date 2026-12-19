@@ -1154,9 +1154,14 @@ NOVEL_TTS_HOME="${NOVEL_TTS_HOME:-$HOME/.novel-tts}" \
   compose 失败**本身不改集状态**（停在各自前置态，本来就可重跑），具体失败在
   资产/分镜行的 `*_status` 与任务 `error` 上。
 - **总览/详情一致（W355）**：`episode_brief` 新增 `error`（集级 `drama_episodes.error`），
-  `failure.reason` **优先集级**（集 `status=failed` 且有 error 时），季游标只在非失败集上兜底
-  ——旧季批次记录不再覆盖单集重跑的新失败原因；`text_state` 先判 `status=failed`
-  （不再出现「已就绪/已暂停 + 已失败」）。`submit_stage` 只在
+  `failure.reason` **优先集级**（集 `status=failed` 且有 error 时）；`text_state` 先判 `status=failed`
+  （不再出现「已就绪/已暂停 + 已失败」）。
+  **季游标兜底已收紧（W364）**：非 failed 集不再回传季级 `failure`，只有「季任务当前
+  `blocked` + 游标点名的正是这一集 + 这一集 `text_status` 还没到 `scripted`」时才用它
+  ——整批旧记录不会挂到 30 集上（面板「就绪 30 / 失败 0」却另报「失败 1 集：第 23 集」、
+  而详情页无此失败，就是这个）；单集重跑成功后**不清**旧游标（批次记录保持只读，
+  事实由集级 `status/error` 承担，读侧一处判据，避免每条写路径都要记得刷新游标）。
+  `submit_stage` 只在
   `_stage_is_paid_rerun`（= 前端 `stageIsPaidRerun`：失败集重跑，或集状态到达序号 > 阶段序号；
   项目级阶段与 compose 除外）时强制 `reason_code + reason`，**首跑不再需要理由**；
   带理由的提交照旧写授权行，首跑不写。
