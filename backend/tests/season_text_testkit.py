@@ -160,9 +160,11 @@ class FakeLLM:
                     camera_move=("push_in" if i % 2 else "static"),
                     shot_size=("中景", "全景", "近景")[i % 3],
                     duration_sec=5,
-                    # W201：台词密度下限 = 5s×2.5×0.7≈9 字/镜，给足量避免纠偏重试
-                    lines=[ShotLine(speaker_asset_id=char_id,
-                                    text="冷柜里那口气还没散，准考证夹在我手上发烫。")],
+                    # W373：30 秒集的台词上限是 3 句（8 句/90 秒等比），6 镜只给 3 句，
+                    # 每句 21 字 → 合计 63 字（下限 36、上限 69 字）。
+                    lines=([ShotLine(speaker_asset_id=char_id,
+                                     text="冷柜里那口气还没散，准考证夹在我手上发烫。")]
+                           if i % 2 else []),
                 ) for i in range(1, 7)],
             )
         if name == "FactExtractionResult":

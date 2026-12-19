@@ -14,6 +14,14 @@ speaker 变更算一轮），避免闸门与修补两套算法。
 W362：重排目标镜**必须含该台词的说话人**（`asset_ids` / 场次声明角色 / staging
 参与者）。同场优先、跨场次之；找不到可用目标就判不可修（`no_target_shot_for_speaker`），
 绝不把台词挪到看不到说话人的镜头里——那会变成「看到 B 的脸、听到 A 的声音」。
+
+W373：① `apply` **跑到不动点**（内容不再变化，趟数上限 `_MAX_FIX_PASSES`）——W371 的拆句让
+「再 apply 一次等于不变」不再成立，而 `persist_script` 依赖它，「判过的 ≠ 写进去的」就是这样来的
+（W372 第 3/13/27 集）；② 重排**优先把超窗台词挪进无声场**（配额升 L0 后，填无声场才能把
+「相邻两场各 2 句」的分布拉回合规），目标镜仍须含说话人；③ 拆句要**保住场次配额**
+（不把某场拆到 4 句、不制造「相邻各 3 句」）。
+调用方必须用**同一个** `scene_character_maps` 构造「场/场景资产 → 角色」表：生成端与落库端
+口径不同（并集 vs 覆盖）会让生成端挪得动、落库端挪不动（W372 的真实根因）。
 """
 from __future__ import annotations
 
@@ -31,6 +39,9 @@ logger = logging.getLogger(__name__)
 MAX_LINES_PER_90S = 8
 #: 一轮重排最多尝试次数（只往后挪，单调，必然收敛）
 _MAX_PASSES = 60
+#: W373：一趟修补跑不到不动点（内容仍在变）时最多再跑几趟——「判过的 = 写进去的」
+#: 依赖 apply 收敛；每次结果写日志，超上限仍未收敛按最后一趟结果返回。
+_MAX_FIX_PASSES = 3
 #: W371：句数不足时**拆句**（同说话人按标点拆两句）——可拆的最小句长与拆出每段下限
 LINE_SPLIT_MIN_CHARS = 18
 LINE_SPLIT_MIN_PART = 6
@@ -251,10 +262,13 @@ def _window_tail_plan(rows, win_start: float):
     return plan
 
 
-def _pick_target(rows, starts, dest_chars, present, shot_i: int, line, win_end: float):
+def _pick_target(rows, starts, dest_chars, present, shot_i: int, line, win_end: float,
+                 silent_scenes: set[str] | None = None):
     """挑一个「窗口之后、源镜之后、含说话人、还有字数余量」的目标镜。
 
-    同场（`scene_no` 相同）优先，跨场但含说话人允许；没有含说话人的目标时返回
+    优先级（W373）：**无声场（0 句场）优先**——把超出窗口的台词挪进无声场，既降轮次
+    又让场次配额回到合规（W372 第 13/27 集失败就是「相邻两场各 2 句」）；其次同场
+    （`scene_no` 相同）优先，跨场但含说话人允许；没有含说话人的目标时返回
     `no_target_shot_for_speaker`——**不许**硬挪，也不许临时给目标镜加角色。
     窗口之后已无镜头时返回 `no_target_shot_after_window`：那是台词总量超上限，
     与「角色不在后续镜头里」必须分开报，不能混成一句话。
@@ -273,7 +287,12 @@ def _pick_target(rows, starts, dest_chars, present, shot_i: int, line, win_end: 
     if not usable:
         return None, "no_target_capacity"
     src_scene = _scene_no(rows[shot_i])
-    usable.sort(key=lambda d: (0 if src_scene and _scene_no(rows[d]) == src_scene else 1, d))
+    silent = silent_scenes or set()
+    usable.sort(key=lambda d: (
+        0 if _scene_no(rows[d]) in silent else 1,
+        0 if src_scene and _scene_no(rows[d]) == src_scene else 1,
+        d,
+    ))
     return usable[0], None
 
 
@@ -302,18 +321,33 @@ def _move_window_tail(rows, win_start: float, present: list[set[int]]) -> dict:
         remaining[i] = [x for j, x in enumerate(lines) if j not in remove.get(i, set())]
     dest_lines: dict[int, list] = {}
     dest_chars: dict[int, int] = {i: _chars(v) for i, v in remaining.items()}
+    # W373：哪些场此刻是**无声场（0 句）**——重排优先往里填，顺带把场次配额拉回合规。
+    scene_lines: dict[str, int] = {}
+    for i, lines in remaining.items():
+        no = _scene_no(rows[i])
+        if no:
+            scene_lines[no] = scene_lines.get(no, 0) + len(lines)
+    silent_scenes = {no for no, n in scene_lines.items() if n == 0}
     cross_moves: list[dict] = []
+    silent_fills: list[dict] = []
     for shot_i in sorted(by_shot):
         for _line_i, line in by_shot[shot_i]:
             dest, reason = _pick_target(
                 rows, starts, dest_chars, present, shot_i, line, win_end,
+                silent_scenes,
             )
             if dest is None:
                 return {"ok": False, "reason": reason or "rounds_remain"}
             dest_lines.setdefault(dest, []).append(line)
             dest_chars[dest] += _chars([line])
+            dest_no = _scene_no(rows[dest])
+            if dest_no:
+                scene_lines[dest_no] = scene_lines.get(dest_no, 0) + 1
+                if dest_no in silent_scenes:
+                    silent_scenes.discard(dest_no)
+                    silent_fills.append({"scene": dest_no, "shot": dest + 1})
             spk = _spk(line)
-            if spk and _scene_no(rows[dest]) != _scene_no(rows[shot_i]):
+            if spk and dest_no != _scene_no(rows[shot_i]):
                 cross_moves.append({
                     "shot": dest + 1,
                     "speaker_asset_id": spk,
@@ -335,6 +369,7 @@ def _move_window_tail(rows, win_start: float, present: list[set[int]]) -> dict:
         "shots": sorted({i + 1 for i in dest_lines}),
         "source_shots": sorted({i + 1 for i, _, _ in plan}),
         "cross_scene_moves": cross_moves,
+        "silent_scene_fills": silent_fills,
     }
     return {"ok": True, "info": info, "rows": out}
 
@@ -410,11 +445,49 @@ def can_reach_floor_by_split(rows, target_sec: int) -> bool:
         count + splittable_line_count(rows) >= int(budget["min_lines"]))
 
 
+def _scene_line_counts(rows) -> tuple[list[str], dict[str, int]]:
+    """按场聚合台词句数，返回 `(场序, {场号: 句数})`。"""
+    order: list[str] = []
+    counts: dict[str, int] = {}
+    for row in rows or []:
+        no = _scene_no(row)
+        if not no:
+            continue
+        if no not in counts:
+            order.append(no)
+            counts[no] = 0
+        counts[no] += len(_lines(row))
+    return order, counts
+
+
+def _split_keeps_quota(order: list[str], counts: dict[str, int], scene_no: str) -> bool:
+    """在这句所在场再拆一句，会不会破坏场次配额（W373：配额已升 L0）。
+
+    规则：其余场每场 1–3 句、相邻两场不得各 ≥3 句。句数已到 3 的场不再拆；
+    拆完会与相邻场「各 ≥3」的也不拆——否则拆句补了下限、又撞上限额，白跑一趟纠偏。
+    """
+    if not scene_no or not order:
+        return True
+    cap = precheck.SCENE_LINES_MAX
+    if counts.get(scene_no, 0) + 1 > cap:
+        return False
+    grown = counts.get(scene_no, 0) + 1
+    try:
+        pos = order.index(scene_no)
+    except ValueError:
+        return True
+    for nb in (pos - 1, pos + 1):
+        if 0 <= nb < len(order) and grown >= cap and counts.get(order[nb], 0) >= cap:
+            return False
+    return True
+
+
 def _split_lines_to_floor(rows, target_sec: int):
     """句数低于下限时，把长句按标点拆成两句（同说话人），补到下限为止。
 
     只动「句数」：总字数不变（两段拼起来等于原句）、说话人与轮次不变（同人连续说算 1 轮）。
     幂等：句数已达标或没有可拆长句时零变更。
+    W373：拆句要**保住场次配额**（L0）——不把某场拆到 4 句、也不制造「相邻各 3 句」。
     """
     if not target_sec:
         return rows, None
@@ -426,25 +499,30 @@ def _split_lines_to_floor(rows, target_sec: int):
         return rows, None
     remaining = min(need, MAX_LINE_SPLITS_PER_EPISODE)
     out = _clone_rows(rows)
+    order, scene_counts = _scene_line_counts(out)
     splits: list[dict] = []
     for i, row in enumerate(out):
         if remaining <= 0:
             break
         lines = _lines(row)
+        scene_no = _scene_no(row)
         new_lines: list = []
         changed = False
         for line in lines:
             if remaining > 0:
                 parts = split_text_once(_line_text_of(line))
-                if parts:
+                if parts and _split_keeps_quota(order, scene_counts, scene_no):
                     new_lines.append(_line_clone_with_text(line, parts[0]))
                     new_lines.append(_line_clone_with_text(line, parts[1]))
                     splits.append({
                         "shot": i + 1,
+                        "scene_no": scene_no or None,
                         "speaker_asset_id": _spk(line),
                         "from": _line_text_of(line)[:40],
                         "parts": [parts[0], parts[1]],
                     })
+                    if scene_no:
+                        scene_counts[scene_no] = scene_counts.get(scene_no, 0) + 1
                     remaining -= 1
                     changed = True
                     continue
@@ -527,16 +605,26 @@ def _camera_fallback(rows):
 # --------------------------------------------------------------------------- #
 # 入口
 # --------------------------------------------------------------------------- #
-def apply(rows, *, target_sec: int, scene_chars=None, scene_char_by_asset=None) -> PostfixOutcome:
-    """对「落库行」做确定性修补；幂等。
+def _fix_fingerprint(rows) -> tuple:
+    """修补结果指纹：只要它不变，就说明这一趟什么也没改（到达不动点）。"""
+    return tuple(
+        (
+            _scene_no(row),
+            _dur(row),
+            str(getattr(row, "camera_move", "") or "") if not isinstance(row, dict)
+            else str(row.get("camera_move") or ""),
+            tuple((_spk(line), _line_text_of(line)) for line in _lines(row)),
+        )
+        for row in rows or []
+    )
 
-    `scene_chars`（场号 → 角色 id）/ `scene_char_by_asset`（场景资产 → 角色 id）
-    用来判断「目标镜里有没有这个说话人」，与 `script.speaker_binding_warnings` 同口径；
-    即使不传，`asset_ids` + staging 参与者仍会生效。
+
+def _apply_once(rows, *, target_sec: int, scene_chars=None, scene_char_by_asset=None):
+    """跑**一趟**修补：时长归一 → 轮次重排 → 拆句补下限 → 机位兜底。
+
+    返回 `(行, notes, unfixable)`。改行为时注意：`apply()` 会反复调用本函数直到
+    指纹不再变化，所以这里的每一步都必须**幂等**。
     """
-    rows = list(rows or [])
-    if not rows:
-        return PostfixOutcome(rows=[])
     notes: list[dict] = []
     cur = rows
     cur, note = _normalize_duration(cur, target_sec)
@@ -558,6 +646,11 @@ def apply(rows, *, target_sec: int, scene_chars=None, scene_char_by_asset=None) 
                 "[drama] 轮次重排：窗口 %s 秒，挪 %d 轮台词 %s → 镜%s",
                 move["window"], move["turns"], move["from"], move["shots"],
             )
+            for fill in move.get("silent_scene_fills") or []:
+                logger.info(
+                    "[drama] 优先填无声场：台词挪进镜%d（场 %s）",
+                    fill["shot"], fill["scene"],
+                )
             for cross in move.get("cross_scene_moves") or []:
                 logger.info(
                     "[drama] cross_scene_move：角色 %s 的台词从场 %s 挪到镜%d（场 %s）",
@@ -584,4 +677,48 @@ def apply(rows, *, target_sec: int, scene_chars=None, scene_char_by_asset=None) 
             "window_seconds": 30,
             "reason": fail_reason or "rounds_remain",
         }
+    return cur, notes, unfixable
+
+
+def apply(rows, *, target_sec: int, scene_chars=None, scene_char_by_asset=None) -> PostfixOutcome:
+    """对「落库行」做确定性修补；**跑到不动点**（W373）。
+
+    W361 起 `persist_script` 会再跑一次 `apply`，靠的正是「再 apply 一次等于不变」这个
+    假设；W371 的拆句让一趟不再收敛，生成端判过的内容与真正写进去的内容因此可能不同
+    （W372 第 3/13/27 集：库里 4–5 轮、复判不过）。现在这里循环到内容不再变化，
+    生成端与落库端拿到的都是同一份最终行。
+
+    `scene_chars`（场号 → 角色 id）/ `scene_char_by_asset`（场景资产 → 角色 id）
+    用来判断「目标镜里有没有这个说话人」，与 `script.speaker_binding_warnings` 同口径；
+    即使不传，`asset_ids` + staging 参与者仍会生效。**两端必须用同一口径构造这张表**
+    （`scene_character_maps`：同一场景资产被多场复用时取并集）——覆盖式构造会让落库端
+    少看到角色，于是生成端挪得动、落库端挪不动（W372 的真实根因）。
+    """
+    rows = list(rows or [])
+    if not rows:
+        return PostfixOutcome(rows=[])
+    notes: list[dict] = []
+    cur = rows
+    unfixable = None
+    for pass_no in range(_MAX_FIX_PASSES):
+        nxt, step_notes, step_unfixable = _apply_once(
+            cur, target_sec=target_sec,
+            scene_chars=scene_chars, scene_char_by_asset=scene_char_by_asset,
+        )
+        notes.extend(step_notes)
+        unfixable = step_unfixable
+        changed = _fix_fingerprint(nxt) != _fix_fingerprint(cur)
+        cur = nxt
+        if unfixable:
+            # 修不动时不再空转：把「必须删句」的原因如实交回调用方。
+            break
+        if not changed:
+            break
+        if pass_no:
+            logger.info("[drama] 后处理第 %d 趟仍在变，继续跑到不动点", pass_no + 1)
+    else:
+        logger.warning(
+            "[drama] 后处理 %d 趟后内容仍在变（未达不动点），按最后一趟结果返回",
+            _MAX_FIX_PASSES,
+        )
     return PostfixOutcome(rows=cur, notes=notes, unfixable=unfixable)

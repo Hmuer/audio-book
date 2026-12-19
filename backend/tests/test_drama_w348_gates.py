@@ -64,15 +64,21 @@ def _correction(blocked, *, target=90, shot_seconds=30, idx=1):
 # 1) 对白轮次：滑动 30 秒窗口（回归 W346 的按场摊派漏洞）
 # --------------------------------------------------------------------------- #
 def test_rounds_window_blocks_four_packed_in_first_30s():
-    """90 秒**同一场**里 4 轮挤在首 30 秒：旧实现 allowed=3*ceil(90/30)=9 → 会放过。"""
-    t = "台" * 26 + "。"  # 27 字：4 句 = 108 字，满足 W366 的整集下限
+    """90 秒里 4 轮挤在首 30 秒：旧实现 allowed=3*ceil(90/30)=9 → 会放过。
+
+    W373：场次配额升 L0 后，夹具必须同时满足「每场 ≤3 句、相邻不各 ≥3 句」，
+    所以把 4 轮拆到两个相邻的短场里（3 句 + 1 句），不靠单场 4 句。
+    """
+    t = "台" * 26 + "。"  # 27 字：6 句 = 162 字，满足 W366 的整集区间
     shots = [
-        _shot(idx=1, duration=30, size="中景", camera="static",
-              desc="门口对峙", lines=[(1, t), (2, t), (1, t), (2, t)]),
-        _shot(idx=2, duration=30, size="全景", camera="push_in", desc="退到柜台后",
-              # 同一个人接着说：补足整集句数但**不加新轮次**，保留「首窗恰好 4 轮」
-              lines=[(2, t), (2, t)]),
-        _shot(idx=3, duration=30, size="近景", camera="static", desc="低头看账单"),
+        _shot(idx=1, duration=20, scene_no="1-1", size="中景", camera="static",
+              desc="门口对峙", lines=[(1, t), (2, t), (1, t)]),
+        _shot(idx=2, duration=20, scene_no="1-2", size="全景", camera="push_in",
+              desc="退到柜台后", lines=[(2, t)]),
+        _shot(idx=3, duration=25, scene_no="1-3", size="近景", camera="static",
+              desc="低头看账单", lines=[(1, t)]),
+        _shot(idx=4, duration=25, scene_no="1-4", size="特写", camera="pull_out",
+              desc="指尖发抖", lines=[(2, t)]),
     ]
     issues = _issues(shots)
     assert _rules(issues) == {"g0_dialogue_rounds"}
@@ -91,11 +97,16 @@ def test_rounds_window_passes_three_changes_per_window():
 
 
 def test_rounds_correction_carries_window_rounds_and_shots():
+    t = "台" * 17 + "。"  # 18 字 × 6 句 = 108（W366 下限）
     shots = [
-        _shot(idx=1, duration=30, size="中景", camera="static", desc="门口对峙",
-              lines=[(1, "一"), (2, "二"), (1, "三"), (2, "四")]),
-        _shot(idx=2, duration=30, size="全景", camera="push_in", desc="退到柜台后"),
-        _shot(idx=3, duration=30, size="近景", camera="static", desc="低头看账单"),
+        _shot(idx=1, duration=20, scene_no="1-1", size="中景", camera="static",
+              desc="门口对峙", lines=[(1, t), (2, t), (1, t)]),
+        _shot(idx=2, duration=20, scene_no="1-2", size="全景", camera="push_in",
+              desc="退到柜台后", lines=[(2, t)]),
+        _shot(idx=3, duration=25, scene_no="1-3", size="近景", camera="static",
+              desc="低头看账单", lines=[(1, t)]),
+        _shot(idx=4, duration=25, scene_no="1-4", size="特写", camera="pull_out",
+              desc="指尖发抖", lines=[(2, t)]),
     ]
     blocked = _blocked(shots)
     text = _correction(blocked)
@@ -108,11 +119,16 @@ def test_rounds_correction_carries_window_rounds_and_shots():
 # --------------------------------------------------------------------------- #
 def test_shot_size_variety_blocks_two_kinds_and_names_shots():
     t = "台" * 17 + "。"  # 18 字
+    # W373：每场 2 句（140 秒 4 场 × 30 秒），场次配额 L0 也过
     shots = [
-        _shot(idx=1, size="中景", camera="static", desc="门口", lines=[(1, t), (1, t)]),
-        _shot(idx=2, size="中景", camera="push_in", desc="柜台", lines=[(1, t), (1, t)]),
-        _shot(idx=3, size="近景", camera="static", desc="账单", lines=[(1, t), (1, t)]),
-        _shot(idx=4, size="近景", camera="pull_out", desc="走廊", lines=[(1, t), (1, t)]),
+        _shot(idx=1, scene_no="1-1", size="中景", camera="static", desc="门口",
+              lines=[(1, t), (1, t)]),
+        _shot(idx=2, scene_no="1-2", size="中景", camera="push_in", desc="柜台",
+              lines=[(1, t), (1, t)]),
+        _shot(idx=3, scene_no="1-3", size="近景", camera="static", desc="账单",
+              lines=[(1, t), (1, t)]),
+        _shot(idx=4, scene_no="1-4", size="近景", camera="pull_out", desc="走廊",
+              lines=[(1, t), (1, t)]),
     ]
     issues = _issues(shots, target=120)
     assert "g0_shot_size_variety" in _rules(issues)
@@ -213,11 +229,16 @@ def test_desc_duplicate_ignores_empty_and_short_prefix_collision():
 # --------------------------------------------------------------------------- #
 def test_style_only_correction_keeps_duration_and_lists_shots():
     t = "台" * 17 + "。"  # 18 字
+    # W373：每场 2 句（140 秒 4 场 × 30 秒），场次配额 L0 也过
     shots = [
-        _shot(idx=1, size="中景", camera="static", desc="门口", lines=[(1, t), (1, t)]),
-        _shot(idx=2, size="中景", camera="push_in", desc="柜台", lines=[(1, t), (1, t)]),
-        _shot(idx=3, size="近景", camera="static", desc="账单", lines=[(1, t), (1, t)]),
-        _shot(idx=4, size="近景", camera="pull_out", desc="走廊", lines=[(1, t), (1, t)]),
+        _shot(idx=1, scene_no="1-1", size="中景", camera="static", desc="门口",
+              lines=[(1, t), (1, t)]),
+        _shot(idx=2, scene_no="1-2", size="中景", camera="push_in", desc="柜台",
+              lines=[(1, t), (1, t)]),
+        _shot(idx=3, scene_no="1-3", size="近景", camera="static", desc="账单",
+              lines=[(1, t), (1, t)]),
+        _shot(idx=4, scene_no="1-4", size="近景", camera="pull_out", desc="走廊",
+              lines=[(1, t), (1, t)]),
     ]
     blocked = _blocked(shots, target=120)
     assert "g0_shot_size_variety" in {i["rule"] for i in blocked.issues}

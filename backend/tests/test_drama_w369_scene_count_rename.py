@@ -114,13 +114,14 @@ def test_quota_flags_adjacent_threes_in_five_scenes():
     rows = _five_scene_rows([0, 3, 3, 1, 2])
     _dist, problems = precheck.scene_line_distribution(rows, 90)
     assert any("场1-2/场1-3 相邻各 ≥3 句" in p for p in problems)
-    # 仍是 L1，不拦
+    # W373：句数分布违规升 L0（违规即拦）
     issues = precheck.check_after_llm(
         SimpleNamespace(shots=rows), idx=1, target_duration_sec=90, view="raw")
     quota = [i for i in issues if i["rule"] == "g0_scene_quota"]
-    assert quota and quota[0]["kind"] == "L1"
-    precheck.raise_for_l0(issues, header="x", where_idx=1, actual_seconds=90,
-                          target_seconds=90)
+    assert quota and quota[0]["kind"] == "L0"
+    with pytest.raises(precheck.PrecheckBlocked):
+        precheck.raise_for_l0(issues, header="x", where_idx=1, actual_seconds=90,
+                              target_seconds=90)
 
 
 def test_120s_budget_needs_six_or_seven_scenes():

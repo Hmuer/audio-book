@@ -353,6 +353,36 @@ def dialogue_floor_issue(*, idx: int, line_count: int, char_count: int,
     )
 
 
+def dialogue_ceiling_issue(*, idx: int, line_count: int, char_count: int,
+                           target_sec: int) -> dict:
+    """W373 P1-3：整集台词**超上限**（句数或字数高于产品上限）——L0，回纠偏删/并句。
+
+    此前只有 lint 的宽区间（0.72–3.22 字/秒）在兜，第 16 集 218 字（上限 208）没有任何
+    闸门拦。超上限与太稀一样是质量问题：成片会变成一路念台词、单镜配音塞不下。
+    """
+    b = dialogue_floor_budget(target_sec)
+    over_lines = max(0, int(line_count) - int(b["max_lines"]))
+    over_chars = max(0, int(char_count) - int(b["max_chars"]))
+    return _issue(
+        f"第{idx}集·台词上限", "g0_dialogue_ceiling", "L0",
+        f"本集 {line_count} 句 / {char_count} 字，**超过上限** {b['max_lines']} 句 / "
+        f"{b['max_chars']} 字（超 {over_lines} 句 / {over_chars} 字）；"
+        "请**删句或并句**：① 优先把**同一角色相邻**的碎句并成一句（并句句数 −1、"
+        "字数基本不变，不丢信息）；② 删重复信息与语气填充（「哎哟」「行行行」这类碎句）；"
+        "③ 保留推进主线的关键句。并/删后仍须落在 "
+        f"{b['min_lines']}–{b['max_lines']} 句、{b['min_chars']}–{b['max_chars']} 字，"
+        f"且每 30 秒不超过 {b['rounds_per_30s']} 轮",
+        line_count=int(line_count),
+        char_count=int(char_count),
+        min_lines=int(b["min_lines"]),
+        max_lines=int(b["max_lines"]),
+        min_chars=int(b["min_chars"]),
+        max_chars=int(b["max_chars"]),
+        over_lines=over_lines,
+        over_chars=over_chars,
+    )
+
+
 def dialogue_totals(shots) -> tuple[int, int]:
     """整集台词（句数, 字数）：句数 = 所有 line 条数，字数 = 去空白后的字符数。"""
     line_count = 0
@@ -373,6 +403,8 @@ SILENT_SCENE_RATIO = 0.4
 #: 120 秒 6–7 场；场数只影响剧本层场块数量，镜头仍按现有规则生成（一场合并成长镜）。
 SCENE_SECONDS_PER_SCENE = 18.0
 MIN_SCENES = 4
+#: W373：场次配额（句数分布）只在 60 秒及以上的产品口径生效；更短的测试/极短集只观测。
+SCENE_QUOTA_MIN_SECONDS = 60
 
 
 def scene_budget(target_sec: int) -> tuple[int, int, int]:
@@ -394,14 +426,16 @@ def scene_budget(target_sec: int) -> tuple[int, int, int]:
     return base, base - 1, base
 
 
-def scene_line_distribution(shots, target_sec: int | None = None
-                            ) -> tuple[list[tuple[str, int]], list[str]]:
-    """按场聚合台词句数，返回 `[(场号, 句数)...]` 与违规说明（L1 观测用）。
+def scene_distribution(shots, target_sec: int | None = None
+                       ) -> tuple[list[tuple[str, int]], list[str], list[str]]:
+    """按场聚合台词句数，返回 `(分布, 句数分布问题, 场数问题)`。
 
-    规则（与 SCRIPT_PROMPT 一致）：**场数**按集时长参数化（`scene_budget`：90 秒 5 场、
-    60 秒 4 场、120 秒 6–7 场）；**允许 0–2 个无声场（0 句）**（5 场），其余场每场 1–3 句；
-    **相邻两场不得各 ≥3 句**（会挤成 4 轮）。产品明确允许无声场（用动作/反应承载信息），
-    所以 0 句场只在「太多」时才算违规。
+    两组问题**严重度不同**（W373）：
+    - **句数分布问题**（无声场 > 上限 / 某场 >3 句 / 相邻两场各 ≥3 句）会挤成 4–5 轮，
+      是**硬违规（L0）**——W372 第 13/27 集就是这种形状；
+    - **场数不足**只作 L1 观测：W371 把配额改成「每场 1–3 句、≤2 个无声场」后，
+      3 场也能装下 8 句（3+3+2），场数不再是容量的必要条件；硬拦只会把能用的稿子判死，
+      而且场数不在产品口径内（60–180 秒才有场数表）。
     """
     order: list[str] = []
     counts: dict[str, int] = {}
@@ -414,17 +448,19 @@ def scene_line_distribution(shots, target_sec: int | None = None
             counts[scene_no] = 0
         counts[scene_no] += len(_field(shot, "lines", default=[]) or [])
     dist = [(no, counts[no]) for no in order]
-    problems: list[str] = []
+    count_problems: list[str] = []
     if target_sec and dist:
         b = dialogue_floor_budget(target_sec)
         if not (b["scenes_min"] <= len(dist) <= b["scenes_max"]):
             expect = (f"{b['scenes']} 场" if b["scenes_min"] == b["scenes_max"]
                       else f"{b['scenes_min']}–{b['scenes_max']} 场")
-            problems.append(
+            count_problems.append(
                 f"本集只分了 {len(dist)} 场，预算要求 {expect}"
                 f"（每场约 {b['scene_seconds']} 秒）")
-    if len(dist) < 2:
-        return dist, problems
+    problems: list[str] = []
+    # 场次配额是 60–180 秒的产品口径（W369 场数表）；更短的测试/极短集只做观测。
+    if target_sec and int(target_sec) < SCENE_QUOTA_MIN_SECONDS:
+        return dist, problems, count_problems
     silent = [(no, n) for no, n in dist if n == 0]
     max_silent = max(1, int(round(len(dist) * SILENT_SCENE_RATIO)))
     if len(silent) > max_silent:
@@ -442,12 +478,95 @@ def scene_line_distribution(shots, target_sec: int | None = None
             problems.append(
                 f"场{prev_no}/场{cur_no} 相邻各 ≥{SCENE_LINES_MAX} 句，"
                 "两场台词挤在一起会变成 4 轮")
-    return dist, problems
+    return dist, problems, count_problems
+
+
+def scene_line_distribution(shots, target_sec: int | None = None
+                            ) -> tuple[list[tuple[str, int]], list[str]]:
+    """`(分布, 全部问题)` —— 兼容旧调用；严重度拆分见 `scene_distribution`。"""
+    dist, problems, count_problems = scene_distribution(shots, target_sec)
+    return dist, count_problems + problems
+
+
+def scene_quota_plan(dist: list[tuple[str, int]]) -> list[tuple[str, int]] | None:
+    """给出一版**合规**的场次句数分布（场数、句数都不变），用于纠偏文案。
+
+    规则：无声场（0 句）≤ round(场数×0.4)，其余场 1–3 句，相邻两场不得各 ≥3 句。
+    句数不够分到这么多场（且无声场上限装不下）时返回 None——那就得另加句/减场。
+    优先**把挤在一起的那一句挪进原来的无声场**（先填 0 句场，再考虑加句），
+    这样纠偏文案里的「挪到无声场」与建议数字对得上。
+    """
+    if not dist:
+        return None
+    scenes = len(dist)
+    total = sum(n for _no, n in dist)
+    max_silent = max(1, int(round(scenes * SILENT_SCENE_RATIO)))
+    was_silent = [i for i, (_no, n) in enumerate(dist) if n == 0]
+    if total >= scenes:
+        counts = [1] * scenes
+        extra = total - scenes
+        # ① 先填原来的无声场（每个 +1，天然不会造成「相邻各 3」）
+        for i in was_silent:
+            if extra <= 0:
+                break
+            counts[i] = 2
+            extra -= 1
+        # ② 再把偶数位加到 3、奇数位加到 2：相邻位不会同时到 3
+        for i in range(0, scenes, 2):
+            if extra <= 0:
+                break
+            add = min(extra, SCENE_LINES_MAX - counts[i])
+            counts[i] += add
+            extra -= add
+        for i in range(1, scenes, 2):
+            if extra <= 0:
+                break
+            add = min(extra, SCENE_LINES_MAX - 1 - counts[i])
+            counts[i] += add
+            extra -= add
+        if extra > 0:
+            return None
+    else:
+        silent = scenes - total
+        if silent > max_silent:
+            return None
+        counts = [1] * (scenes - silent) + [0] * silent
+    plan = [(dist[i][0], counts[i]) for i in range(scenes)]
+    # 自检：给出的方案必须真的合规，否则不给（宁可不给也不给错的）
+    silent_n = sum(1 for _no, n in plan if n == 0)
+    if silent_n > max_silent:
+        return None
+    if any(n > SCENE_LINES_MAX for _no, n in plan):
+        return None
+    for i in range(1, len(plan)):
+        if plan[i - 1][1] >= SCENE_LINES_MAX and plan[i][1] >= SCENE_LINES_MAX:
+            return None
+    return plan
+
+
+def scene_count_issue(idx: int, dist: list[tuple[str, int]], problems: list[str],
+                      *, target_sec: int | None = None) -> dict:
+    """场数不足（**L1 观测，不拦**）：`scene_budget` 的场数表是提示词口径，
+    W371 的配额改成「每场 1–3 句」后 3 场也能装 8 句，场数不再是容量必要条件。"""
+    text = "、".join(f"场{no}={n}" for no, n in dist)
+    return _issue(
+        f"第{idx}集·场数", "g0_scene_count", "L1",
+        f"各场句数：{text}；问题：{'；'.join(problems)}。"
+        "（场数只影响场间衔接节奏，不拦落库；台词容量由「每场 1–3 句、相邻不各 ≥3」保证）",
+        scene_counts={no: n for no, n in dist},
+        total_lines=sum(n for _no, n in dist),
+        scope="episode",
+    )
 
 
 def scene_quota_issue(idx: int, dist: list[tuple[str, int]], problems: list[str],
                       *, target_sec: int | None = None) -> dict:
-    """W368 P0-2 / W369：场次句数分布观测（**L1，不拦**），便于事后判断「补台词把轮次挤崩」。"""
+    """W368 P0-2 / W369 / W373：场次句数配额——**L0，违规即拦**（原为 L1 观测）。
+
+    W372 现场：第 13/27 集失败形状就是「相邻两场各 2 句 → 30 秒窗口 4–5 轮」，而这条
+    配额只是 L1，模型不遵守也不会被拦。升 L0 的同时，文案必须给**具体重分布方案**
+    （把哪一场的一句挪到哪个无声场），否则模型只会在原地重排。
+    """
     text = "、".join(f"场{no}={n}" for no, n in dist)
     total = sum(n for _no, n in dist)
     scenes_hit = ""
@@ -456,14 +575,25 @@ def scene_quota_issue(idx: int, dist: list[tuple[str, int]], problems: list[str]
         expect = (f"{b['scenes']} 场" if b["scenes_min"] == b["scenes_max"]
                   else f"{b['scenes_min']}–{b['scenes_max']} 场")
         scenes_hit = f"本集 {len(dist)} 场（预算 {expect}）；"
+    plan = scene_quota_plan(dist)
+    plan_text = ""
+    if plan:
+        line = "、".join(f"{n}" for _no, n in plan)
+        plan_text = (
+            f"**建议各场句数改成 {line}**（按场序 {'、'.join(no for no, _n in plan)}）——"
+            "把挤在相邻两场的一句**挪到无声场（0 句场）**，不要新增台词、不要新增场次。")
+    else:
+        plan_text = ("本集场数与句数凑不出合规分布：请**减少场数**或按区间补/删句，"
+                     "再按「每场 1–3 句、相邻不各 3 句」重排。")
     return _issue(
-        f"第{idx}集·场次配额", "g0_scene_quota", "L1",
+        f"第{idx}集·场次配额", "g0_scene_quota", "L0",
         f"各场句数：{text}（合计 {total}）；{scenes_hit}"
         f"规则：允许 0–2 个无声场（0 句），其余场每场 {SCENE_LINES_MIN}–"
         f"{SCENE_LINES_MAX} 句、相邻场不得各 ≥{SCENE_LINES_MAX} 句。"
-        f"问题：{'；'.join(problems)}",
+        f"问题：{'；'.join(problems)}。{plan_text}",
         scene_counts={no: n for no, n in dist},
         total_lines=total,
+        suggested_counts={no: n for no, n in plan} if plan else {},
         scope="episode",
     )
 
@@ -575,13 +705,22 @@ def check_after_llm(result, *, idx: int, target_duration_sec: int,
                 idx=idx, line_count=line_count, char_count=total_chars,
                 target_sec=target,
             ))
+        # W373 P1-3：**整集台词上限**也是硬闸门。此前 208 字以上没有任何 L0 拦
+        # （第 16 集 218 字只有 lint 的宽区间兜着），超上限同样是质量问题。
+        elif line_count > floor["max_lines"] or total_chars > floor["max_chars"]:
+            issues.append(dialogue_ceiling_issue(
+                idx=idx, line_count=line_count, char_count=total_chars,
+                target_sec=target,
+            ))
 
-    # W368 P0-2：场次句数分布（L1 观测，不拦）。补台词最容易把「相邻两场各 2 句」
-    # 挤成 4 轮（第 1 集 33–63 秒 4 轮就是这么来的），所以把分布记下来便于事后判断。
+    # W368 P0-2 / W373：场次句数分布——**句数分布违规是 L0 硬拦**（无声场太多 / 某场 >3 句 /
+    # 相邻两场各 ≥3 句，都会挤成 4–5 轮）；**场数不足只作 L1 观测**（见 scene_distribution）。
     if shots:
-        dist, quota_problems = scene_line_distribution(shots, target)
+        dist, quota_problems, count_problems = scene_distribution(shots, target)
         if dist and quota_problems:
             issues.append(scene_quota_issue(idx, dist, quota_problems, target_sec=target))
+        if dist and count_problems:
+            issues.append(scene_count_issue(idx, dist, count_problems, target_sec=target))
 
     if not persisted:
         return issues

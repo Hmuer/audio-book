@@ -205,11 +205,11 @@ def _script_result_for_fixable():
 
     specs = [
         # push_in 会把 legacy 景别压成「全景」，所以只放在本身就是全景的场
+        # W373：单场最多 3 句（场次配额 L0）——4 轮拆成 3 句 + 1 句（相邻场）
         ("1-1", "全景", "push_in", [11, 11], [[ShotLine(speaker_asset_id=1, text=_L18),
                                                 ShotLine(speaker_asset_id=2, text=_L18),
-                                                ShotLine(speaker_asset_id=1, text=_L18),
-                                                ShotLine(speaker_asset_id=2, text=_L18)], []]),
-        ("1-2", "中景", None, [12, 11], [[], []]),
+                                                ShotLine(speaker_asset_id=1, text=_L18)], []]),
+        ("1-2", "中景", None, [12, 11], [[ShotLine(speaker_asset_id=2, text=_L18)], []]),
         ("1-3", "近景", None, [11, 11], [[ShotLine(speaker_asset_id=1, text=_L18)], []]),
         ("1-4", "特写", None, [12, 11], [[ShotLine(speaker_asset_id=2, text=_L18)], []]),
     ]

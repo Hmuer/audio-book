@@ -266,14 +266,17 @@ def test_quota_message_distinguishes_two_failure_modes():
     assert len([p for p in problems if "相邻各 ≥3 句" in p]) == 1
 
 
-def test_quota_still_l1_and_prompt_updated():
+def test_quota_is_l0_now_and_prompt_updated():
+    """W373：句数分布违规从 L1 升 L0（`g0_scene_quota` 违规即拦）。"""
     rows = _counts_rows([0, 0, 3, 3, 0])
     issues = precheck.check_after_llm(
         SimpleNamespace(shots=rows), idx=1, target_duration_sec=90, view="raw")
     quota = [i for i in issues if i["rule"] == "g0_scene_quota"]
-    assert quota and quota[0]["kind"] == "L1"
-    precheck.raise_for_l0(issues, header="x", where_idx=1, actual_seconds=90,
-                          target_seconds=90)
+    assert quota and quota[0]["kind"] == "L0"
+    assert "建议各场句数改成" in quota[0]["msg"]
+    with pytest.raises(precheck.PrecheckBlocked):
+        precheck.raise_for_l0(issues, header="x", where_idx=1, actual_seconds=90,
+                              target_seconds=90)
     assert "最多 2 个无声场（0 句）" in prompts.SCRIPT_PROMPT
     assert "相邻两场不得各 ≥3 句" in prompts.SCRIPT_PROMPT
     assert "2,1,0,3,1" in prompts.SCRIPT_PROMPT

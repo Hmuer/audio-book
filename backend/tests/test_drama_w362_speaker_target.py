@@ -112,13 +112,29 @@ def test_cross_scene_target_allowed_and_logged(caplog):
     assert any("cross_scene_move" in rec.getMessage() for rec in caplog.records)
 
 
-def test_same_scene_target_preferred_over_cross_scene():
-    """两个可用目标：先出现的是跨场，后面才有同场 → 选同场（keeping 连续性）。"""
+def test_silent_scene_target_preferred_over_same_scene():
+    """W373：无声场（0 句场）优先于同场——同场挪动不改变场次分布，填无声场才能把
+    「相邻两场各 2 句」这类分布拉回合规（配额 L0）。目标镜仍须含说话人（W362 不变）。"""
     rows = [
         _row(1, 20, "1-1", [(1, "一"), (2, "二"), (1, "三"), (2, "四")]),
         _row(2, 15, "1-2", [], assets=(1, 2)),           # 起点 20 < 30，不可用
-        _row(3, 10, "1-2", [], assets=(1, 2)),           # 起点 35，跨场，可用
+        _row(3, 10, "1-2", [], assets=(1, 2)),           # 起点 35，无声场，可用 → 选它
         _row(4, 45, "1-1", [], assets=(1, 2)),           # 起点 45，同场，可用
+    ]
+    out = postprocess.apply(rows, target_sec=90)
+    assert out.unfixable is None
+    move = next(n for n in out.notes if n["kind"] == "rounds_reflowed")
+    assert move["moves"][0]["shots"] == [3]
+    assert move["moves"][0]["silent_scene_fills"] == [{"scene": "1-2", "shot": 3}]
+
+
+def test_same_scene_still_preferred_when_no_silent_scene():
+    """没有无声场可用时仍按 W362 口径：同场优先于跨场。"""
+    rows = [
+        _row(1, 20, "1-1", [(1, "一"), (2, "二"), (1, "三"), (2, "四")]),
+        _row(2, 15, "1-2", [], assets=(1, 2)),           # 起点 20 < 30，不可用
+        _row(3, 10, "1-2", [(1, "五")], assets=(1, 2)),  # 起点 35，跨场，非无声场
+        _row(4, 45, "1-1", [], assets=(1, 2)),           # 起点 45，同场
     ]
     out = postprocess.apply(rows, target_sec=90)
     assert out.unfixable is None

@@ -361,12 +361,16 @@ async def test_persist_script_writes_g0_warnings(_isolate_data_dir, db_session, 
 # W88：precheck L0 → 带纠正提示重试 / 时长容忍兜底
 # ---------------------------------------------------------------------------
 
-def _script_result(total_sec: int):
+def _script_result(total_sec: int, *, lines_per_shot: int = 1):
     from backend.app.services.drama.schemas import (
         SceneBlock, ScriptResult, ShotLine, ShotSpec,
     )
 
-    n_scenes = max(1, (int(total_sec) + 29) // 30)
+    # W373：台词区间（180 秒 = 12–16 句 / 216–416 字）与场次配额（每场 ≤3 句、
+    # 相邻不各 ≥3 句）都要满足，所以固定 6 场 × 2 镜、每场 2 句 = 12 句（216 字）。
+    # 这样「120 秒结果 vs 180 秒目标」的样本只违反时长一条，纠偏文案仍走时长分支。
+    plan = (2, 2, 2, 2, 2, 2) if lines_per_shot else (0, 0, 0, 0, 0, 0)
+    n_scenes = len(plan)
     shots_total = n_scenes * 2
     base = int(total_sec) // shots_total
     remainder = int(total_sec) - base * shots_total
@@ -380,13 +384,14 @@ def _script_result(total_sec: int):
         # W348：场正文写景别、机位按场给，保证合场后的落库值满足多样性闸门
         scenes.append(SceneBlock(scene_no=f"1-{i}", characters=[1], time="日",
                                  content=f"{size}：第{i}场"))
-        for _ in range(2):
+        per_scene = plan[i - 1]
+        for j in range(2):
             dur = base + (1 if k < remainder else 0)
             k += 1
-            # W366：整集台词下限 = 6 句 / 108 字（90 秒等比），夹具给足句数与句长
+            n_lines = per_scene // 2 + (1 if j < per_scene % 2 else 0)
             shots.append(ShotSpec(idx=k, scene_no=f"1-{i}", duration_sec=dur,
                                   scene_desc=f"镜{k}",
-                                  lines=[ShotLine(text="台" * 17 + "。")] * 2,
+                                  lines=[ShotLine(text="台" * 17 + "。")] * n_lines,
                                   camera_move=cam, shot_size=size))
     return ScriptResult(
         idx=1, title="第1集", target_duration_sec=180,
@@ -425,15 +430,20 @@ async def test_precheck_l0_retries_with_correction_prompt(_isolate_data_dir, mon
         recorded.append((drama_id, episode_id, kw.get("reason")))
 
     monkeypatch.setattr(script_mod, "_record_script_retry_usage", _fake_record)
-    llm = _SeqLLM([_script_result(120), _script_result(120), _script_result(180)])
+    # W373：短时长结果会被确定性归一到目标（W361），所以这里用「台词太稀」触发 L0：
+    # 前两次 0 句 → `g0_dialogue_floor`，第三次合规 → 通过。
+    llm = _SeqLLM([
+        _script_result(120, lines_per_shot=0),
+        _script_result(120, lines_per_shot=0),
+        _script_result(180),
+    ])
     result = await script_mod.generate_script(
         llm, _project(), 1, "", episode_id="ep_retry",
     )
     assert sum(s.duration_sec for s in result.shots) == 180
     assert len(llm.prompts) == 3
-    assert "上次仅生成约 4 场/镜" in llm.prompts[1]
-    assert "至少需要 6 场/镜" in llm.prompts[1]
-    assert "上次仅生成约 4 场/镜" in llm.prompts[2]
+    assert "台词下限" in llm.prompts[1] and "12–16 句" in llm.prompts[1]
+    assert "台词下限" in llm.prompts[2]
     # 两次失败调用都记了用量
     assert [r[2] for r in recorded] == ["precheck_l0", "precheck_l0"]
 
@@ -446,11 +456,11 @@ async def test_precheck_l0_fails_after_two_corrections(_isolate_data_dir, monkey
     monkeypatch.setattr(script_mod.settings, "DRAMA_SHOT_SECONDS", 30)
     monkeypatch.setattr(script_mod, "_record_script_retry_usage",
                         lambda *a, **k: asyncio.sleep(0))
-    llm = _SeqLLM([_script_result(120)])
+    llm = _SeqLLM([_script_result(120, lines_per_shot=0)])
     with pytest.raises(RuntimeError) as ei:
         await script_mod.generate_script(llm, _project(), 1, "", episode_id="ep_retry")
     assert len(llm.prompts) == 3
-    assert "120 秒" in str(ei.value) and "剧本生成失败" in str(ei.value)
+    assert "台词下限" in str(ei.value) and "剧本生成失败" in str(ei.value)
 
 
 @pytest.mark.asyncio

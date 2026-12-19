@@ -1217,6 +1217,11 @@ async def _generate_script_once(
                     max_rounds=int(fix.unfixable["max_rounds"]),
                     reason=str(fix.unfixable.get("reason") or ""),
                 ))
+            # W373：把「生成端对**落库视图**的判定」记在结果上——`persist_script`
+            # 落库前会用同一份最终行复判，两边不一致就失败重跑（判过的 = 写进去的）。
+            result._persisted_l0_rules = [
+                str(i.get("rule") or "") for i in issues if i.get("kind") == "L0"
+            ]
             precheck.raise_for_l0(
                 issues,
                 header=f"第{idx}集分镜落库前自检未通过",
@@ -1409,6 +1414,39 @@ def _precheck_correction(
             "（同一处连续问答/抢话会直接判不合格）。\n"
             "优先把观众**必须听见**的信息写成台词（条件、威胁、心事、反转），"
             "动作与反应留给画面；无声镜可以保留，但整集台词总量必须达标。\n"
+            f"具体原因：{blocked}"
+            f"{others}\n"
+        )
+
+    # W373：台词**超上限** / **场次配额**（两者都已升 L0）——必须给可执行的
+    # 「并句/删句」与「把哪一场的一句挪到哪个无声场」方案，否则模型只会在原地重排。
+    # 时长不符与配额同时出现时，让时长分支先说「增/减镜」——它的文案里也会带出配额原因。
+    if (("g0_dialogue_ceiling" in rules or "g0_scene_quota" in rules)
+            and "g0_duration_sum" not in rules):
+        issues = list(getattr(blocked, "issues", None) or [])
+        ceiling = next((i for i in issues if i.get("rule") == "g0_dialogue_ceiling"), None)
+        quota = next((i for i in issues if i.get("rule") == "g0_scene_quota"), None)
+        parts: list[str] = []
+        if ceiling:
+            b = precheck.dialogue_floor_budget(target_sec)
+            parts.append(
+                f"**台词超上限**：{ceiling.get('msg')}\n"
+                "做法：优先**并句**——把同一角色相邻的两句碎句并成一句"
+                "（句数 −1、字数基本不变，不丢信息）；再删重复信息与语气填充"
+                "（「哎哟」「行行行」这类）；保留推进主线的关键句。"
+                f"改完必须落在 {b['min_lines']}–{b['max_lines']} 句 / "
+                f"{b['min_chars']}–{b['max_chars']} 字，且任意连续 30 秒 ≤"
+                f"{b['rounds_per_30s']} 轮。")
+        if quota:
+            parts.append(
+                f"**场次配额**：{quota.get('msg')}\n"
+                "做法：按上面「建议各场句数」重排——**把挤在相邻两场的一句挪到无声场"
+                "（0 句场）**，不要新增台词、不要新增场次；"
+                "每场 1–3 句、相邻两场不得各 ≥3 句。")
+        others = _precheck_issue_lines(blocked) if issues else ""
+        return (
+            "\n\n【上次输出未通过校验，必须修正后重发】\n"
+            + "\n".join(parts) + "\n"
             f"具体原因：{blocked}"
             f"{others}\n"
         )
@@ -1690,6 +1728,66 @@ async def persist_script(
         if episode is None:
             raise ValueError("集不存在")
         await check_budget(s, drama_id)
+        # W373：**先算最终落库行、先判闸门，再动任何库数据**——判过的才写，
+        # 判不过就抛（pipeline 标 failed），绝不把比判定时刻更差的内容写进去。
+        character_rows = (await s.execute(
+            select(DramaAsset).where(
+                DramaAsset.drama_id == drama_id, DramaAsset.kind == "character",
+            )
+        )).scalars().all()
+        char_names = [a.name for a in character_rows]
+        char_ids = {int(a.id) for a in character_rows}
+        # W373 口径统一：与生成端**同一个函数**构造「场→角色 / 场景资产→角色」映射。
+        # `scene_character_maps` 对同一场景资产被多场复用时取**并集**；此前落库端手写
+        # 循环是「后写覆盖」，13-2/13-3/13-4 共用场景资产 18/20 时会丢角色 → 落库端
+        # 认为「后续镜头里没有这个说话人」而拒绝重排，生成端却挪得动（W372 真实根因：
+        # 第 3/13/27 集库里 4–5 轮、复判不过）。
+        scene_chars, scene_chars_by_asset = postprocess.scene_character_maps(result.scenes)
+        # W350：落库行 = 合场/拆段 + 台词确定性修复（与生成端闸门同一函数），
+        # 保证「判过的」就是「写进去的」。
+        rows, line_notes = rows_for_persist(
+            result, character_ids=char_ids, character_names=char_names,
+        )
+        # W361/W373：与生成端闸门同一套确定性修补，且跑到不动点（幂等）。
+        rows = postprocess.apply(
+            rows, target_sec=int(result.target_duration_sec or 0),
+            scene_chars=scene_chars, scene_char_by_asset=scene_chars_by_asset,
+        ).rows
+        # W373：落库前用**最终行**再跑一遍 persisted 视图 L0 闸门——
+        # 「生成端判过」与「写进去的」必须是同一份内容；这里不过就失败重跑，
+        # 不再静默写入（W372 第 3/13/27 集就是这样变成「已就绪但复判不过」的）。
+        # 只在「生成端确实判过落库视图」时复核：直调 persist（测试/导入）没有可比对象。
+        persist_target = int(result.target_duration_sec or 0)
+        persist_idx = int(result.idx or 0)
+        judged_l0 = getattr(result, "_persisted_l0_rules", None)
+        if judged_l0 is None:
+            logger.info(
+                "[drama] 落库前复判跳过：本次结果未经生成端落库视图判定（直调/导入）ep=%s",
+                (episode_id or "")[:8],
+            )
+        else:
+            persist_issues = precheck.check_after_llm(
+                SimpleNamespace(shots=rows), idx=persist_idx,
+                target_duration_sec=persist_target, view="persisted",
+            )
+            persist_l0 = [
+                str(i.get("rule") or "") for i in persist_issues if i.get("kind") == "L0"
+            ]
+            if persist_l0 != list(judged_l0):
+                header = (
+                    f"第{persist_idx}集落库前复判与生成端判定不一致"
+                    f"（生成端 {sorted(judged_l0) or 'PASS'}，"
+                    f"落库行 {sorted(persist_l0) or 'PASS'}）"
+                )
+                if persist_l0:
+                    precheck.raise_for_l0(
+                        persist_issues, header=header, where_idx=persist_idx,
+                        actual_seconds=sum(
+                            int(getattr(x, "duration_sec", 0) or 0) for x in rows),
+                        target_seconds=persist_target,
+                    )
+                # 生成端记了不合格、落库行却合格：同样是「判定与写入不一致」，一律失败。
+                raise precheck.PrecheckBlocked(header, issues=[])
         episode.title = (result.title or "")[:256]
         episode.synopsis = result.synopsis
         episode.prev_summary = result.prev_summary or None
@@ -1728,31 +1826,6 @@ async def persist_script(
 
         await delete_shots_cascade(s, [int(x.id) for x in old])
         await s.flush()
-        scene_chars: dict[str, set[int]] = {}
-        scene_chars_by_asset: dict[int, set[int]] = {}
-        for block in result.scenes:
-            chars = {int(x) for x in (block.characters or [])}
-            if block.scene_no:
-                scene_chars[block.scene_no] = chars
-            if block.scene_asset_id is not None:
-                scene_chars_by_asset[int(block.scene_asset_id)] = chars
-        character_rows = (await s.execute(
-            select(DramaAsset).where(
-                DramaAsset.drama_id == drama_id, DramaAsset.kind == "character",
-            )
-        )).scalars().all()
-        char_names = [a.name for a in character_rows]
-        char_ids = {int(a.id) for a in character_rows}
-        # W350：落库行 = 合场/拆段 + 台词确定性修复（与生成端闸门同一函数），
-        # 保证「判过的」就是「写进去的」。
-        rows, line_notes = rows_for_persist(
-            result, character_ids=char_ids, character_names=char_names,
-        )
-        # W361：与生成端闸门同一套确定性修补（幂等），保证「判过的」就是「写进去的」。
-        rows = postprocess.apply(
-            rows, target_sec=int(result.target_duration_sec or 0),
-            scene_chars=scene_chars, scene_char_by_asset=scene_chars_by_asset,
-        ).rows
         # W304：生成时分镜数快照（每场声明镜数 + 期望镜数 + 版本）随 scenes_json 落盘；
         # 之后对账只读这份快照，不再从当前脚本重算。零迁移：存 JSON 内部字段。
         declared_by_scene: dict[str, int] = {}

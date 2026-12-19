@@ -121,24 +121,38 @@ def test_scene_distribution_compliant_with_silent_scenes():
     assert sum(n for _no, n in dist) == 7
 
 
-def test_scene_quota_is_l1_observation_not_blocking():
+def test_scene_quota_is_l0_and_scene_count_stays_l1():
+    """W373：句数分布违规（无声场太多 / 某场 >3 / 相邻各 ≥3）升 **L0**；
+    场数不足仍是 **L1** 观测（每场 1–3 句后 3 场也装得下 8 句，场数不再是容量必要条件）。"""
     rows = _five_scene_rows([0, 0, 3, 3, 0])
     issues = precheck.check_after_llm(
         SimpleNamespace(shots=rows), idx=1, target_duration_sec=90, view="raw")
     quota = [i for i in issues if i["rule"] == "g0_scene_quota"]
-    assert quota and quota[0]["kind"] == "L1"
+    assert quota and quota[0]["kind"] == "L0"
     assert (quota[0].get("detail") or {}).get("scope") == "episode"
     assert "各场句数" in quota[0]["msg"]
-    # L1 不拦：raise_for_l0 只对 L0 抛
-    precheck.raise_for_l0(issues, header="x", where_idx=1,
-                          actual_seconds=90, target_seconds=90)
+    # 建议的合规分布要写进文案（纠偏必须给具体重分布方案）
+    assert "建议各场句数改成" in quota[0]["msg"]
+    with pytest.raises(precheck.PrecheckBlocked):
+        precheck.raise_for_l0(issues, header="x", where_idx=1,
+                              actual_seconds=90, target_seconds=90)
+
+    # 场数不足只作 L1
+    four = [_shot(i, f"1-{i}", 22, [(1, _text18())] * 2) for i in range(1, 5)]
+    issues4 = precheck.check_after_llm(
+        SimpleNamespace(shots=four), idx=1, target_duration_sec=90, view="raw")
+    count = [i for i in issues4 if i["rule"] == "g0_scene_count"]
+    assert count and count[0]["kind"] == "L1"
+    assert "只分了 4 场" in count[0]["msg"]
+    assert not [i for i in issues4 if i["rule"] == "g0_scene_quota"]
 
 
 @pytest.mark.asyncio
 async def test_persist_writes_episode_level_preflight(
     _isolate_data_dir, db_session,
 ):
-    """集级 L1（场次配额）落进 risk_warn_json["text_preflight"]，且不被 text_lint 覆盖。"""
+    """集级 L1（场数观测 g0_scene_count）落进 risk_warn_json["text_preflight"]，
+    且不被 text_lint 覆盖（不做成「新名+旧名并存」，旧名 W369 已删）。"""
     from backend.app.services.drama.schemas import (
         SceneBlock, ScriptResult, ShotLine, ShotSpec,
     )
@@ -152,19 +166,18 @@ async def test_persist_writes_episode_level_preflight(
     t = _text18()
     scenes = [SceneBlock(scene_no=f"1-{i}", scene_asset_id=0, characters=[1],
                          time="夜", content=f"第{i}场对峙")
-              for i in range(1, 6)]
+              for i in range(1, 5)]
     lines = {
-        1: [],
-        2: [],
-        3: [ShotLine(speaker_asset_id=1, text=t) for _ in range(3)],
-        4: [ShotLine(speaker_asset_id=1, text=t) for _ in range(3)],
-        5: [],
+        1: [ShotLine(speaker_asset_id=1, text=t)],
+        2: [ShotLine(speaker_asset_id=1, text=t)],
+        3: [ShotLine(speaker_asset_id=1, text=t)],
+        4: [ShotLine(speaker_asset_id=1, text=t)],
     }
-    # W371：90 秒 = 5 场、每场 18 秒（2 个 9 秒短镜）；分布 0,0,3,3,0——
-    # 无声场 3 个（上限 2）+ 场1-3/场1-4 相邻各 3 句，两条都违规
-    per_scene = [((9, 9), 0), ((9, 9), 0), ((9, 9), 3), ((9, 9), 3), ((9, 9), 0)]
-    sizes = ("全景", "中景", "近景", "特写", "全景")
-    cams = ("static", "push_in", "static", "pull_out", "static")
+    # W373：90 秒预算要 5 场，这里只分 4 场 → `g0_scene_count`（L1 观测，不拦），
+    # 句数分布 1,1,1,1 合规（不触发 L0 配额）
+    per_scene = [((11, 11), 1), ((11, 11), 1), ((11, 11), 1), ((12, 11), 1)]
+    sizes = ("全景", "中景", "近景", "特写")
+    cams = ("static", "push_in", "static", "pull_out")
     shots, k = [], 0
     for i, (durs, _n) in enumerate(per_scene, 1):
         for j, dur in enumerate(durs):
@@ -182,7 +195,7 @@ async def test_persist_writes_episode_level_preflight(
         ep = await s.get(DramaEpisode, "dw368qe1")
         risk = json.loads(ep.risk_warn_json or "{}")
     pre = risk.get("text_preflight") or []
-    assert any(i["rule"] == "g0_scene_quota" for i in pre), risk
+    assert any(i["rule"] == "g0_scene_count" for i in pre), risk
     assert "text_lint" in risk  # lint_after_persist 也写了，且没把 text_preflight 抹掉
 
 
