@@ -23,6 +23,7 @@ from ...db.session import get_session_factory
 from . import facts as facts_mod
 from pydantic import BaseModel
 
+from . import postprocess
 from . import precheck
 from . import text_lint
 from . import model_capabilities as cap_mod
@@ -1091,10 +1092,19 @@ async def _generate_script_once(
             # L1 留到 persist_script 落库
             actual_total = sum(int(s.duration_sec or 0) for s in result.shots)
             try:
-                precheck.raise_for_l0(
-                    precheck.check_after_llm(
+                # W361：时长/轮次/每镜字数由「落库行后处理 + 落库闸门」负责，
+                # 早闸只留结构类问题（枚举、漏台词告警），避免模型 122 秒/4 轮
+                # 在可被确定性修好前就被判死。
+                early_issues = [
+                    i for i in precheck.check_after_llm(
                         result, idx=idx, target_duration_sec=target_sec,
-                    ),
+                    )
+                    if i.get("rule") not in (
+                        "g0_duration_sum", "g0_dialogue_rounds", "g0_line_chars",
+                    )
+                ]
+                precheck.raise_for_l0(
+                    early_issues,
                     header=f"第{idx}集剧本自检未通过",
                     where_idx=idx, actual_seconds=actual_total,
                     target_seconds=target_sec,
@@ -1157,11 +1167,30 @@ async def _generate_script_once(
                 result, character_ids=char_ids,
                 character_names=[a.name for a in characters],
             )
+            # W361：先做确定性修补（时长归一 / 轮次重排 / 机位兜底），再跑闸门；
+            # 修好就不问模型，修不动才把问题交回纠偏。
+            scene_chars_gen, scene_chars_by_asset_gen = postprocess.scene_character_maps(
+                result.scenes)
+            fix = postprocess.apply(
+                persisted_rows, target_sec=target_sec,
+                scene_chars=scene_chars_gen,
+                scene_char_by_asset=scene_chars_by_asset_gen,
+            )
+            issues = precheck.check_after_llm(
+                SimpleNamespace(shots=fix.rows), idx=idx,
+                target_duration_sec=target_sec, view="persisted",
+            )
+            if fix.unfixable:
+                issues.append(precheck.dialogue_budget_issue(
+                    idx=idx,
+                    line_count=int(fix.unfixable["line_count"]),
+                    target_sec=target_sec,
+                    max_lines=int(fix.unfixable["max_lines"]),
+                    max_rounds=int(fix.unfixable["max_rounds"]),
+                    reason=str(fix.unfixable.get("reason") or ""),
+                ))
             precheck.raise_for_l0(
-                precheck.check_after_llm(
-                    SimpleNamespace(shots=persisted_rows), idx=idx,
-                    target_duration_sec=target_sec, view="persisted",
-                ),
+                issues,
                 header=f"第{idx}集分镜落库前自检未通过",
                 where_idx=idx, actual_seconds=actual_total,
                 target_seconds=target_sec,
@@ -1276,6 +1305,24 @@ def _precheck_correction(
     shot_seconds = max(1, int(shot_seconds))
     rules = {str(i.get("rule") or "") for i in (getattr(blocked, "issues", None) or [])}
     detail = _precheck_issue_lines(blocked)
+
+    # W361：台词总量超出可修范围 —— 必须让模型删句（写死数字与删句优先级）。
+    if "g0_dialogue_budget_unfixable" in rules:
+        budget = next(
+            (i for i in (getattr(blocked, "issues", None) or [])
+             if i.get("rule") == "g0_dialogue_budget_unfixable"),
+            None,
+        )
+        others = _precheck_issue_lines(blocked) if budget else ""
+        return (
+            "\n\n【上次输出未通过校验，必须修正后重发】\n"
+            f"{budget.get('msg') if budget else blocked}\n"
+            "做法：**删句**，不是挪场、不是拆镜、不是加镜。优先顺序："
+            "① 删重复信息与语气填充（「哎哟」「行行行」这类碎句）；"
+            "② 删与钩子无关的旁枝；③ 保留推进主线的关键句。\n"
+            f"具体原因：{blocked}"
+            f"{others}\n"
+        )
 
     # 只有「明确带规则清单、且不含时长项」才走风格分支；规则缺失（调用方自行构造的
     # PrecheckBlocked）时退回按时长分叉，避免把「超长」误说成「已达标」。
@@ -1614,6 +1661,11 @@ async def persist_script(
         rows, line_notes = rows_for_persist(
             result, character_ids=char_ids, character_names=char_names,
         )
+        # W361：与生成端闸门同一套确定性修补（幂等），保证「判过的」就是「写进去的」。
+        rows = postprocess.apply(
+            rows, target_sec=int(result.target_duration_sec or 0),
+            scene_chars=scene_chars, scene_char_by_asset=scene_chars_by_asset,
+        ).rows
         # W304：生成时分镜数快照（每场声明镜数 + 期望镜数 + 版本）随 scenes_json 落盘；
         # 之后对账只读这份快照，不再从当前脚本重算。零迁移：存 JSON 内部字段。
         declared_by_scene: dict[str, int] = {}

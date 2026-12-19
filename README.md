@@ -1160,6 +1160,18 @@ NOVEL_TTS_HOME="${NOVEL_TTS_HOME:-$HOME/.novel-tts}" \
   `_stage_is_paid_rerun`（= 前端 `stageIsPaidRerun`：失败集重跑，或集状态到达序号 > 阶段序号；
   项目级阶段与 compose 除外）时强制 `reason_code + reason`，**首跑不再需要理由**；
   带理由的提交照旧写授权行，首跑不写。
+- **确定性后处理：先修，修不动才问模型（W361/W362）**：`services/drama/postprocess.py`
+  在**落库行构造之后、闸门之前**插入确定性修补，生成端闸门与 `persist_script` 写库共用、
+  幂等（已合规输入零变更）：① **时长归一**——总时长偏离目标 ±5% 时按比例均摊到各镜
+  （镜数不变、单镜夹在 1–`DRAMA_SCENE_MAX_SECONDS`，122 秒→90 秒）；② **轮次重排**——
+  把最坏 30 秒窗口「第 4 轮起」的整段台词**只挪时间轴位置**（文本/说话人/镜数/单镜时长
+  不变），逐次重判；③ **机位兜底**（收窄）——仅全 static 且存在 ≥8 秒镜头时把中间那一镜改
+  `pull_out`；④ 修不动返回 `unfixable_dialogue_budget`（带句数、上限、最佳轮次与 `reason`），
+  **台词逐字零改动**，由纠偏要求模型删句（优先删碎句/语气填充→旁枝→保留主线）。
+  W362 硬约束：重排目标镜**必须含该台词的说话人**（`asset_ids` ∪ 场次声明角色 ∪ staging
+  参与者，与 `speaker_binding_warnings` 同口径），同场优先、跨场但含说话人允许并记
+  `cross_scene_move`；没有任何含说话人的目标 → `reason=no_target_shot_for_speaker`，
+  窗口后已无镜头 → `reason=no_target_shot_after_window`，一律不硬挪、不临时给目标镜加角色。
 - **全季文本：单集失败不终止整季（W343）**：`season_text` 里**集级**（script/shots）失败只把该集标为
   `status=failed` + `error`（游标记 `failed_episodes`），其余集继续生成；整季任务置 `blocked`
   （`SeasonTextPartial`，可续跑）。非集级（outline/卷纲/集纲）失败仍整季 `failed`，预算耗尽仍暂停。

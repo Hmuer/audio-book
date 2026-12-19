@@ -201,6 +201,26 @@ def _camera_move(shot) -> str:
     return str(_field(shot, "camera_move", "cameraMove", default="static") or "static").strip()
 
 
+def dialogue_events(shots) -> tuple[list[tuple[float, float, int, int, int]], float]:
+    """W361：把镜行摊成时间轴事件 `(start, end, speaker, shot_idx1based)` + 总秒数。
+
+    每条台词占本镜时长均分（与 W347 度量口径一致）；W359/W361 的确定性后处理
+    与轮次闸门共用这一份时间轴，避免两套口径。
+    """
+    events: list[tuple[float, float, int, int, int]] = []
+    t = 0.0
+    for i, shot in enumerate(shots, 1):
+        duration = max(1.0, float(_field(shot, "duration_sec", default=5) or 5))
+        lines = list(_field(shot, "lines", default=[]) or [])
+        if lines:
+            span = duration / len(lines)
+            for j, line in enumerate(lines):
+                speaker = int(_field(line, "speaker_asset_id", "speaker", default=0) or 0)
+                events.append((t + j * span, t + (j + 1) * span, speaker, i, j))
+        t += duration
+    return events, t
+
+
 def _dialogue_windows(shots, *, window: float = 30.0,
                       step: float = 1.0) -> list[tuple[int, float, list[int]]]:
     """W348：按**滑动的 30 秒窗口**统计对白轮次（W346 的按场摊派是错的）。
@@ -212,18 +232,7 @@ def _dialogue_windows(shots, *, window: float = 30.0,
     时间轴：每条台词占本镜时长均分（与 W347 度量口径一致），speaker 变更算一轮；
     返回所有超限窗口 `(轮次, 窗口起点秒, 涉及的镜号列表)`，按轮次降序。
     """
-    events: list[tuple[float, float, int, int]] = []
-    t = 0.0
-    for i, shot in enumerate(shots, 1):
-        duration = max(1.0, float(_field(shot, "duration_sec", default=5) or 5))
-        lines = list(_field(shot, "lines", default=[]) or [])
-        if lines:
-            span = duration / len(lines)
-            for j, line in enumerate(lines):
-                speaker = int(_field(line, "speaker_asset_id", "speaker", default=0) or 0)
-                events.append((t + j * span, t + (j + 1) * span, speaker, i))
-        t += duration
-    total = t
+    events, total = dialogue_events(shots)
     if not events:
         return []
     over: list[tuple[int, float, list[int]]] = []
@@ -233,7 +242,7 @@ def _dialogue_windows(shots, *, window: float = 30.0,
         rounds = 0
         prev_speaker: int | None = None
         involved: list[int] = []
-        for start, end, speaker, shot_no in events:
+        for start, end, speaker, shot_no, _line_idx in events:
             if end <= win_start or start >= win_end:
                 continue
             if speaker != prev_speaker:
@@ -246,6 +255,30 @@ def _dialogue_windows(shots, *, window: float = 30.0,
         win_start += step
     over.sort(key=lambda x: (-x[0], x[1]))
     return over
+
+
+def dialogue_budget_issue(*, idx: int, line_count: int, target_sec: int,
+                          max_lines: int, max_rounds: int,
+                          reason: str = "") -> dict:
+    """W361：台词总量超出「每 30 秒 ≤3 轮」的可修范围（重排后仍超）时的问题项。
+
+    文案写死数字与删句优先级：**必须回模型删句**，不允许后处理替用户改内容。
+    W362：`reason=no_target_shot_for_speaker` 时补一句「后续镜头里没有该角色出场」，
+    说明为什么这条不能靠挪镜头修——避免模型以为只是「挪场」就能过。
+    """
+    msg = (
+        f"本集 {line_count} 句台词，目标 {target_sec} 秒的上限是 {max_lines} 句"
+        f"（每 30 秒 ≤3 轮）；确定性重排后 30 秒窗口仍有 {max_rounds} 轮 > 3，"
+        "**挪场救不了，必须删句**：先删重复信息与语气填充（「哎哟」「行行行」这类碎句），"
+        "再删与钩子无关的旁枝，保留推进主线的关键句"
+    )
+    if reason == "no_target_shot_for_speaker":
+        msg += (
+            "；这些台词的角色在后续镜头里**没有出场**，把台词挪过去会变成"
+            "「看到别人的脸、听到这个人的声音」，所以不能靠挪镜头修："
+            "请删句，或把该角色真正写进后面的镜头（不要新增无关角色）"
+        )
+    return _issue(f"第{idx}集·对白预算", "g0_dialogue_budget_unfixable", "L0", msg)
 
 
 def _shot_labels(shots, value_of, *, limit: int = 8) -> str:
@@ -279,8 +312,7 @@ def check_after_llm(result, *, idx: int, target_duration_sec: int,
     persisted = view == "persisted"
 
     total = sum(int(getattr(s, "duration_sec", 0) or 0) for s in shots)
-    if (not persisted and target > 0
-            and abs(total - target) / float(target) > DURATION_SUM_TOLERANCE):
+    if target > 0 and abs(total - target) / float(target) > DURATION_SUM_TOLERANCE:
         issues.append(_issue(
             f"第{idx}集·镜合计", "g0_duration_sum", "L0",
             f"各镜时长合计 {total} 秒，与目标 {target} 秒偏差超过 ±5%"

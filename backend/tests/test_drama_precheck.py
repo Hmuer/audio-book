@@ -451,12 +451,10 @@ async def test_precheck_l0_fails_after_two_corrections(_isolate_data_dir, monkey
 
 
 @pytest.mark.asyncio
-async def test_duration_shortfall_beyond_5pct_fails_without_fallback(
+async def test_duration_shortfall_is_normalized_by_postfix(
     _isolate_data_dir, db_session, monkeypatch,
 ):
-    """W350：取消 10%–15%「按实际落库」兜底；缺口 11.1% 必须失败（不再存超标内容）。"""
-    from sqlalchemy import select
-
+    """W350 取消「按实际落库」兜底；W361 改为确定性时长归一到目标（仍不写真实缺口）。"""
     from backend.app.db.models import DramaEpisode, DramaProject
     from backend.app.services.drama import script as script_mod
 
@@ -475,20 +473,25 @@ async def test_duration_shortfall_beyond_5pct_fails_without_fallback(
 
     short = _script_result(160)  # 16 个镜 × 10 秒 ≈ 11.1% 缺口
     llm = _SeqLLM([short])
-    with pytest.raises(RuntimeError) as ei:
-        await script_mod.generate_script(
-            llm, project, 1, "", episode_id=ep_id, owner_user_id=1,
-        )
-    assert len(llm.prompts) == 3  # 2 次纠偏后仍不合格 → 失败，没有兜底落库
-    assert "160 秒" in str(ei.value) and "171" in str(ei.value)
+    result = await script_mod.generate_script(
+        llm, project, 1, "", episode_id=ep_id, owner_user_id=1,
+    )
+    # W361：生成返回的仍是 LLM 原始结果（160 秒），归一发生在落库行；
+    # 落库后应恰好等于目标，且无需纠偏重试。
+    assert len(llm.prompts) == 1
 
-    # 没有写入：集内容未被改成 160 秒，也没有 _duration_adjusted 留痕
+    await script_mod.persist_script(pid, 1, ep_id, result)
     db_session.expire_all()
     ep = await db_session.get(DramaEpisode, ep_id)
-    assert not (ep.script_json or "").strip()
-    assert (await db_session.execute(
-        select(DramaProject).where(DramaProject.id == pid)
-    )).scalars().one().duration_target_sec == 180
+    payload = json.loads(ep.script_json or "{}")
+    assert payload["target_duration_sec"] == 180
+    assert "_duration_adjusted" not in payload  # 没有「按实际落库」的兜底留痕
+    from backend.app.db.models import DramaShot
+    from sqlalchemy import select as _select
+    shot_rows = (await db_session.execute(
+        _select(DramaShot).where(DramaShot.episode_id == ep_id)
+    )).scalars().all()
+    assert sum(int(x.duration_sec) for x in shot_rows) == 180
 
 
 def test_scene_dup_ignores_split_parts_of_same_scene():

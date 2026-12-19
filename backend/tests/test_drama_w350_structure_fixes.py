@@ -210,10 +210,10 @@ async def test_generate_once_blocks_ep29_like_after_repair(monkeypatch):
         logline="", audience="", duration_target_sec=90,
     )
     llm = _OneShotLLM(_ep29_like())
-    # 2 次纠偏重试都返回同一份不合格结果 → 失败（闸门在修复之后生效）
-    with pytest.raises(RuntimeError) as ei:
-        await script._generate_script_once(
-            llm, project, 1, "", characters=[], allow_director=False,
-        )
-    assert len(llm.prompts) == 3
-    assert "对白 4 轮" in str(ei.value) and "窗口" in str(ei.value)
+    # W361：拆分后的 4 轮窗口现在由确定性后处理「把尾巴挪到后面镜头」修好，
+    # 不再回到纠偏（证明「先修，修不好才问模型」）。
+    result = await script._generate_script_once(
+        llm, project, 1, "", characters=[], allow_director=False,
+    )
+    assert result is not None
+    assert len(llm.prompts) == 1
