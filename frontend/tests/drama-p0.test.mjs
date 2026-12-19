@@ -79,6 +79,8 @@ function overviewRow(ep) {
     id: String(e.id || ''), idx: Number(e.idx) || 0,
     episodeNumber: Number.isFinite(num) && num > 0 ? num : (Number(e.idx) || 0),
     title: pickStr(e.title),
+    status: pickStr(e.status),
+    failed: String(e.status || '') === 'failed',
     textState, mediaState, currentStage,
     textLabel: labelOf(TEXT_STATE_LABEL, textState),
     mediaLabel: labelOf(MEDIA_STATE_LABEL, mediaState),

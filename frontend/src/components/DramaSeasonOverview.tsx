@@ -57,7 +57,8 @@ export default function DramaSeasonOverview({ episodes }: { episodes: DramaEpiso
 
   /** 游标条：取第一条有游标的集 */
   const cursorRow = useMemo(() => rows.find(r => r.cursor), [rows]);
-  const failed = useMemo(() => rows.filter(r => r.failure), [rows]);
+  // W353：失败集优先按集自身 status=failed 判定；failure 只在任务级失败时才有
+  const failed = useMemo(() => rows.filter(r => r.failed || r.failure), [rows]);
   const pending = useMemo(() => rows.filter(r => r.pendingContract).length, [rows]);
 
   if (rows.length === 0) {
@@ -161,7 +162,17 @@ export default function DramaSeasonOverview({ episodes }: { episodes: DramaEpiso
                   : UNKNOWN_LABEL;
                 return (
                   <tr key={r.id || r.idx} className="border-b border-ink-300/40" style={{ height: 47 }}>
-                    <td className="px-3 py-2 text-ink-500 tabular-nums whitespace-nowrap">第 {r.episodeNumber} 集</td>
+                    <td className="px-3 py-2 text-ink-500 tabular-nums whitespace-nowrap">
+                      <span className="inline-flex items-center gap-1.5">
+                        {/* W353：失败集必须有明确状态点，不能只在失败原因列里找 */}
+                        {r.failed && (
+                          <span className="badge-dot shrink-0" data-episode-failed-dot
+                            style={{ background: 'rgb(var(--status-error-fg))' }}
+                            title="本集状态：已失败" />
+                        )}
+                        第 {r.episodeNumber} 集
+                      </span>
+                    </td>
                     <td className="px-3 py-2 text-ink-700 max-w-[240px] truncate" title={r.title}>{r.title || '—'}</td>
                     <td className="px-3 py-2"><StateCell raw={r.textState} label={r.textLabel} /></td>
                     <td className="px-3 py-2"><StateCell raw={r.mediaState} label={r.mediaLabel} /></td>
@@ -169,6 +180,12 @@ export default function DramaSeasonOverview({ episodes }: { episodes: DramaEpiso
                     <td className="px-3 py-2 min-w-0">
                       {failureText ? (
                         <span className="block truncate" style={{ color: 'rgb(var(--status-error-fg))' }} title={failureText}>{failureText}</span>
+                      ) : r.failed ? (
+                        <span className="inline-flex items-center gap-1.5" data-episode-failed
+                          style={{ color: 'rgb(var(--status-error-fg))' }}>
+                          <span className="badge-dot shrink-0" style={{ background: 'rgb(var(--status-error-fg))' }} />
+                          已失败
+                        </span>
                       ) : r.progressLabel ? (
                         <span className="text-ink-500" title="该集自身的状态">{r.progressLabel}</span>
                       ) : (

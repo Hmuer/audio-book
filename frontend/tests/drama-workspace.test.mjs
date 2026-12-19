@@ -71,6 +71,7 @@ function matchEpisodeFilter(ep, filter) {
   return filmed;
 }
 function episodeProgressMeta(ep) {
+  if (String(ep?.status || '') === 'failed') return { label: '已失败', tone: 'bad' };
   if (isFilmed(ep)) return { label: '已成片', tone: 'ok' };
   if (isTextReady(ep)) return { label: '已出本', tone: 'cold' };
   return { label: '待出本', tone: 'muted' };

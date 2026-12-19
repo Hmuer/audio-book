@@ -106,11 +106,17 @@ const STAGE_PREV_STATUS = {
   outline: 'draft', script: 'draft', assets: 'scripted', shots: 'assets_ready',
   tts: 'shots_ready', video: 'voiced', compose: 'voiced',
 };
-function canRunStage(stage, ep, hasOutline = true) {
+// W353：失败集可恢复的阶段（与后端 failed→script 对齐）
+const FAILED_RERUN_STAGES = ['script'];
+function canRunStage(stage, ep, hasOutline = true, failedStage = null) {
   if (stage === 'outline') return true;
   if (!hasOutline) return false;
   if (!ep) return false;
   const st = String(ep.status || '');
+  if (st === 'failed') {
+    const retry = String(failedStage || '');
+    return retry ? retry === stage : FAILED_RERUN_STAGES.includes(stage);
+  }
   if (stage === 'video') return st === 'voiced';
   if (stage === 'compose') return st === 'voiced' || st === 'video_ready';
   return st === STAGE_PREV_STATUS[stage];

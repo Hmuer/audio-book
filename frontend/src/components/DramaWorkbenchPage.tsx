@@ -36,6 +36,7 @@ import {
   stageReachedIndex, taskStatusMeta, toneChipStyle, videoStatusMeta,
   isProjectStage, assetKindLabel, roleTypeLabel, sourceLabel, isFieldLocked, stageActionLabel,
   episodeDisplayTitle, episodeProgressMeta, overviewProgressLabel,
+  STAGE_REQUIRES_LABEL, episodeFailureView, type EpisodeFailureView,
   GLOBAL_TABS, EPISODE_TABS, WORKSPACES, buildWorkbenchHash, resolvePromptView,
   takeCreationResult, type CreationSummary,
   type GlobalTabKey, type EpisodeTabKey, type WorkspaceKey,
@@ -996,6 +997,9 @@ export default function DramaWorkbenchPage({ id, vol, ep, stage, globalTab }: {
   const shots = epDetail?.shots || [];
   const epScenes: DramaScene[] = (epDetail?.scenes_json || []) as DramaScene[];
   const scriptMeta = epDetail?.script_json || null;
+  const hasScriptMeta = !!scriptMeta && Object.keys(scriptMeta).length > 0;
+  // W353：集失败原因统一走人话解析；同屏「上次失败：…」与下方红条共用同一份解析结果
+  const epFailure: EpisodeFailureView | null = episodeFailureView(epDetail?.error);
   const assets = project.assets || [];
   const characters = assets.filter(a => a.kind === 'character');
   const scenes = assets.filter(a => a.kind === 'scene');
@@ -1007,24 +1011,42 @@ export default function DramaWorkbenchPage({ id, vol, ep, stage, globalTab }: {
   const ratio = shotsReadyRatio(shots);
   const activeTask = project.queue || [];
   const epStatus = String(currentEp?.status || '');
+  // W353：failed 集到底败在哪个阶段。优先看本集最近一条 failed 任务（与后端
+  // `_episode_failure_stage` 同源）；批量文本失败不带 episode_id，退回错误原文判断剧本。
+  const failedStage: DramaStage | null = (() => {
+    if (epStatus !== 'failed') return null;
+    const own = (tasks || [])
+      .filter(t => t.episode_id === epId && t.status === 'failed')
+      .sort((a, b) => String(b.created_at || '').localeCompare(String(a.created_at || '')))[0];
+    const st = String(own?.stage || '');
+    if (STEPS.some(s => s.stage === st)) return st as DramaStage;
+    if (/剧本|script|PrecheckBlocked|ValidationError/i.test(String(epDetail?.error || ''))) return 'script';
+    return null;
+  })();
   const canComposeFull = epStatus === 'video_ready' || epStatus === 'composed' || epStatus === 'exported';
   const epPosition = sortedEpisodes.findIndex(e => e.id === (currentEp?.id || epId));
   const canPrev = epPosition > 0;
   const canNext = epPosition >= 0 && epPosition < sortedEpisodes.length - 1;
 
   // W316：该阶段已有产物、又提交一次 = 整集重跑（花钱）→ 先问理由。
+  // W353：失败集重跑失败阶段同样是重新调用付费模型（后端 submit_stage 一律要求理由），
+  // 所以也走同一个授权弹窗，不能无理由裸提交（否则会 422 AUTH_REASON_REQUIRED）。
   // compose 是免费 ffmpeg，不在此列。
   const stageIsPaidRerun = (stage: DramaStage): boolean => {
     if (isProjectStage(stage) || stage === 'compose' || !currentEp) return false;
+    if (epStatus === 'failed') return true;
     const i = STEPS.findIndex(s => s.stage === stage);
     return i >= 0 && stageReachedIndex(epStatus, true) > i;
   };
   const runStageWithAuth = (stage: DramaStage, opts?: { force?: boolean }) => {
     if (!stageIsPaidRerun(stage)) { void submitStage(stage, opts); return; }
+    const failedRetry = epStatus === 'failed';
     askAuth({
       action: 'manual_rerun_episode',
       title: `重跑本集「${stageLabel(stage)}」？`,
-      consequence: '该阶段已有产物，重跑会重新调用付费模型并产生费用；已完成的镜可能跳过。',
+      consequence: failedRetry
+        ? `本集上次「${stageLabel(stage)}」失败。重跑会重新调用付费模型并产生费用；成功后集状态会从「失败」恢复。`
+        : '该阶段已有产物，重跑会重新调用付费模型并产生费用；已完成的镜可能跳过。',
       confirmText: '重跑',
       run: payload => submitStage(stage, { ...opts, auth: payload }),
     });
@@ -1042,27 +1064,66 @@ export default function DramaWorkbenchPage({ id, vol, ep, stage, globalTab }: {
     if (!currentEp) return { ok: false, why: '请先创建一集' };
     if (anyRunning) return { ok: false, why: '已有任务在运行' };
     if (budgetOut) return { ok: false, why: '预算已用尽，请先调整预算并解除熔断' };
-    if (!hasOutline) return { ok: false, why: '请先生成「大纲设定」，才能生成每集剧本' };
+    if (!hasOutline) return { ok: false, why: '请先生成「大纲设定」，才能生成每集产物' };
+
+    const stLabel = episodeStatusMeta(epStatus).label;
+    const failed = epStatus === 'failed';
+    const stageIdx = STEPS.findIndex(x => x.stage === stage);
+    // 失败阶段本身可重跑（W352 后端口径）；其它阶段要求先重跑它
+    const isFailedOwnStage = failed && failedStage === stage;
+    const failedStageReason = failed && failedStage && failedStage !== stage
+      ? `本集是「${stageLabel(failedStage)}」阶段失败，请先重跑「${stageLabel(failedStage)}」`
+      : '';
+    /** 非剧本阶段重跑时后端要求剧本内容仍在，避免空跑 */
+    const needsScriptFirst = (): { ok: boolean; why?: string } | null =>
+      hasScriptMeta ? null : { ok: false, why: '本集还没有剧本内容，需先重跑「剧本」' };
+
+    // W353：失败集放行「失败阶段本身」重跑；不能再用笼统的前置提示糊住
+    if (stage === 'script') {
+      if (canRunStage('script', currentEp, hasOutline, failedStage)) return { ok: true };
+      if (failedStageReason) return { ok: false, why: failedStageReason };
+      return { ok: false, why: `本集剧本已生成（${stLabel}），无需重跑` };
+    }
     if (stage === 'video') {
       if (!videoActive) return { ok: false, why: '未配置视频模型' };
-      if (epStatus !== 'voiced') return { ok: false, why: '需先完成配音' };
-      return { ok: true };
+      if (isFailedOwnStage) return needsScriptFirst() || { ok: true };
+      if (epStatus === 'voiced') return { ok: true };
+      if (epStatus === 'video_ready' || epStatus === 'composed' || epStatus === 'exported') {
+        return { ok: false, why: `本集已出片（${stLabel}），重跑视频会重新计费` };
+      }
+      return {
+        ok: false,
+        why: failedStageReason || (failed
+          ? '需先完成「配音」：本集上次生成失败，请先重新生成本集剧本'
+          : '需先完成「配音」'),
+      };
     }
     if (stage === 'compose') {
       // 界面只保留完整版：未激活视频模型或本集未推进到视频就绪时不可提交，
       // 否则移动端吸底按钮会在无视频时提交 compose（后端兜底出图文版），形成间接入口
       if (!videoActive) return { ok: false, why: '未配置视频模型' };
+      if (isFailedOwnStage) return needsScriptFirst() || { ok: true };
       if (!canComposeFull) return { ok: false, why: '需先完成视频阶段' };
       return { ok: true };
     }
     if ((stage === 'assets' || stage === 'shots') && !imageActive) {
       return { ok: false, why: '请先在设置激活图片模型' };
     }
-    if (!canRunStage(stage, currentEp)) {
-      const need = stage === 'assets' ? '剧本' : stage === 'shots' ? '设定' : stage === 'tts' ? '分镜图' : '—';
-      return { ok: false, why: need === '—' ? '前置阶段未完成' : `需先完成「${need}」` };
+    if (isFailedOwnStage) return needsScriptFirst() || { ok: true };
+    if (canRunStage(stage, currentEp, hasOutline, failedStage)) return { ok: true };
+
+    // 已经越过该阶段：说清「本集推进到哪了」，别再退回笼统的前置提示
+    if (stageIdx >= 0 && stageReachedIndex(epStatus, true) > stageIdx) {
+      return { ok: false, why: `本集已推进到「${stLabel}」，${stageLabel(stage)}已完成，无需重跑` };
     }
-    return { ok: true };
+    // 还没到该阶段：说清缺的是哪个前置阶段（失败集指向剧本修复）
+    const need = STAGE_REQUIRES_LABEL[stage] || '前置阶段';
+    return {
+      ok: false,
+      why: failedStageReason || (failed
+        ? `需先完成「${need}」：本集上次生成失败，请先重新生成本集剧本`
+        : `需先完成「${need}」`),
+    };
   };
 
   /* ---------------- 各 Tab 内容 ---------------- */
@@ -1157,7 +1218,18 @@ export default function DramaWorkbenchPage({ id, vol, ep, stage, globalTab }: {
           </div>
           {(() => {
             const has = epScenes.length > 0 || !!(scriptMeta && Object.keys(scriptMeta).length > 0);
-            return <StageButton stage="script" label={singleGenAction(has, '本集剧本').label} />;
+            return (
+              <div className="flex flex-col items-end gap-1 shrink-0 max-w-[320px]">
+                <StageButton stage="script" label={singleGenAction(has, '本集剧本').label} />
+                {/* W353：失败集按钮可点，旁边直接给「上次失败」的可读原因 */}
+                {epStatus === 'failed' && epFailure && (
+                  <span className="text-[10.5px] text-right truncate max-w-full" data-last-failure
+                    style={{ color: 'rgb(var(--status-error-fg))' }} title={epFailure.summary}>
+                    上次失败：{epFailure.summary}
+                  </span>
+                )}
+              </div>
+            );
           })()}
         </div>
         {!hasOutline && (
@@ -1178,7 +1250,7 @@ export default function DramaWorkbenchPage({ id, vol, ep, stage, globalTab }: {
             <span className="text-ink-600">前情摘要：</span>{epDetail.prev_summary}
           </div>
         )}
-        {epDetail?.error && <ErrorLine text={epDetail.error} />}
+        {epFailure && <EpisodeFailureNotice view={epFailure} />}
         {epScenes.length === 0 && shots.length === 0 && (
           <div className="py-8 text-center text-[12.5px] text-ink-500">还没有分场与分镜，点击右上「生成本集剧本」</div>
         )}
@@ -3108,6 +3180,25 @@ function WarnLine({ text }: { text: string }) {
     <div className="mt-2 rounded-lg px-3 py-2 text-[11.5px]"
       style={{ background: 'rgba(var(--status-warn-bg),0.08)', border: '1px solid rgba(var(--status-warn-bg),0.3)', color: 'rgb(var(--status-warn-fg))' }}>
       {text}
+    </div>
+  );
+}
+
+/**
+ * W353：集失败原因。第一行是能看懂的人话，机器原文收进「查看技术细节」（默认收起）。
+ * 用户不需要知道 PrecheckBlocked 是什么；需要核对细节时再展开原文。
+ */
+function EpisodeFailureNotice({ view }: { view: EpisodeFailureView }) {
+  return (
+    <div className="rounded-lg px-3 py-2 text-[11.5px] break-words" data-failure-notice
+      style={{ background: 'rgba(var(--status-error-bg),0.08)', border: '1px solid rgba(var(--status-error-bg),0.3)', color: 'rgb(var(--status-error-fg))' }}>
+      <div className="font-medium leading-6">{view.summary}</div>
+      <details className="mt-1" data-failure-details>
+        <summary className="cursor-pointer select-none text-[10.5px] text-ink-500">查看技术细节</summary>
+        <div className="mt-1 text-[10.5px] leading-5 text-ink-500 whitespace-pre-wrap" data-failure-raw>
+          {view.detail}
+        </div>
+      </details>
     </div>
   );
 }

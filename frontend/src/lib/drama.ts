@@ -226,6 +226,25 @@ const STAGE_PREV_STATUS: Record<DramaStage, string> = {
 };
 
 /**
+ * W353：集级 `failed` 是「可恢复失败态」。
+ * W352 后端口径：只放行**失败的那个阶段**本身，其它阶段要求先重跑失败阶段；
+ * 找不到失败阶段记录时（批量文本失败不带 episode_id）退回「重跑剧本」。
+ * 这里只做兜底默认值，真实失败阶段由页面从任务记录 / 错误原文解析后传入。
+ */
+export const FAILED_RERUN_STAGES: DramaStage[] = ['script'];
+
+/** 阶段前置的「缺什么」（给禁用按钮的 tooltip 用，不能再说笼统的「前置阶段未完成」） */
+export const STAGE_REQUIRES_LABEL: Record<DramaStage, string> = {
+  outline: '',
+  script: '大纲设定',
+  assets: '剧本',
+  shots: '角色场景设定',
+  tts: '分镜图',
+  video: '配音',
+  compose: '视频',
+};
+
+/**
  * 阶段前置条件（与后端 _check_stage_dep 对齐）：
  * outline 为项目级（不依赖集）；script 需已有 outline 且集为 draft；
  * assets←scripted；shots←assets_ready；tts←shots_ready；
@@ -235,11 +254,17 @@ export function canRunStage(
   stage: DramaStage,
   ep: { status?: string | null } | null | undefined,
   hasOutline = true,
+  failedStage?: DramaStage | string | null,
 ): boolean {
   if (stage === 'outline') return true; // 项目级：是否需 force 由 UI/后端闸门判断
   if (!hasOutline) return false;        // 未生成大纲：script 及其后全部不可执行
   if (!ep) return false;
   const st = String(ep.status || '');
+  // W353：失败集只放行失败阶段本身；判定不到失败阶段时按后端兜底「重跑剧本」
+  if (st === 'failed') {
+    const retry = String(failedStage || '');
+    return retry ? retry === stage : FAILED_RERUN_STAGES.includes(stage);
+  }
   if (stage === 'video') return st === 'voiced';
   if (stage === 'compose') return st === 'voiced' || st === 'video_ready';
   return st === STAGE_PREV_STATUS[stage];
@@ -488,9 +513,100 @@ export function matchEpisodeFilter(ep: EpisodeBriefLike | null | undefined, filt
 
 /** 集列表项的进度语义（抽屉行右侧的小标签） */
 export function episodeProgressMeta(ep: EpisodeBriefLike | null | undefined): { label: string; tone: Tone } {
+  // W353：失败必须排在「已出本 / 已成片」之前。真实数据里第 13 集 status=failed 但
+  // text_status 仍是 scripted，先判文本就绪会把它显示成「已出本」，看不出失败。
+  if (String(ep?.status || '') === 'failed') return { label: '已失败', tone: 'bad' };
   if (isFilmed(ep)) return { label: '已成片', tone: 'ok' };
   if (isTextReady(ep)) return { label: '已出本', tone: 'cold' };
   return { label: '待出本', tone: 'muted' };
+}
+
+/* ============================ W353 · 失败原因人话化 ============================ */
+
+export interface EpisodeFailureView {
+  /** 一句话人话（第一行给用户看） */
+  summary: string;
+  /** 技术原文（界面折叠，默认收起） */
+  detail: string;
+  kind: 'script_precheck' | 'script' | 'other';
+}
+
+/** 后端 error 的机器前缀：RuntimeError / 剧本生成失败 / PrecheckBlocked / 第N集剧本自检未通过 */
+const FAILURE_PREFIXES: RegExp[] = [
+  /^RuntimeError:\s*/,
+  /^剧本生成失败[：:]\s*/,
+  /^PrecheckBlocked:\s*/,
+  /^第\s*\d+\s*集剧本自检未通过[：:]\s*/,
+];
+
+function stripFailurePrefixes(raw: string): string {
+  let out = raw.trim();
+  for (let i = 0; i < 8; i++) {
+    const before = out;
+    for (const re of FAILURE_PREFIXES) out = out.replace(re, '');
+    if (out === before) break;
+  }
+  return out.trim();
+}
+
+/**
+ * W353：把集 `error` 翻成一句人话，原文单独留给「查看技术细节」。
+ * 例：
+ *   `RuntimeError: 剧本生成失败：PrecheckBlocked: 第23集剧本自检未通过：第23集·镜合计：
+ *    各镜时长合计 122 秒，与目标 90 秒偏差超过 ±5%（必须落在 85.5–94.5 秒）`
+ *   →「本集剧本自检没通过：镜头总时长 122 秒，超出 90±5%（85.5–94.5 秒）」
+ * 认不出的规则不丢内容：去掉机器前缀后原样带上，技术原文仍可展开核对。
+ */
+export function episodeFailureView(raw?: string | null): EpisodeFailureView | null {
+  const detail = String(raw ?? '').trim();
+  if (!detail) return null;
+  const body = stripFailurePrefixes(detail);
+  const isPrecheck = /PrecheckBlocked|剧本自检未通过/.test(detail);
+
+  // 规则 1：镜合计时长与目标偏差（真实数据第 23 集 122 秒 / ±5%；
+  // 历史批次里也有 100 秒 / 10% 的写法，百分比不能写死成 5）
+  const dur = body.match(
+    /各镜时长合计\s*([\d.]+)\s*秒[，,]\s*与目标\s*([\d.]+)\s*秒偏差超过\s*±?([\d.]+)%(?:[（(]\s*必须落在\s*([\d.]+)\s*[–—\-~]\s*([\d.]+)\s*秒[）)])?/,
+  );
+  if (dur) {
+    const target = Number(dur[2]);
+    const pct = Number(dur[3]);
+    const num = (v: number) => String(v.toFixed(1)).replace(/\.0$/, '');
+    const lo = dur[4] ? dur[4] : num(target * (1 - pct / 100));
+    const hi = dur[5] ? dur[5] : num(target * (1 + pct / 100));
+    return {
+      kind: 'script_precheck',
+      summary: `本集剧本自检没通过：镜头总时长 ${dur[1]} 秒，超出 ${dur[2]}±${dur[3]}%（${lo}–${hi} 秒）`,
+      detail,
+    };
+  }
+
+  // 规则 2：30 秒窗口内对白轮次超限（真实数据第 7 / 13 集）
+  // 「第 37–67 秒，涉及镜4、镜5…」拆成「窗口 + 涉及镜号」，别写成「涉及镜7内对白」
+  const dlgWin = body.match(
+    /本窗口（第\s*([\d.]+)\s*[–—\-~]\s*([\d.]+)\s*秒[，,]\s*涉及([^）]+)）内对白\s*(\d+)\s*轮[，,]\s*超过上限\s*(\d+)\s*轮[（(]超出\s*(\d+)\s*轮[）)][；;]\s*全集共\s*(\d+)\s*个\s*30\s*秒窗口超限/,
+  );
+  if (dlgWin) {
+    return {
+      kind: 'script_precheck',
+      summary: `本集剧本自检没通过：第 ${dlgWin[1]}–${dlgWin[2]} 秒窗口内对白 ${dlgWin[4]} 轮（涉及${dlgWin[3].trim()}），超过上限 ${dlgWin[5]} 轮（超出 ${dlgWin[6]} 轮），全集共 ${dlgWin[7]} 个窗口超限。建议拆场不拆镜：把超出的对话分到下一场，镜数与单镜时长不变`,
+      detail,
+    };
+  }
+  const dlg = body.match(
+    /本窗口（([^）]+)）内对白\s*(\d+)\s*轮[，,]\s*超过上限\s*(\d+)\s*轮[（(]超出\s*(\d+)\s*轮[）)][；;]\s*全集共\s*(\d+)\s*个\s*30\s*秒窗口超限/,
+  );
+  if (dlg) {
+    return {
+      kind: 'script_precheck',
+      summary: `本集剧本自检没通过：${dlg[1]}，对白 ${dlg[2]} 轮，超过上限 ${dlg[3]} 轮（超出 ${dlg[4]} 轮），全集共 ${dlg[5]} 个窗口超限。建议拆场不拆镜：把超出的对话分到下一场，镜数与单镜时长不变`,
+      detail,
+    };
+  }
+
+  if (isPrecheck) return { kind: 'script_precheck', summary: `本集剧本自检没通过：${body}`, detail };
+  if (/剧本/.test(detail)) return { kind: 'script', summary: `本集剧本生成失败：${body}`, detail };
+  return { kind: 'other', summary: `本集生成失败：${body}`, detail };
 }
 
 /* ============================ 双语 prompt 三段（阶段 1 骨架） ============================ */
@@ -888,6 +1004,10 @@ export interface OverviewRow {
   /** 集序号（第 N 集）；缺失时回退 idx */
   episodeNumber: number;
   title: string;
+  /** 集自身状态（draft / scripted / … / failed）；只读，用于失败状态点 */
+  status: string;
+  /** W353：集状态 failed。失败原因可能来自任务级 failure，也可能只在集自身 error 上 */
+  failed: boolean;
   /** 原始枚举值（组件据此上色）；缺失为空串 */
   textState: string;
   mediaState: string;
@@ -933,6 +1053,8 @@ export function overviewRow(ep: Record<string, any> | null | undefined): Overvie
     idx: Number(e.idx) || 0,
     episodeNumber: Number.isFinite(num) && num > 0 ? num : (Number(e.idx) || 0),
     title: pickStr(e.title),
+    status: pickStr(e.status),
+    failed: String(e.status || '') === 'failed',
     textState,
     mediaState,
     currentStage,

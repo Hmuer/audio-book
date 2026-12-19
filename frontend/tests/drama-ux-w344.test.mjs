@@ -117,7 +117,8 @@ test('W344-5：非失败集该列显示自己的状态（已生成 / 未生成 /
   strictEqual(overviewProgressLabel('degraded', 'partial'), '待重生成');
   strictEqual(overviewProgressLabel('running', 'assets_running'), '', '进行中不算三种状态，留空');
   const ov = read(OVERVIEW);
-  const seg = ov.slice(ov.indexOf('failureText ? ('), ov.indexOf('failureText ? (') + 500);
+  // W353 在 failureText 与 progressLabel 之间插入了「已失败」分支，窗口放宽到 1000
+  const seg = ov.slice(ov.indexOf('failureText ? ('), ov.indexOf('failureText ? (') + 1000);
   ok(/r\.progressLabel \?/.test(seg), '非失败集显示自己的进度');
   ok(/失败原因 \/ 状态/.test(ov), '表头写明含义');
 });
