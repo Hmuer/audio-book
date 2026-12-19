@@ -91,7 +91,7 @@ OUTLINE_PROMPT = """你是资深网文/漫剧主编与设定师。请为下面�
 
 主角设定（如有，请并入人物小传）：
 {protagonist}
-{source_block}
+{source_block}{used_names_block}
 输出 JSON 结构（不要输出任何其它文字/注释/markdown）：
 {{
   "outline": {{
@@ -159,6 +159,7 @@ def render_outline_prompt(
     *, title: str, logline: str, audience: str, genre_major: str, genre_minor: str,
     theme: str, hook: str, style: str, episodes_target: int, duration_target_sec: int,
     creation_mode: str, protagonist: str, source_block: str,
+    used_names_block: str = "",
 ) -> str:
     return OUTLINE_PROMPT.format(
         title=title or "",
@@ -178,6 +179,30 @@ def render_outline_prompt(
         ),
         protagonist=protagonist or "（未提供）",
         source_block=source_block or "",
+        used_names_block=used_names_block or "",
+    )
+
+
+#: W375：库内已用名清单（生成侧注入；禁止重名）
+def render_used_names_block(names: list[str]) -> str:
+    """把「已用名清单」渲染成提示词块；清单为空返回空串（不加噪音）。"""
+    items = []
+    seen: set[str] = set()
+    for n in names or []:
+        text = str(n or "").strip()
+        if not text or text in seen:
+            continue
+        seen.add(text)
+        items.append(text)
+    if not items:
+        return ""
+    return (
+        "\n**库内已用名清单（禁止重名，硬约束）**："
+        + "、".join(items)
+        + "\n新生成的角色名 / 场景名 / 道具名 / 组织宗派名 / 功法称号名，"
+        "**一律不得与上面任何一个完全相同**（归一化后去空白标点比较）；"
+        "也不要只差一个字或加「小/老/的」凑近似名（如「林晚」→「林小晚」），要换一套字。"
+        "重名会被出图前的专名查重闸门判为撞名并拦住出图。\n"
     )
 
 

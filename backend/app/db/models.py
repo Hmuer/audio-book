@@ -1589,3 +1589,38 @@ class DramaShotCandidate(Base):
     selected_by_user_id: Mapped[int | None] = mapped_column(
         Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True
     )
+
+
+class DramaProperCheck(Base):
+    """W375：漫剧专名查重检查记录（**append-only**：只 INSERT，不 UPDATE/DELETE）。
+
+    每次检查追加一行（本地查重 scope=local / 检索查重 scope=search），
+    最新一条 = `ORDER BY id DESC`。结构化命中写在 `hits_json` / `warnings_json`
+    （每条带 `proper_collision: true` / `collision_kind` / `matched_title`），
+    **不塞进 `error` 字符串**；`error` 只放检索失败/候选不足等原因。
+    """
+
+    __tablename__ = "drama_proper_check"
+    __table_args__ = (
+        Index("ix_drama_proper_check_drama", "drama_id", "id"),
+        Index("ix_drama_proper_check_hash", "drama_id", "names_hash"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    drama_id: Mapped[str] = mapped_column(String(64))
+    scope: Mapped[str] = mapped_column(String(16), default="search")  # local | search
+    status: Mapped[str] = mapped_column(String(16), default="passed")
+    # passed | review | blocked | unknown
+    risk_level: Mapped[str] = mapped_column(String(8), default="low")
+    # low | medium | high | unknown
+    proper_collision: Mapped[bool] = mapped_column(Boolean, default=False)
+    names_hash: Mapped[str] = mapped_column(String(64), default="")
+    checked_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
+    names_json: Mapped[str] = mapped_column(Text, default="[]")
+    queries_json: Mapped[str] = mapped_column(Text, default="[]")
+    hits_json: Mapped[str] = mapped_column(Text, default="[]")
+    warnings_json: Mapped[str] = mapped_column(Text, default="[]")
+    model: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    prompt_version: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    latency_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    error: Mapped[str | None] = mapped_column(Text, nullable=True)

@@ -20,6 +20,7 @@ from . import compose as compose_mod
 from . import facts as facts_mod
 from . import outline as outline_mod
 from . import postcheck
+from . import proper_collision
 from . import script as script_mod
 from . import volumes as volumes_mod
 from . import risk as risk_mod
@@ -135,10 +136,29 @@ async def run_stage(
     if stage == "outline":
         await _progress(task_id, stage, {"step": "llm"})
         llm = get_llm()
-        result = await outline_mod.generate_outline(llm, project)
+        # W375：生成侧注入「库内已用名清单」禁止跨作品重名（零成本、只读）
+        used_names: list[str] = []
+        try:
+            async with get_session_factory()() as s:
+                used_names = await proper_collision.used_names_for_prompt(s, drama_id)
+        except Exception as e:  # noqa: BLE001 - 清单读取失败不阻断大纲生成
+            logger.warning("[drama] 已用名清单读取失败（跳过注入）: %s: %s",
+                           type(e).__name__, e)
+        result = await outline_mod.generate_outline(
+            llm, project, used_names=used_names)
         counts = await outline_mod.persist_outline(
             drama_id, owner_user_id, project, result,
         )
+        # W375：落库后立刻做一次本地专名查重（零成本，append-only 记录 + warning）
+        try:
+            async with get_session_factory()() as s:
+                proj = await s.get(DramaProject, drama_id)
+                if proj is not None:
+                    await proper_collision.run_local_check(s, proj)
+                await s.commit()
+        except Exception as e:  # noqa: BLE001 - 本地查重失败不阻断
+            logger.warning("[drama] 大纲后本地专名查重失败（跳过）: %s: %s",
+                           type(e).__name__, e)
         await _progress(task_id, stage, {"done": counts})
 
     elif stage == "volumes":
@@ -185,6 +205,8 @@ async def run_stage(
             raise
 
     elif stage == "assets":
+        # W375：出图前专名查重闸门（本地 + 检索）；blocked/unknown 在这里拦住，不花出图钱
+        await proper_collision.ensure_proper_gate(drama_id, stage="assets")
         await _progress(task_id, stage, {"step": "images"})
         res = await assets_mod.generate_episode_assets(
             drama_id, owner_user_id, episode_id, project,
@@ -192,6 +214,8 @@ async def run_stage(
         await _progress(task_id, stage, res)
 
     elif stage == "shots":
+        # W375：出图前专名查重闸门（名称未变时复用 24h 内的结论，不重复发检索）
+        await proper_collision.ensure_proper_gate(drama_id, stage="shots")
         await _progress(task_id, stage, {"step": "images"})
         res = await shots_mod.generate_episode_shots(drama_id, owner_user_id, episode_id, project)
         await _progress(task_id, stage, res)

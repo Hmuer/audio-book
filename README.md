@@ -1051,7 +1051,8 @@ NOVEL_TTS_HOME="${NOVEL_TTS_HOME:-$HOME/.novel-tts}" \
   若同阶段任务仍在 `queued/running` 则返回 409，不重复排队。服务启动时自动修复
   「task 为 queued/running 但没有 queued 队列项」的孤儿任务（补齐队列项并 warning），避免静默卡死。
 - **数据表**：`drama_projects` 扩展列 + `drama_episodes / drama_assets / drama_shots /
-  drama_generation_task / drama_queue_items / drama_usage`；W66 新增 `drama_volumes /
+  drama_generation_task / drama_queue_items / drama_usage`（W375 新增 append-only
+  `drama_proper_check`：专名查重记录，只 INSERT）；W66 新增 `drama_volumes /
   drama_facts / drama_fact_usage` 与 `drama_episodes` 的 `volume_id/logline/outline_json/
   continuity_state_json/text_status`；旧库启动自动补列/补索引，并按卷容量回填旧集的卷归属。
 - **项目冻结（W246）**：`drama_projects.frozen_at` / `frozen_reason`（null=未冻结，启动时幂等 ALTER 补列）。
@@ -1237,6 +1238,27 @@ NOVEL_TTS_HOME="${NOVEL_TTS_HOME:-$HOME/.novel-tts}" \
 - **台词上限闸门（W373）**：新增 **L0 `g0_dialogue_ceiling`**——句数 >8 或整集字数 >208（按集时长等比）
   即拦。此前超过上限只有 lint 的宽区间（0.72–3.22 字/秒）兜着（第 16 集 218 字没有任何闸门拦）。
   纠偏指向「**先并句**（同一角色相邻碎句并成一句：句数 −1、字数基本不变）再删重复信息」。
+- **出图前专名查重闸门（W375）**：此前只有作品标题有同名硬信号，角色名/场景名/道具名/
+  组织宗派名/功法称号名跨作品全无查重。两层（确定性、文本阶段、不碰媒体）：
+  ① **本地查重（零成本）**：本项目 outline/assets 的专名与**库内其它项目**（assets 名 +
+  outline 抽出的组织/功法/称号名）与 **`inspiration_items`** 的文本做归一化比对
+  （归一化复用 `title_collision` 的 `title_key`：去空白标点/书名号/括号注记）；完全同名 → **warning**
+  （`warnings`，不拦）；并在 **outline 生成提示词**注入「**库内已用名清单**（禁止重名）」。
+  ② **检索查重（复用 originality 的 magpie 搜索通道）**：把**每个** distinctive 专名打成一条精确
+  查询（如 `“林晚” 小说 角色`、`“沈氏集团” 公司`，实测多名字打包会丢召回），候选标题/摘要做
+  **逐字引用校验**（quote 必须逐字出现在候选里，防编造）。判定表：单人名命中 → **review/medium**；
+  虚构专名命中 → **review/medium**；**同一作品 ≥2 个专名命中 → blocked/high**；检索失败/候选不足 →
+  **unknown**（不放行、不误判成撞名）。**泛词/泛称不算专名**（便利店、办公室、旧城区天台、
+  对折黑卡、陈姐、沈父、周助理…不查重、不进已用名清单）；**2 字人名是弱信号**：命中要求后接虚词/
+  标点或标点隔开（「林晚晴」不算「林晚」），且全是 2 字人名时不升级 blocked。
+  结构化输出写进**追加式**记录表 `drama_proper_check`（create_all；只 INSERT，无 UPDATE/DELETE；
+  最新一条 = `ORDER BY id DESC`）：每条命中/告警带 `proper_collision: true` / `collision_kind`
+  （`exact`）/ `matched_title`；**不把命中塞进 `error`**（`error` 只放检索失败/候选不足原因）。
+  **出图前入口**：`pipeline.run_stage` 的 `assets`（定妆图）与 `shots`（分镜图）阶段开头、第一次付费出图
+  之前调用 `proper_collision.ensure_proper_gate`；名称未变且 24h 内有结论（非 unknown）→ 复用不发检索；
+  `settings.DRAMA_PROPER_GATE_MODE`：`off`（不跑）/`warn`（记录不拦）/`block`（**默认**：blocked 与
+  unknown 抛 `ProperNameCollisionError` 拦住出图，review 只告警放行）。只读查看：
+  `GET /api/drama/projects/{id}/proper-check`（最新 local/search 记录 + 合成结论）。
 - **lint 码改名（W369）**：原「时长不符」码改为 **`dialogue_dense`**（语义已变成「太密」，
   旧名误导），**不做双码并存**：后端、测试、README 一次性改名，全仓 grep 旧名 **0 处**；
   前端当前没有按 lint code 聚合的地方（已 grep 确认）。历史 `risk_warn_json.text_lint`

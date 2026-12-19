@@ -754,6 +754,22 @@ async def get_project(drama_id: str, user: User = Depends(get_current_user)):
         return pub
 
 
+@router.get("/projects/{drama_id}/proper-check")
+async def get_proper_check(drama_id: str, user: User = Depends(get_current_user)):
+    """W375：专名查重记录（只读；append-only 表，最新在 search/local 字段里）。
+
+    出图前闸门（assets / shots 阶段）写的就是这份记录：
+    `status ∈ passed|review|blocked|unknown`、`hits`（检索命中）、`warnings`（本地重名）、
+    每条命中带 `proper_collision` / `collision_kind` / `matched_title`（不解析 error）。
+    """
+    factory = get_session_factory()
+    async with factory() as s:
+        await _get_checked(s, drama_id, user)
+        from ..services.drama import proper_collision as proper_mod
+
+        return await proper_mod.proper_gate_view(s, drama_id)
+
+
 @router.get("/projects/{drama_id}/volumes")
 async def list_volumes(drama_id: str, user: User = Depends(get_current_user)):
     """卷进度：{items:[{seq,title,summary,status,episode_count,text_ready_count,

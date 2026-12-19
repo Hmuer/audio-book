@@ -42,7 +42,8 @@ def creation_mode_of(project: DramaProject) -> str:
     return "adaptation" if (project.script_source_text or "").strip() else "original"
 
 
-def build_outline_prompt(project: DramaProject) -> str:
+def build_outline_prompt(project: DramaProject, *,
+                         used_names: list[str] | None = None) -> str:
     protagonist = jload(project.protagonist_json, {})
     if isinstance(protagonist, dict) and protagonist:
         protagonist_text = json.dumps(protagonist, ensure_ascii=False)[:2000]
@@ -52,6 +53,10 @@ def build_outline_prompt(project: DramaProject) -> str:
     if (project.script_source_text or "").strip():
         source = (project.script_source_text or "")[:20000]
         source_block = f"\n原著文本（节选，改编依据，用户提供，不得改写事实）：\n{source}\n"
+    # W375：生成侧注入「已用名清单」禁止与库内其它作品重名
+    from .prompts import render_used_names_block
+
+    used_names_block = render_used_names_block(list(used_names or []))
     return render_outline_prompt(
         title=project.title or "",
         logline=project.logline or "",
@@ -66,6 +71,7 @@ def build_outline_prompt(project: DramaProject) -> str:
         creation_mode=creation_mode_of(project),
         protagonist=protagonist_text,
         source_block=source_block,
+        used_names_block=used_names_block,
     )
 
 
@@ -119,9 +125,13 @@ def _field_level_correction(err, *, hard: bool, result=None) -> str:
     return head + "\n" + "\n".join(issues) + tail
 
 
-async def generate_outline(llm, project: DramaProject) -> OutlineResult:
-    """LLM 生成四层设定；校验失败自动重试 2 次（2s/8s）。"""
-    prompt = build_outline_prompt(project)
+async def generate_outline(llm, project: DramaProject, *,
+                           used_names: list[str] | None = None) -> OutlineResult:
+    """LLM 生成四层设定；校验失败自动重试 2 次（2s/8s）。
+
+    W375：`used_names` = 库内其它作品的已用专名清单（注入提示词，禁止重名）。
+    """
+    prompt = build_outline_prompt(project, used_names=used_names)
     last: Exception | None = None
     correction = ""
     for attempt in range(len(_RETRY_DELAYS) + 1):

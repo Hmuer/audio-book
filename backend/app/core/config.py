@@ -525,6 +525,9 @@ class Settings(BaseSettings):
     # W229 场景数据闸门（付费出图前）：off=不判 / warn=判并记录 / block=L0 阻断。
     # 灰度默认 off；打开由项目负责人另行报批，不要在这里改默认值。
     DRAMA_SCENE_GATE_MODE: str = "off"
+    # W375 专名查重闸门（出图前，付费前）：off=不跑 / warn=跑并记录不拦 / block=命中即拦。
+    # 默认 block：出图前拦住与已存在作品撞名的专名（本地查重 warning；检索查重 blocked/unknown 拦截）。
+    DRAMA_PROPER_GATE_MODE: str = "block"
     DRAMA_SCENE_MAX_SECONDS: int = 30  # scene 模式单段视频时长上限（秒），超出按该上限均分
     # W317 文武三轨影子档（record_only）：只分类 + 只记版本，不改镜数/时长/提示词。
     # 唯一轨相关设置项；轨参数只在 backend/app/resources/track_profiles.json。默认关。
