@@ -1173,33 +1173,110 @@ def _stage_422(message: str) -> HTTPException:
         "code": "STAGE_PREREQUISITE_MISSING", "detail": message})
 
 
+#: W352：各阶段正常推进时要求的集状态（前一阶段产物就绪）。
+_STAGE_ALLOWED_STATUS = {
+    "script": ("draft",),
+    "assets": ("scripted",),
+    "shots": ("assets_ready",),
+    "tts": ("shots_ready",),
+    "video": ("voiced",),
+    "compose": ("voiced", "video_ready"),
+}
+#: W352：失败态重跑时把集状态回落到该阶段的前置值（并清空 error）。
+_STAGE_RETRY_TO = {
+    "script": "draft",
+    "assets": "scripted",
+    "shots": "assets_ready",
+    "tts": "shots_ready",
+    "video": "voiced",
+}
+#: W352：阶段中文名（提示文案用，前端不硬编码中文）。
+STAGE_LABELS = {
+    "outline": "大纲", "volumes": "卷纲", "episode_outline": "集纲",
+    "script": "剧本", "assets": "设定图", "shots": "分镜图",
+    "tts": "配音", "video": "分镜视频", "compose": "成片",
+}
+#: W352：失败集里「需要先完成哪个阶段」的提示（每阶段缺什么）。
+_STAGE_MISSING_HINT = {
+    "script": "需要先有项目大纲与设定",
+    "assets": "需要先完成本集剧本",
+    "shots": "需要先完成本集设定图",
+    "tts": "需要先完成本集分镜图",
+    "video": "需要先完成本集配音",
+    "compose": "需要先完成本集配音或分镜视频",
+}
+
+
+async def _episode_failure_stage(session, ep: DramaEpisode) -> str | None:
+    """W352：判断 failed 集是哪个阶段失败的（决定允许重跑哪一段）。
+
+    优先看该集最近一条 failed 的生成任务；没有任务记录时退回 `episode.error`：
+    `season_text` 是唯一会把集状态写成 failed 的批量入口，它只跑文本阶段
+    （script / shots 文本校验），所以无任务记录时一律按「重跑剧本」处理。
+    文本层的 `episode_shots_invalid` 也归到 script（重跑剧本会重新做分镜校验）。
+    """
+    row = (await session.execute(
+        select(DramaGenerationTask.stage).where(
+            DramaGenerationTask.drama_id == ep.drama_id,
+            DramaGenerationTask.episode_id == ep.id,
+            DramaGenerationTask.status == "failed",
+        ).order_by(DramaGenerationTask.created_at.desc()).limit(1)
+    )).first()
+    if row and row[0]:
+        return str(row[0])
+    reason = str(ep.error or "").strip()
+    if reason:
+        return "script"
+    return None
+
+
 async def _check_stage_dep(session, project: DramaProject, ep: DramaEpisode, stage: str) -> None:
-    """阶段依赖链校验（§7.4，7 步）：outline → script → assets → shots → tts → video → compose。"""
+    """阶段依赖链校验（§7.4，7 步）：outline → script → assets → shots → tts → video → compose。
+
+    W352：`failed` 是**可重跑**状态，不再是死锁——只有失败阶段本身（或能修复它的
+    上游文本阶段）可以重跑；其它阶段 422 并点名「先重跑哪个阶段」。
+    """
     if stage == "script":
         if not (project.outline_json or "").strip():
-            raise _stage_422("请先生成大纲与设定")
-        if ep.status != "draft":
-            raise _stage_422(f"script 阶段需集状态为 draft，当前为 {ep.status}")
-    elif stage == "assets":
-        if ep.status != "scripted":
-            raise _stage_422(f"assets 阶段需集状态为 scripted，当前为 {ep.status}")
-    elif stage == "shots":
-        if ep.status != "assets_ready":
-            raise _stage_422(f"shots 阶段需集状态为 assets_ready，当前为 {ep.status}")
-    elif stage == "tts":
-        if ep.status != "shots_ready":
-            raise _stage_422(f"tts 阶段需集状态为 shots_ready，当前为 {ep.status}")
-    elif stage == "video":
+            raise _stage_422("请先生成大纲与设定：本项目还没有 outline")
+    if stage == "video":
         pid, _mid, _prov = get_active("video")
         if not pid:
-            raise HTTPException(409, "未配置视频模型")
-        if ep.status != "voiced":
-            raise _stage_422("video 阶段需集状态为 voiced")
-    elif stage == "compose":
-        if ep.status not in ("voiced", "video_ready"):
+            raise HTTPException(409, "未配置视频模型：请先在「设置」里选一个可用的视频模型")
+
+    if ep.status == "failed":
+        retry_stage = await _episode_failure_stage(session, ep)
+        if retry_stage is None:
+            # 无任何失败痕迹：只放行剧本重跑（safe），其它阶段要求先重跑剧本。
+            if stage != "script":
+                raise _stage_422(
+                    f"本集被标记为失败但找不到失败阶段记录，请先重跑剧本，再跑「"
+                    f"{STAGE_LABELS.get(stage, stage)}」"
+                )
+            return
+        if retry_stage != stage:
             raise _stage_422(
-                "compose 阶段需集状态为 voiced（图文版）或 video_ready（完整版）"
+                f"本集是「{STAGE_LABELS.get(retry_stage, retry_stage)}」阶段失败，"
+                f"请先重跑{STAGE_LABELS.get(retry_stage, retry_stage)}；"
+                f"「{STAGE_LABELS.get(stage, stage)}」需要它的产物"
             )
+        # 失败阶段本身可重跑：非剧本阶段仍要求剧本内容存在（避免空跑）
+        if stage != "script" and not (ep.script_json or "").strip():
+            raise _stage_422(
+                f"本集还没有剧本内容，{_STAGE_MISSING_HINT.get(stage, '')}；请先重跑剧本"
+            )
+        return
+
+    allowed = _STAGE_ALLOWED_STATUS.get(stage)
+    if allowed is None:
+        return
+    if ep.status in allowed:
+        return
+    label = STAGE_LABELS.get(stage, stage)
+    raise _stage_422(
+        f"当前集状态为 {ep.status}，不能跑「{label}」：{_STAGE_MISSING_HINT.get(stage, '')}"
+        f"（可跑状态：{'/'.join(allowed)}；失败集请重跑失败阶段）"
+    )
 
 
 @router.post("/projects/{drama_id}/stage/{stage}", status_code=202)
@@ -1217,7 +1294,6 @@ async def submit_stage(
         reason_code=str((body or {}).get("reason_code") or ""),
         reason=str((body or {}).get("reason") or ""),
     )
-
     factory = get_session_factory()
     notice: str | None = None
     async with factory() as s:
@@ -1248,7 +1324,10 @@ async def submit_stage(
                 )
             )).first()
             if running:
-                raise HTTPException(409, "该阶段正在生成中")
+                raise HTTPException(
+                    409,
+                    f"「{STAGE_LABELS.get(stage, stage)}」阶段正在生成中，请稍后再试",
+                )
         else:
             if not episode_id:
                 raise HTTPException(422, "episode_id 必填")
@@ -1265,8 +1344,11 @@ async def submit_stage(
                 )
             )).first()
             if running:
-                raise HTTPException(409, "本集该阶段已有任务在运行")
-
+                raise HTTPException(
+                    409,
+                    f"本集「{STAGE_LABELS.get(stage, stage)}」阶段已有任务在运行，"
+                    "请等它结束后再试",
+                )
     from ..services.drama import authorizations as auth_mod
 
     try:
@@ -1274,6 +1356,17 @@ async def submit_stage(
         auth_mod.normalize_reason(auth_req.reason)
     except auth_mod.AuthorizationInvalid as e:
         raise HTTPException(422, detail={"code": e.code, "detail": str(e)}) from e
+    # W352：失败集允许重跑——理由校验通过后，把状态回落到该阶段前置态并清空 error。
+    # 放在所有 422 校验之后，保证「422 时零写入」（W315 语义）。
+    if episode_id and stage in _STAGE_RETRY_TO:
+        async with factory() as s:
+            ep_row = await s.get(DramaEpisode, episode_id)
+            if ep_row is not None and ep_row.status == "failed":
+                ep_row.status = _STAGE_RETRY_TO[stage]
+                ep_row.error = None
+                await s.commit()
+                notice = (f"本集上次「{STAGE_LABELS.get(stage, stage)}」失败，已重置为 "
+                          f"{_STAGE_RETRY_TO[stage]} 并清空错误，开始重跑")
     res = await drama_queue.submit(
         drama_id, episode_id, stage, user.id,
         authorization={"action": "regenerate_paid", "reason_code": auth_req.reason_code,

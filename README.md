@@ -1143,6 +1143,16 @@ NOVEL_TTS_HOME="${NOVEL_TTS_HOME:-$HOME/.novel-tts}" \
   出现「存下来就超标」；③ 时长口径统一到 **±5%**（90 秒 → 85.5–94.5），删除原先
   10%–15%「按实际落库」的兜底（`allows_duration_fallback` / `_duration_adjusted` 一并移除），
   缺口超 5% 一律失败重试，不再把超标内容写库。
+- **失败集可手动重跑阶段（W352）**：`POST /projects/{id}/stage/{stage}` 不再因为
+  `episode.status=failed` 拒跑——失败集可以重跑**失败的那一阶段**（`season_text`
+  的文本失败统一按「重跑剧本」处理：`script` 与 `shots` 文本校验失败都走 script）。
+  提交时把集状态回落到该阶段前置态并清空 `error`（script→draft、assets→scripted、
+  shots→assets_ready、tts→shots_ready、video→voiced），响应带 `notice` 说明已重置；
+  `422`（含理由校验失败）时**零写入**。非失败态仍按原依赖链校验，错误文案点名缺什么
+  （如「不能跑「设定图」：需要先完成本集剧本（可跑状态：scripted…）」）；运行中任务
+  的 409 也点名阶段。失败态对照：script 批量失败→`failed`；assets/shots/tts/video/
+  compose 失败**本身不改集状态**（停在各自前置态，本来就可重跑），具体失败在
+  资产/分镜行的 `*_status` 与任务 `error` 上。
 - **全季文本：单集失败不终止整季（W343）**：`season_text` 里**集级**（script/shots）失败只把该集标为
   `status=failed` + `error`（游标记 `failed_episodes`），其余集继续生成；整季任务置 `blocked`
   （`SeasonTextPartial`，可续跑）。非集级（outline/卷纲/集纲）失败仍整季 `failed`，预算耗尽仍暂停。

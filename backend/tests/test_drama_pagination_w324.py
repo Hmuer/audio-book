@@ -131,7 +131,9 @@ async def test_stage_prerequisite_has_code_and_keeps_text(_isolate_data_dir, adm
         assert r.status_code == 422
         detail = r.json()["detail"]
         assert detail["code"] == "STAGE_PREREQUISITE_MISSING"
-        assert "script 阶段需集状态为 draft" in detail["detail"]
+        # W352：文案点名状态与可跑状态（不再笼统说“需为 draft”）
+        assert "不能跑「剧本」" in detail["detail"]
+        assert "可跑状态：draft" in detail["detail"]
 
 
 @pytest.mark.asyncio

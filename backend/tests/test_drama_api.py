@@ -157,7 +157,7 @@ async def test_stage_dependency_chain(_isolate_data_dir, admin_token, monkeypatc
             await s.commit()
         r = await c.post(f"/api/drama/projects/{proj['id']}/stage/video", json={"reason_code": "test", "reason": "自动化测试", "episode_id": ep["id"]})
         assert r.status_code == 409
-        assert r.json()["detail"] == "未配置视频模型"
+        assert r.json()["detail"].startswith("未配置视频模型")
 
         # compose 需 voiced（图文版）→ 202
         r = await c.post(f"/api/drama/projects/{proj['id']}/stage/compose", json={"reason_code": "test", "reason": "自动化测试", "episode_id": ep["id"]})
