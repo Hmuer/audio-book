@@ -704,9 +704,10 @@ def build_name_queries(names: list[dict], *, max_queries: int = MAX_QUERIES,
 
 
 async def _default_searcher(queries: list[dict]):
-    """默认检索：复用 originality 的搜索通道（magpie web_search + 标题/摘要补抓）。
+    """默认检索：复用 originality 的搜索通道（W382 起默认本地 SearXNG，
+    候选直接用返回的 title/content；仅缺摘要时才逐 URL 补抓）。
 
-    逐条查询并发跑（同一条通道、同样的 no_tool_call/补抓逻辑），把各自的候选**全部**
+    逐条查询并发跑（同一条通道、同样的失败分类与补抓逻辑），把各自的候选**全部**
     合并回来——`search_candidates` 一次传多条查询会按 `CANDIDATE_LIMIT=10` 轮转截断，
     专名查重要求逐名核对命中，不能丢候选。
     """

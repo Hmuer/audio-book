@@ -27,6 +27,8 @@ from bs4 import BeautifulSoup
 from ...core.config import get_active, list_providers, settings
 from .backoff import classify_status, parse_retry_after
 from .profile import QIDIAN_CATEGORY_TO_GENRE, finalize_signal
+from .searxng import QUERY_CONCURRENCY as SEARX_QUERY_CONCURRENCY
+from .searxng import SearchHit, provider_name, searx_search, url_key
 
 #: 起点分类名集合（用于从「作者 · 分类 · 字数」副标题里区分分类与作者）
 NOVEL_CATEGORIES = tuple(QIDIAN_CATEGORY_TO_GENRE)
@@ -832,34 +834,16 @@ async def _call_web_search(
     return resp.json()
 
 
-async def _fetch_api(
-    client: httpx.AsyncClient, source: dict[str, Any], *, timeout: float,
-    queries: list[str] | None = None,
-) -> tuple[list[Signal], None]:
-    search = _resolve_search_llm()
-    if search is None:
-        # 未配置可用的 magpie LLM：跳过该源（不算失败）
-        logger.info("[inspiration] api 来源跳过：未找到带 base_url/api_key 的激活 LLM（magpie）")
-        return [], None
-    config = _parse_config(source)
-    query = str(config.get("query") or "").strip()
-    # W248 C3：调用方传 query 矩阵优先；其次 config.query；最后跑全部默认词
-    planned = [q.strip() for q in (queries or []) if q and q.strip()]
-    if queries is not None and not planned:
-        # W248 C3：调用方明确分配了空 query 列表 = 本轮矩阵未轮到该源，跳过不搜
-        logger.info("[inspiration] api 来源 %s 本轮未分配 query，跳过", source.get("name"))
-        return [], None
-    if not planned:
-        planned = [query] if query else _default_search_queries()
-    if not planned:
-        return [], None
-    max_results = max(1, int(config.get("max_results") or 20))
-    fetched_at = datetime.now(UTC)
-    source_id = source.get("id")
-    source_name = str(source.get("name") or query or "AI 全网选题搜索")
-    weight = float(source.get("weight") or 1.0)
+async def _magpie_search_urls(
+    client: httpx.AsyncClient, search: dict[str, Any], planned: list[str], *,
+    timeout: float,
+) -> tuple[list[str], dict[str, str]]:
+    """magpie web_search 旧路（`INSPIRATION_SEARCH_PROVIDER=magpie` 才走）。
 
-    # 逐词搜索：单个词失败记日志跳过，继续其它词；合并去重后统一截 max_results
+    逐词搜索、单个词失败记日志跳过；返回合并后的 URL 与命中查询词。
+    全部落空时按 W137/W139 的**旧口径**抛失败（`no_tool_call` / `provider_quota` /
+    `no_sources` 只在这条通道出现）。
+    """
     urls: list[str] = []
     url_query: dict[str, str] = {}
     seen: set[str] = set()
@@ -881,37 +865,138 @@ async def _fetch_api(
                 seen.add(u)
                 urls.append(u)
                 url_query[u] = q
-    if not urls:
-        if failures:
-            first = failures[0]
-            # 保留失败类型（timeout/rate_limit…）与 Retry-After：包成普通
-            # InspirationError 会丢掉它们，退避只能记成 "other"（W137）
-            raise SourceFetchError(
-                f"magpie web_search 全部查询失败: {first}",
-                kind=getattr(first, "kind", "") or _exception_kind(first),
-                status=getattr(first, "status", None),
-                retry_after=getattr(first, "retry_after", None),
-            )
-        # 网关返回 200 但没有可用来源：绝不把「模型正文」或空响应当成功（W139）。
-        # 结构上分两种：一次 web_search_call 都没有 = 工具没执行；有调用但 sources 空 = 没来源。
-        low = gateway_hint.lower()
-        if calls <= 0:
-            quota = any(h.lower() in low for h in _QUOTA_HINTS)
-            kind = "provider_quota" if quota else "no_tool_call"
-            msg = (
-                "magpie 未执行 web_search（网关 HTTP 200 但无 web_search_call，"
-                "模型正文不能当检索结果）"
-            )
-        else:
-            kind = "no_sources"
-            msg = f"magpie web_search 执行 {calls} 次但没有返回任何来源"
-        if gateway_hint:
-            msg += f"；网关侧提示：{gateway_hint}"
-        raise SourceFetchError(msg, kind=kind)
-    urls = urls[:max_results]
-    enriched = await _enrich_urls(client, urls)
+    if urls:
+        return urls, url_query
+    if failures:
+        first = failures[0]
+        # 保留失败类型（timeout/rate_limit…）与 Retry-After：包成普通
+        # InspirationError 会丢掉它们，退避只能记成 "other"（W137）
+        raise SourceFetchError(
+            f"magpie web_search 全部查询失败: {first}",
+            kind=getattr(first, "kind", "") or _exception_kind(first),
+            status=getattr(first, "status", None),
+            retry_after=getattr(first, "retry_after", None),
+        )
+    # 网关返回 200 但没有可用来源：绝不把「模型正文」或空响应当成功（W139）。
+    # 结构上分两种：一次 web_search_call 都没有 = 工具没执行；有调用但 sources 空 = 没来源。
+    low = gateway_hint.lower()
+    if calls <= 0:
+        quota = any(h.lower() in low for h in _QUOTA_HINTS)
+        kind = "provider_quota" if quota else "no_tool_call"
+        msg = (
+            "magpie 未执行 web_search（网关 HTTP 200 但无 web_search_call，"
+            "模型正文不能当检索结果）"
+        )
+    else:
+        kind = "no_sources"
+        msg = f"magpie web_search 执行 {calls} 次但没有返回任何来源"
+    if gateway_hint:
+        msg += f"；网关侧提示：{gateway_hint}"
+    raise SourceFetchError(msg, kind=kind)
+
+
+async def _searx_rows(
+    client: httpx.AsyncClient, planned: list[str], *, max_results: int,
+    timeout: float | None = None,
+) -> list[tuple[str, str, str, str]]:
+    """SearXNG 通道：逐词并发检索 → 轮转合并去重 → `(url, title, excerpt, query)`。
+
+    - 直接用 SearXNG 返回的 `title` / `content`，**不再逐 URL 补抓**（省掉 46–53s 慢尾巴）；
+    - 轮转合并（而不是按词顺序堆叠后截断），避免第一个词把 `max_results` 吃光；
+    - 单查询失败只记日志继续；全部落空时抛 `SourceFetchError`：有失败取**首个**失败
+      的 kind/status/retry_after，没有失败但确实零结果 → `no_results`。
+    """
+    sem = asyncio.Semaphore(SEARX_QUERY_CONCURRENCY)
+    failures: list[InspirationError] = []
+
+    async def _one(q: str) -> list[SearchHit]:
+        async with sem:
+            try:
+                return await searx_search(client, q, limit=max_results, timeout=timeout)
+            except Exception as e:  # noqa: BLE001 —— 单查询失败不能中断其它查询
+                if not isinstance(e, InspirationError):
+                    # 非预期异常也记成来源级失败（kind 走 _exception_kind），不吞成空结果
+                    e = SourceFetchError(
+                        f"SearXNG 检索异常: {type(e).__name__}: {str(e)[:120]}",
+                        kind=_exception_kind(e),
+                    )
+                failures.append(e)
+                logger.warning("[inspiration] SearXNG 检索失败（词 %r）：%s", q[:40], e)
+                return []
+
+    per_query = await asyncio.gather(*(_one(q) for q in planned))
+    rows: list[tuple[str, str, str, str]] = []
+    seen: set[str] = set()
+    for slot in range(max_results):
+        for hits, q in zip(per_query, planned):
+            if slot >= len(hits):
+                continue
+            hit = hits[slot]
+            key = url_key(hit.url)
+            if key in seen:
+                continue
+            seen.add(key)
+            rows.append((hit.url, hit.title, _truncate(hit.snippet), q))
+            if len(rows) >= max_results:
+                return rows
+    if rows:
+        return rows
+    if failures:
+        first = failures[0]
+        raise SourceFetchError(
+            f"SearXNG 全部查询失败: {first}",
+            kind=getattr(first, "kind", "") or _exception_kind(first),
+            status=getattr(first, "status", None),
+            retry_after=getattr(first, "retry_after", None),
+        )
+    raise SourceFetchError("SearXNG 全部查询无结果（上游还没收录这些词）", kind="no_results")
+
+
+async def _fetch_api(
+    client: httpx.AsyncClient, source: dict[str, Any], *, timeout: float,
+    queries: list[str] | None = None,
+) -> tuple[list[Signal], None]:
+    provider = provider_name()
+    search: dict[str, Any] | None = None
+    if provider == "magpie":
+        # 旧路依赖激活 LLM 的 magpie 凭据；searxng 通道不需要（也就不该因此跳过源）
+        search = _resolve_search_llm()
+        if search is None:
+            # 未配置可用的 magpie LLM：跳过该源（不算失败）
+            logger.info("[inspiration] api 来源跳过：未找到带 base_url/api_key 的激活 LLM（magpie）")
+            return [], None
+    config = _parse_config(source)
+    query = str(config.get("query") or "").strip()
+    # W248 C3：调用方传 query 矩阵优先；其次 config.query；最后跑全部默认词
+    planned = [q.strip() for q in (queries or []) if q and q.strip()]
+    if queries is not None and not planned:
+        # W248 C3：调用方明确分配了空 query 列表 = 本轮矩阵未轮到该源，跳过不搜
+        logger.info("[inspiration] api 来源 %s 本轮未分配 query，跳过", source.get("name"))
+        return [], None
+    if not planned:
+        planned = [query] if query else _default_search_queries()
+    if not planned:
+        return [], None
+    max_results = max(1, int(config.get("max_results") or 20))
+    fetched_at = datetime.now(UTC)
+    source_id = source.get("id")
+    source_name = str(source.get("name") or query or "AI 全网选题搜索")
+    weight = float(source.get("weight") or 1.0)
+
+    if provider == "magpie":
+        urls, url_query = await _magpie_search_urls(client, search, planned, timeout=timeout)
+        urls = urls[:max_results]
+        enriched = await _enrich_urls(client, urls)
+        rows = [
+            (url, title, excerpt, url_query.get(url, planned[0]))
+            for url, title, excerpt in enriched
+        ]
+    else:
+        # SearXNG 自带 title/content：不再补抓整页
+        rows = await _searx_rows(client, planned, max_results=max_results)
+
     out: list[Signal] = []
-    for i, (url, title, excerpt) in enumerate(enriched):
+    for i, (url, title, excerpt, hit_query) in enumerate(rows):
         sig = Signal(
             sid=_sid(url, i),
             title=(title or url)[:256],
@@ -924,7 +1009,7 @@ async def _fetch_api(
             published=None,
             fetched_at=fetched_at,
             credibility=_credibility("api", weight),
-            meta_json={"query": url_query.get(url, planned[0])},
+            meta_json={"query": hit_query},
         )
         host = (urlparse(url).hostname or "").lower() or "web"
         out.append(finalize_signal(
@@ -932,7 +1017,7 @@ async def _fetch_api(
             platform=host,
             source_kind="search",
             audience_channel="web_search",
-            query=url_query.get(url, planned[0]),
+            query=hit_query,
         ))
     return out, None
 

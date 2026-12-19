@@ -498,6 +498,14 @@ class Settings(BaseSettings):
     # api（magpie web_search）单独的抓取超时：实测 46–53s，20s 必 ReadTimeout，
     # 而 html/rss 榜单来源通常几秒内返回，两者不该共用一个超时。
     INSPIRATION_API_FETCH_TIMEOUT_SECONDS: int = 120
+    # W382：本地 SearXNG 检索（默认通道），替代 magpie `/responses` 的 web_search 工具。
+    # 单查询实测 0.7–1.1s，15s 已是很宽的余量；失败按 SourceFetchError.kind 分类。
+    SEARXNG_BASE_URL: str = "http://127.0.0.1:8080"
+    SEARXNG_TIMEOUT_SECONDS: int = 15
+    SEARXNG_LANGUAGE: str = "zh-CN"
+    # 搜索通道回滚开关（只走 .env / 环境变量，不进设置页）：
+    # `searxng`（默认）| `magpie`（旧路，仅排障时显式指定）。
+    INSPIRATION_SEARCH_PROVIDER: str = "searxng"
     INSPIRATION_LLM_MODEL: str = ""  # 空 = 使用当前激活 LLM
     # 搜索查询词列表（JSON 数组字符串）；api 来源复用激活 LLM（magpie）的 web_search
     INSPIRATION_SEARCH_QUERIES_JSON: str = _json.dumps(

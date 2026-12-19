@@ -1244,7 +1244,7 @@ NOVEL_TTS_HOME="${NOVEL_TTS_HOME:-$HOME/.novel-tts}" \
   outline 抽出的组织/功法/称号名）与 **`inspiration_items`** 的文本做归一化比对
   （归一化复用 `title_collision` 的 `title_key`：去空白标点/书名号/括号注记）；完全同名 → **warning**
   （`warnings`，不拦）；并在 **outline 生成提示词**注入「**库内已用名清单**（禁止重名）」。
-  ② **检索查重（复用 originality 的 magpie 搜索通道）**：把**每个** distinctive 专名打成一条精确
+  ② **检索查重（复用 originality 的搜索通道；W382 起为本地 SearXNG）**：把**每个** distinctive 专名打成一条精确
   查询（如 `“林晚” 小说 角色`、`“沈氏集团” 公司`，实测多名字打包会丢召回），候选标题/摘要做
   **逐字引用校验**（quote 必须逐字出现在候选里，防编造）。判定表：单人名命中 → **review/medium**；
   虚构专名命中 → **review/medium**；**同一作品 ≥2 个专名命中 → blocked/high**；检索失败/候选不足 →
@@ -1513,7 +1513,7 @@ W248 起生成侧已经只接收「需求格画像」（无书名/简介），�
 
 ### 来源配置
 
-- **内置 N 条 magpie 搜索来源（N = 默认查询词数）**：首次启动时若
+- **内置 N 条搜索来源（N = 默认查询词数；W382 起检索走本地 SearXNG）**：首次启动时若
   `inspiration_sources` 表为空则自动 seed（每条名称「灵感搜索 · {词}」、`query` 为对应词、
   owner 取 seed admin）。W248 起运行时搜索词由**日期矩阵**决定（见下文「采集多样性」），
   `config_json.query` 只在旧调用/单源测试里作回退；矩阵每轮只发 **3 次搜索**，优先给前
@@ -1538,22 +1538,40 @@ W248 起生成侧已经只接收「需求格画像」（无书名/简介），�
   `[class*="..."]` 这种「class 包含」写法，页面按 Content-Type/meta charset 解码
   （GBK/GB18030 均可）；可选 `entry_url` + `entry_selector` 实现「先取最新一期入口
   再抓榜单页」的两步榜单来源；
-- `api`：调用**激活 LLM 厂商（magpie 网关）的 OpenAI Responses 格式 web_search**
-  （`POST {base_url}/responses`，`tools:[{"type":"web_search"}]`），key/base_url/model
-  复用 `PROVIDERS_CONFIG` 里激活 LLM 的配置，不再单独配置搜索 API Key；
-  `config_json` 约定 `{ "query": "...", "max_results": 20 }`。W248 起正式运行由
+- `api`：**W382 起走本地 SearXNG 实例**——`GET {SEARXNG_BASE_URL}/search`，
+  参数 `q=<query>&format=json&language=<SEARXNG_LANGUAGE>&categories=general`，返回
+  `results[]`（`url/title/content/engine/score/publishedDate`）。**直接用接口返回的
+  `title`/`content` 当标题与摘要**（摘录按同一套规则截 300 字），不再对每条 URL 补抓整页，
+  因此消灭了旧路 46–53s 的慢尾巴（实测单查询 0.65–1.4s）；`content` 为空的条目保留
+  url + 空摘要（打分时按「无摘录」降权），不再逐条补抓。仅当**摘要为空**时，
+  `search_candidates`（原创性/专名查重）才做一次 SSRF 防护的兜底补抓（逐字引用必须有摘要
+  可比对）；采集侧不补抓。
+  配置项（**只从 `.env` 覆盖，不进「系统设置 → 灵感」页面**）：
+  `SEARXNG_BASE_URL`（默认 `http://127.0.0.1:8080`）、`SEARXNG_TIMEOUT_SECONDS`（默认 15s）、
+  `SEARXNG_LANGUAGE`（默认 `zh-CN`）、`INSPIRATION_SEARCH_PROVIDER`（默认 `searxng`；
+  填 `magpie` 才回滚到旧的 `/responses` + `web_search` 工具路，**不会自动回退**：
+  SearXNG 失败就按下面的失败分类报错，避免「本地实例挂了悄悄退回烧网关额度」）。
+  单轮对同一批查询词并发 3 路（`QUERY_CONCURRENCY`），上游 429/5xx 按退避处理。
+  `config_json` 仍约定 `{ "query": "...", "max_results": 20 }`。W248 起正式运行由
   `plan_queries(run_date)` 生成 3 条「{渠道} {时间窗} {题材} 热榜」并分给前 3 个 api 源；
   `config.query` / `INSPIRATION_SEARCH_QUERIES_JSON` 只作旧入口回退，不再一轮跑全部词；
-- **抓取超时按来源类型分开**（W137）：`INSPIRATION_FETCH_TIMEOUT_SECONDS`（默认 20s）
-  只用于 `html`/`rss` 榜单源；`api`（magpie web_search）走独立的
-  `INSPIRATION_API_FETCH_TIMEOUT_SECONDS`（默认 **120s**）。原因：web_search 单次实测
-  稳定 46–53s，与榜单共用 20s 会让 api 源每次都 `ReadTimeout`，进而被「来源退避」
-  按失败次数推进到最长 6 天；两个超时都在「系统设置 → 灵感」可改。
-  web_search 结果自带的 `#1`/`#2` 引用序号后缀会在入库前去掉（`#section` 这类真实
-  锚点保留），存证 URL 更干净；
+- **搜索失败分类（W382）**：`timeout`（SearXNG 超时）、`network`（连接失败）、
+  `http_4xx`/`http_5xx`（带 `status`，429 另带 `retry_after`）、`json_error`（响应不是合法
+  JSON）、`config_error`（`SEARXNG_BASE_URL` 为空）、`no_results`（查询执行成功但一条候选
+  都没有）。多查询合并为一轮时按「轮转」取数并去重截断 `max_results`；全部查询失败时报
+  第一个失败的 kind/status/retry_after，保证来源退避能按真实原因记账。
+- **抓取超时按来源类型分开**：`INSPIRATION_FETCH_TIMEOUT_SECONDS`（默认 20s）
+  只用于 `html`/`rss` 榜单源，可在「系统设置 → 灵感」改。`api` 源 W382 起用
+  `SEARXNG_TIMEOUT_SECONDS`（默认 **15s**，只读 `.env`）；旧的
+  `INSPIRATION_API_FETCH_TIMEOUT_SECONDS`（默认 120s，设置页可改）**只对
+  `INSPIRATION_SEARCH_PROVIDER=magpie` 的旧路生效**（旧路单次实测 46–53s，共用 20s 会
+  每次都 `ReadTimeout` 并被退避推到 6 天）。
+  搜索结果里的 `#1`/`#2` 引用序号后缀会在入库前去掉（`#section` 这类真实锚点保留），
+  存证 URL 更干净（SearXNG 与 magpie 两路共用同一套清洗）；
 - SSRF 防护：仅 http/https、拒绝私有/回环/链路本地 IP、重定向后重新校验、
-  响应体 ≤2MB、只取文本不执行脚本（api 来源的搜索请求目标固定为 magpie 网关，
-  不做 SSRF 校验；但其返回的每条结果 URL 做标题补抓时同样走 SSRF 校验）。
+  响应体 ≤2MB、只取文本不执行脚本。搜索请求本身的目标是**固定地址**（SearXNG 本机实例，
+  或 `provider=magpie` 时的网关），不做 SSRF 校验；但任何对「结果 URL」的兜底补抓
+  （原创性通道的空摘要补抓）同样走 SSRF 校验。
 
 ### 采集多样性与输入端隔离（W248）
 
@@ -1654,7 +1672,7 @@ PASS/FAIL；脚本以 `mode=ro` 打开 SQLite，不写库、不启应用、不�
 
 红果页面**没有日期字段**，快照写 `published=null`；`episode_links` 只是分集容器里
 观测到的链接数，不是集数（页面没有「集/话/更新」单位，实测 24 个链接也不能当 24 集）。
-百度首条无排名 hero 不入库。magpie 搜索源是「按 query 生成的结果」而非稳定日榜，不进入
+百度首条无排名 hero 不入库。搜索源（W382 起 SearXNG）是「按 query 生成的结果」而非稳定日榜，不进入
 快照；番茄/晋江分页不完整，也不进 MVP。
 
 ```bash
@@ -2091,7 +2109,12 @@ python scripts/mark_originality_risk.py --db /root/.novel-tts/data/app.db --appl
 校验失败信息也点明「是主题正文，不是顶层一句话」——此前仅写 43/51 字导致的失败即源于
 这个同名歧义。
 
-### api 搜索源的「有证据才算成功」（W139）
+### api 搜索源的「有证据才算成功」（W139，仅 magpie 旧路）
+
+> W382 起默认通道是本地 SearXNG（`INSPIRATION_SEARCH_PROVIDER=searxng`），本节描述的
+> `web_search_call`/`no_tool_call`/`no_sources`/`provider_quota` 语义**只对
+> `INSPIRATION_SEARCH_PROVIDER=magpie` 的回滚路生效**；SearXNG 通道没有「模型有没有调工具」
+> 这层不确定性，失败按上文的 `timeout/network/http_json_error/config_error/no_results` 分类。
 
 magpie 的 web_search 是网关内置工具，**失败时也返回 HTTP 200**（`error=null`），只把
 reasoning + 模型正文返回、不带任何 `web_search_call`。实测到的上游原因形如
@@ -2184,10 +2207,13 @@ until 07:32 UTC+0, not asked`——搜索后端是 gateway 侧的共享额度池
 - 来源站返回 403/429/超时按「来源退避」降频（见上文），退避状态推进时不额外烧 LLM；
   退避只推迟**抓取**，不改变选题/打分逻辑；手动「测试抓取」不计入退避失败次数
   （避免连续点测试把来源推到更长的退避期）；
-- **magpie web_search 只返回结果 URL，不带 title/snippet**：api 来源会对每条结果 URL
-  做一次受 SSRF 防护的轻量抓取（只取 `<title>` + meta description，单条 10s、并发 5、
-  全程 60s 预算），抓取失败或超预算时回退为「URL 当标题、摘录为空」，不阻塞整次运行；
-  所以 api 信号的摘录可能为空、标题可能是链接，打分时这类信号会因「无摘录」降权。
+- **搜索结果的标题/摘要来源**（W382）：SearXNG 通道**自带** `title`/`content`，直接入库，
+  不补抓整页——采集侧没有补抓慢尾巴；只有原创性/专名查重通道在**摘要为空**时才做一次
+  受 SSRF 防护的兜底补抓（逐字引用必须有摘要可比对）。
+  `provider=magpie` 的旧路不同：web_search 只返回结果 URL、不带标题/摘要，因此会对每条
+  结果 URL 做一次轻量抓取（只取 `<title>` + meta description，单条 10s、并发 5、全程 60s
+  预算），失败或超预算时回退为「URL 当标题、摘录为空」。两条路的共同结果是：摘录可能为空、
+  标题可能是链接，打分时这类信号会因「无摘录」降权。
 
 ---
 

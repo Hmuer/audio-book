@@ -113,6 +113,7 @@ async def test_call_web_search_optional_instructions():
 
 @pytest.mark.asyncio
 async def test_search_candidates_zero_tool_call_is_not_zero_result(monkeypatch):
+    monkeypatch.setattr(collect.settings, "INSPIRATION_SEARCH_PROVIDER", "magpie")
     calls = {"n": 0}
 
     async def fake_call(client, search, query, *, timeout, instructions=None, force_search=False):
@@ -140,6 +141,7 @@ async def test_search_candidates_zero_tool_call_is_not_zero_result(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_search_candidates_retry_recovers_and_records_terms(monkeypatch):
+    monkeypatch.setattr(collect.settings, "INSPIRATION_SEARCH_PROVIDER", "magpie")
     calls = {"n": 0}
 
     async def fake_call(client, search, query, *, timeout, instructions=None, force_search=False):
@@ -188,6 +190,7 @@ def test_candidate_title_strips_site_suffix_for_similarity():
 
 @pytest.mark.asyncio
 async def test_search_candidates_records_raw_url_count_before_cap(monkeypatch):
+    monkeypatch.setattr(collect.settings, "INSPIRATION_SEARCH_PROVIDER", "magpie")
     async def fake_call(client, search, query, *, timeout, instructions=None, force_search=False):
         return _payload(1, urls=12)
 

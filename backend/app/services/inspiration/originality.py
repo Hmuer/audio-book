@@ -45,6 +45,8 @@ from .collect import (
     _enrich_urls,
     _resolve_search_llm,
 )
+from .searxng import QUERY_CONCURRENCY as SEARX_QUERY_CONCURRENCY
+from .searxng import SearchHit, provider_name, searx_search
 from .fulltext import (
     FULLTEXT_CHARS,
     FULLTEXT_MIN_INTERVAL,
@@ -915,12 +917,121 @@ def platform_of(url: str) -> str:
     return host or "未知平台"
 
 
+async def _search_candidates_searxng(
+    queries: list[dict[str, str]], *,
+    timeout: float = SEARCH_TIMEOUT_SECONDS,
+    client: httpx.AsyncClient | None = None,
+) -> SearchResult:
+    """SearXNG 通道：候选直接用返回的 title/content，不补抓整页。
+
+    每条查询记一行与 magpie **同键结构**的 diagnostics（`web_search_calls` /
+    `tokens` / `search_terms` 置 0 / 空），既有读这些字段的报告与前端不用改。
+    仅当 `content` 为空时才逐 URL 补抓兜底（逐字引用必须有摘要）；标题与摘要都空
+    的候选丢弃（与旧通道一致）。失败只累加 `errors`，`no_tool_calls` 恒为 0——
+    `no_tool_call` / `provider_quota` 是 magpie 专属语义，这条通道不会出现。
+    """
+    result = SearchResult()
+    own_client = client is None
+    if client is None:
+        client = httpx.AsyncClient(timeout=timeout, follow_redirects=True)
+    sem = asyncio.Semaphore(SEARX_QUERY_CONCURRENCY)
+
+    async def _one(q: dict[str, str]) -> list[tuple[SearchHit, str]]:
+        async with sem:
+            t0 = time.monotonic()
+            layer = str(q.get("layer") or "")
+            try:
+                hits = await searx_search(
+                    client, str(q.get("query") or ""), limit=QUERY_TOP_N,
+                )
+                result.queries.append({
+                    "layer": q.get("layer"), "query": q.get("query"), "ok": True,
+                    "result_count": len(hits), "raw_result_count": len(hits),
+                    "web_search_calls": 0, "search_terms": [], "retried": False,
+                    "tokens": 0,
+                    "latency_ms": int((time.monotonic() - t0) * 1000),
+                })
+                return [(hit, layer) for hit in hits]
+            except Exception as e:  # noqa: BLE001 —— 单查询失败不能中断其它查询
+                msg = f"{q.get('layer')}:{type(e).__name__}:{str(e)[:80]}"
+                result.errors.append(msg)
+                result.queries.append({
+                    "layer": q.get("layer"), "query": q.get("query"), "ok": False,
+                    "result_count": 0,
+                    "web_search_calls": 0, "retried": False,
+                    "latency_ms": int((time.monotonic() - t0) * 1000),
+                    "error": msg,
+                })
+                return []
+
+    try:
+        gathered = await asyncio.gather(*(_one(q) for q in queries))
+        # 轮转合并，保证每个查询都有代表进入前 CANDIDATE_LIMIT
+        merged: list[tuple[SearchHit, str]] = []
+        seen: set[str] = set()
+        for slot in range(QUERY_TOP_N):
+            for rows in gathered:
+                if slot >= len(rows):
+                    continue
+                hit, layer = rows[slot]
+                key = _url_key(hit.url)
+                if key in seen:
+                    continue
+                seen.add(key)
+                merged.append((hit, layer))
+        merged = merged[:CANDIDATE_LIMIT]
+        if not merged:
+            return result
+        # 摘要空缺才补抓（返回的 content 通常够用；失败就保持空摘要，不阻塞）
+        need = [hit.url for hit, _ in merged if not hit.snippet]
+        enriched: dict[str, tuple[str, str]] = {}
+        if need:
+            logger.info("[inspiration] searxng 候选缺摘要，补抓 n=%d", len(need))
+            for url, title, desc in await _enrich_urls(client, need):
+                enriched[_url_key(url)] = (title or "", desc or "")
+        fetched = datetime.now(UTC).replace(tzinfo=None)
+        for hit, layer in merged:
+            extra_title, extra_desc = enriched.get(_url_key(hit.url), ("", ""))
+            title = hit.title or extra_title
+            desc = hit.snippet or extra_desc
+            if not title and not desc:
+                continue
+            result.candidates.append(Candidate(
+                url=hit.url, title=(title or "")[:256],
+                platform=platform_of(hit.url),
+                excerpt=(desc or "")[:EXCERPT_CHARS],
+                fetched_at=fetched, query_layer=layer,
+            ))
+        return result
+    finally:
+        if own_client:
+            await client.aclose()
+
+
 async def search_candidates(
     queries: list[dict[str, str]], *,
     timeout: float = SEARCH_TIMEOUT_SECONDS,
     client: httpx.AsyncClient | None = None,
 ) -> SearchResult:
-    """6 查询 → URL → 标题/≤300 字简介；单查询失败记 error，不中断其余。"""
+    """检索通道分派：默认 SearXNG，`INSPIRATION_SEARCH_PROVIDER=magpie` 才走旧路。
+
+    失败**不回退**到另一条通道：searxng 故障就按 `errors` 上报，闸门走 unknown
+    （fail-closed）。回滚只认显式配置。
+    """
+    if provider_name() == "magpie":
+        return await _search_candidates_magpie(queries, timeout=timeout, client=client)
+    return await _search_candidates_searxng(queries, timeout=timeout, client=client)
+
+
+async def _search_candidates_magpie(
+    queries: list[dict[str, str]], *,
+    timeout: float = SEARCH_TIMEOUT_SECONDS,
+    client: httpx.AsyncClient | None = None,
+) -> SearchResult:
+    """magpie web_search 旧路（`INSPIRATION_SEARCH_PROVIDER=magpie` 才走）。
+
+    6 查询 → URL → 标题/≤300 字简介；单查询失败记 error，不中断其余。
+    """
     result = SearchResult()
     search = _resolve_search_llm()
     if search is None:

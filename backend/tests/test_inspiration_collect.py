@@ -201,6 +201,7 @@ def _api_source(**cfg):
 @pytest.mark.asyncio
 async def test_fetch_api_normal_and_truncation(monkeypatch):
     import backend.app.services.inspiration.collect as collect
+    monkeypatch.setattr(collect.settings, "INSPIRATION_SEARCH_PROVIDER", "magpie")
 
     monkeypatch.setattr(collect, "_resolve_search_llm",
                         lambda: {"base_url": "https://magpie.example/v1", "api_key": "k", "model": "group/book"})
@@ -231,6 +232,7 @@ async def test_fetch_api_normal_and_truncation(monkeypatch):
 async def test_fetch_api_empty_result_is_failure_not_skip(monkeypatch):
     """W139：网关 200 但没有任何 web_search_call → 判失败，不能当「空结果成功」。"""
     import backend.app.services.inspiration.collect as collect
+    monkeypatch.setattr(collect.settings, "INSPIRATION_SEARCH_PROVIDER", "magpie")
 
     monkeypatch.setattr(collect, "_resolve_search_llm",
                         lambda: {"base_url": "https://magpie.example/v1", "api_key": "k", "model": "m"})
@@ -244,6 +246,9 @@ async def test_fetch_api_empty_result_is_failure_not_skip(monkeypatch):
 @pytest.mark.asyncio
 async def test_fetch_api_query_empty_runs_all_default_queries(monkeypatch):
     """query 为空 → 跑全部 5 个默认查询词，结果合并去重并截断。"""
+    import backend.app.services.inspiration.collect as collect
+
+    monkeypatch.setattr(collect.settings, "INSPIRATION_SEARCH_PROVIDER", "magpie")
     import json as _json
 
     import backend.app.services.inspiration.collect as collect
@@ -286,6 +291,7 @@ async def test_fetch_api_query_empty_runs_all_default_queries(monkeypatch):
 @pytest.mark.asyncio
 async def test_fetch_api_missing_key_skips(monkeypatch):
     import backend.app.services.inspiration.collect as collect
+    monkeypatch.setattr(collect.settings, "INSPIRATION_SEARCH_PROVIDER", "magpie")
 
     monkeypatch.setattr(collect, "_resolve_search_llm", lambda: None)
     client = _FakeClient()
@@ -297,6 +303,7 @@ async def test_fetch_api_missing_key_skips(monkeypatch):
 @pytest.mark.asyncio
 async def test_fetch_api_http_error_raises(monkeypatch):
     import backend.app.services.inspiration.collect as collect
+    monkeypatch.setattr(collect.settings, "INSPIRATION_SEARCH_PROVIDER", "magpie")
 
     monkeypatch.setattr(collect, "_resolve_search_llm",
                         lambda: {"base_url": "https://magpie.example/v1", "api_key": "k", "model": "m"})
@@ -555,6 +562,7 @@ async def test_collect_sources_assigns_timeout_per_source_type(monkeypatch):
 async def test_api_failure_keeps_kind_and_retry_after(monkeypatch):
     """包装「全部查询失败」时必须保留 kind/status/retry_after（否则退避只能记 other）。"""
     import backend.app.services.inspiration.collect as collect
+    monkeypatch.setattr(collect.settings, "INSPIRATION_SEARCH_PROVIDER", "magpie")
 
     monkeypatch.setattr(collect, "_resolve_search_llm",
                         lambda: {"base_url": "https://magpie.example/v1",
@@ -579,6 +587,7 @@ async def test_api_failure_keeps_kind_and_retry_after(monkeypatch):
 async def test_fetch_one_reports_timeout_kind_for_api_source(monkeypatch):
     """端到端：api 源 ReadTimeout → 错误字典 kind='timeout'（退避按 timeout 记账）。"""
     import backend.app.services.inspiration.collect as collect
+    monkeypatch.setattr(collect.settings, "INSPIRATION_SEARCH_PROVIDER", "magpie")
 
     monkeypatch.setattr(collect, "_resolve_search_llm",
                         lambda: {"base_url": "https://magpie.example/v1",
@@ -618,6 +627,7 @@ def test_extract_search_urls_strips_citation_fragment():
 async def test_fetch_api_urls_are_citation_clean(monkeypatch):
     """_fetch_api 产出的信号 URL 不带 `#N` 后缀。"""
     import backend.app.services.inspiration.collect as collect
+    monkeypatch.setattr(collect.settings, "INSPIRATION_SEARCH_PROVIDER", "magpie")
 
     monkeypatch.setattr(collect, "_resolve_search_llm",
                         lambda: {"base_url": "https://magpie.example/v1",
@@ -672,6 +682,7 @@ def test_count_web_search_calls_and_assistant_excerpt():
 async def test_no_web_search_call_is_failure_with_quota_hint(monkeypatch):
     """实测形态：HTTP 200 + 仅 reasoning/message，正文里写着上游配额耗尽。"""
     import backend.app.services.inspiration.collect as collect
+    monkeypatch.setattr(collect.settings, "INSPIRATION_SEARCH_PROVIDER", "magpie")
 
     monkeypatch.setattr(collect, "_resolve_search_llm",
                         lambda: {"base_url": "https://magpie.example/v1", "api_key": "k", "model": "m"})
@@ -689,6 +700,7 @@ async def test_no_web_search_call_is_failure_with_quota_hint(monkeypatch):
 @pytest.mark.asyncio
 async def test_no_tool_call_without_quota_hint(monkeypatch):
     import backend.app.services.inspiration.collect as collect
+    monkeypatch.setattr(collect.settings, "INSPIRATION_SEARCH_PROVIDER", "magpie")
 
     monkeypatch.setattr(collect, "_resolve_search_llm",
                         lambda: {"base_url": "https://magpie.example/v1", "api_key": "k", "model": "m"})
@@ -704,6 +716,7 @@ async def test_no_tool_call_without_quota_hint(monkeypatch):
 @pytest.mark.asyncio
 async def test_search_called_but_no_sources_is_failure(monkeypatch):
     import backend.app.services.inspiration.collect as collect
+    monkeypatch.setattr(collect.settings, "INSPIRATION_SEARCH_PROVIDER", "magpie")
 
     monkeypatch.setattr(collect, "_resolve_search_llm",
                         lambda: {"base_url": "https://magpie.example/v1", "api_key": "k", "model": "m"})
@@ -719,6 +732,7 @@ async def test_search_called_but_no_sources_is_failure(monkeypatch):
 @pytest.mark.asyncio
 async def test_search_with_sources_is_success(monkeypatch):
     import backend.app.services.inspiration.collect as collect
+    monkeypatch.setattr(collect.settings, "INSPIRATION_SEARCH_PROVIDER", "magpie")
 
     monkeypatch.setattr(collect, "_resolve_search_llm",
                         lambda: {"base_url": "https://magpie.example/v1", "api_key": "k", "model": "m"})

@@ -41,9 +41,16 @@ def test_min_sources_setting_removed():
     assert not hasattr(settings, "INSPIRATION_MIN_SOURCES")
 
 
-def test_search_provider_settings_removed():
-    """Tavily/Bocha 已替换为 magpie web_search：这两个设置项必须移除。"""
-    for key in ("INSPIRATION_SEARCH_PROVIDER", "INSPIRATION_SEARCH_API_KEY"):
+def test_search_provider_settings_not_editable():
+    """W382：搜索通道由 magpie web_search 换成 SearXNG。
+
+    `INSPIRATION_SEARCH_PROVIDER` 保留为**只读/仅 .env** 的回滚开关（默认 searxng），
+    不进设置页；`INSPIRATION_SEARCH_API_KEY`（Tavily/Bocha 时代的密钥）必须彻底不存在。
+    """
+    assert "INSPIRATION_SEARCH_PROVIDER" not in _EDITABLE_SETTINGS
+    assert hasattr(settings, "INSPIRATION_SEARCH_PROVIDER")
+    assert settings.INSPIRATION_SEARCH_PROVIDER == "searxng"
+    for key in ("INSPIRATION_SEARCH_API_KEY",):
         assert key not in _EDITABLE_SETTINGS, key
         assert not hasattr(settings, key), key
 
@@ -75,10 +82,16 @@ async def test_settings_endpoint_has_inspiration_group_without_search_keys(_isol
         # 已移除的搜索设置不得再暴露
         assert "INSPIRATION_SEARCH_PROVIDER" not in rows
         assert "INSPIRATION_SEARCH_API_KEY" not in rows
-        # 保存一个灵感设置仍可用（证明分组未破坏）
-        r = await c.put("/api/settings", json={"updates": {"INSPIRATION_CIRCUIT_FAILURES": 3}})
-        assert r.status_code == 200
-        assert settings.INSPIRATION_CIRCUIT_FAILURES == 3
+        # 保存一个灵感设置仍可用（证明分组未破坏）。
+        # PUT 会把覆盖写进进程内 settings 对象，用完必须还原：否则同进程后续用例
+        # （如 test_inspiration_api::test_circuit_breaker）会读到阈值 3 而误判。
+        original = settings.INSPIRATION_CIRCUIT_FAILURES
+        try:
+            r = await c.put("/api/settings", json={"updates": {"INSPIRATION_CIRCUIT_FAILURES": 3}})
+            assert r.status_code == 200
+            assert settings.INSPIRATION_CIRCUIT_FAILURES == 3
+        finally:
+            settings.INSPIRATION_CIRCUIT_FAILURES = original
 
 
 @pytest.mark.asyncio
