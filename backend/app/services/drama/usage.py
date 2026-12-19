@@ -42,6 +42,13 @@ _CREDIT_TABLE_BY_KIND = {
 _DEFAULT_CREDIT_PRICES: dict[str, dict[str, float]] = {
     "video_credits_per_sec_by_model": {"libtv:HappyWan@480P": 7.2},
     "image_credits_per_call_by_model": {},
+    # W377：LibTV 镜头语言（GVLM/CVLM）是纯文本节点，按次扣积分。
+    # 默认值来自 2026-12-19 账单反推（GVLM 3.1 142 次≈4254 → 30/次；CVLM 5.5 3 次≈440 → 146.67/次），
+    # 仅作 taskInfo.credits 缺失时的估算兜底，标 estimated；实测校准后在价格表覆盖。
+    "shot_language_credits_per_call_by_model": {
+        "libtv:GVLM 3.1": 30.0,
+        "libtv:CVLM 5.5": 146.67,
+    },
 }
 
 _ZERO_PRICE_WARNED: set[str] = set()

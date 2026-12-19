@@ -538,8 +538,11 @@ class Settings(BaseSettings):
     # 滚动预生成开关：默认关，避免越过「前 3 集试跑审核」闸门自动烧额度；
     # 关闭时只记日志，手动提交 volumes/episode_outline 始终可用。
     DRAMA_AUTO_PREFETCH: bool = False
-    # 镜头语言（W86）：整集一次 LibTV scriptText 导演增强，失败自动降级
+    # 镜头语言（W86）：整集一次导演增强，失败自动降级。
+    # W377：默认走项目自己的 LLM（纯文本，与剧本同模型，按 CNY 记账）；
+    # 显式设 DRAMA_SHOT_LANGUAGE_PROVIDER=libtv 才走 LibTV GVLM/CVLM（积分）。
     DRAMA_SHOT_LANGUAGE_ENABLED: bool = True
+    DRAMA_SHOT_LANGUAGE_PROVIDER: str = "llm"
     DRAMA_SHOT_LANGUAGE_MODEL: str = "GVLM 3.1"
     DRAMA_SHOT_LANGUAGE_REPAIR_MODEL: str = "CVLM 5.5"
     DRAMA_SHOT_LANGUAGE_TIMEOUT_SECONDS: int = 180

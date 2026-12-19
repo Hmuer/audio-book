@@ -59,6 +59,10 @@ async def test_single_episode_failure_continues_season(
     )
     guards = install_no_media_guards(monkeypatch)
     no_retry_sleep(monkeypatch)
+    # W377：默认 provider=llm 会真的走项目 LLM 导演增强（不是媒体/GVLM）；本用例只锁
+    # 「单集失败不终止整季」，固定 libtv 且无画布 → 不触发增强，媒体/GVLM 调用保持 0。
+    from backend.app.core.config import settings as _settings
+    monkeypatch.setattr(_settings, "DRAMA_SHOT_LANGUAGE_PROVIDER", "libtv")
     fake = FakeLLM(drama_id=project.id, fail_script_idx=2)
     monkeypatch.setattr(ai_factory, "get_llm", lambda: fake)
 

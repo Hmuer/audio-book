@@ -423,6 +423,9 @@ async def test_precheck_l0_retries_with_correction_prompt(_isolate_data_dir, mon
     from backend.app.services.drama import script as script_mod
 
     monkeypatch.setattr(script_mod, "_RETRY_DELAYS", (0.0, 0.0))
+    # W377：默认 llm 通道的导演增强会额外调一次 LLM；本用例只锁剧本重试的 prompt，
+    # 关闭导演增强，避免假 LLM 的 prompt 计数被干扰。
+    monkeypatch.setattr(script_mod.settings, "DRAMA_SHOT_LANGUAGE_ENABLED", False)
     monkeypatch.setattr(script_mod.settings, "DRAMA_SHOT_SECONDS", 30)
     recorded: list[tuple] = []
 
@@ -453,6 +456,9 @@ async def test_precheck_l0_fails_after_two_corrections(_isolate_data_dir, monkey
     from backend.app.services.drama import script as script_mod
 
     monkeypatch.setattr(script_mod, "_RETRY_DELAYS", (0.0, 0.0))
+    # W377：默认 llm 通道的导演增强会额外调一次 LLM；本用例只锁剧本重试的 prompt，
+    # 关闭导演增强，避免假 LLM 的 prompt 计数被干扰。
+    monkeypatch.setattr(script_mod.settings, "DRAMA_SHOT_LANGUAGE_ENABLED", False)
     monkeypatch.setattr(script_mod.settings, "DRAMA_SHOT_SECONDS", 30)
     monkeypatch.setattr(script_mod, "_record_script_retry_usage",
                         lambda *a, **k: asyncio.sleep(0))
@@ -472,6 +478,9 @@ async def test_duration_shortfall_is_normalized_by_postfix(
     from backend.app.services.drama import script as script_mod
 
     monkeypatch.setattr(script_mod, "_RETRY_DELAYS", (0.0, 0.0))
+    # W377：默认 llm 通道的导演增强会额外调一次 LLM；本用例只锁剧本重试的 prompt，
+    # 关闭导演增强，避免假 LLM 的 prompt 计数被干扰。
+    monkeypatch.setattr(script_mod.settings, "DRAMA_SHOT_LANGUAGE_ENABLED", False)
     monkeypatch.setattr(script_mod.settings, "DRAMA_SHOT_SECONDS", 30)
     monkeypatch.setattr(script_mod, "_record_script_retry_usage",
                         lambda *a, **k: asyncio.sleep(0))

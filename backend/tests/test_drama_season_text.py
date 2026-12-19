@@ -163,6 +163,10 @@ async def test_script_failure_continues_season_and_other_projects(
     )
     guards = install_no_media_guards(monkeypatch)
     no_retry_sleep(monkeypatch)
+    # W377：默认 provider=llm 会真的走项目 LLM 导演增强（不再是媒体/GVLM）；本用例
+    # 验证的是「libtv 通道未就绪时不触发」的旧路径，显式固定为 libtv。
+    from backend.app.core.config import settings as _settings
+    monkeypatch.setattr(_settings, "DRAMA_SHOT_LANGUAGE_PROVIDER", "libtv")
 
     fake_a = FakeLLM(drama_id=project_a.id, fail_script_idx=2)
     fake_b = FakeLLM(drama_id=project_b.id)

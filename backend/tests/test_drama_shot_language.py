@@ -210,6 +210,8 @@ def fake_cli(tmp_path, monkeypatch):
     from backend.app.core.config import settings
     monkeypatch.setattr(settings, "LIBTV_CLI_PATH", str(path))
     monkeypatch.setattr(settings, "DRAMA_SHOT_LANGUAGE_ENABLED", True)
+    # W377：默认通道改为 llm；这些用例验证的是 LibTV GVLM/CVLM CLI 路径 → 显式 opt-in
+    monkeypatch.setattr(settings, "DRAMA_SHOT_LANGUAGE_PROVIDER", "libtv")
     monkeypatch.setattr(settings, "DRAMA_SHOT_LANGUAGE_TIMEOUT_SECONDS", 30)
     return state
 

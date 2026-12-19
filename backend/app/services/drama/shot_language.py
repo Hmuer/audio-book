@@ -16,6 +16,8 @@ import logging
 import re
 from typing import Any
 
+from pydantic import BaseModel, ConfigDict, Field
+
 from ...core.config import settings
 from .prompts import SHOT_SIZES
 
@@ -1867,13 +1869,195 @@ def render_video_parts(normalized: dict, db_lines: list[dict] | None,
 # LibTV GVLM / CVLM 调用封装
 # ---------------------------------------------------------------------------
 
-def _request_hash(prompt: str, model: str, profile_id: str = "conservative_v1") -> str:
-    """导演缓存指纹：含 PROMPT/SCHEMA/Profile 版本与 profile id，切档后旧缓存不复活。"""
+class _DirectorRow(BaseModel):
+    """整集导演表的行（与 LibTV GVLM 行字段一致；额外字段保留，校验交给 normalize）。"""
+
+    model_config = ConfigDict(extra="allow")
+    plotDescription: Any = ""
+    shotSize: Any = ""
+    durationSeconds: Any = None
+    characterAction: Any = ""
+    emotion: Any = ""
+    lightingAndAtmosphere: Any = ""
+    audioEffects: Any = ""
+    dialogue: Any = ""
+    staging: Any = None
+    eyeline: Any = None
+
+
+class _DirectorTable(BaseModel):
+    rows: list[_DirectorRow] = Field(default_factory=list)
+
+
+#: LLM 通道的系统提示：只约束输出 JSON 形状；剧情/站位规则仍全部来自 build_director_prompt。
+DIRECTOR_SYSTEM_PROMPT = (
+    "你是漫剧分镜导演。只输出一个 JSON 对象，不要解释、markdown 或代码块："
+    '{"rows": [{"plotDescription": "场号X-Y｜...", '
+    '"shotSize": "特写|近景|中景|全景|远景", "durationSeconds": 4.5, '
+    '"characterAction": "...", "emotion": "calm", "lightingAndAtmosphere": "...", '
+    '"audioEffects": "...", "dialogue": "...", "staging": {...}, "eyeline": {...}}]}。'
+    "staging/eyeline 只能使用提示词里给出的真实资产 id，格式按提示词中的站位与视线规则。"
+)
+
+
+def shot_language_provider() -> str:
+    """镜头语言通道：`llm`（默认，项目 LLM）/ `libtv`（GVLM/CVLM，opt-in）。"""
+    raw = str(getattr(settings, "DRAMA_SHOT_LANGUAGE_PROVIDER", "llm") or "llm")
+    raw = raw.strip().lower()
+    return "libtv" if raw == "libtv" else "llm"
+
+
+def _llm_model_name(llm: Any) -> str:
+    """实际 LLM 模型名（与剧本同模型；用于缓存指纹与 source.model）。"""
+    for attr in ("model_pro", "model", "model_id"):
+        value = getattr(llm, attr, None)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return str(getattr(settings, "LLM_MODEL_PRO", "") or "llm")
+
+
+def _request_hash(prompt: str, model: str, profile_id: str = "conservative_v1",
+                  provider: str = "libtv") -> str:
+    """导演缓存指纹：含 provider + 实际模型 + PROMPT/SCHEMA/Profile 版本与 profile id。
+
+    W377：加入 provider，切通道（llm ↔ libtv）或换实际模型后旧缓存不复活；
+    已落库的 22 集 GVLM 结果不被覆盖，只是不再被新指纹命中。
+    """
     from .model_capabilities import PROFILE_VERSION
 
-    raw = (f"{prompt}|{model}|{PROMPT_VERSION}|{SCHEMA_VERSION}"
+    raw = (f"{prompt}|{model}|{provider}|{PROMPT_VERSION}|{SCHEMA_VERSION}"
            f"|{profile_id}|{PROFILE_VERSION}")
     return "sha256:" + hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+async def _record_shot_language_usage(
+    *, drama_id: str, episode_id: str | None, owner_user_id: int | None,
+    provider: str, model: str, credits: float | None = None,
+    cost_cny: float = 0.0, chars: int = 0, cny_unknown: bool = False,
+    estimated: bool = True,
+) -> None:
+    """镜头语言调用记账（W377）：llm 记 CNY，libtv 记 credits；失败不影响主流程。"""
+    if not drama_id:
+        return
+    try:
+        from ...db.session import get_session_factory
+        from .usage import record_usage
+
+        async with get_session_factory()() as s:
+            await record_usage(
+                s, drama_id=str(drama_id), episode_id=episode_id,
+                stage="shot_language", model=model, kind="llm", calls=1,
+                chars=max(0, int(chars)), cost_cny=float(cost_cny or 0.0),
+                credits=credits, cny_unknown=bool(cny_unknown),
+                owner_user_id=owner_user_id, estimated=bool(estimated),
+            )
+            await s.commit()
+    except Exception as e:  # noqa: BLE001  记账失败绝不能拖垮导演增强
+        logger.warning("[drama] 镜头语言用量记账失败（%s/%s）：%s: %s",
+                       provider, model, type(e).__name__, e)
+
+
+def _libtv_credit_estimate(model: str) -> float | None:
+    """taskInfo.credits 缺失时按 libtv:<model> 单价表估算；无单价返回 None（记 NULL）。"""
+    try:
+        from .usage import prices_with_defaults
+
+        table = prices_with_defaults().get("shot_language_credits_per_call_by_model")
+        if not isinstance(table, dict):
+            return None
+        raw = table.get(f"libtv:{model}")
+        if raw is None:
+            return None
+        value = float(raw)
+        return value if value > 0 else None
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _credit_number(value: Any) -> float | None:
+    try:
+        if value is None or value == "":
+            return None
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+async def _record_libtv_shot_usage(
+    *, project: Any, episode_id: str | None, model: str, credits_raw: Any,
+) -> float | None:
+    """LibTV 镜头语言真实积分入账（W377）：优先 taskInfo.credits，缺失按单价表估算。"""
+    credits = _credit_number(credits_raw)
+    estimated = credits is None
+    if credits is None:
+        credits = _libtv_credit_estimate(model)
+        if credits is None:
+            logger.warning(
+                "[drama] 镜头语言 LibTV 积分缺失且无单价（libtv:%s），credits 记 NULL",
+                model,
+            )
+    try:
+        rate = float(getattr(settings, "LIBTV_CREDIT_CNY", 0) or 0)
+    except (TypeError, ValueError):
+        rate = 0.0
+    cost_cny = round(credits * rate, 6) if (credits is not None and rate > 0) else 0.0
+    cny_unknown = credits is None or rate <= 0
+    await _record_shot_language_usage(
+        drama_id=str(getattr(project, "id", "") or ""), episode_id=episode_id,
+        owner_user_id=getattr(project, "owner_user_id", None),
+        provider="libtv", model=f"libtv:{model}", credits=credits,
+        cost_cny=cost_cny, chars=0, cny_unknown=cny_unknown, estimated=estimated,
+    )
+    return credits
+
+
+def _director_repair_prompt(rows: Any) -> str:
+    """只修格式、不改剧情的修复 prompt（LibTV CVLM 与 LLM 通道共用）。"""
+    return (
+        "下面是一张分镜表 JSON。请只修复格式，不改剧情：每一行必须包含 "
+        "plotDescription（以「场号X-Y｜」开头）、shotSize、durationSeconds、"
+        "characterAction、lightingAndAtmosphere、audioEffects、emotion、"
+        "staging、eyeline（站位/视线，含 cameraPerspective/contactSource；"
+        "保留原有映射，缺失时补空对象 {}）。"
+        f"\n原始数据：\n{json.dumps(rows, ensure_ascii=False)[:12000]}"
+    )
+
+
+async def _call_llm_director(llm: Any, prompt: str, *, project: Any,
+                             episode_id: str | None) -> dict:
+    """用项目自己的 LLM 生成 {"rows":[...]}；成功调用按现有 CNY 口径记 drama_usage。"""
+    from .llm_budget import chat_structured_for_stage
+    from .usage import estimate_cost
+
+    out = await chat_structured_for_stage(
+        stage="shot_language", llm=llm, prompt=prompt, schema=_DirectorTable,
+        system_prompt=DIRECTOR_SYSTEM_PROMPT, temperature=0.4, max_retries=1,
+        drama_id=str(getattr(project, "id", "") or ""),
+        episode_id=episode_id,
+        owner_user_id=getattr(project, "owner_user_id", None),
+    )
+    rows = [r.model_dump() for r in (out.rows or [])]
+    raw = out.model_dump_json()
+    chars = max(1, len(prompt) + len(raw))
+    cost = estimate_cost("llm", chars=chars)
+    await _record_shot_language_usage(
+        drama_id=str(getattr(project, "id", "") or ""), episode_id=episode_id,
+        owner_user_id=getattr(project, "owner_user_id", None),
+        provider="llm", model="llm", cost_cny=cost, chars=chars,
+        cny_unknown=False, estimated=True,
+    )
+    return {"rows": rows, "chars": chars, "cost_cny": cost}
+
+
+async def _check_shot_language_budget(drama_id: str | None) -> None:
+    """llm 通道走项目预算：预算已用尽就不发起调用（由上层降级为 legacy）。"""
+    if not drama_id:
+        return
+    from ...db.session import get_session_factory
+    from .usage import check_budget
+
+    async with get_session_factory()() as s:
+        await check_budget(s, str(drama_id))
 
 
 def build_director_prompt(
@@ -2051,31 +2235,46 @@ async def enhance_episode(
     project: Any, episode_id: str | None, episode_idx: int, title: str,
     scenes: list[Any], shots: list[Any], character_ids: set[int] | None = None,
     character_names: dict[int, str] | None = None, capability=None,
-    capability_meta: dict | None = None,
+    capability_meta: dict | None = None, llm: Any = None,
+    fallback: dict | None = None,
 ) -> dict:
-    """整集一次 GVLM；畸形时一次 CVLM 修复；任何失败返回 {}（调用方走 legacy）。
+    """整集一次导演增强；任何失败返回 {}（调用方走 legacy）。
 
-    `character_ids` 来自项目资产表（kind='character'），用于把 staging/eyeline 的
-    资产 id 校验成真实角色；缺省时退化为只用 speaker 判断。`capability` 为视频
-    模型 Profile；缺省按当前视频通道解析。
+    W377：`DRAMA_SHOT_LANGUAGE_PROVIDER` 选通道——默认 `llm`（项目 LLM，
+    `chat_structured_for_stage`，按 CNY 记账）；显式 `libtv` 才走 GVLM/CVLM（积分）。
+    两条通道共用同一份 prompt、`normalize_libtv_rows`、id 校验、缓存与降级路径。
+
+    `fallback`（可选输出 dict）：返回 {} 时写入 `reason`（可读降级原因），供调用方
+    写进页面可见的降级标记。
     """
     if not bool(getattr(settings, "DRAMA_SHOT_LANGUAGE_ENABLED", True)):
         return {}
     from .model_capabilities import capability_meta as _cap_meta
     from .model_capabilities import resolve_video_profile
 
+    provider = shot_language_provider()
     profile = capability or resolve_video_profile()
     meta = capability_meta or _cap_meta(profile)
     prompt = build_director_prompt(
         project, episode_idx, title, scenes, shots, character_names=character_names)
-    model = str(getattr(settings, "DRAMA_SHOT_LANGUAGE_MODEL", DEFAULT_MODEL) or DEFAULT_MODEL)
-    req_hash = _request_hash(prompt, model, profile.profile_id)
+    llm_model = ""
+    if provider == "libtv":
+        model = str(getattr(settings, "DRAMA_SHOT_LANGUAGE_MODEL", DEFAULT_MODEL) or DEFAULT_MODEL)
+    else:
+        if llm is None:
+            from ...ai.factory import get_llm
+
+            llm = get_llm()
+        model = _llm_model_name(llm)
+        llm_model = model
+    req_hash = _request_hash(prompt, model, profile.profile_id, provider=provider)
     cached = await _cached_director(episode_id, req_hash)
     if cached:
-        logger.info("[drama] 镜头语言命中缓存 episode=%s", (episode_id or "")[:8])
+        logger.info("[drama] 镜头语言命中缓存 episode=%s provider=%s",
+                    (episode_id or "")[:8], provider)
         return {
             s: {"normalized": n, "rows": [], "source": {
-                "provider": "libtv", "model": model, "status": "cached",
+                "provider": provider, "model": model, "status": "cached",
                 "elapsedMs": 0, "credits": None, "fallbackReason": "",
             }, "requestHash": req_hash}
             for s, n in cached.items()
@@ -2084,37 +2283,100 @@ async def enhance_episode(
     import time
 
     started = time.monotonic()
-    source = {"provider": "libtv", "model": model, "status": "fallback",
-              "elapsedMs": 0, "credits": None, "fallbackReason": ""}
+    source = {"provider": provider, "model": model, "status": "fallback",
+              "elapsedMs": 0, "credits": None, "fallbackReason": "",
+              "firstPassValid": False, "repaired": False, "repairModel": "",
+              "attempts": 0}
+
+    def _fail(reason: str) -> dict:
+        source["elapsedMs"] = int((time.monotonic() - started) * 1000)
+        source["fallbackReason"] = reason[:500]
+        if fallback is not None:
+            fallback["reason"] = reason[:500]
+            fallback["provider"] = provider
+            fallback["model"] = model
+        logger.warning("[drama] 镜头语言不可用，降级主剧本 episode=%s provider=%s：%s",
+                       (episode_id or "")[:8], provider, reason[:200])
+        return {}
+
     try:
-        first = await _call_script_node(model, prompt, project.id)
-        raw_rows = list(first["rows"] or [])
-        norm = normalize_libtv_rows(first["rows"])
+        first_rows: list = []
+        raw_rows: list = []
+        first_error = ""
+        norm: dict = {"scenes": {}, "warnings": []}
+        if provider == "libtv":
+            first = await _call_script_node(model, prompt, project.id)
+            source["attempts"] = 1
+            first_rows = list(first["rows"] or [])
+            raw_rows = list(first_rows)
+            norm = normalize_libtv_rows(first_rows)
+            source["credits"] = await _record_libtv_shot_usage(
+                project=project, episode_id=episode_id, model=model,
+                credits_raw=first.get("credits"))
+        else:
+            await _check_shot_language_budget(getattr(project, "id", None))
+            source["attempts"] = 1
+            try:
+                first = await _call_llm_director(
+                    llm, prompt, project=project, episode_id=episode_id)
+                first_rows = list(first["rows"] or [])
+                raw_rows = list(first_rows)
+                norm = normalize_libtv_rows(first_rows)
+            except Exception as e:  # noqa: BLE001  首次输出不合法 → 走一次格式修复
+                first_error = f"{type(e).__name__}: {str(e)[:160]}"
+                norm = {"scenes": {}, "warnings": []}
+
         valid_scenes = set(norm["scenes"])
         wanted = {str(getattr(b, "scene_no", "") or "") for b in scenes}
-        if not norm["scenes"] or len(valid_scenes & wanted) < max(1, len(wanted) // 2):
-            repair_model = str(getattr(
-                settings, "DRAMA_SHOT_LANGUAGE_REPAIR_MODEL", REPAIR_MODEL))
-            repair_prompt = (
-                "下面是一张分镜表 JSON。请只修复格式，不改剧情：每一行必须包含 "
-                "plotDescription（以「场号X-Y｜」开头）、shotSize、durationSeconds、"
-                "characterAction、lightingAndAtmosphere、audioEffects、emotion、"
-                "staging、eyeline（站位/视线，含 cameraPerspective/contactSource；"
-                "保留原有映射，缺失时补空对象 {}）。"
-                f"\n原始数据：\n{json.dumps(first['rows'], ensure_ascii=False)[:12000]}"
-            )
-            repaired = await _call_script_node(repair_model, repair_prompt, project.id)
-            norm = normalize_libtv_rows(repaired["rows"])
-            raw_rows.extend(repaired["rows"] or [])
-            source["repairModel"] = repair_model
+        need = max(1, len(wanted) // 2)
+        if not norm["scenes"] or len(valid_scenes & wanted) < need:
+            # W377：用同一个 LLM 只修格式（不再调 LibTV CVLM）；libtv 通道维持 CVLM
+            if first_rows:
+                repair_prompt = _director_repair_prompt(first_rows)
+            else:
+                repair_prompt = (
+                    prompt
+                    + "\n\n【格式修复】上一次输出不是合法的 {\"rows\":[...]} JSON。"
+                      "请只修正格式、不要改剧情，必须只返回一个合法 JSON 对象。"
+                )
+            try:
+                if provider == "libtv":
+                    repair_model = str(getattr(
+                        settings, "DRAMA_SHOT_LANGUAGE_REPAIR_MODEL", REPAIR_MODEL))
+                    repaired = await _call_script_node(repair_model, repair_prompt, project.id)
+                    repair_rows = list(repaired["rows"] or [])
+                    repair_credits = await _record_libtv_shot_usage(
+                        project=project, episode_id=episode_id, model=repair_model,
+                        credits_raw=repaired.get("credits"))
+                    source["repairModel"] = repair_model
+                    prev_credits = _credit_number(source.get("credits"))
+                    if prev_credits is not None or repair_credits is not None:
+                        source["credits"] = (prev_credits or 0.0) + (repair_credits or 0.0)
+                else:
+                    repaired = await _call_llm_director(
+                        llm, repair_prompt, project=project, episode_id=episode_id)
+                    repair_rows = list(repaired["rows"] or [])
+                    source["repairModel"] = model
+            except Exception as e:  # noqa: BLE001
+                return _fail(
+                    f"镜头语言（{provider} 模型 {model}）输出不可用"
+                    + (f"（首次：{first_error}）" if first_error else "")
+                    + f"，格式修复重试也失败：{type(e).__name__}: {str(e)[:160]}"
+                )
+            source["attempts"] = 2
+            source["repaired"] = True
+            raw_rows.extend(repair_rows)
+            norm = normalize_libtv_rows(repair_rows)
             valid_scenes = set(norm["scenes"])
 
         by_scene: dict[str, list] = norm["scenes"]
         if not by_scene:
-            source["elapsedMs"] = int((time.monotonic() - started) * 1000)
-            source["fallbackReason"] = "GVLM/CVLM 均未返回可用场行"
-            logger.warning("[drama] 镜头语言无可用场，降级主剧本")
-            return {}
+            first_note = f"首次：{first_error}；" if first_error else ""
+            return _fail(
+                f"镜头语言（{provider} 模型 {model}）{first_note}"
+                "两次输出均未返回可用场行（每行 plotDescription 需以「场号X-Y｜」开头）"
+            )
+        source["firstPassValid"] = not bool(source["repaired"])
         result: dict[str, dict] = {}
         history: list[dict] = []
         for block in scenes:
@@ -2171,22 +2433,28 @@ async def enhance_episode(
                 "requestHash": req_hash,
                 "warnings": norm["warnings"],
             }
+        missing = [no for no in wanted if not by_scene.get(no)]
         source["status"] = "success" if result and all(
             v["rows"] for v in result.values()
         ) else "partial"
+        if missing:
+            source["fallbackReason"] = (
+                f"{len(missing)} 个场景无可用导演行（{'、'.join(sorted(missing))}），"
+                "这些场景回退固定景别"
+            )
         source["elapsedMs"] = int((time.monotonic() - started) * 1000)
-        source["credits"] = first.get("credits")
         for entry in result.values():
             entry["source"] = dict(source)
-        logger.info("[drama] 镜头语言完成 episode=%s status=%s scenes=%d",
-                    (episode_id or "")[:8], source["status"], len(result))
+        logger.info(
+            "[drama] 镜头语言完成 episode=%s provider=%s model=%s status=%s scenes=%d "
+            "firstPassValid=%s repaired=%s",
+            (episode_id or "")[:8], provider, llm_model or model, source["status"],
+            len(result), source["firstPassValid"], source["repaired"])
         return result
     except Exception as e:  # noqa: BLE001  导演增强永不阻断剧本
-        source["elapsedMs"] = int((time.monotonic() - started) * 1000)
-        source["fallbackReason"] = f"{type(e).__name__}: {e}"[:300]
-        logger.warning("[drama] 镜头语言失败，降级使用主剧本: %s: %s",
-                       type(e).__name__, e)
-        return {}
+        return _fail(
+            f"镜头语言（{provider} 模型 {model}）调用失败：{type(e).__name__}: {str(e)[:200]}"
+        )
 
 # ---------------------------------------------------------------------------
 # 拆段切片：同场 35s→30s+5s 时，每段只保留自己时间窗口内的动作/锚点

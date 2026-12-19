@@ -860,6 +860,20 @@ async def _dedupe_shot_descs(
 _TEXT_LINT_RETRY_LIMIT = 2
 
 
+def shot_language_skip_reason(provider: str, enabled: bool, libtv_ready: bool) -> str:
+    """W377：镜头语言未执行时的页面可读原因（区分 llm / libtv 配置与未启用）。"""
+    name = "libtv" if str(provider or "").strip().lower() == "libtv" else "llm"
+    if not enabled:
+        return ("镜头语言未启用（DRAMA_SHOT_LANGUAGE_ENABLED=false），"
+                "本集分镜为固定景别兜底")
+    if name == "libtv" and not libtv_ready:
+        return ("镜头语言配置为 libtv（DRAMA_SHOT_LANGUAGE_PROVIDER=libtv），"
+                "但 LibTV 通道未启用（项目未绑定画布且图片/视频通道非 libtv），"
+                "本集分镜为固定景别兜底")
+    return (f"镜头语言未执行（DRAMA_SHOT_LANGUAGE_PROVIDER={name}），"
+            "本集分镜为固定景别兜底")
+
+
 async def mark_shot_language_degraded(
     drama_id: str, episode_id: str | None, reason: str,
 ) -> None:
@@ -1140,15 +1154,23 @@ async def _generate_script_once(
             except precheck.PrecheckBlocked as blocked:
                 blocked.result = result
                 raise
-            # 整集一次导演增强（GVLM）；失败自动降级，绝不阻断剧本。
-            # 仅在 LibTV 通道启用（或有项目画布）且确实有集 id 时触发：
-            # 避免单测/无 LibTV 环境意外发起付费调用。
+            # 整集一次导演增强（W377 默认走项目 LLM；显式 libtv 才走 GVLM/CVLM）；
+            # 失败自动降级，绝不阻断剧本。llm 通道不需要 LibTV 画布/媒体通道。
+            shot_lang_provider = lang_mod.shot_language_provider()
+            shot_lang_enabled = bool(
+                getattr(settings, "DRAMA_SHOT_LANGUAGE_ENABLED", True))
             libtv_ready = bool(getattr(project, "libtv_project_uuid", None)) or (
                 str(getattr(settings, "DRAMA_IMAGE_PROVIDER", "magpie")).lower() == "libtv"
                 or str(getattr(settings, "DRAMA_VIDEO_PROVIDER", "magpie")).lower() == "libtv"
             )
-            if (allow_director and episode_id and libtv_ready
-                    and bool(getattr(settings, "DRAMA_SHOT_LANGUAGE_ENABLED", True))):
+            # 仅 libtv 通道要求 LibTV 就绪；llm 通道有 episode_id 即可（单测环境仅在
+            # 显式配 libtv 且无画布时不触发，避免误调 CLI）。
+            shot_lang_ready = (
+                shot_lang_provider == "libtv" and libtv_ready
+            ) or shot_lang_provider != "libtv"
+            if (allow_director and episode_id and shot_lang_ready
+                    and shot_lang_enabled):
+                lang_fallback: dict = {}
                 try:
                     from ...ai.image_context import media_gen_context
 
@@ -1162,29 +1184,31 @@ async def _generate_script_once(
                             result.title or "", result.scenes, result.shots,
                             character_ids=char_ids,
                             character_names={int(a.id): a.name for a in characters},
+                            llm=llm, fallback=lang_fallback,
                         )
                     if result._director:
                         await clear_shot_language_degraded(project.id, episode_id)
                     else:
-                        # enhance_episode 内部失败返回 {}（不抛）——同样必须可见
+                        # enhance_episode 内部失败返回 {}（不抛）——可读原因必须可见（W377）
+                        reason = str(lang_fallback.get("reason") or "").strip() or (
+                            f"镜头语言（{shot_lang_provider}）增强返回空"
+                            "（抓正文/解析失败，回退固定景别）"
+                        )
                         await mark_shot_language_degraded(
-                            project.id, episode_id,
-                            "镜头语言增强返回空（抓正文/解析失败，回退固定景别）",
+                            project.id, episode_id, reason,
                         )
                 except Exception as e:  # noqa: BLE001
                     logger.warning("[drama] 导演增强异常，降级: %s: %s",
                                    type(e).__name__, e)
                     await mark_shot_language_degraded(
                         project.id, episode_id,
-                        f"导演增强异常（{type(e).__name__}: {e}）",
+                        f"镜头语言（{shot_lang_provider}）异常"
+                        f"（{type(e).__name__}: {e}），本集分镜为固定景别兜底",
                     )
             elif allow_director and episode_id is not None:
-                # 未执行也要可见（W346）：未启用 / 非 LibTV 通道 → 固定景别兜底
-                if not bool(getattr(settings, "DRAMA_SHOT_LANGUAGE_ENABLED", True)):
-                    reason = ("镜头语言未启用（DRAMA_SHOT_LANGUAGE_ENABLED=false），"
-                              "本集分镜为固定景别兜底")
-                else:
-                    reason = ("LibTV 通道未启用，镜头语言未执行，本集分镜为固定景别兜底")
+                # 未执行也要可见（W346/W377）：原因区分「未启用」与通道配置
+                reason = shot_language_skip_reason(
+                    shot_lang_provider, shot_lang_enabled, libtv_ready)
                 await mark_shot_language_degraded(project.id, episode_id, reason)
             # W348：对**真正会落库的镜**（合并场镜 + 导演增强后的景别/机位）再判一次
             # 风格三项。只看 LLM 原始字段会与 drama_shots 实际值不一致（scene 模式

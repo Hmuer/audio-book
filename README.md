@@ -1269,6 +1269,19 @@ NOVEL_TTS_HOME="${NOVEL_TTS_HOME:-$HOME/.novel-tts}" \
   幂等）；替换前校验资产名/`fact_key` 唯一键冲突、新名不得包含旧字面量；写库单事务，写完自动复扫
   旧名残留必须为 0。保留姓氏、新名与原名等长（`林小姐/林父/老林/林叔/周助理/苏小姐` 等派生称呼与
   台词字数不受影响）。用法见脚本头注释；W376 的选定名与证据见 `verify/w376/report.md`。
+- **镜头语言默认走项目 LLM（W377）**：新增 `DRAMA_SHOT_LANGUAGE_PROVIDER` 设置项（`llm` **默认** /
+  `libtv` 显式 opt-in；设置页「AI漫剧」可改，`.env` 可覆盖）。`llm` 通道走 `ai.factory.get_llm()` +
+  `llm_budget.chat_structured_for_stage`（模型跟当前激活 LLM、与剧本同模型），要求输出
+  `{"rows":[...]}`，每行字段与 GVLM 行一致（plotDescription/shotSize/durationSeconds/
+  characterAction/emotion/lightingAndAtmosphere/audioEffects/dialogue/staging/eyeline）；
+  输出后**复用** `normalize_libtv_rows`、真实资产 id 校验、缓存与降级路径。畸形时用**同一个 LLM**
+  做一次「只修格式、不改剧情」的重试（不再调 LibTV CVLM）；仍不可用才降级 legacy，并把可读原因写进
+  `risk_warn_json.degraded.shot_language.reason`（区分未启用 / libtv 未就绪 / llm 调用失败）。
+  记账：`llm` 按现有 CNY 口径记 `drama_usage`（stage=shot_language，受预算检查与 LLM 限流约束）；
+  `libtv` 真被调用时把 `taskInfo.credits`（缺失时按 `shot_language_credits_per_call_by_model` 估算、
+  标 `estimated`）写入 `drama_usage.credits`。缓存指纹 `_request_hash` 加入 **provider + 实际模型名**，
+  切通道后旧 GVLM 缓存不复活；已有 22 集 GVLM 落库结果不覆盖（A/B 对照组）。A/B 数据、切换与回滚见
+  `verify/w377/report.md`。
 - **lint 码改名（W369）**：原「时长不符」码改为 **`dialogue_dense`**（语义已变成「太密」，
   旧名误导），**不做双码并存**：后端、测试、README 一次性改名，全仓 grep 旧名 **0 处**；
   前端当前没有按 lint code 聚合的地方（已 grep 确认）。历史 `risk_warn_json.text_lint`
