@@ -1153,6 +1153,13 @@ NOVEL_TTS_HOME="${NOVEL_TTS_HOME:-$HOME/.novel-tts}" \
   的 409 也点名阶段。失败态对照：script 批量失败→`failed`；assets/shots/tts/video/
   compose 失败**本身不改集状态**（停在各自前置态，本来就可重跑），具体失败在
   资产/分镜行的 `*_status` 与任务 `error` 上。
+- **总览/详情一致（W355）**：`episode_brief` 新增 `error`（集级 `drama_episodes.error`），
+  `failure.reason` **优先集级**（集 `status=failed` 且有 error 时），季游标只在非失败集上兜底
+  ——旧季批次记录不再覆盖单集重跑的新失败原因；`text_state` 先判 `status=failed`
+  （不再出现「已就绪/已暂停 + 已失败」）。`submit_stage` 只在
+  `_stage_is_paid_rerun`（= 前端 `stageIsPaidRerun`：失败集重跑，或集状态到达序号 > 阶段序号；
+  项目级阶段与 compose 除外）时强制 `reason_code + reason`，**首跑不再需要理由**；
+  带理由的提交照旧写授权行，首跑不写。
 - **全季文本：单集失败不终止整季（W343）**：`season_text` 里**集级**（script/shots）失败只把该集标为
   `status=failed` + `error`（游标记 `failed_episodes`），其余集继续生成；整季任务置 `blocked`
   （`SeasonTextPartial`，可续跑）。非集级（outline/卷纲/集纲）失败仍整季 `failed`，预算耗尽仍暂停。

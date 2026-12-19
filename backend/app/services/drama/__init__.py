@@ -62,7 +62,9 @@ def episode_brief(ep, ctx: "EpisodeBriefContext | None" = None) -> dict:
         "media_state": _media_state(ep, ctx),
         "current_stage": _current_stage(ep, ctx),
         "stalled_at_episode": _stalled_at_episode(ctx),
-        "failure": _failure_view(ctx),
+        "failure": _failure_view(ep, ctx),
+        # W355：集级事实来源（详情接口一直返回它）；总览优先用它，避免旧季游标覆盖新事实
+        "error": getattr(ep, "error", None),
         "cursor": _cursor_view(ctx),
         "comparable_ratio": _comparable_ratio(ep, ctx),
         # W304：三态完备性（incomplete/blocked/unknown/pass）+ 缺件清单；页面红条与列表标记用
@@ -143,6 +145,10 @@ def _cursor_covers_episode(ep, ctx: EpisodeBriefContext | None) -> bool:
 
 def _text_state(ep, ctx: EpisodeBriefContext | None) -> str:
     """契约 §4 `text_state`：由 text_status + season 游标投影；degraded 不得映射 ready。"""
+    # W355：集级失败优先——text_status 可能还停在旧值（如 scripted），但集已 failed，
+    # 页面不能同时显示「已就绪」和「已失败」。
+    if str(getattr(ep, "status", "") or "") == "failed":
+        return "failed"
     ts = str(getattr(ep, "text_status", "draft") or "draft")
     if ts == "degraded":
         return "degraded"
@@ -303,7 +309,27 @@ def _stalled_at_episode(ctx: EpisodeBriefContext | None) -> str | None:
     return None
 
 
-def _failure_view(ctx: EpisodeBriefContext | None) -> dict | None:
+def _failure_view(ep, ctx: EpisodeBriefContext | None) -> dict | None:
+    """失败原因：集级 `episode.error` 优先于季级游标（W355）。
+
+    集级是事实来源（单集重跑失败会刷新 `episode.error`），季游标只是整季批次记录；
+    旧游标绝不能覆盖新事实，否则总览与详情会各说各的（第 23 集实测 122 秒 vs 110 秒）。
+    """
+    ep_error = str(getattr(ep, "error", "") or "").strip()
+    ep_failed = str(getattr(ep, "status", "") or "") == "failed"
+    if ep_failed and ep_error:
+        cursor_failed = (ctx.season_cursor or {}).get("failed") if ctx is not None else None
+        phase = None
+        if isinstance(cursor_failed, dict) and str(cursor_failed.get("episode_id") or "") == ep.id:
+            phase = cursor_failed.get("phase")
+        since = None
+        updated = getattr(ep, "updated_at", None)
+        if updated is not None:
+            try:
+                since = updated.strftime("%Y-%m-%dT%H:%M:%SZ")
+            except Exception:  # noqa: BLE001 - 时间格式失败不影响失败视图
+                since = None
+        return {"phase": phase, "reason": ep_error, "since": since}
     failed = (ctx.season_cursor or {}).get("failed") if ctx is not None else None
     if not isinstance(failed, dict):
         return None

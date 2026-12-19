@@ -326,6 +326,8 @@ async def test_project_detail_is_slim(_isolate_data_dir, admin_token):
             "qa_state",
             # W346：降级可见（镜头语言未生效等；无标记为 None）
             "degraded",
+            # W355：集级事实来源（详情 error）；总览优先用它统一失败原因
+            "error",
         }
         assert old_fields <= set(items[0]), items[0]
         assert new_fields <= set(items[0]), items[0]

@@ -1190,6 +1190,35 @@ _STAGE_RETRY_TO = {
     "tts": "shots_ready",
     "video": "voiced",
 }
+#: W355：与前端 `stageIsPaidRerun` 同口径——阶段序号 + 集状态到达序号。
+#: 只有「已有产物再提交」才算付费重跑、才强制理由；首跑不需要。
+_STAGE_INDEX = {
+    "script": 1, "assets": 2, "shots": 3, "tts": 4, "video": 5, "compose": 6,
+}
+_STATUS_REACHED = {
+    "draft": 1, "scripted": 2, "assets_ready": 3, "shots_ready": 4,
+    "voiced": 5, "video_ready": 6, "composed": 7, "exported": 7, "failed": 1,
+}
+
+
+def _stage_is_paid_rerun(ep, stage: str) -> bool:
+    """W355：该阶段是不是「已有产物再提交」。
+
+    - 项目级阶段（outline/volumes/episode_outline）与 compose（本地 ffmpeg）不算；
+    - 失败集重跑失败阶段算（重新调用付费模型，与前端一致）；
+    - 其余按「集状态到达序号 > 阶段序号」判断，首跑（draft + 大纲就绪）不需要理由。
+    """
+    if stage in _PROJECT_STAGES or stage == "compose":
+        return False
+    idx = _STAGE_INDEX.get(stage)
+    if idx is None:
+        return False
+    status = str(getattr(ep, "status", "") or "")
+    if status == "failed":
+        return True
+    return _STATUS_REACHED.get(status, 1) > idx
+
+
 #: W352：阶段中文名（提示文案用，前端不硬编码中文）。
 STAGE_LABELS = {
     "outline": "大纲", "volumes": "卷纲", "episode_outline": "集纲",
@@ -1289,11 +1318,14 @@ async def submit_stage(
     if stage not in _STAGE_ORDER:
         raise HTTPException(422, "未知阶段")
     episode_id = str((body or {}).get("episode_id") or "") or None
-    # W315：整集重跑/阶段重跑属于付费动作，必须带理由（422 且不执行）
+    # W315：整集重跑/阶段重跑属于付费动作，必须带理由（422 且不执行）。
+    # W355：只有「已有产物再提交」才强制（与前端 stageIsPaidRerun 同口径），首跑不拦。
     auth_req = AuthorizationReq(
         reason_code=str((body or {}).get("reason_code") or ""),
         reason=str((body or {}).get("reason") or ""),
     )
+    has_reason = bool(auth_req.reason_code.strip() or auth_req.reason.strip())
+    paid_rerun = False
     factory = get_session_factory()
     notice: str | None = None
     async with factory() as s:
@@ -1335,6 +1367,7 @@ async def submit_stage(
             if ep.drama_id != drama_id:
                 raise HTTPException(422, "该集不属于此项目")
             await _check_stage_dep(s, project, ep, stage)
+            paid_rerun = _stage_is_paid_rerun(ep, stage)
             running = (await s.execute(
                 select(DramaGenerationTask.id).where(
                     DramaGenerationTask.drama_id == drama_id,
@@ -1351,11 +1384,18 @@ async def submit_stage(
                 )
     from ..services.drama import authorizations as auth_mod
 
-    try:
-        auth_mod.normalize_reason_code(auth_req.reason_code)
-        auth_mod.normalize_reason(auth_req.reason)
-    except auth_mod.AuthorizationInvalid as e:
-        raise HTTPException(422, detail={"code": e.code, "detail": str(e)}) from e
+    if has_reason:
+        try:
+            auth_mod.normalize_reason_code(auth_req.reason_code)
+            auth_mod.normalize_reason(auth_req.reason)
+        except auth_mod.AuthorizationInvalid as e:
+            raise HTTPException(422, detail={"code": e.code, "detail": str(e)}) from e
+    elif paid_rerun:
+        raise HTTPException(422, detail={
+            "code": "AUTHORIZATION_CODE_REQUIRED",
+            "detail": ("该阶段已有产物（或本集为失败重跑），重新提交会调用付费模型，"
+                       "需要填写授权理由（reason_code + reason）；首次生成不需要"),
+        })
     # W352：失败集允许重跑——理由校验通过后，把状态回落到该阶段前置态并清空 error。
     # 放在所有 422 校验之后，保证「422 时零写入」（W315 语义）。
     if episode_id and stage in _STAGE_RETRY_TO:
@@ -1369,9 +1409,13 @@ async def submit_stage(
                           f"{_STAGE_RETRY_TO[stage]} 并清空错误，开始重跑")
     res = await drama_queue.submit(
         drama_id, episode_id, stage, user.id,
-        authorization={"action": "regenerate_paid", "reason_code": auth_req.reason_code,
-                       "reason": auth_req.reason, "actor_user_id": int(user.id),
-                       "scope_kind": "episode" if episode_id else "project"},
+        # W355：首跑不写授权行（不是重跑）；带了理由的提交照常留痕。
+        authorization=(
+            {"action": "regenerate_paid", "reason_code": auth_req.reason_code,
+             "reason": auth_req.reason, "actor_user_id": int(user.id),
+             "scope_kind": "episode" if episode_id else "project"}
+            if has_reason else None
+        ),
     )
     if notice:
         res = {**res, "notice": notice}
