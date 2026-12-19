@@ -254,8 +254,9 @@ test('W353-4：抽屉与下拉用「已失败」红点（先于已出本/已成�
 
 test('W353-4：总览行带 failed 字段，失败集有红点 + 「已失败」', () => {
   const lib = read(LIB);
-  ok(/failed: String\(e\.status \|\| ''\) === 'failed',/.test(lib), 'overviewRow 透出 failed');
+  ok(/const failed = String\(e\.status \|\| ''\) === 'failed';/.test(lib), 'overviewRow 判定 failed');
   ok(/status: pickStr\(e\.status\),/.test(lib), 'overviewRow 保留原始状态');
+  ok(/failed,/.test(lib) && /error: epError,/.test(lib), 'overviewRow 透出 failed / error');
   const ov = read(OVERVIEW);
   ok(/data-episode-failed-dot/.test(ov), '集号旁失败状态点');
   ok(/data-episode-failed/.test(ov), '失败列的「已失败」');

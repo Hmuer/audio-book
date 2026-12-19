@@ -36,6 +36,10 @@ function overviewProgressLabel(textState, mediaState) {
 function overviewFailure(ep) {
   const f = (ep.failure && typeof ep.failure === 'object') ? ep.failure : null;
   const stalled = String(ep.stalled_at_episode || '');
+  const epError = String(ep.error || '').trim();
+  const failed = String(ep.status || '') === 'failed';
+  // W360：failed 集以集级 error 为准，不被季游标覆盖
+  if (failed && epError) return { phase: f ? f.phase : null, reason: epError, since: f ? f.since : null };
   return f && (!stalled || stalled === String(ep.id || '')) ? f : null;
 }
 
@@ -101,8 +105,14 @@ test('W344-5：failure 是整季任务级字段 → 只有停点指向本集才�
   strictEqual(overviewFailure({ ...base, id: 'ep1' }), null);
   ok(overviewFailure({ id: 'ep1', failure: { reason: 'x' } }), '没有停点字段时不擅自丢弃');
   strictEqual(overviewFailure({ id: 'ep1' }), null);
+  // W360：failed 集即使停点指向别集，也用自己的 error（总览与详情同源）
+  strictEqual(
+    overviewFailure({ id: 'ep7', status: 'failed', error: '第7集自检未通过', stalled_at_episode: 'ep23', failure: { reason: '第23集旧原因' } }).reason,
+    '第7集自检未通过',
+  );
   const lib = read(LIB);
-  ok(/const ownFailure = f && \(!stalled \|\| stalled === String\(e\.id \|\| ''\)\) \? f : null;/.test(lib), '归属判断在 overviewRow');
+  ok(/failed && epError/.test(lib), 'failed 集优先用集级 error');
+  ok(/const ownFailure = failed && epError/.test(lib), '归属判断在 overviewRow');
 });
 
 test('W344-5：非失败集该列显示自己的状态（已生成 / 未生成 / 待重生成），没有就留空', () => {
@@ -117,8 +127,8 @@ test('W344-5：非失败集该列显示自己的状态（已生成 / 未生成 /
   strictEqual(overviewProgressLabel('degraded', 'partial'), '待重生成');
   strictEqual(overviewProgressLabel('running', 'assets_running'), '', '进行中不算三种状态，留空');
   const ov = read(OVERVIEW);
-  // W353 在 failureText 与 progressLabel 之间插入了「已失败」分支，窗口放宽到 1000
-  const seg = ov.slice(ov.indexOf('failureText ? ('), ov.indexOf('failureText ? (') + 1000);
+  // W360：失败列改为「已失败」状态 + 整行宽的人话子行，进度列仍在同一单元格
+  const seg = ov.slice(ov.indexOf('r.failed ? ('), ov.indexOf('r.failed ? (') + 1000);
   ok(/r\.progressLabel \?/.test(seg), '非失败集显示自己的进度');
   ok(/失败原因 \/ 状态/.test(ov), '表头写明含义');
 });

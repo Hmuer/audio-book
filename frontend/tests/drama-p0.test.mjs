@@ -75,18 +75,28 @@ function overviewRow(ep) {
   const c = (e.cursor && typeof e.cursor === 'object') ? e.cursor : null;
   const ratio = e.comparable_ratio;
   const num = Number(e.episode_number);
+  const stalled = pickStr(e.stalled_at_episode);
+  const epError = pickStr(e.error);
+  const failed = String(e.status || '') === 'failed';
+  // W360：failed 集以集级 error 为准；非失败集只有停点指向本集才认季级 failure
+  const ownFailure = failed && epError
+    ? { phase: f ? pickStr(f.phase) : '', reason: epError, since: f ? pickStr(f.since) : '' }
+    : (f && (!stalled || stalled === String(e.id || '')) ? f : null);
   return {
     id: String(e.id || ''), idx: Number(e.idx) || 0,
     episodeNumber: Number.isFinite(num) && num > 0 ? num : (Number(e.idx) || 0),
     title: pickStr(e.title),
     status: pickStr(e.status),
-    failed: String(e.status || '') === 'failed',
+    failed,
+    error: epError,
     textState, mediaState, currentStage,
     textLabel: labelOf(TEXT_STATE_LABEL, textState),
     mediaLabel: labelOf(MEDIA_STATE_LABEL, mediaState),
     stageLabel: labelOf(OVERVIEW_STAGE_LABEL, currentStage),
-    failure: f ? { phase: pickStr(f.phase), reason: pickStr(f.reason), since: pickStr(f.since) } : null,
-    stalledAtEpisodeId: pickStr(e.stalled_at_episode),
+    failure: ownFailure
+      ? { phase: pickStr(ownFailure.phase), reason: pickStr(ownFailure.reason), since: pickStr(ownFailure.since) }
+      : null,
+    stalledAtEpisodeId: stalled,
     cursor: c ? {
       phase: pickStr(c.phase),
       volumeIndex: (typeof c.volume_index === 'number' && Number.isFinite(c.volume_index)) ? c.volume_index : null,
@@ -95,13 +105,6 @@ function overviewRow(ep) {
     comparableRatio: (typeof ratio === 'number' && Number.isFinite(ratio)) ? ratio : null,
     pendingContract: !textState || !mediaState,
   };
-}
-
-function formatFailure(f, fmtTime) {
-  if (!f) return '';
-  const head = [f.phase ? labelOf(OVERVIEW_STAGE_LABEL, f.phase) : '', f.reason].filter(Boolean).join('：');
-  const tail = f.since ? `（自 ${fmtTime ? fmtTime(f.since) : f.since}）` : '';
-  return `${head}${tail}`;
 }
 
 function overviewCursor(rows, resolveEpisode) {
@@ -188,7 +191,7 @@ test('chip：只读——纯函数不修改入参', () => {
 // ============ 2. 全季总览投影（契约 §4） ============
 test('总览：契约字段齐全时按枚举映射文案', () => {
   const r = overviewRow({
-    id: 'ep_1', idx: 1, episode_number: 1, title: '第 1 集',
+    id: 'ep_3', idx: 1, episode_number: 1, title: '第 1 集',
     text_state: 'ready', media_state: 'video_running', current_stage: 'video',
     stalled_at_episode: 'ep_3',
     failure: { phase: 'video', reason: '台词覆盖过低', since: '2026-12-15T00:00:00' },
@@ -260,20 +263,24 @@ test('总览：episode_number 优先，缺失回退 idx', () => {
   strictEqual(overviewRow({ idx: 3, episode_number: 0 }).episodeNumber, 3);
 });
 
-test('总览：failure 无值不渲染，有值显示「阶段：原因（自 时间）」', () => {
-  strictEqual(formatFailure(null), '');
-  strictEqual(formatFailure(undefined), '');
+test('总览：failure 无值不渲染；failed 集以集级 error 为准（W360）', () => {
   strictEqual(overviewRow({ failure: null }).failure, null);
 
-  const txt = formatFailure(
-    { phase: 'video', reason: '台词覆盖过低', since: '2026-12-15T00:00:00' },
-    iso => '2026/12/15 08:00:00',
-  );
-  strictEqual(txt, '视频：台词覆盖过低（自 2026/12/15 08:00:00）');
+  const season = { phase: 'video', reason: '台词覆盖过低', since: '2026-12-15T00:00:00' };
+  // 非 failed 集：只有停点指向本集才认季级 failure（W344）
+  strictEqual(overviewRow({ id: 'ep1', stalled_at_episode: 'ep3', failure: season }).failure, null);
+  strictEqual(overviewRow({ id: 'ep3', stalled_at_episode: 'ep3', failure: season }).failure.reason, '台词覆盖过低');
 
-  // 缺项自动省略
-  strictEqual(formatFailure({ phase: '', reason: '仅原因', since: '' }), '仅原因');
-  strictEqual(formatFailure({ phase: 'shots', reason: '', since: '' }), '分镜');
+  // W360：failed 集必须用集级 error，即使停点指向别集、季级 failure 是旧串
+  const r = overviewRow({
+    id: 'ep7', status: 'failed', text_state: 'failed',
+    error: 'RuntimeError: 剧本生成失败：PrecheckBlocked: 第7集剧本自检未通过：…',
+    stalled_at_episode: 'ep23',
+    failure: { phase: null, reason: '第23集旧原因（110 秒）', since: '2026-12-18T20:52:58Z' },
+  });
+  ok(r.failure.reason.includes('第7集'), '失败原因来自本集 error');
+  ok(r.error.includes('第7集'), 'error 透出到行');
+  strictEqual(r.failed, true);
 });
 
 test('总览：comparable_ratio 可空，0 是合法值不能当缺失', () => {

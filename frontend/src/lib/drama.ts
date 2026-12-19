@@ -609,6 +609,19 @@ export function episodeFailureView(raw?: string | null): EpisodeFailureView | nu
   return { kind: 'other', summary: `本集生成失败：${body}`, detail };
 }
 
+/**
+ * W360：全季总览「失败原因 / 状态」列的人话。
+ * 与详情页红条共用 `episodeFailureView()`，**不允许在总览另写一套解析**；
+ * 原文只作为 tooltip（`raw`），不直接铺进单元格。
+ */
+export function overviewFailureText(
+  f: OverviewFailure | null | undefined,
+): { text: string; raw: string } | null {
+  const v = episodeFailureView(f?.reason);
+  if (!v) return null;
+  return { text: v.summary, raw: v.detail };
+}
+
 /* ============================ 双语 prompt 三段（阶段 1 骨架） ============================ */
 
 export interface PromptSection {
@@ -1008,6 +1021,8 @@ export interface OverviewRow {
   status: string;
   /** W353：集状态 failed。失败原因可能来自任务级 failure，也可能只在集自身 error 上 */
   failed: boolean;
+  /** W355：集级失败事实（与详情接口 `error` 同源）；无则空串 */
+  error: string;
   /** 原始枚举值（组件据此上色）；缺失为空串 */
   textState: string;
   mediaState: string;
@@ -1044,9 +1059,14 @@ export function overviewRow(ep: Record<string, any> | null | undefined): Overvie
   const ratio = e.comparable_ratio;
   const num = Number(e.episode_number);
   const stalled = pickStr(e.stalled_at_episode);
-  // W344：后端的 failure 是「整季任务」级字段，会出现在每一集的 brief 上。
-  // 只有停点指向本集（或没有停点可判断）时才算本集失败，否则其它集不能显示同一条原因。
-  const ownFailure = f && (!stalled || stalled === String(e.id || '')) ? f : null;
+  const epError = pickStr(e.error);
+  const failed = String(e.status || '') === 'failed';
+  // W344：季级 failure 会出现在每一集的 brief 上，其它集不能显示同一条原因。
+  // W360：failed 集的失败事实在 `episode.error`（W355 已加入 brief，详情页读的是同一字段），
+  // 必须优先用它——总览与详情才能逐字一致，也不会被更旧的季游标覆盖。
+  const ownFailure = failed && epError
+    ? { phase: f ? pickStr(f.phase) : '', reason: epError, since: f ? pickStr(f.since) : '' }
+    : (f && (!stalled || stalled === String(e.id || '')) ? f : null);
 
   return {
     id: String(e.id || ''),
@@ -1054,7 +1074,8 @@ export function overviewRow(ep: Record<string, any> | null | undefined): Overvie
     episodeNumber: Number.isFinite(num) && num > 0 ? num : (Number(e.idx) || 0),
     title: pickStr(e.title),
     status: pickStr(e.status),
-    failed: String(e.status || '') === 'failed',
+    failed,
+    error: epError,
     textState,
     mediaState,
     currentStage,
@@ -1105,14 +1126,6 @@ export function episodeDisplayTitle(title: unknown, idx: unknown): string {
   const isPlaceholder = !raw || /^第\s*\d+\s*集$/.test(raw);
   if (isPlaceholder) return `第 ${n || '?'} 集（未命名）`;
   return raw;
-}
-
-/** 「阶段：原因（自 时间）」；缺项自动省略，无 failure 返回空串 */
-export function formatFailure(f: OverviewFailure | null | undefined, fmtTime?: (iso: string) => string): string {
-  if (!f) return '';
-  const head = [f.phase ? labelOf(OVERVIEW_STAGE_LABEL, f.phase) : '', f.reason].filter(Boolean).join('：');
-  const tail = f.since ? `（自 ${fmtTime ? fmtTime(f.since) : f.since}）` : '';
-  return `${head}${tail}`;
 }
 
 /**

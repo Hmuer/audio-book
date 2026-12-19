@@ -1,10 +1,9 @@
 'use client';
 
-import { useMemo } from 'react';
+import { Fragment, useMemo } from 'react';
 import type { DramaEpisodeBrief } from '@/lib/api';
-import { formatDateTime } from '@/lib/time';
 import {
-  UNKNOWN_LABEL, formatFailure, overviewRow, toneChipStyle,
+  UNKNOWN_LABEL, overviewFailureText, overviewRow, toneChipStyle,
   type OverviewRow,
 } from '@/lib/drama';
 
@@ -145,14 +144,16 @@ export default function DramaSeasonOverview({ episodes }: { episodes: DramaEpiso
                 <th className="px-3 py-2 font-medium w-28 whitespace-nowrap">文本状态</th>
                 <th className="px-3 py-2 font-medium w-32 whitespace-nowrap">媒体状态</th>
                 <th className="px-3 py-2 font-medium w-28 whitespace-nowrap">当前阶段</th>
-                <th className="px-3 py-2 font-medium whitespace-nowrap" title="失败集显示原因；其它集显示自己的进度">失败原因 / 状态</th>
+                <th className="px-3 py-2 font-medium whitespace-nowrap"
+                  title="失败集显示原因；其它集显示自己的进度">失败原因 / 状态</th>
                 <th className="px-3 py-2 font-medium w-28 whitespace-nowrap hidden lg:table-cell">停在第几集</th>
-                <th className="px-3 py-2 font-medium w-44 whitespace-nowrap hidden xl:table-cell">游标位置</th>
+                <th className="px-3 py-2 font-medium w-44 whitespace-nowrap hidden 2xl:table-cell">游标位置</th>
               </tr>
             </thead>
             <tbody>
               {rows.map(r => {
-                const failureText = formatFailure(r.failure, formatDateTime);
+                // W360：复用详情页的人话解析；原文只进 tooltip，不铺进单元格
+                const failureView = overviewFailureText(r.failure);
                 const cursorText = r.cursor
                   ? [
                       r.cursor.phase ? overviewRow({ current_stage: r.cursor.phase }).stageLabel : '',
@@ -161,7 +162,8 @@ export default function DramaSeasonOverview({ episodes }: { episodes: DramaEpiso
                     ].filter(Boolean).join(' · ')
                   : UNKNOWN_LABEL;
                 return (
-                  <tr key={r.id || r.idx} className="border-b border-ink-300/40" style={{ height: 47 }}>
+                  <Fragment key={r.id || r.idx}>
+                  <tr className="border-b border-ink-300/40" style={{ height: 47 }}>
                     <td className="px-3 py-2 text-ink-500 tabular-nums whitespace-nowrap">
                       <span className="inline-flex items-center gap-1.5">
                         {/* W353：失败集必须有明确状态点，不能只在失败原因列里找 */}
@@ -178,9 +180,7 @@ export default function DramaSeasonOverview({ episodes }: { episodes: DramaEpiso
                     <td className="px-3 py-2"><StateCell raw={r.mediaState} label={r.mediaLabel} /></td>
                     <td className="px-3 py-2 text-ink-600">{r.stageLabel}</td>
                     <td className="px-3 py-2 min-w-0">
-                      {failureText ? (
-                        <span className="block truncate" style={{ color: 'rgb(var(--status-error-fg))' }} title={failureText}>{failureText}</span>
-                      ) : r.failed ? (
+                      {r.failed ? (
                         <span className="inline-flex items-center gap-1.5" data-episode-failed
                           style={{ color: 'rgb(var(--status-error-fg))' }}>
                           <span className="badge-dot shrink-0" style={{ background: 'rgb(var(--status-error-fg))' }} />
@@ -195,8 +195,22 @@ export default function DramaSeasonOverview({ episodes }: { episodes: DramaEpiso
                     <td className="px-3 py-2 text-ink-600 hidden lg:table-cell">
                       {r.stalledAtEpisodeId ? epLabel(r.stalledAtEpisodeId) : '—'}
                     </td>
-                    <td className="px-3 py-2 text-ink-600 hidden xl:table-cell truncate" title={cursorText}>{cursorText}</td>
+                    <td className="px-3 py-2 text-ink-600 hidden 2xl:table-cell truncate" title={cursorText}>{cursorText}</td>
                   </tr>
+                  {/* W360：失败原因整行宽显示（1440 下失败列只有 ~107px，塞不下整句）。
+                      状态在上一行；原文只在 title，不铺进单元格。 */}
+                  {failureView && (
+                    <tr className="border-b border-ink-300/40" data-overview-failure-row>
+                      <td colSpan={8} className="px-3 pb-2 pt-0">
+                        <div className="text-[11.5px] leading-5 break-words pl-[21px]"
+                          style={{ color: 'rgb(var(--status-error-fg))' }}>
+                          <span className="font-medium">失败原因：</span>
+                          <span data-overview-failure title={failureView.raw}>{failureView.text}</span>
+                        </div>
+                      </td>
+                    </tr>
+                  )}
+                  </Fragment>
                 );
               })}
             </tbody>
