@@ -83,8 +83,8 @@ def test_correction_mentions_scene_count_and_seconds():
     text = script._precheck_correction(blocked, shot_seconds=30, target_sec=90,
                                        max_shots=24, idx=1)
     assert "本集 **5 场**（每场约 18 秒）" in text
-    assert "相邻两场不得各 2 句" in text
-    assert "不要靠多加场次或堆轮次过关" in text
+    assert "相邻两场不得各 ≥3 句" in text
+    assert "最多 **2 个无声场（0 句）**" in text
 
 
 # =========================================================================== #
@@ -110,10 +110,10 @@ def test_quota_flags_wrong_scene_count():
     assert any("只分了 4 场" in p and "5 场" in p for p in problems)
 
 
-def test_quota_flags_adjacent_twos_in_five_scenes():
-    rows = _five_scene_rows([2, 2, 1, 1, 2])
+def test_quota_flags_adjacent_threes_in_five_scenes():
+    rows = _five_scene_rows([0, 3, 3, 1, 2])
     _dist, problems = precheck.scene_line_distribution(rows, 90)
-    assert any("场1-1/场1-2 相邻各 2 句" in p for p in problems)
+    assert any("场1-2/场1-3 相邻各 ≥3 句" in p for p in problems)
     # 仍是 L1，不拦
     issues = precheck.check_after_llm(
         SimpleNamespace(shots=rows), idx=1, target_duration_sec=90, view="raw")

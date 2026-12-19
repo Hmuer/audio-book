@@ -99,8 +99,8 @@ def test_floor_correction_text_is_actionable():
     assert "108" in text and "208" in text
     assert "≤3 轮" in text
     assert "两条轴" in text and "只补其中一条不算过" in text
-    assert "不得加长已有句子" in text
-    assert "场次配额" in text
+    assert "优先「拆句」而不是「新增句」" in text   # W371：拆句优先于新增句
+    assert "场次配额" in text and "相邻两场不得各 ≥3 句" in text
     # 不得把「补台词」说成「补镜数」
     assert "补满镜数" not in text
 

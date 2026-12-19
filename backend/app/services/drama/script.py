@@ -1116,14 +1116,21 @@ async def _generate_script_once(
                 # W361：时长/轮次/每镜字数由「落库行后处理 + 落库闸门」负责，
                 # 早闸只留结构类问题（枚举、漏台词告警），避免模型 122 秒/4 轮
                 # 在可被确定性修好前就被判死。
-                early_issues = [
-                    i for i in precheck.check_after_llm(
-                        result, idx=idx, target_duration_sec=target_sec,
-                    )
-                    if i.get("rule") not in (
+                early_issues = []
+                for i in precheck.check_after_llm(
+                    result, idx=idx, target_duration_sec=target_sec,
+                ):
+                    if i.get("rule") in (
                         "g0_duration_sum", "g0_dialogue_rounds", "g0_line_chars",
-                    )
-                ]
+                    ):
+                        continue
+                    # W371：句数不足但「长句可拆」时不早拦——留给落库前的确定性拆句，
+                    # 免得模型为了凑句数再加一句把轮次挤爆（W370 ep8）。
+                    if (i.get("rule") == "g0_dialogue_floor"
+                            and postprocess.can_reach_floor_by_split(
+                                result.shots, target_sec)):
+                        continue
+                    early_issues.append(i)
                 precheck.raise_for_l0(
                     early_issues,
                     header=f"第{idx}集剧本自检未通过",
@@ -1368,8 +1375,9 @@ def _precheck_correction(
         missing_chars = max(0, min_chars - char_count)
         if missing_lines and not missing_chars:
             axis = (f"本集 {line_count} 句 / 缺 {missing_lines} 句；总字数 {char_count} 已达标，"
-                    f"**只能新增 {missing_lines} 句 {line_floor}–{line_ceil} 字的台词，"
-                    "不得把已有句子加长**（加长字数不会补句数）")
+                    "**优先把已有的长句按标点拆成两句**（同一个人连续说，仍算 1 轮，"
+                    "不增加轮次占位）——不要新增句、也不要把已有句子加长；"
+                    f"没有可拆的长句时，才新增 {missing_lines} 句 {line_floor}–{line_ceil} 字的台词")
         elif missing_chars and not missing_lines:
             axis = (f"本集句数 {line_count} 已达标；总字数 {char_count} / 缺 {missing_chars} 字，"
                     f"把现有短句补到 {line_floor}–{line_ceil} 字（或新增一句），"
@@ -1385,17 +1393,20 @@ def _precheck_correction(
             "**句数 × 字数 是两条轴，只补其中一条不算过**：\n"
             f"| 句数 | 字数 | 要做什么 |\n"
             f"|---|---|---|\n"
-            f"| 不足 | 达标 | 只新增句（{line_floor}–{line_ceil} 字/句），**不得加长已有句子** |\n"
+            f"| 不足 | 达标 | **优先拆长句**（同人连续说仍 1 轮）；无可拆长句再新增 |\n"
             f"| 达标 | 不足 | 把现有短句补到 {line_floor}–{line_ceil} 字（不必加句） |\n"
             f"| 不足 | 不足 | 新增句 + 补足字数 |\n"
             f"目标：{min_lines}–{max_lines} 句、每句 {line_floor}–{line_ceil} 字，"
             f"合计 {min_chars}–{max_chars} 字。\n"
             f"**场次配额**：本集 **{budget['scenes']} 场**（每场约 {budget['scene_seconds']} 秒），"
-            "每场 1–2 句、**相邻两场不得各 2 句**；新增的句子按这个配额落到对应场次里，"
-            "不要靠多加场次或堆轮次过关。\n"
-            f"补的是**停顿之后**的关键句（说完一句、画面交代一个信息，再接下一句），"
-            f"任意连续 30 秒仍要 ≤{budget['rounds_per_30s']} 轮；"
-            "**不许靠堆轮次补**（同一处连续问答/抢话会直接判不合格）。\n"
+            "最多 **2 个无声场（0 句）**、其余场每场 1–3 句、**相邻两场不得各 ≥3 句**"
+            "（例：2,1,0,3,1）。\n"
+            "**优先「拆句」而不是「新增句」**：把已有的长句（≥18 字、含标点）按标点拆成"
+            "两句（同一个人连续说，仍算 1 轮，不增加轮次占位）；"
+            "**新增一句只有在确认本窗口还有轮次空间时才允许**（任意连续 30 秒 ≤"
+            f"{budget['rounds_per_30s']} 轮）。补的内容是**停顿之后**的关键句"
+            "（说完一句、画面交代一个信息，再接下一句）；**不许靠堆轮次补**"
+            "（同一处连续问答/抢话会直接判不合格）。\n"
             "优先把观众**必须听见**的信息写成台词（条件、威胁、心事、反转），"
             "动作与反应留给画面；无声镜可以保留，但整集台词总量必须达标。\n"
             f"具体原因：{blocked}"

@@ -31,6 +31,14 @@ logger = logging.getLogger(__name__)
 MAX_LINES_PER_90S = 8
 #: 一轮重排最多尝试次数（只往后挪，单调，必然收敛）
 _MAX_PASSES = 60
+#: W371：句数不足时**拆句**（同说话人按标点拆两句）——可拆的最小句长与拆出每段下限
+LINE_SPLIT_MIN_CHARS = 18
+LINE_SPLIT_MIN_PART = 6
+#: 一集最多拆几句（防止把整集拆成碎片；拆句只补到下限，不会超）
+MAX_LINE_SPLITS_PER_EPISODE = 12
+#: 可切分的标点（按这些字符把长句拆成两段，标点留在前一段）
+_SPLIT_PUNCT = "，；、…：。！？"
+
 
 
 @dataclasses.dataclass
@@ -339,6 +347,125 @@ def _replace_lines(row, lines):
     return new
 
 
+def _line_text_of(line) -> str:
+    if isinstance(line, dict):
+        return str(line.get("text") or "")
+    return str(getattr(line, "text", "") or "")
+
+
+def _line_clone_with_text(line, text):
+    """复制一行台词并换 text（保持说话人/情绪等其它字段不变）。"""
+    if isinstance(line, dict):
+        new = dict(line)
+        new["text"] = text
+        return new
+    if hasattr(line, "model_copy"):  # pydantic v2（ShotLine）
+        try:
+            return line.model_copy(update={"text": text})
+        except Exception:  # noqa: BLE001 - 兜底走 copy
+            pass
+    if dataclasses.is_dataclass(line) and not isinstance(line, type):
+        return dataclasses.replace(line, text=text)
+    new = copy.copy(line)  # 永不就地改写调用方传入的行
+    new.text = text
+    return new
+
+
+def split_text_once(text: str) -> tuple[str, str] | None:
+    """按标点把一句拆成两段（标点留在前段）；拆不出（太短/无合适标点）返回 None。
+
+    W371：拆句是「同一个人连续说」——说话人不变、轮次不变，只把一句话分成两口。
+    """
+    text = str(text or "")
+    if len(text) < LINE_SPLIT_MIN_CHARS:
+        return None
+    best: tuple[float, str, str] | None = None
+    for i, ch in enumerate(text[:-1]):
+        if ch not in _SPLIT_PUNCT:
+            continue
+        head, tail = text[: i + 1], text[i + 1:].lstrip()
+        if len(head.strip()) < LINE_SPLIT_MIN_PART:
+            continue
+        if len(tail.strip()) < LINE_SPLIT_MIN_PART:
+            continue
+        score = abs((i + 1) - len(text) / 2.0)
+        if best is None or score < best[0]:
+            best = (score, head, tail)
+    return (best[1], best[2]) if best else None
+
+
+def splittable_line_count(rows) -> int:
+    """可拆的台词句数（供早闸判断「拆句能否补到下限」）。"""
+    return sum(1 for row in rows or [] for line in _lines(row)
+               if split_text_once(_line_text_of(line)))
+
+
+def can_reach_floor_by_split(rows, target_sec: int) -> bool:
+    """句数不足、但靠拆句能补到下限吗（早闸据此决定是否把问题留给后处理）。"""
+    if not target_sec:
+        return False
+    budget = precheck.dialogue_floor_budget(target_sec)
+    count = sum(len(_lines(r)) for r in rows or [])
+    return count < int(budget["min_lines"]) and (
+        count + splittable_line_count(rows) >= int(budget["min_lines"]))
+
+
+def _split_lines_to_floor(rows, target_sec: int):
+    """句数低于下限时，把长句按标点拆成两句（同说话人），补到下限为止。
+
+    只动「句数」：总字数不变（两段拼起来等于原句）、说话人与轮次不变（同人连续说算 1 轮）。
+    幂等：句数已达标或没有可拆长句时零变更。
+    """
+    if not target_sec:
+        return rows, None
+    budget = precheck.dialogue_floor_budget(target_sec)
+    min_lines = int(budget["min_lines"])
+    count = sum(len(_lines(r)) for r in rows or [])
+    need = min_lines - count
+    if need <= 0:
+        return rows, None
+    remaining = min(need, MAX_LINE_SPLITS_PER_EPISODE)
+    out = _clone_rows(rows)
+    splits: list[dict] = []
+    for i, row in enumerate(out):
+        if remaining <= 0:
+            break
+        lines = _lines(row)
+        new_lines: list = []
+        changed = False
+        for line in lines:
+            if remaining > 0:
+                parts = split_text_once(_line_text_of(line))
+                if parts:
+                    new_lines.append(_line_clone_with_text(line, parts[0]))
+                    new_lines.append(_line_clone_with_text(line, parts[1]))
+                    splits.append({
+                        "shot": i + 1,
+                        "speaker_asset_id": _spk(line),
+                        "from": _line_text_of(line)[:40],
+                        "parts": [parts[0], parts[1]],
+                    })
+                    remaining -= 1
+                    changed = True
+                    continue
+            new_lines.append(line)
+        if changed:
+            out[i] = _replace_lines(row, new_lines)
+    if not splits:
+        return rows, None
+    line_count = sum(len(_lines(r)) for r in out)
+    note = {
+        "kind": "lines_split_for_floor",
+        "splits": splits,
+        "from_lines": count,
+        "to_lines": line_count,
+        "min_lines": min_lines,
+    }
+    logger.info("[drama] 拆句补下限：%d 句 → %d 句（拆了 %d 句，同说话人、字数不变）",
+                count, line_count, len(splits))
+    return out, note
+
+
 def _max_rounds(rows) -> tuple[int, list]:
     over = precheck._dialogue_windows(rows)
     return (over[0][0] if over else 0), over
@@ -437,6 +564,11 @@ def apply(rows, *, target_sec: int, scene_chars=None, scene_char_by_asset=None) 
                     cross["speaker_asset_id"], cross["from_scene"],
                     cross["shot"], cross["to_scene"],
                 )
+    if not over:
+        # W371：句数不足时先**拆句**（同说话人，不新增轮次占位）——不要靠模型再加一句。
+        cur, note = _split_lines_to_floor(cur, target_sec)
+        if note:
+            notes.append(note)
     cur, note = _camera_fallback(cur)
     if note:
         notes.append(note)

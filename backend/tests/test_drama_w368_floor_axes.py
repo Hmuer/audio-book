@@ -69,14 +69,14 @@ def test_correction_lines_short_chars_ok_says_add_one_line_only():
     _issue, text = _floor_blocked(5, 141)
     assert "本集 5 句 / 缺 1 句" in text
     assert "总字数 141 已达标" in text
-    assert "只能新增 1 句 18–26 字的台词" in text
-    assert "不得把已有句子加长" in text
+    assert "优先把已有的长句按标点拆成两句" in text  # W371：拆句优先
+    assert "不要新增句、也不要把已有句子加长" in text
     # 两轴小表 + 不许堆轮次
     assert "| 句数 | 字数 | 要做什么 |" in text
     assert "| 不足 | 达标 |" in text and "| 达标 | 不足 |" in text
     assert "不许靠堆轮次补" in text
     # 场次配额（P0-2）也要出现在纠偏里
-    assert "场次配额" in text and "相邻两场不得各 2 句" in text
+    assert "场次配额" in text and "相邻两场不得各 ≥3 句" in text
 
 
 def test_correction_lines_ok_chars_short_says_extend_lines():
@@ -103,25 +103,26 @@ def _five_scene_rows(counts):
     return rows
 
 
-def test_scene_distribution_counts_and_adjacent_violation():
-    rows = _five_scene_rows([2, 2, 1, 0, 1])
+def test_scene_distribution_flags_silent_and_adjacent_three():
+    """W371：无声场允许 0–2 个；相邻两场各 ≥3 句才算挤。"""
+    rows = _five_scene_rows([0, 0, 3, 3, 0])
     dist, problems = precheck.scene_line_distribution(rows, 90)
-    assert dist == [("1-1", 2), ("1-2", 2), ("1-3", 1), ("1-4", 0), ("1-5", 1)]
+    assert dist == [("1-1", 0), ("1-2", 0), ("1-3", 3), ("1-4", 3), ("1-5", 0)]
     joined = "；".join(problems)
-    assert "场1-1/场1-2 相邻各 2 句" in joined and "4 轮" in joined
-    assert "场1-4 一句台词都没有" in joined
+    assert "无声场太多：3 个" in joined and "上限 2 个" in joined
+    assert "场1-3/场1-4 相邻各 ≥3 句" in joined and "4 轮" in joined
 
 
-def test_scene_distribution_compliant_two_one_two_one_two():
-    rows = _five_scene_rows([2, 1, 2, 1, 2])
+def test_scene_distribution_compliant_with_silent_scenes():
+    rows = _five_scene_rows([2, 1, 0, 3, 1])
     dist, problems = precheck.scene_line_distribution(rows, 90)
-    assert dist == [("1-1", 2), ("1-2", 1), ("1-3", 2), ("1-4", 1), ("1-5", 2)]
+    assert dist == [("1-1", 2), ("1-2", 1), ("1-3", 0), ("1-4", 3), ("1-5", 1)]
     assert problems == []
-    assert sum(n for _no, n in dist) == 8
+    assert sum(n for _no, n in dist) == 7
 
 
 def test_scene_quota_is_l1_observation_not_blocking():
-    rows = _five_scene_rows([2, 2, 1, 1, 2])
+    rows = _five_scene_rows([0, 0, 3, 3, 0])
     issues = precheck.check_after_llm(
         SimpleNamespace(shots=rows), idx=1, target_duration_sec=90, view="raw")
     quota = [i for i in issues if i["rule"] == "g0_scene_quota"]
@@ -153,14 +154,15 @@ async def test_persist_writes_episode_level_preflight(
                          time="夜", content=f"第{i}场对峙")
               for i in range(1, 6)]
     lines = {
-        1: [ShotLine(speaker_asset_id=1, text=t), ShotLine(speaker_asset_id=1, text=t)],
-        2: [ShotLine(speaker_asset_id=1, text=t), ShotLine(speaker_asset_id=1, text=t)],
-        3: [ShotLine(speaker_asset_id=1, text=t)],
-        4: [ShotLine(speaker_asset_id=1, text=t)],
-        5: [ShotLine(speaker_asset_id=1, text=t), ShotLine(speaker_asset_id=1, text=t)],
+        1: [],
+        2: [],
+        3: [ShotLine(speaker_asset_id=1, text=t) for _ in range(3)],
+        4: [ShotLine(speaker_asset_id=1, text=t) for _ in range(3)],
+        5: [],
     }
-    # W369：90 秒 = 5 场、每场 18 秒（2 个 9 秒短镜）；分布 2,2,1,1,2（相邻各 2 违规）
-    per_scene = [((9, 9), 2), ((9, 9), 2), ((9, 9), 1), ((9, 9), 1), ((9, 9), 2)]
+    # W371：90 秒 = 5 场、每场 18 秒（2 个 9 秒短镜）；分布 0,0,3,3,0——
+    # 无声场 3 个（上限 2）+ 场1-3/场1-4 相邻各 3 句，两条都违规
+    per_scene = [((9, 9), 0), ((9, 9), 0), ((9, 9), 3), ((9, 9), 3), ((9, 9), 0)]
     sizes = ("全景", "中景", "近景", "特写", "全景")
     cams = ("static", "push_in", "static", "pull_out", "static")
     shots, k = [], 0

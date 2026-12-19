@@ -363,9 +363,12 @@ def dialogue_totals(shots) -> tuple[int, int]:
     return line_count, char_count
 
 
-#: W368：场次句数配额：每场 1–2 句，**相邻场不得各 2 句**
+#: W371：场次句数配额（替代 W368 的「每场 1–2 句」）——
+#: 允许 0–2 个**无声场（0 句）**，其余场每场 1–3 句，**相邻场不得各 ≥3 句**。
 SCENE_LINES_MIN = 1
-SCENE_LINES_MAX = 2
+SCENE_LINES_MAX = 3
+#: 无声场上限 = round(场数 × 0.4)，下限 1（5 场 → 2 个、7 场 → 3 个）
+SILENT_SCENE_RATIO = 0.4
 #: W369：场数按集时长参数化——每场约 18 秒（一个长镜），60 秒 4 场、90 秒 5 场、
 #: 120 秒 6–7 场；场数只影响剧本层场块数量，镜头仍按现有规则生成（一场合并成长镜）。
 SCENE_SECONDS_PER_SCENE = 18.0
@@ -396,8 +399,9 @@ def scene_line_distribution(shots, target_sec: int | None = None
     """按场聚合台词句数，返回 `[(场号, 句数)...]` 与违规说明（L1 观测用）。
 
     规则（与 SCRIPT_PROMPT 一致）：**场数**按集时长参数化（`scene_budget`：90 秒 5 场、
-    60 秒 4 场、120 秒 6–7 场）；每场 1–2 句；相邻两场不得各 2 句（会挤成 4 轮）。
-    场次不足 2 个（单场/未分场）时不做句数分布判定，避免误伤。
+    60 秒 4 场、120 秒 6–7 场）；**允许 0–2 个无声场（0 句）**（5 场），其余场每场 1–3 句；
+    **相邻两场不得各 ≥3 句**（会挤成 4 轮）。产品明确允许无声场（用动作/反应承载信息），
+    所以 0 句场只在「太多」时才算违规。
     """
     order: list[str] = []
     counts: dict[str, int] = {}
@@ -421,17 +425,23 @@ def scene_line_distribution(shots, target_sec: int | None = None
                 f"（每场约 {b['scene_seconds']} 秒）")
     if len(dist) < 2:
         return dist, problems
+    silent = [(no, n) for no, n in dist if n == 0]
+    max_silent = max(1, int(round(len(dist) * SILENT_SCENE_RATIO)))
+    if len(silent) > max_silent:
+        names = "、".join(f"场{no}" for no, _n in silent)
+        problems.append(
+            f"无声场太多：{len(silent)} 个（{names}），上限 {max_silent} 个"
+            "——无声场用动作/反应承载信息是允许的，但超过上限整集会太安静")
     for no, n in dist:
         if n > SCENE_LINES_MAX:
             problems.append(f"场{no} 写了 {n} 句（每场最多 {SCENE_LINES_MAX} 句）")
-        elif n < SCENE_LINES_MIN:
-            problems.append(f"场{no} 一句台词都没有（每场至少 {SCENE_LINES_MIN} 句）")
     for i in range(1, len(dist)):
         prev_no, prev_n = dist[i - 1]
         cur_no, cur_n = dist[i]
         if prev_n >= SCENE_LINES_MAX and cur_n >= SCENE_LINES_MAX:
             problems.append(
-                f"场{prev_no}/场{cur_no} 相邻各 {prev_n} 句，两场台词挤在一起会变成 4 轮")
+                f"场{prev_no}/场{cur_no} 相邻各 ≥{SCENE_LINES_MAX} 句，"
+                "两场台词挤在一起会变成 4 轮")
     return dist, problems
 
 
@@ -449,8 +459,9 @@ def scene_quota_issue(idx: int, dist: list[tuple[str, int]], problems: list[str]
     return _issue(
         f"第{idx}集·场次配额", "g0_scene_quota", "L1",
         f"各场句数：{text}（合计 {total}）；{scenes_hit}"
-        f"规则：每场 {SCENE_LINES_MIN}–{SCENE_LINES_MAX} 句、相邻场不得各 "
-        f"{SCENE_LINES_MAX} 句。问题：{'；'.join(problems)}",
+        f"规则：允许 0–2 个无声场（0 句），其余场每场 {SCENE_LINES_MIN}–"
+        f"{SCENE_LINES_MAX} 句、相邻场不得各 ≥{SCENE_LINES_MAX} 句。"
+        f"问题：{'；'.join(problems)}",
         scene_counts={no: n for no, n in dist},
         total_lines=total,
         scope="episode",
