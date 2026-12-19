@@ -5,7 +5,7 @@
   便于在生成阶段（LLM 结果刚拿到、还没落库）就拦负责人。
 - 规则码固定（前端/报表按 code 聚合）：
   `duplicate_scene_desc` `narrator_dialogue` `fragmented_line` `unknown_speaker`
-  `asset_not_referenced` `duration_mismatch` `beat_overlap` `unmotivated_spectacle`。
+  `asset_not_referenced` `dialogue_dense` `beat_overlap` `unmotivated_spectacle`。
 - level：`block` = 应交由生成阶段带纠偏重试；`warn` = 只告警（不阻断）。
 - 落库：`persist_lint` 写 `drama_episodes.risk_warn_json`（key=`text_lint`）
   与当前任务 progress（key=`text_lint`），互不覆盖 risk.py 自己的结构。
@@ -20,15 +20,23 @@ import json
 import re
 from typing import Any, Iterable
 
-#: 中文口播速度（字/秒），用于 duration_mismatch 估算
+#: 中文口播速度（字/秒）。W368 起只用于「台词密度」换算，不再做逐镜时长比对
 SPEECH_CHARS_PER_SEC = 4.5
 #: 同场相邻镜文本相似度阈值（≥ 视为重复描述）
 DUP_DESC_RATIO = 0.9
-#: 时长偏差阈值
-DURATION_DEVIATION = 0.4
-#: 台词密度目标（字/秒，来自成片配音语速口径）与全集下限比例
-SPEECH_TARGET_PER_SEC = 2.5
-DIALOGUE_FLOOR_RATIO = 0.7
+#: W368：产品台词预算（与 `precheck.dialogue_floor_budget` 同一口径）：
+#: 90 秒 6–8 句 × 每句 18–26 字 = 108–208 字 → **1.2–2.3 字/秒**。
+#: 旧口径「每镜 字/4.5 ≈ 镜长（±40%）」在 scene 长镜下要 2.7–4.5 字/秒，
+#: 与「每 30 秒 ≤3 轮 + 8 句/90 秒」在数学上无法共存（详见 README），故改为整集密度。
+SPEECH_DENSITY_FLOOR = 1.2
+SPEECH_DENSITY_CEIL = 2.3
+DENSITY_TOLERANCE = 0.4
+#: 允许区间 = 产品预算 ±40%：[0.72, 3.22] 字/秒
+DENSITY_MIN_PER_SEC = round(SPEECH_DENSITY_FLOOR * (1 - DENSITY_TOLERANCE), 2)
+DENSITY_MAX_PER_SEC = round(SPEECH_DENSITY_CEIL * (1 + DENSITY_TOLERANCE), 2)
+#: 兼容旧引用（W195/W201 时期的常量名）；新代码请用上面的密度区间
+SPEECH_TARGET_PER_SEC = (SPEECH_DENSITY_FLOOR + SPEECH_DENSITY_CEIL) / 2
+DIALOGUE_FLOOR_RATIO = 1.0
 #: 跨集承接：低于此值判「断裂」、高于此值判「复读」
 BEAT_BREAK_RATIO = 0.25
 BEAT_REPEAT_RATIO = 0.85
@@ -225,21 +233,8 @@ def lint_shots(shots: list[dict], assets: list[dict] | None = None,
                         line_index=j, prev_text=prev_text[-40:], text=text[:40],
                     ))
 
-        # duration_mismatch：按台词字数估算口播时长 vs 该镜时长
-        dur = int(shot.get("duration_sec") or 0)
-        spoken = sum(len(_text(l.get("text"))) for l in lines
-                     if int(l.get("speaker_asset_id") or 0) != 0)
-        narrated = sum(len(_text(l.get("text"))) for l in lines
-                       if int(l.get("speaker_asset_id") or 0) == 0)
-        if dur > 0:
-            est = (spoken + narrated) / SPEECH_CHARS_PER_SEC
-            if est > 0 and abs(est - dur) / dur > DURATION_DEVIATION:
-                issues.append(_issue(
-                    "duration_mismatch", "warn", where,
-                    f"台词 {spoken + narrated} 字估算 {est:.1f}s，镜长 {dur}s，"
-                    f"偏差 {abs(est - dur) / dur:.0%}（>40%），配音/字幕会挤或留白",
-                    estimated_sec=round(est, 2), duration_sec=dur,
-                ))
+        # W368：逐镜「台词字数 vs 镜长」不再单独判——scene 模式一场一镜（20–30 秒），
+        # 单镜台词量与产品预算（8 句/90 秒）天然做不到 4.5 字/秒，改成整集密度（见下）。
 
         # asset_not_referenced：引用了不存在的资产；说话角色未登记
         for aid in asset_ids:
@@ -259,43 +254,34 @@ def lint_shots(shots: list[dict], assets: list[dict] | None = None,
                 ))
         prev = shot
 
-    # dialogue_sparse（W201）：零台词镜 / 单镜台词不足 / 全集台词量不足
-    total_spoken = 0
-    zero_line = 0
-    for shot in ordered:
-        idx = int(shot.get("idx") or 0)
-        where = f"第{episode_idx}集·镜{idx}"
-        dur = int(shot.get("duration_sec") or 0)
-        lines = list(shot.get("lines") or [])
-        chars = sum(len(_text(l.get("text"))) for l in lines)
-        total_spoken += chars
-        if not lines:
-            zero_line += 1
+    # W368：整集台词密度（字/秒）——唯一口径，取代原来的「每镜估算」与「零台词镜」。
+    # 太稀 → dialogue_sparse；太密 → dialogue_dense。**零台词镜不再单独告警**
+    #（「允许多数镜头无声」是产品口径；这场戏有没有信息由整集密度与画面叙事负责）。
+    total_chars = sum(len(_text(l.get("text"))) for shot in ordered
+                      for l in (shot.get("lines") or []))
+    total_sec = int(target_duration_sec or 0) or sum(
+        int(shot.get("duration_sec") or 0) for shot in ordered)
+    if total_sec > 0:
+        density = total_chars / float(total_sec)
+        base = (f"整集台词 {total_chars} 字 / {total_sec} 秒 = {density:.2f} 字/秒，"
+                f"产品预算 {SPEECH_DENSITY_FLOOR}–{SPEECH_DENSITY_CEIL} 字/秒"
+                f"（6–8 句 × 18–26 字 / 90 秒），允许区间 "
+                f"{DENSITY_MIN_PER_SEC}–{DENSITY_MAX_PER_SEC}（±{DENSITY_TOLERANCE:.0%}）")
+        if density < DENSITY_MIN_PER_SEC:
             issues.append(_issue(
-                "dialogue_sparse", "warn", where,
-                f"零台词镜（{dur}s），成片这一段没有音轨内容",
-                scope="shot", duration_sec=dur,
+                "dialogue_sparse", "warn", f"第{episode_idx}集·整集",
+                f"{base}；**太稀**（差 {DENSITY_MIN_PER_SEC - density:.2f} 字/秒），"
+                "成片会大段没人说话——补关键句，不要靠加镜头凑",
+                scope="episode", density=round(density, 3), chars=total_chars,
+                seconds=total_sec, floor=DENSITY_MIN_PER_SEC, ceiling=DENSITY_MAX_PER_SEC,
             ))
-            continue
-        if dur > 0:
-            floor = dur * SPEECH_TARGET_PER_SEC * DIALOGUE_FLOOR_RATIO
-            if chars < floor:
-                issues.append(_issue(
-                    "dialogue_sparse", "warn", where,
-                    f"台词 {chars} 字，按 {SPEECH_TARGET_PER_SEC} 字/秒 × {dur}s "
-                    f"下限 {floor:.0f} 字，偏少 {1 - chars / max(1.0, floor):.0%}",
-                    scope="shot", chars=chars, floor=round(floor),
-                ))
-    if target_duration_sec:
-        target = int(target_duration_sec) * SPEECH_TARGET_PER_SEC * DIALOGUE_FLOOR_RATIO
-        if total_spoken < target:
+        elif density > DENSITY_MAX_PER_SEC:
             issues.append(_issue(
-                "dialogue_sparse", "warn", f"第{episode_idx}集·全集",
-                f"全集合计台词 {total_spoken} 字，按 {target_duration_sec}s × "
-                f"{SPEECH_TARGET_PER_SEC} 字/秒 × {DIALOGUE_FLOOR_RATIO:.0%} "
-                f"需 ≥{target:.0f} 字（现 {total_spoken / max(1, int(target_duration_sec)):.1f} 字/秒）",
-                scope="episode", chars=total_spoken, floor=round(target),
-                zero_line_shots=zero_line,
+                "dialogue_dense", "warn", f"第{episode_idx}集·整集",
+                f"{base}；**太密**（超 {density - DENSITY_MAX_PER_SEC:.2f} 字/秒），"
+                "配音会挤或超时——删重复信息与语气填充",
+                scope="episode", density=round(density, 3), chars=total_chars,
+                seconds=total_sec, floor=DENSITY_MIN_PER_SEC, ceiling=DENSITY_MAX_PER_SEC,
             ))
     return issues
 

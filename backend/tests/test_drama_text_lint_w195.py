@@ -1,7 +1,8 @@
 """W195：文本级体检（text_lint）——7 条规则各一正一反 + 生成阶段修复的回归。
 
 规则码：duplicate_scene_desc / narrator_dialogue / fragmented_line /
-unknown_speaker / asset_not_referenced / duration_mismatch / beat_overlap。
+unknown_speaker / asset_not_referenced / dialogue_dense / beat_overlap。
+W368：`dialogue_dense` 与 `dialogue_sparse` 改为**整集台词密度**（1.2–2.3 字/秒 ±40%）。
 """
 from __future__ import annotations
 
@@ -115,19 +116,24 @@ def test_asset_not_referenced_no_false_positive():
     assert "asset_not_referenced" not in _codes(issues)
 
 
-# ------------------------------------------------------------ duration_mismatch --
+# ------------------------------------------------------------ dialogue_dense --
 
-def test_duration_mismatch_hit():
-    # 15 秒镜只放 9 个字 → 估算 2s，偏差 87%
-    issues = tl.lint_shots([_shot(dur=15, lines=[_line(1, "十年一层。")])], ASSETS)
-    assert "duration_mismatch" in _codes(issues)
-
-
-def test_duration_mismatch_no_false_positive():
-    # 15 秒 × 4.5 字/秒 ≈ 68 字
-    text = "我修了十年才到炼气一层，你们凭什么说我是废物，今天我就要证明给你们看！" * 2
+def test_dialogue_dense_flags_too_dense_episode():
+    """W368：`dialogue_dense` 改为整集密度上限（>3.22 字/秒 = 太密，配音会挤）。"""
+    # 15 秒塞 ~150 字 → 10 字/秒，远超上限 3.22
+    text = "我修了十年才到炼气一层，你们凭什么说我是废物，今天我就要证明给你们看！" * 4
     issues = tl.lint_shots([_shot(dur=15, lines=[_line(1, text)])], ASSETS)
-    assert "duration_mismatch" not in _codes(issues)
+    hit = [i for i in issues if i["code"] == "dialogue_dense"]
+    assert hit and hit[0]["detail"]["scope"] == "episode"
+    assert "太密" in hit[0]["message"]
+
+
+def test_dialogue_dense_no_false_positive_in_budget_band():
+    # 15 秒 ~30 字 = 2.0 字/秒，落在 1.2–2.3 的预算区间内
+    text = "我数了三遍，护士站的钟一直停在三点十七分。"
+    issues = tl.lint_shots([_shot(dur=15, lines=[_line(1, text)])], ASSETS)
+    assert "dialogue_dense" not in _codes(issues)
+    assert "dialogue_sparse" not in _codes(issues)
 
 
 # ---------------------------------------------------------------- beat_overlap --
@@ -154,7 +160,7 @@ def test_summary_and_hint_only_blocking():
     issues = [
         {"code": "narrator_dialogue", "level": "block", "where": "第1集·镜1",
          "message": "旁白当台词"},
-        {"code": "duration_mismatch", "level": "warn", "where": "第1集·镜2",
+        {"code": "dialogue_dense", "level": "warn", "where": "第1集·镜2",
          "message": "时长偏差"},
     ]
     summary = tl.summarize(issues)

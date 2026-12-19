@@ -640,6 +640,16 @@ async def _continuity_payload(prev_ep) -> str:
     return raw[:2000]
 
 
+def _scene_split_text(scenes: int, total_sec: int) -> str:
+    """把总时长均分到各场（整数秒，余数从第一场开始补），给提示词举例用。"""
+    scenes = max(1, int(scenes or 1))
+    total_sec = max(1, int(total_sec or 0))
+    base = total_sec // scenes
+    remainder = total_sec - base * scenes
+    parts = [base + (1 if i < remainder else 0) for i in range(scenes)]
+    return " + ".join(str(x) for x in parts)
+
+
 def build_script_prompt(
     project: DramaProject, idx: int, prev_summary: str, *,
     outline: dict | None = None,
@@ -676,6 +686,9 @@ def build_script_prompt(
         shot_seconds=shot_seconds,
         shot_count=_shot_count(duration_sec, shot_seconds, max_shots),
         max_shots=max_shots,
+        scene_count=dialogue["scenes"],
+        scene_seconds=dialogue["scene_seconds"],
+        scene_split=_scene_split_text(dialogue["scenes"], duration_sec),
         dialogue_min_lines=dialogue["min_lines"],
         dialogue_max_lines=dialogue["max_lines"],
         dialogue_min_chars=dialogue["min_chars"],
@@ -1334,7 +1347,7 @@ def _precheck_correction(
 
     # 只有「明确带规则清单、且不含时长项」才走风格分支；规则缺失（调用方自行构造的
     # PrecheckBlocked）时退回按时长分叉，避免把「超长」误说成「已达标」。
-    # W366：整集台词太稀 —— 补台词（不是加镜、不是堆轮次、不是把动作写成台词）。
+    # W366：整集台词太稀 —— 补台词；W368：**句数/字数是两条轴**，只补一轴不算过。
     if "g0_dialogue_floor" in rules:
         floor_issue = next(
             (i for i in (getattr(blocked, "issues", None) or [])
@@ -1342,17 +1355,49 @@ def _precheck_correction(
             None,
         )
         budget = precheck.dialogue_floor_budget(target_sec)
+        detail = (floor_issue or {}).get("detail") or {}
+        line_count = int(detail.get("line_count") or 0)
+        char_count = int(detail.get("char_count") or 0)
+        min_lines = int(detail.get("min_lines") or budget["min_lines"])
+        max_lines = int(detail.get("max_lines") or budget["max_lines"])
+        min_chars = int(detail.get("min_chars") or budget["min_chars"])
+        max_chars = int(detail.get("max_chars") or budget["max_chars"])
+        line_floor = int(detail.get("line_chars_floor") or budget["line_chars_floor"])
+        line_ceil = int(detail.get("line_chars_ceil") or budget["line_chars_ceil"])
+        missing_lines = max(0, min_lines - line_count)
+        missing_chars = max(0, min_chars - char_count)
+        if missing_lines and not missing_chars:
+            axis = (f"本集 {line_count} 句 / 缺 {missing_lines} 句；总字数 {char_count} 已达标，"
+                    f"**只能新增 {missing_lines} 句 {line_floor}–{line_ceil} 字的台词，"
+                    "不得把已有句子加长**（加长字数不会补句数）")
+        elif missing_chars and not missing_lines:
+            axis = (f"本集句数 {line_count} 已达标；总字数 {char_count} / 缺 {missing_chars} 字，"
+                    f"把现有短句补到 {line_floor}–{line_ceil} 字（或新增一句），"
+                    "不要靠新增空镜凑字数")
+        else:
+            axis = (f"本集 {line_count} 句 / {char_count} 字：缺 {missing_lines} 句、"
+                    f"{missing_chars} 字——既要**新增句**（每句 {line_floor}–{line_ceil} 字），"
+                    "也要把现有短句补到区间内")
         others = _precheck_issue_lines(blocked) if floor_issue else ""
         return (
             "\n\n【上次输出未通过校验，必须修正后重发】\n"
-            f"{floor_issue.get('msg') if floor_issue else blocked}\n"
-            f"做法：**补台词**，不是加镜、不是堆轮次、不是把动作/走位写成台词。"
-            f"① 每集合计补到 {budget['min_lines']}–{budget['max_lines']} 句，"
-            f"每句 {budget['line_chars_floor']}–{budget['line_chars_ceil']} 字；"
-            "② 补在**停顿之后**的关键句（说完一句、画面交代一个信息，再接下一句），"
+            f"{axis}\n"
+            "**句数 × 字数 是两条轴，只补其中一条不算过**：\n"
+            f"| 句数 | 字数 | 要做什么 |\n"
+            f"|---|---|---|\n"
+            f"| 不足 | 达标 | 只新增句（{line_floor}–{line_ceil} 字/句），**不得加长已有句子** |\n"
+            f"| 达标 | 不足 | 把现有短句补到 {line_floor}–{line_ceil} 字（不必加句） |\n"
+            f"| 不足 | 不足 | 新增句 + 补足字数 |\n"
+            f"目标：{min_lines}–{max_lines} 句、每句 {line_floor}–{line_ceil} 字，"
+            f"合计 {min_chars}–{max_chars} 字。\n"
+            f"**场次配额**：本集 **{budget['scenes']} 场**（每场约 {budget['scene_seconds']} 秒），"
+            "每场 1–2 句、**相邻两场不得各 2 句**；新增的句子按这个配额落到对应场次里，"
+            "不要靠多加场次或堆轮次过关。\n"
+            f"补的是**停顿之后**的关键句（说完一句、画面交代一个信息，再接下一句），"
             f"任意连续 30 秒仍要 ≤{budget['rounds_per_30s']} 轮；"
-            "③ 优先把观众**必须听见**的信息写成台词（条件、威胁、心事、反转），"
-            "动作与反应留给画面；④ 无声镜可以保留，但整集台词总量必须达标。\n"
+            "**不许靠堆轮次补**（同一处连续问答/抢话会直接判不合格）。\n"
+            "优先把观众**必须听见**的信息写成台词（条件、威胁、心事、反转），"
+            "动作与反应留给画面；无声镜可以保留，但整集台词总量必须达标。\n"
             f"具体原因：{blocked}"
             f"{others}\n"
         )
@@ -1785,6 +1830,26 @@ async def persist_script(
                 audio_status="pending",
             ))
         episode.shots_version = int(episode.shots_version or 0) + 1
+        # W368 P0-2：集级 L1（场次句数分布 `g0_scene_quota` 等）落到
+        # `risk_warn_json["text_preflight"]`——不阻断落库，但事后能查「补台词把轮次挤崩」。
+        episode_l1 = [
+            x for x in precheck.warnings_of(g0_issues)
+            if (x.get("detail") or {}).get("scope") == "episode"
+        ]
+        if episode_l1:
+            try:
+                risk = jload(episode.risk_warn_json, {}) or {}
+            except (TypeError, ValueError):
+                risk = {}
+            if not isinstance(risk, dict):
+                risk = {}
+            risk["text_preflight"] = episode_l1
+            episode.risk_warn_json = jdump(risk)
+            for item in episode_l1:
+                logger.info(
+                    "[drama] 集级文本观测 episode=%s %s: %s",
+                    episode_id[:8], item.get("rule"), item.get("msg"),
+                )
         raw = result.model_dump_json()
         cost = estimate_cost("llm", chars=len(raw))
         await record_usage(

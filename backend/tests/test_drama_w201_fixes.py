@@ -159,29 +159,32 @@ def test_enforce_distinct_descs_after_split():
 
 # ----------------------------------------------------------------- P1b ----
 
-def test_dialogue_sparse_flags_zero_line_and_episode_total():
+def test_dialogue_sparse_is_episode_density_not_zero_line_shot():
+    """W368：整集密度 <0.72 字/秒才报「太稀」；零台词镜本身不再触发稀疏告警。"""
     shots = [
-        {"idx": 1, "scene_no": "1-1", "scene_desc": "A", "duration_sec": 20,
+        {"idx": 1, "scene_no": "1-1", "scene_desc": "A", "duration_sec": 45,
          "asset_ids": [1], "lines": []},
-        {"idx": 2, "scene_no": "1-1", "scene_desc": "B", "duration_sec": 20,
+        {"idx": 2, "scene_no": "1-2", "scene_desc": "B", "duration_sec": 45,
          "asset_ids": [1], "lines": [{"speaker_asset_id": 1, "text": "短。"}]},
     ]
     issues = tl.lint_shots(shots, [{"id": 1, "kind": "character", "name": "沈默"}],
                            target_duration_sec=90)
     sparse = [i for i in issues if i["code"] == "dialogue_sparse"]
-    assert any((i.get("detail") or {}).get("scope") == "shot" for i in sparse)
-    assert any((i.get("detail") or {}).get("scope") == "episode" for i in sparse)
+    # 只有一条：整集口径（零台词镜不再逐镜报）
+    assert len(sparse) == 1 and (sparse[0].get("detail") or {}).get("scope") == "episode"
+    assert "太稀" in sparse[0]["message"]
 
 
 def test_dialogue_sparse_quiet_when_dense_enough():
-    text = "我数了三遍，护士站的钟一直停在三点十七，可走廊的灯每一秒都在闪。" * 3
+    # 每镜 ~2.2 字/秒（落在 1.2–2.3 预算区间）
+    text = "我数了三遍，护士站的钟一直停在三点十七，可走廊的灯每一秒都在闪。" * 2
     shots = [{"idx": 1, "scene_no": "1-1", "scene_desc": "A", "duration_sec": 30,
               "asset_ids": [1],
               "lines": [{"speaker_asset_id": 1, "text": text}]},
-             {"idx": 2, "scene_no": "1-1", "scene_desc": "B", "duration_sec": 30,
+             {"idx": 2, "scene_no": "2-1", "scene_desc": "B", "duration_sec": 30,
               "asset_ids": [1],
               "lines": [{"speaker_asset_id": 1, "text": text}]},
-             {"idx": 3, "scene_no": "1-1", "scene_desc": "C", "duration_sec": 30,
+             {"idx": 3, "scene_no": "3-1", "scene_desc": "C", "duration_sec": 30,
               "asset_ids": [1],
               "lines": [{"speaker_asset_id": 1, "text": text}]}]
     issues = tl.lint_shots(shots, [{"id": 1, "kind": "character", "name": "沈默"}],

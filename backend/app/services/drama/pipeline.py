@@ -6,6 +6,7 @@ video → compose。
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 from pathlib import Path
@@ -29,6 +30,44 @@ from . import video as video_mod
 from .usage import check_budget
 
 logger = logging.getLogger(__name__)
+
+
+def _readable_failure(exc: Exception) -> str:
+    """把异常压成一句可读原因（去掉 `RuntimeError: 剧本生成失败：` 这类重复前缀）。"""
+    text = f"{type(exc).__name__}: {exc}"
+    prefixes = ("RuntimeError: 剧本生成失败：", "RuntimeError: ", "剧本生成失败：",
+                "PrecheckBlocked: ", "ValidationError: ")
+    changed = True
+    while changed:
+        changed = False
+        for prefix in prefixes:
+            if text.startswith(prefix):
+                text = text[len(prefix):]
+                changed = True
+                break
+    return text.strip()[:1000] or "剧本生成失败（无详细信息）"
+
+
+async def _mark_script_failed(episode_id: str | None, exc: Exception) -> None:
+    """W368 P1-4：单集剧本失败 → `status=failed` + `error`（可读原因）并写日志。"""
+    if not episode_id:
+        return
+    reason = _readable_failure(exc)
+    factory = get_session_factory()
+    try:
+        async with factory() as s:
+            episode = await s.get(DramaEpisode, episode_id)
+            if episode is None:
+                return
+            episode.status = "failed"
+            episode.error = reason
+            await s.commit()
+        logger.warning("[drama] 单集剧本失败：ep=%s 已标记 failed：%s",
+                       episode_id[:8], reason[:200])
+    except Exception as mark_err:  # noqa: BLE001 - 标记失败不能掩盖原始错误
+        logger.warning("[drama] 标记单集剧本失败状态时出错 ep=%s: %s: %s",
+                       episode_id[:8], type(mark_err).__name__, mark_err)
+
 
 STAGES = (
     "outline", "volumes", "episode_outline", "script",
@@ -114,27 +153,36 @@ async def run_stage(
 
     elif stage == "script":
         await _progress(task_id, stage, {"step": "llm"})
-        llm = get_llm()
-        ctx = await script_mod.load_project_context(drama_id)
-        ep_ctx = await script_mod.load_episode_context(drama_id, episode_id)
-        hook = await script_mod.previous_hook(drama_id, int(episode.idx))
-        result = await script_mod.generate_script(
-            llm, project, int(episode.idx), episode.prev_summary or "",
-            outline=ctx["outline"], characters=ctx["characters"],
-            scenes=ctx["scenes"], props=ctx["props"], prev_hook=hook,
-            context=ep_ctx, episode_id=episode_id, owner_user_id=owner_user_id,
-        )
-        await script_mod.persist_script(drama_id, owner_user_id, episode_id, result)
-        # 事实抽取 / 集末状态 / 使用记录（失败只 warning，不影响剧本任务）
-        fact_res = await facts_mod.update_episode_facts(
-            llm, drama_id, episode_id, int(episode.idx), result,
-            owner_user_id=owner_user_id,
-        )
-        # 滚动触发：当前卷完成率 ≥80% 或剩余 ≤5 集 → 预生成下一卷
-        prefetch = await volumes_mod.maybe_prefetch_next_volume(drama_id, owner_user_id)
-        await _progress(task_id, stage, {
-            "done": len(result.shots), "facts": fact_res, "prefetch": prefetch,
-        })
+        try:
+            llm = get_llm()
+            ctx = await script_mod.load_project_context(drama_id)
+            ep_ctx = await script_mod.load_episode_context(drama_id, episode_id)
+            hook = await script_mod.previous_hook(drama_id, int(episode.idx))
+            result = await script_mod.generate_script(
+                llm, project, int(episode.idx), episode.prev_summary or "",
+                outline=ctx["outline"], characters=ctx["characters"],
+                scenes=ctx["scenes"], props=ctx["props"], prev_hook=hook,
+                context=ep_ctx, episode_id=episode_id, owner_user_id=owner_user_id,
+            )
+            await script_mod.persist_script(drama_id, owner_user_id, episode_id, result)
+            # 事实抽取 / 集末状态 / 使用记录（失败只 warning，不影响剧本任务）
+            fact_res = await facts_mod.update_episode_facts(
+                llm, drama_id, episode_id, int(episode.idx), result,
+                owner_user_id=owner_user_id,
+            )
+            # 滚动触发：当前卷完成率 ≥80% 或剩余 ≤5 集 → 预生成下一卷
+            prefetch = await volumes_mod.maybe_prefetch_next_volume(drama_id, owner_user_id)
+            await _progress(task_id, stage, {
+                "done": len(result.shots), "facts": fact_res, "prefetch": prefetch,
+            })
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            # W368 P1-4：单集剧本失败必须把集标 `failed` + 可读 `error`。
+            # 此前只把任务置 failed、集停在 draft，用户看不到失败（W349/W367 都撞过）。
+            # W352 的「失败集可重跑失败阶段」依赖这个状态：提交重跑会回落 draft 并清 error。
+            await _mark_script_failed(episode_id, e)
+            raise
 
     elif stage == "assets":
         await _progress(task_id, stage, {"step": "images"})

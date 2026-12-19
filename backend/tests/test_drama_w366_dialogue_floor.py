@@ -93,11 +93,14 @@ def test_floor_correction_text_is_actionable():
         "台词过稀", issues=issues, actual_seconds=90, target_seconds=90)
     text = script._precheck_correction(
         blocked, shot_seconds=30, target_sec=90, max_shots=24, idx=3)
-    assert "补台词" in text
+    # W368：改写为「分轴计数 + 只补一轴不算过」的说法（不再只说「补台词」）
+    assert "本集 4 句" in text and "缺 2 句" in text
     assert "6–8 句" in text and "18–26 字" in text
     assert "108" in text and "208" in text
     assert "≤3 轮" in text
-    assert "不是加镜" in text and "不是堆轮次" in text
+    assert "两条轴" in text and "只补其中一条不算过" in text
+    assert "不得加长已有句子" in text
+    assert "场次配额" in text
     # 不得把「补台词」说成「补镜数」
     assert "补满镜数" not in text
 

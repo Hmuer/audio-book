@@ -55,8 +55,12 @@ _WS_RE = re.compile(r"\s+")
 _DESC_PUNCT_RE = re.compile(r"[\s\W_]+", re.UNICODE)
 
 
-def _issue(where: str, rule: str, kind: str, msg: str) -> dict:
-    return {"where": where, "rule": rule, "kind": kind, "msg": msg}
+def _issue(where: str, rule: str, kind: str, msg: str, **detail) -> dict:
+    """问题项。`detail` 只放结构化数字（纠偏文案据此分轴计数，避免从字符串反解）。"""
+    out = {"where": where, "rule": rule, "kind": kind, "msg": msg}
+    if detail:
+        out["detail"] = {k: v for k, v in detail.items() if v is not None}
+    return out
 
 
 def image_bytes_ok(data: bytes | None) -> bool:
@@ -301,8 +305,14 @@ def dialogue_floor_budget(target_sec: int) -> dict:
     """
     seconds = max(1, int(target_sec or 0))
     ratio = seconds / 90.0
+    scenes, scenes_min, scenes_max = scene_budget(seconds)
     return {
         "seconds": seconds,
+        "scenes": scenes,
+        "scenes_min": scenes_min,
+        "scenes_max": scenes_max,
+        "scene_seconds": (int(seconds // scenes) if seconds % scenes == 0
+                          else round(seconds / float(scenes), 1)),
         "min_lines": max(1, int(round(DIALOGUE_FLOOR_PER_90S * ratio))),
         "max_lines": max(1, int(round(DIALOGUE_CEIL_PER_90S * ratio))),
         "min_chars": max(1, int(round(DIALOGUE_CHARS_FLOOR_PER_90S * ratio))),
@@ -320,6 +330,8 @@ def dialogue_floor_issue(*, idx: int, line_count: int, char_count: int,
     文案写死「现有 / 下限 / 目标区间 / 轮次上限」，避免模型继续「宁可少写」。
     """
     b = dialogue_floor_budget(target_sec)
+    missing_lines = max(0, int(b["min_lines"]) - int(line_count))
+    missing_chars = max(0, int(b["min_chars"]) - int(char_count))
     return _issue(
         f"第{idx}集·台词下限", "g0_dialogue_floor", "L0",
         f"本集仅 {line_count} 句 / {char_count} 字，下限 {b['min_lines']} 句 / "
@@ -328,6 +340,16 @@ def dialogue_floor_issue(*, idx: int, line_count: int, char_count: int,
         f"（合计约 {b['min_chars']}–{b['max_chars']} 字），且每 30 秒不超过 "
         f"{b['rounds_per_30s']} 轮；补的是信息量与停顿后的关键句，"
         "不许靠堆轮次、也不许把动作/走位写进台词",
+        line_count=int(line_count),
+        char_count=int(char_count),
+        min_lines=int(b["min_lines"]),
+        max_lines=int(b["max_lines"]),
+        min_chars=int(b["min_chars"]),
+        max_chars=int(b["max_chars"]),
+        line_chars_floor=int(b["line_chars_floor"]),
+        line_chars_ceil=int(b["line_chars_ceil"]),
+        missing_lines=missing_lines,
+        missing_chars=missing_chars,
     )
 
 
@@ -339,6 +361,100 @@ def dialogue_totals(shots) -> tuple[int, int]:
         line_count += len(_field(shot, "lines", default=[]) or [])
         char_count += _line_text(shot)
     return line_count, char_count
+
+
+#: W368：场次句数配额：每场 1–2 句，**相邻场不得各 2 句**
+SCENE_LINES_MIN = 1
+SCENE_LINES_MAX = 2
+#: W369：场数按集时长参数化——每场约 18 秒（一个长镜），60 秒 4 场、90 秒 5 场、
+#: 120 秒 6–7 场；场数只影响剧本层场块数量，镜头仍按现有规则生成（一场合并成长镜）。
+SCENE_SECONDS_PER_SCENE = 18.0
+MIN_SCENES = 4
+
+
+def scene_budget(target_sec: int) -> tuple[int, int, int]:
+    """返回 `(scenes, scenes_min, scenes_max)`：提示词写死 `scenes`，校验接受 min–max。
+
+    90 秒 → (5, 5, 5)；60 秒 → (4, 4, 4)；120 秒 → (7, 6, 7)；180 秒 → (10, 9, 10)。
+    120 秒起给 1 场弹性（6–7 场），因为「每场 1–2 句、相邻不各 2」在 6 场时最多 9 句，
+    而 120 秒预算上限是 11 句——写 7 场才装得下。
+    """
+    seconds = max(1, int(target_sec or 0))
+    base = max(MIN_SCENES, int(round(seconds / SCENE_SECONDS_PER_SCENE)))
+    # 场数必须装得下句数预算上限（每场 1–2 句、相邻不各 2 → 容量 = 2S − S//2）；
+    # 180 秒 10 场只能放 15 句 < 预算上限 16，所以要抬到 11 场。
+    max_lines = max(1, int(round(DIALOGUE_CEIL_PER_90S * seconds / 90.0)))
+    while base < seconds and 2 * base - base // 2 < max_lines:
+        base += 1
+    if base <= 5:
+        return base, base, base
+    return base, base - 1, base
+
+
+def scene_line_distribution(shots, target_sec: int | None = None
+                            ) -> tuple[list[tuple[str, int]], list[str]]:
+    """按场聚合台词句数，返回 `[(场号, 句数)...]` 与违规说明（L1 观测用）。
+
+    规则（与 SCRIPT_PROMPT 一致）：**场数**按集时长参数化（`scene_budget`：90 秒 5 场、
+    60 秒 4 场、120 秒 6–7 场）；每场 1–2 句；相邻两场不得各 2 句（会挤成 4 轮）。
+    场次不足 2 个（单场/未分场）时不做句数分布判定，避免误伤。
+    """
+    order: list[str] = []
+    counts: dict[str, int] = {}
+    for shot in shots or []:
+        scene_no = str(_field(shot, "scene_no", default="") or "")
+        if not scene_no:
+            continue
+        if scene_no not in counts:
+            order.append(scene_no)
+            counts[scene_no] = 0
+        counts[scene_no] += len(_field(shot, "lines", default=[]) or [])
+    dist = [(no, counts[no]) for no in order]
+    problems: list[str] = []
+    if target_sec and dist:
+        b = dialogue_floor_budget(target_sec)
+        if not (b["scenes_min"] <= len(dist) <= b["scenes_max"]):
+            expect = (f"{b['scenes']} 场" if b["scenes_min"] == b["scenes_max"]
+                      else f"{b['scenes_min']}–{b['scenes_max']} 场")
+            problems.append(
+                f"本集只分了 {len(dist)} 场，预算要求 {expect}"
+                f"（每场约 {b['scene_seconds']} 秒）")
+    if len(dist) < 2:
+        return dist, problems
+    for no, n in dist:
+        if n > SCENE_LINES_MAX:
+            problems.append(f"场{no} 写了 {n} 句（每场最多 {SCENE_LINES_MAX} 句）")
+        elif n < SCENE_LINES_MIN:
+            problems.append(f"场{no} 一句台词都没有（每场至少 {SCENE_LINES_MIN} 句）")
+    for i in range(1, len(dist)):
+        prev_no, prev_n = dist[i - 1]
+        cur_no, cur_n = dist[i]
+        if prev_n >= SCENE_LINES_MAX and cur_n >= SCENE_LINES_MAX:
+            problems.append(
+                f"场{prev_no}/场{cur_no} 相邻各 {prev_n} 句，两场台词挤在一起会变成 4 轮")
+    return dist, problems
+
+
+def scene_quota_issue(idx: int, dist: list[tuple[str, int]], problems: list[str],
+                      *, target_sec: int | None = None) -> dict:
+    """W368 P0-2 / W369：场次句数分布观测（**L1，不拦**），便于事后判断「补台词把轮次挤崩」。"""
+    text = "、".join(f"场{no}={n}" for no, n in dist)
+    total = sum(n for _no, n in dist)
+    scenes_hit = ""
+    if target_sec:
+        b = dialogue_floor_budget(target_sec)
+        expect = (f"{b['scenes']} 场" if b["scenes_min"] == b["scenes_max"]
+                  else f"{b['scenes_min']}–{b['scenes_max']} 场")
+        scenes_hit = f"本集 {len(dist)} 场（预算 {expect}）；"
+    return _issue(
+        f"第{idx}集·场次配额", "g0_scene_quota", "L1",
+        f"各场句数：{text}（合计 {total}）；{scenes_hit}"
+        f"规则：每场 {SCENE_LINES_MIN}–{SCENE_LINES_MAX} 句、相邻场不得各 "
+        f"{SCENE_LINES_MAX} 句。问题：{'；'.join(problems)}",
+        scene_counts={no: n for no, n in dist},
+        total_lines=total,
+        scope="episode",
+    )
 
 
 def _shot_labels(shots, value_of, *, limit: int = 8) -> str:
@@ -448,6 +564,13 @@ def check_after_llm(result, *, idx: int, target_duration_sec: int,
                 idx=idx, line_count=line_count, char_count=total_chars,
                 target_sec=target,
             ))
+
+    # W368 P0-2：场次句数分布（L1 观测，不拦）。补台词最容易把「相邻两场各 2 句」
+    # 挤成 4 轮（第 1 集 33–63 秒 4 轮就是这么来的），所以把分布记下来便于事后判断。
+    if shots:
+        dist, quota_problems = scene_line_distribution(shots, target)
+        if dist and quota_problems:
+            issues.append(scene_quota_issue(idx, dist, quota_problems, target_sec=target))
 
     if not persisted:
         return issues
