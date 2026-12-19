@@ -290,6 +290,11 @@ class MockLLMProvider(BaseLLMProvider):
             char = char_ids[0]
             scene = scene_ids[0]
             prop = prop_ids[0] if prop_ids else None
+            # W366：提示词现在给的是台词**区间**（全集 6–8 句 / 每句 18–26 字）。
+            # 假 LLM 按提示词里的下限给足句数（每句 18 字），否则会被「台词太稀」闸门拦下。
+            budget = _re.search(r"全集 \*\*(\d+)[–-](\d+) 句\*\*", prompt)
+            target_lines = int(budget.group(1)) if budget else 6
+            _line_text = "林昭压低声音，把这句话说完整了再说。"  # 18 字
             # W348：场正文写景别（落库景别由场正文决定）；三场分别 全景/中景/近景，
             # 机位 static + pull_out（≥8 秒才生效），满足景别 ≥3 / 机位 ≥2 的硬闸门。
             scene_sizes = ("全景", "中景", "近景")
@@ -305,6 +310,7 @@ class MockLLMProvider(BaseLLMProvider):
             shots = []
             for i in range(1, 7):
                 asset_ids = [char] + ([prop] if prop else [])
+                per_shot = target_lines // 6 + (1 if i <= target_lines % 6 else 0)
                 shots.append({
                     "idx": i,
                     "scene_no": f"{idx}-{(i - 1) // 2 + 1}",
@@ -314,8 +320,8 @@ class MockLLMProvider(BaseLLMProvider):
                     "emotion": "tense",
                     "camera_move": "pull_out" if i >= 5 else "static",
                     "duration_sec": max(3, round(duration / 6)),
-                    "lines": [{"speaker_asset_id": char, "text": f"第 {i} 句台词。",
-                               "emotion": "tense"}],
+                    "lines": [{"speaker_asset_id": char, "text": _line_text,
+                               "emotion": "tense"} for _ in range(per_shot)],
                 })
             return output_schema.model_validate({
                 "idx": idx,

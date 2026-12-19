@@ -71,8 +71,9 @@ def test_g0_quoted_dialogue_is_only_l1():
     )
     assert "g0_missing_lines" in _rules(issues, "L1")
     assert "g0_duration_sum" not in _rules(issues, "L0")
-    # 只告警不拦截：没有 L0
-    assert not [i for i in issues if i["kind"] == "L0"]
+    # 只告警不拦截：g0_missing_lines 本身是 L1（W366 的整集台词下限是另一条独立闸门，
+    # 这句「有引号却没写台词」的 5 秒样本同样会触发它，不影响本用例结论）
+    assert {i["rule"] for i in issues if i["kind"] == "L0"} <= {"g0_dialogue_floor"}
 
 
 def test_g0_quoted_dialogue_not_flagged_when_lines_present():
@@ -382,8 +383,10 @@ def _script_result(total_sec: int):
         for _ in range(2):
             dur = base + (1 if k < remainder else 0)
             k += 1
+            # W366：整集台词下限 = 6 句 / 108 字（90 秒等比），夹具给足句数与句长
             shots.append(ShotSpec(idx=k, scene_no=f"1-{i}", duration_sec=dur,
-                                  scene_desc=f"镜{k}", lines=[ShotLine(text="台词")],
+                                  scene_desc=f"镜{k}",
+                                  lines=[ShotLine(text="台" * 17 + "。")] * 2,
                                   camera_move=cam, shot_size=size))
     return ScriptResult(
         idx=1, title="第1集", target_duration_sec=180,

@@ -10,6 +10,9 @@ import pytest
 
 from backend.app.services.drama import postprocess, precheck, script
 
+#: W366：整集台词下限是 6 句 / 108 字，后处理夹具必须给出合规的句长（不影响轮次/时长断言）
+_L18 = "台" * 17 + "。"  # 18 字
+
 
 def _row(i, dur, size, cam, desc, lines, assets=(1, 2)):
     """落库行夹具：`assets` 是本镜出场资产（W362 起重排据此判「说话人在不在画面里」）。"""
@@ -22,12 +25,15 @@ def _row(i, dur, size, cam, desc, lines, assets=(1, 2)):
 
 
 def _fixable_rows():
-    """90 秒 4 镜：首窗 4 轮，尾巴可挪到第 3 镜（容量足够）。"""
+    """90 秒 4 镜：首窗 4 轮，尾巴可挪到第 3 镜（容量足够）。
+
+    W366：6 句 × 18 字 = 108 字，正好落在整集台词下限，避免夹具被「太稀」闸门拦下。
+    """
     return [
-        _row(1, 22, "全景", "static", "开场门口", [(1, "一"), (2, "二"), (1, "三"), (2, "四")]),
+        _row(1, 22, "全景", "static", "开场门口", [(1, _L18), (2, _L18), (1, _L18), (2, _L18)]),
         _row(2, 23, "中景", "push_in", "柜台前", []),
-        _row(3, 22, "近景", "static", "账本", [(1, "五")]),
-        _row(4, 23, "特写", "pull_out", "雨夜", [(2, "六")]),
+        _row(3, 22, "近景", "static", "账本", [(1, _L18)]),
+        _row(4, 23, "特写", "pull_out", "雨夜", [(2, _L18)]),
     ]
 
 
@@ -143,7 +149,7 @@ def test_idempotent_zero_changes_for_compliant_and_fixed_rows():
     assert [r.duration_sec for r in again.rows] == [r.duration_sec for r in out.rows]
     # 原输入没被就地改写
     assert [r.duration_sec for r in rows] == [22, 23, 22, 23]
-    assert _texts(rows) == ["一", "二", "三", "四", "五", "六"]
+    assert _texts(rows) == [_L18] * 6
 
 
 # --------------------------------------------------------------------------- #
@@ -199,13 +205,13 @@ def _script_result_for_fixable():
 
     specs = [
         # push_in 会把 legacy 景别压成「全景」，所以只放在本身就是全景的场
-        ("1-1", "全景", "push_in", [11, 11], [[ShotLine(speaker_asset_id=1, text="一"),
-                                                ShotLine(speaker_asset_id=2, text="二"),
-                                                ShotLine(speaker_asset_id=1, text="三"),
-                                                ShotLine(speaker_asset_id=2, text="四")], []]),
+        ("1-1", "全景", "push_in", [11, 11], [[ShotLine(speaker_asset_id=1, text=_L18),
+                                                ShotLine(speaker_asset_id=2, text=_L18),
+                                                ShotLine(speaker_asset_id=1, text=_L18),
+                                                ShotLine(speaker_asset_id=2, text=_L18)], []]),
         ("1-2", "中景", None, [12, 11], [[], []]),
-        ("1-3", "近景", None, [11, 11], [[ShotLine(speaker_asset_id=1, text="五")], []]),
-        ("1-4", "特写", None, [12, 11], [[ShotLine(speaker_asset_id=2, text="六")], []]),
+        ("1-3", "近景", None, [11, 11], [[ShotLine(speaker_asset_id=1, text=_L18)], []]),
+        ("1-4", "特写", None, [12, 11], [[ShotLine(speaker_asset_id=2, text=_L18)], []]),
     ]
     scenes, shots, k = [], [], 0
     for scene_no, size, cam, durs, line_groups in specs:

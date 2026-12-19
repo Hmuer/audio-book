@@ -1177,6 +1177,16 @@ NOVEL_TTS_HOME="${NOVEL_TTS_HOME:-$HOME/.novel-tts}" \
   参与者，与 `speaker_binding_warnings` 同口径），同场优先、跨场但含说话人允许并记
   `cross_scene_move`；没有任何含说话人的目标 → `reason=no_target_shot_for_speaker`，
   窗口后已无镜头 → `reason=no_target_shot_after_window`，一律不硬挪、不临时给目标镜加角色。
+- **台词下限预算（W366）**：只给上限会让模型一路收敛（实测 4.0 句 / 66 字 / 0.74 字/秒，
+  `duration_mismatch` 97 + `dialogue_sparse` 144 说的都是这件事）。现在提示词给**区间**：
+  `precheck.dialogue_floor_budget(target)` 按集时长等比——90 秒 = **6–8 句、每句 18–26 字、
+  合计 108–208 字**（60 秒 = 4–5 句 / 72–139 字；120 秒 = 8–11 句；180 秒 = 12–16 句），
+  与既有上限（≤8 句/90 秒、每 30 秒 ≤3 轮、每镜 ≤时长×4.5 字、时长 ±5%）同时成立；
+  「少于下限即不合格，补台词但不许靠堆轮次补」写进了 SCRIPT_PROMPT，旧的「宁可少写」已删。
+  新增 **L0 `g0_dialogue_floor`**（`check_after_llm` 的 raw/persisted 两视图同判）：句数或整集
+  字数低于下限即拦，文案写死「现有 / 下限 / 目标区间 / 轮次上限」；纠偏走专用分支
+  （补台词，不是加镜/堆轮次/把动作写成台词）。无声镜仍允许，判的是**整集总量**。
+  **lint 阈值未放宽**（`duration_mismatch` / `dialogue_sparse` 原样）。
 - **全季文本：单集失败不终止整季（W343）**：`season_text` 里**集级**（script/shots）失败只把该集标为
   `status=failed` + `error`（游标记 `failed_episodes`），其余集继续生成；整季任务置 `blocked`
   （`SeasonTextPartial`，可续跑）。非集级（outline/卷纲/集纲）失败仍整季 `failed`，预算耗尽仍暂停。

@@ -143,12 +143,21 @@ def _ep29_like() -> ScriptResult:
     - 第 1 场 1/2 两句；第 2 场首句是「叙事包装 + 引号」，拆开后插入 speaker=0 旁白；
     - 落库后窗口 11–41 秒 = sp2 + 旁白0 + sp2 + sp1 = **4 轮**（拆分前是 2 轮）。
     """
+    # W366：整集台词下限 = 6 句 / 108 字（90 秒等比）。把句子写满（每句 ≥18 字），
+    # 第 3 场补 2 句**同一说话人**的台词：既凑够 6 句，又让确定性重排把第 4 轮的尾巴
+    # 挪进第 3 场后不会制造新的轮次冲突。
+    t = "台" * 25 + "。"
     specs = [
-        ("1-1", "中景", "static", [[ShotLine(speaker_asset_id=1, text="一"),
-                                    ShotLine(speaker_asset_id=2, text="二")], None, None]),
-        ("1-2", "全景", "static", [[ShotLine(speaker_asset_id=2, text="他冷笑：「你也配。」"),
-                                    ShotLine(speaker_asset_id=1, text="你说什么？")], None, None]),
-        ("1-3", "近景", "pull_out", [None, None, None]),
+        ("1-1", "中景", "static", [[ShotLine(speaker_asset_id=1, text=t),
+                                    ShotLine(speaker_asset_id=2, text=t)], None, None]),
+        ("1-2", "全景", "static", [[ShotLine(
+                                        speaker_asset_id=2,
+                                        text="他冷笑：「你也配站在这里跟我谈旧账？先看看自己。」"),
+                                    ShotLine(speaker_asset_id=1,
+                                             text="你说什么？把刚才那句话再说一遍。")],
+                                   None, None]),
+        ("1-3", "近景", "pull_out", [[ShotLine(speaker_asset_id=2, text=t),
+                                      ShotLine(speaker_asset_id=2, text=t)], None, None]),
     ]
     scenes, shots = [], []
     k = 0

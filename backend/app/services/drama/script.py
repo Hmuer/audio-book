@@ -665,6 +665,8 @@ def build_script_prompt(
     scenes = _eligible(scenes or [])
     props = _eligible(props or [])
 
+    # W366：台词区间（句数/字数按集时长等比）——只给上限会让模型一路收敛到 4 句/集。
+    dialogue = precheck.dialogue_floor_budget(duration_sec)
     return SCRIPT_PROMPT.format(
         idx=idx,
         outline_block=_outline_block(project, outline),
@@ -674,6 +676,12 @@ def build_script_prompt(
         shot_seconds=shot_seconds,
         shot_count=_shot_count(duration_sec, shot_seconds, max_shots),
         max_shots=max_shots,
+        dialogue_min_lines=dialogue["min_lines"],
+        dialogue_max_lines=dialogue["max_lines"],
+        dialogue_min_chars=dialogue["min_chars"],
+        dialogue_max_chars=dialogue["max_chars"],
+        line_chars_floor=dialogue["line_chars_floor"],
+        line_chars_ceil=dialogue["line_chars_ceil"],
         prev_summary=prev_summary or "（第 1 集无前情摘要）",
         prev_hook=prev_hook or "（无）",
         source_block=source_block,
@@ -1326,6 +1334,29 @@ def _precheck_correction(
 
     # 只有「明确带规则清单、且不含时长项」才走风格分支；规则缺失（调用方自行构造的
     # PrecheckBlocked）时退回按时长分叉，避免把「超长」误说成「已达标」。
+    # W366：整集台词太稀 —— 补台词（不是加镜、不是堆轮次、不是把动作写成台词）。
+    if "g0_dialogue_floor" in rules:
+        floor_issue = next(
+            (i for i in (getattr(blocked, "issues", None) or [])
+             if i.get("rule") == "g0_dialogue_floor"),
+            None,
+        )
+        budget = precheck.dialogue_floor_budget(target_sec)
+        others = _precheck_issue_lines(blocked) if floor_issue else ""
+        return (
+            "\n\n【上次输出未通过校验，必须修正后重发】\n"
+            f"{floor_issue.get('msg') if floor_issue else blocked}\n"
+            f"做法：**补台词**，不是加镜、不是堆轮次、不是把动作/走位写成台词。"
+            f"① 每集合计补到 {budget['min_lines']}–{budget['max_lines']} 句，"
+            f"每句 {budget['line_chars_floor']}–{budget['line_chars_ceil']} 字；"
+            "② 补在**停顿之后**的关键句（说完一句、画面交代一个信息，再接下一句），"
+            f"任意连续 30 秒仍要 ≤{budget['rounds_per_30s']} 轮；"
+            "③ 优先把观众**必须听见**的信息写成台词（条件、威胁、心事、反转），"
+            "动作与反应留给画面；④ 无声镜可以保留，但整集台词总量必须达标。\n"
+            f"具体原因：{blocked}"
+            f"{others}\n"
+        )
+
     if rules and "g0_duration_sum" not in rules:
         # W348：时长已达标、只有风格/台词项不合格（景别/机位/重复/轮次/字数）。
         # 这种情形**不能**要求「补满镜数」——那会推着模型加镜、破坏已合格的时长。

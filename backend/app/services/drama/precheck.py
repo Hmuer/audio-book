@@ -30,6 +30,17 @@ BATCH_DURATION_TOLERANCE = 0.15
 DIALOGUE_ROUNDS_PER_30S = 3
 #: W346：每镜台词字数硬上限（字/秒兜底；语速 L1 仍是 6.0）
 MAX_LINE_CHARS_PER_SECOND = 4.5
+#: W366：台词下限预算（90 秒基准）——只给上限时模型一路收敛到 4 句/66 字，成片几乎没人说话
+DIALOGUE_FLOOR_PER_90S = 6
+#: W366：句数上限（与 SCRIPT_PROMPT 规则 14 一致；本单只用它写文案/给出允许区间）
+DIALOGUE_CEIL_PER_90S = 8
+#: W366：单句字数区间（提示词给区间，闸门只用于推导整集字数下限）
+LINE_CHARS_FLOOR = 18
+LINE_CHARS_CEIL = 26
+#: W366：整集台词字数下限 = 6 句 × 18 字（90 秒基准，按集时长等比）
+DIALOGUE_CHARS_FLOOR_PER_90S = DIALOGUE_FLOOR_PER_90S * LINE_CHARS_FLOOR
+#: W366：整集台词字数上限 = 8 句 × 26 字（同一基准，提示词用）
+DIALOGUE_CHARS_CEIL_PER_90S = DIALOGUE_CEIL_PER_90S * LINE_CHARS_CEIL
 #: W348：一集内不同景别至少 3 种（去重计数）
 MIN_SHOT_SIZES = 3
 #: W348：一集内不同机位至少 2 种，且至少 1 种非 static
@@ -171,9 +182,10 @@ def merge_warnings(existing_json: str | None, issues: list[dict]) -> str:
     return json.dumps(out, ensure_ascii=False)
 
 
-def _line_text(shot) -> str:
+def _line_text(shot) -> int:
+    """本镜台词字数（去空白）。兼容 pydantic 对象与裸 dict（`_field` 取不到给空）。"""
     total = 0
-    for line in (getattr(shot, "lines", None) or []):
+    for line in (_field(shot, "lines", default=[]) or []):
         text = getattr(line, "text", "") if not isinstance(line, dict) else line.get("text", "")
         total += len(_WS_RE.sub("", str(text or "")))
     return total
@@ -281,6 +293,54 @@ def dialogue_budget_issue(*, idx: int, line_count: int, target_sec: int,
     return _issue(f"第{idx}集·对白预算", "g0_dialogue_budget_unfixable", "L0", msg)
 
 
+def dialogue_floor_budget(target_sec: int) -> dict:
+    """W366：按集时长等比给出**台词区间**（90 秒 = 6–8 句 / 108–208 字）。
+
+    下限与「每句 18 字」自洽：6 句 × 18 字 = 108 字；上限 8 句 × 26 字 = 208 字。
+    与既有上限（≤8 句/90 秒、每 30 秒 ≤3 轮、每镜 ≤时长×4.5 字）同时成立。
+    """
+    seconds = max(1, int(target_sec or 0))
+    ratio = seconds / 90.0
+    return {
+        "seconds": seconds,
+        "min_lines": max(1, int(round(DIALOGUE_FLOOR_PER_90S * ratio))),
+        "max_lines": max(1, int(round(DIALOGUE_CEIL_PER_90S * ratio))),
+        "min_chars": max(1, int(round(DIALOGUE_CHARS_FLOOR_PER_90S * ratio))),
+        "max_chars": max(1, int(round(DIALOGUE_CHARS_CEIL_PER_90S * ratio))),
+        "line_chars_floor": LINE_CHARS_FLOOR,
+        "line_chars_ceil": LINE_CHARS_CEIL,
+        "rounds_per_30s": DIALOGUE_ROUNDS_PER_30S,
+    }
+
+
+def dialogue_floor_issue(*, idx: int, line_count: int, char_count: int,
+                         target_sec: int) -> dict:
+    """W366：整集台词**太稀**（句数或字数低于下限）——L0，回纠偏补台词。
+
+    文案写死「现有 / 下限 / 目标区间 / 轮次上限」，避免模型继续「宁可少写」。
+    """
+    b = dialogue_floor_budget(target_sec)
+    return _issue(
+        f"第{idx}集·台词下限", "g0_dialogue_floor", "L0",
+        f"本集仅 {line_count} 句 / {char_count} 字，下限 {b['min_lines']} 句 / "
+        f"{b['min_chars']} 字，请补到 {b['min_lines']}–{b['max_lines']} 句、"
+        f"每句 {b['line_chars_floor']}–{b['line_chars_ceil']} 字"
+        f"（合计约 {b['min_chars']}–{b['max_chars']} 字），且每 30 秒不超过 "
+        f"{b['rounds_per_30s']} 轮；补的是信息量与停顿后的关键句，"
+        "不许靠堆轮次、也不许把动作/走位写进台词",
+    )
+
+
+def dialogue_totals(shots) -> tuple[int, int]:
+    """整集台词（句数, 字数）：句数 = 所有 line 条数，字数 = 去空白后的字符数。"""
+    line_count = 0
+    char_count = 0
+    for shot in shots or []:
+        line_count += len(_field(shot, "lines", default=[]) or [])
+        char_count += _line_text(shot)
+    return line_count, char_count
+
+
 def _shot_labels(shots, value_of, *, limit: int = 8) -> str:
     """把「镜1=中景、镜2=近景…」写成纠偏可定位的镜号清单（超长则省略）。"""
     parts = []
@@ -376,6 +436,18 @@ def check_after_llm(result, *, idx: int, target_duration_sec: int,
             " 30 秒窗口超限。请**拆场不拆镜**：把超出的对话分到下一场，"
             "镜数与单镜时长不变",
         ))
+
+    # W366：**整集台词下限**——只给上限时模型会一路收敛（实测 4.0 句 / 66 字 / 0.74 字/秒，
+    # 只有允许量的六成）。太稀同样是质量问题（成片几乎没人说话）。
+    # 判的是**整集总量**：允许多数镜头无声（用动作/反应承载信息），但整集台词必须达标。
+    if target > 0 and shots:
+        line_count, total_chars = dialogue_totals(shots)
+        floor = dialogue_floor_budget(target)
+        if line_count < floor["min_lines"] or total_chars < floor["min_chars"]:
+            issues.append(dialogue_floor_issue(
+                idx=idx, line_count=line_count, char_count=total_chars,
+                target_sec=target,
+            ))
 
     if not persisted:
         return issues
