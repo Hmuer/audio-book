@@ -1259,6 +1259,16 @@ NOVEL_TTS_HOME="${NOVEL_TTS_HOME:-$HOME/.novel-tts}" \
   `settings.DRAMA_PROPER_GATE_MODE`：`off`（不跑）/`warn`（记录不拦）/`block`（**默认**：blocked 与
   unknown 抛 `ProperNameCollisionError` 拦住出图，review 只告警放行）。只读查看：
   `GET /api/drama/projects/{id}/proper-check`（最新 local/search 记录 + 合成结论）。
+- **专名确定性改名脚本（W376）**：W375 闸门探测出撞名的角色/场景名后，用
+  `backend/scripts/rename_drama_names.py`（默认 **dry-run**，`--apply` 才写库）把一个项目内的
+  旧名确定性地替换成新名。范围白名单：`drama_projects` / `drama_assets` / `drama_asset_states` /
+  `drama_episodes` / `drama_shots` / `drama_volumes` / `drama_facts` 的内容字段，以及
+  `drama_content_version` 的**当前版本行**（重算 `content_hash`；历史版本行原样保留，仅审计）；
+  **不动** `inspiration_items`、其它项目、`drama_generation_task` 历史日志与 `error` 诊断。
+  全名 + 派生称呼（如 `林晚→林葭`、`晚晚→葭葭`）合成一个按长度降序的交替正则**单趟替换**（无级联、
+  幂等）；替换前校验资产名/`fact_key` 唯一键冲突、新名不得包含旧字面量；写库单事务，写完自动复扫
+  旧名残留必须为 0。保留姓氏、新名与原名等长（`林小姐/林父/老林/林叔/周助理/苏小姐` 等派生称呼与
+  台词字数不受影响）。用法见脚本头注释；W376 的选定名与证据见 `verify/w376/report.md`。
 - **lint 码改名（W369）**：原「时长不符」码改为 **`dialogue_dense`**（语义已变成「太密」，
   旧名误导），**不做双码并存**：后端、测试、README 一次性改名，全仓 grep 旧名 **0 处**；
   前端当前没有按 lint code 聚合的地方（已 grep 确认）。历史 `risk_warn_json.text_lint`
