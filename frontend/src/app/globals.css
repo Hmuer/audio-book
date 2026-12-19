@@ -639,3 +639,36 @@ body {
 .player-range:active::-moz-range-thumb {
   transform: scale(1.15);
 }
+
+/* ============================================================
+   W379：单集制作页两栏（左侧常驻集列表 240px + 右内容）
+   内容列实际可用宽度约 497px（1440 视口），比原来 2/3 窄。
+   用容器查询按「内容列真实宽度」适配画廊列数与台词表列，
+   不再用视口断点（xl:grid-cols-5 会把 5 列塞进 497px）。
+   ============================================================ */
+.ep-split-content { container-type: inline-size; }
+
+.ep-gallery {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+@container (min-width: 448px) {
+  .ep-gallery { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+}
+@container (min-width: 672px) {
+  .ep-gallery { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+}
+@container (min-width: 1024px) {
+  .ep-gallery { grid-template-columns: repeat(5, minmax(0, 1fr)); }
+}
+
+/* 台词表：窄内容列先藏「场号」「镜头语言（只读）」，保住「台词条数」一列；宽内容再逐列显示 */
+.ep-script-table .ep-col-scene,
+.ep-script-table .ep-col-lang { display: none; }
+@container (min-width: 512px) {
+  .ep-script-table .ep-col-scene { display: table-cell; }
+}
+@container (min-width: 768px) {
+  .ep-script-table .ep-col-lang { display: table-cell; }
+}

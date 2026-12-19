@@ -465,9 +465,6 @@ export default function DramaWorkbenchPage({ id, vol, ep, stage, globalTab }: {
     if (fromHash) return fromHash;
     return globalTab ? STEPS[0].stage : 'script';
   });
-  // W344：本季集列表抽屉 / 顶栏全集下拉
-  const [seasonListOpen, setSeasonListOpen] = useState(false);
-  const [epMenuOpen, setEpMenuOpen] = useState(false);
   // 配音阶段开关（settings.DRAMA_TTS_ENABLED）：null = 还没读到，不臆测
   const [ttsEnabled, setTtsEnabled] = useState<boolean | null>(null);
   // W344：资产卡片弹窗（网格 → 弹窗看全部详情）
@@ -1024,9 +1021,6 @@ export default function DramaWorkbenchPage({ id, vol, ep, stage, globalTab }: {
     return null;
   })();
   const canComposeFull = epStatus === 'video_ready' || epStatus === 'composed' || epStatus === 'exported';
-  const epPosition = sortedEpisodes.findIndex(e => e.id === (currentEp?.id || epId));
-  const canPrev = epPosition > 0;
-  const canNext = epPosition >= 0 && epPosition < sortedEpisodes.length - 1;
 
   // W316：该阶段已有产物、又提交一次 = 整集重跑（花钱）→ 先问理由。
   // W353：失败集重跑失败阶段同样是重新调用付费模型（后端 submit_stage 一律要求理由），
@@ -1257,26 +1251,26 @@ export default function DramaWorkbenchPage({ id, vol, ep, stage, globalTab }: {
       </div>
 
       {shots.length > 0 && (
-        <div className="glass-panel !p-0 overflow-hidden">
-          <table className="w-full min-w-[680px] text-[12.5px]">
+        <div className="glass-panel !p-0 overflow-x-auto" data-script-shots-table>
+          <table className="w-full min-w-[440px] text-[12.5px] ep-script-table">
             <thead>
               <tr className="text-left text-ink-500 border-b border-ink-300/70">
-                <th className="px-2.5 py-2 font-medium w-10">#</th>
-                <th className="px-2.5 py-2 font-medium w-12 hidden sm:table-cell">场号</th>
+                <th className="px-2.5 py-2 font-medium w-10 whitespace-nowrap">#</th>
+                <th className="px-2.5 py-2 font-medium w-12 whitespace-nowrap ep-col-scene">场号</th>
                 <th className="px-2.5 py-2 font-medium">画面描述</th>
-                <th className="px-2.5 py-2 font-medium hidden lg:table-cell">镜头语言（只读）</th>
-                <th className="px-2.5 py-2 font-medium w-12 hidden sm:table-cell">时长</th>
-                <th className="px-2.5 py-2 font-medium w-14 hidden md:table-cell">情绪</th>
-                <th className="px-2.5 py-2 font-medium w-14 hidden md:table-cell">运镜</th>
-                <th className="px-2.5 py-2 font-medium w-20" title="该镜的台词条数">台词条数</th>
+                <th className="px-2.5 py-2 font-medium whitespace-nowrap ep-col-lang">镜头语言（只读）</th>
+                <th className="px-2.5 py-2 font-medium w-12 whitespace-nowrap hidden sm:table-cell">时长</th>
+                <th className="px-2.5 py-2 font-medium w-14 whitespace-nowrap hidden md:table-cell">情绪</th>
+                <th className="px-2.5 py-2 font-medium w-14 whitespace-nowrap hidden md:table-cell">运镜</th>
+                <th className="px-2.5 py-2 font-medium w-20 whitespace-nowrap" title="该镜的台词条数">台词条数</th>
               </tr>
             </thead>
             <tbody>
               {shots.map(s => (
                 <tr key={s.id} className="border-b border-ink-300/40" style={{ height: 47 }}>
                   <td className="px-2.5 py-2 text-ink-500 tabular-nums">{s.idx}</td>
-                  <td className="px-2.5 py-2 text-ink-500 font-mono hidden sm:table-cell">{s.scene_no || '—'}</td>
-                  <td className="px-2.5 py-2 text-ink-700 max-w-[260px]">
+                  <td className="px-2.5 py-2 text-ink-500 font-mono whitespace-nowrap ep-col-scene">{s.scene_no || '—'}</td>
+                  <td className="px-2.5 py-2 text-ink-700 max-w-[240px]">
                     {(() => {
                       const d = splitSceneDesc(s.scene_desc);
                       return (
@@ -1294,15 +1288,15 @@ export default function DramaWorkbenchPage({ id, vol, ep, stage, globalTab }: {
                       );
                     })()}
                   </td>
-                  <td className="px-2.5 py-2 hidden lg:table-cell"><DramaShotChips shot={s} /></td>
-                  <td className="px-2.5 py-2 text-ink-600 tabular-nums hidden sm:table-cell">{s.duration_sec}s</td>
-                  <td className="px-2.5 py-2 text-ink-600 hidden md:table-cell">
+                  <td className="px-2.5 py-2 ep-col-lang"><DramaShotChips shot={s} /></td>
+                  <td className="px-2.5 py-2 text-ink-600 tabular-nums whitespace-nowrap hidden sm:table-cell">{s.duration_sec}s</td>
+                  <td className="px-2.5 py-2 text-ink-600 whitespace-nowrap hidden md:table-cell">
                     {(() => { const e = emotionLabel(s.emotion); return <span title={e.unknown ? '未识别的枚举值' : undefined}>{e.text}</span>; })()}
                   </td>
-                  <td className="px-2.5 py-2 text-ink-600 hidden md:table-cell">
+                  <td className="px-2.5 py-2 text-ink-600 whitespace-nowrap hidden md:table-cell">
                     {(() => { const c = cameraLabel(s.camera_move); return <span title={c.unknown ? '未识别的枚举值' : undefined}>{c.text}</span>; })()}
                   </td>
-                  <td className="px-2.5 py-2 text-ink-600 tabular-nums"
+                  <td className="px-2.5 py-2 text-ink-600 tabular-nums whitespace-nowrap"
                     title={(s.lines || []).map((l: any) => String(l.text || '')).filter(Boolean).join(' / ') || '该镜没有台词'}>
                     {s.lines?.length || 0} 条
                   </td>
@@ -1493,7 +1487,7 @@ export default function DramaWorkbenchPage({ id, vol, ep, stage, globalTab }: {
           {/* 画廊：卡面只露 2 行中文描述，展开看双语 prompt 三段 */}
           <div className="glass-panel p-3.5">
             <div className="text-[12px] font-semibold text-white mb-2.5">画廊</div>
-            <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 gap-2.5">
+            <div className="ep-gallery">
               {galleryShots.map(s => (
                 <div key={s.id} className="space-y-1">
                   <ShotImage shot={s} aspect={project.aspect_ratio} onOpen={() => setLightboxShot(s)} />
@@ -1537,7 +1531,7 @@ export default function DramaWorkbenchPage({ id, vol, ep, stage, globalTab }: {
                   })()}
                   {/* 卡面摘要：最多 2 行，不平铺全文 */}
                   <PromptSummary text={resolvePromptView(s).sections.find(x => x.key === 'content')?.text ?? null} />
-                  <div className="flex items-center gap-1">
+                  <div className="flex items-center gap-1 flex-wrap">
                     <button type="button" className="btn-ghost flex-1 !py-0.5 !px-1.5 text-[10.5px]"
                       disabled={actionDisabled(frozen, 'shot_image')}
                       title={actionDisabled(frozen, 'shot_image') ? FROZEN_TIP : undefined}
@@ -1965,58 +1959,6 @@ export default function DramaWorkbenchPage({ id, vol, ep, stage, globalTab }: {
               }}>{w.label}</button>
           ))}
           <span className="flex-1" />
-          {workspace === 'episode' && (
-            <div className="flex items-center gap-1.5 flex-wrap">
-              <button type="button" className="btn-ghost !py-1 !px-2 text-[11.5px]"
-                aria-expanded={seasonListOpen} aria-controls="season-ep-list"
-                onClick={() => setSeasonListOpen(v => !v)}>
-                {seasonListOpen ? '收起集列表' : '本季集列表'}
-              </button>
-              <button type="button" className="btn-ghost !py-1 !px-2 text-[11.5px]"
-                disabled={!canPrev} title="上一集（←）" aria-label="上一集"
-                onClick={() => void stepEpisode(-1)}>‹</button>
-              <div className="relative">
-                <button type="button" className="btn-ghost !py-1 !px-2.5 text-[11.5px] max-w-[320px] truncate"
-                  aria-haspopup="listbox" aria-expanded={epMenuOpen}
-                  title={currentEp ? episodeDisplayTitle(currentEp.title, currentEp.idx) : '尚未选择集'}
-                  onClick={() => setEpMenuOpen(v => !v)}>
-                  {currentEp ? `${currentEp.idx}. ${episodeDisplayTitle(currentEp.title, currentEp.idx)}` : '选择集'}
-                </button>
-                {epMenuOpen && (
-                  <>
-                    <div className="fixed inset-0 z-40" onClick={() => setEpMenuOpen(false)} />
-                    <div className="absolute right-0 mt-1 z-50 w-[320px] max-h-[320px] overflow-y-auto p-1.5"
-                      role="listbox" aria-label="选择集"
-                      style={{ background: 'rgb(var(--ink-100))', border: '1px solid rgb(var(--ink-300))',
-                               borderRadius: 'var(--radius-md)', boxShadow: '0 20px 50px -16px rgba(0,0,0,0.85)' }}>
-                      {sortedEpisodes.map(e => {
-                        const m = episodeProgressMeta(e as any);
-                        const st = toneChipStyle(m.tone);
-                        const active = e.id === (currentEp?.id || epId);
-                        return (
-                          <button key={e.id} type="button" role="option" aria-selected={active}
-                            className="w-full text-left px-2 py-1.5 flex items-center gap-2 text-[12px] hover:bg-ink-200"
-                            style={{ borderRadius: 'var(--radius-xs)', background: active ? 'rgba(var(--brand-600),0.14)' : undefined }}
-                            onClick={() => {
-                              setEpMenuOpen(false);
-                              if (!active) { void switchEpisode(e.id).then(() => { setVolSeq(undefined); syncHash({ ep: e.idx, stage: tab }); }); }
-                            }}>
-                            <span className="badge-dot shrink-0" style={{ background: st.color }} />
-                            <span className="text-ink-500 tabular-nums w-10 shrink-0">#{e.idx}</span>
-                            <span className="text-ink-800 truncate flex-1 min-w-0">{episodeDisplayTitle(e.title, e.idx)}</span>
-                            <span className="text-[10.5px] shrink-0" style={{ color: st.color }}>{m.label}</span>
-                          </button>
-                        );
-                      })}
-                    </div>
-                  </>
-                )}
-              </div>
-              <button type="button" className="btn-ghost !py-1 !px-2 text-[11.5px]"
-                disabled={!canNext} title="下一集（→）" aria-label="下一集"
-                onClick={() => void stepEpisode(1)}>›</button>
-            </div>
-          )}
         </div>
 
         {workspace === 'episode' && (
@@ -2053,53 +1995,6 @@ export default function DramaWorkbenchPage({ id, vol, ep, stage, globalTab }: {
         )}
       </div>
 
-      {/* W344：本季集列表（左抽屉，可收起；每行：集号 / 标题 / 状态） */}
-      {workspace === 'episode' && seasonListOpen && (
-        <div className="fixed inset-0 z-[70]" data-season-list>
-          <div className="absolute inset-0" style={{ background: 'rgba(0,0,0,0.45)' }} onClick={() => setSeasonListOpen(false)} />
-          <aside id="season-ep-list" role="dialog" aria-label="本季集列表"
-            className="absolute left-0 top-0 bottom-0 w-[280px] max-w-[85vw] flex flex-col"
-            style={{ background: 'rgb(var(--ink-50))', borderRight: '1px solid rgb(var(--ink-300))' }}>
-            <div className="px-3.5 py-3 flex items-center gap-2 shrink-0"
-              style={{ borderBottom: '1px solid rgb(var(--ink-300))' }}>
-              <span className="text-[13px] font-semibold text-white">本季集列表</span>
-              <span className="text-[10.5px] text-ink-500">{sortedEpisodes.length} 集</span>
-              <span className="flex-1" />
-              <button type="button" className="btn-ghost !py-0.5 !px-2 text-[11px]"
-                onClick={() => setSeasonListOpen(false)}>收起</button>
-            </div>
-            <div className="flex-1 overflow-y-auto py-1">
-              {sortedEpisodes.map(e => {
-                const m = episodeProgressMeta(e as any);
-                const st = toneChipStyle(m.tone);
-                const active = e.id === (currentEp?.id || epId);
-                return (
-                  <button key={e.id} type="button"
-                    className="w-full text-left px-3 py-2 flex items-center gap-2 hover:bg-ink-200/60"
-                    style={{ background: active ? 'rgba(var(--brand-600),0.14)' : undefined,
-                             borderBottom: '1px solid rgba(var(--ink-300),0.4)' }}
-                    aria-current={active ? 'true' : undefined}
-                    onClick={() => {
-                      setSeasonListOpen(false);
-                      if (!active) { void switchEpisode(e.id).then(() => { setVolSeq(undefined); syncHash({ ep: e.idx, stage: tab }); }); }
-                    }}>
-                    <span className="badge-dot shrink-0" style={{ background: st.color }} />
-                    <span className="text-[11px] text-ink-500 tabular-nums w-10 shrink-0">#{e.idx}</span>
-                    <span className="text-[12px] truncate flex-1 min-w-0" style={{ color: active ? 'rgb(var(--color-white))' : 'rgb(var(--ink-800))' }}>
-                      {episodeDisplayTitle(e.title, e.idx)}
-                    </span>
-                    <span className="text-[10px] shrink-0" style={{ color: st.color }}>{m.label}</span>
-                  </button>
-                );
-              })}
-              {sortedEpisodes.length === 0 && (
-                <div className="px-3 py-6 text-center text-[11.5px] text-ink-500">还没有集</div>
-              )}
-            </div>
-          </aside>
-        </div>
-      )}
-
       {/* 阶段 Tab + 内容（桌面左 2/3）+ 右栏 */}
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-5 items-start">
         <div className="lg:col-span-2 space-y-4 min-w-0">
@@ -2135,10 +2030,52 @@ export default function DramaWorkbenchPage({ id, vol, ep, stage, globalTab }: {
                 : gtab === 'overview' ? <DramaSeasonOverview episodes={project.episodes || []} />
                   : gtab === 'settings' ? tabSettings
                       : tabAssets
-          ) : epLoading && !epDetail ? (
-            <div className="glass-panel p-5 space-y-3">{[1, 2, 3].map(i => <div key={i} className="skeleton h-8 w-full" />)}</div>
           ) : (
-            tabBody[tab]
+            <div className="grid grid-cols-1 lg:grid-cols-[240px_minmax(0,1fr)] gap-4 items-start" data-episode-split>
+              {/* W379：集数列表常驻左栏（桌面 sticky + 内部滚动；窄屏折叠到内容上方限高滚动） */}
+              <aside data-season-list aria-label="本季集列表"
+                className="glass-panel !p-0 flex flex-col min-w-0 overflow-hidden lg:sticky lg:top-4 max-h-[240px] lg:max-h-[calc(100vh-2rem)]">
+                <div className="px-3 py-2 flex items-center gap-2 shrink-0"
+                  style={{ borderBottom: '1px solid rgb(var(--ink-300))' }}>
+                  <span className="text-[12px] font-semibold text-white">本季集列表</span>
+                  <span className="text-[10.5px] text-ink-500 tabular-nums">{sortedEpisodes.length} 集</span>
+                </div>
+                <div className="flex-1 min-h-0 overflow-y-auto py-1">
+                  {sortedEpisodes.map(e => {
+                    const m = episodeProgressMeta(e as any);
+                    const st = toneChipStyle(m.tone);
+                    const active = e.id === (currentEp?.id || epId);
+                    return (
+                      <button key={e.id} type="button"
+                        className="w-full text-left px-3 py-2 flex items-center gap-2 hover:bg-ink-200/60"
+                        style={{ background: active ? 'rgba(var(--brand-600),0.14)' : undefined,
+                                 borderBottom: '1px solid rgba(var(--ink-300),0.4)' }}
+                        aria-current={active ? 'true' : undefined}
+                        data-episode-row={e.idx}
+                        title={episodeDisplayTitle(e.title, e.idx)}
+                        onClick={() => {
+                          if (!active) { void switchEpisode(e.id).then(() => { setVolSeq(undefined); syncHash({ ep: e.idx, stage: tab }); }); }
+                        }}>
+                        <span className="badge-dot shrink-0" style={{ background: st.color }} />
+                        <span className="text-[11px] text-ink-500 tabular-nums w-8 shrink-0">#{e.idx}</span>
+                        <span className="text-[12px] truncate flex-1 min-w-0" style={{ color: active ? 'rgb(var(--color-white))' : 'rgb(var(--ink-800))' }}>
+                          {episodeDisplayTitle(e.title, e.idx)}
+                        </span>
+                        <span className="text-[10px] shrink-0" style={{ color: st.color }}>{m.label}</span>
+                      </button>
+                    );
+                  })}
+                  {sortedEpisodes.length === 0 && (
+                    <div className="px-3 py-6 text-center text-[11.5px] text-ink-500">还没有集</div>
+                  )}
+                </div>
+              </aside>
+              {epLoading && !epDetail ? (
+                <div className="glass-panel p-5 space-y-3">{[1, 2, 3].map(i => <div key={i} className="skeleton h-8 w-full" />)}</div>
+              ) : (
+                <div className="min-w-0 ep-split-content" data-episode-content>{tabBody[tab]}</div>
+              )}
+            </div>
           )}
         </div>
 

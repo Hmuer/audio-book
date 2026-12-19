@@ -46,26 +46,41 @@ function overviewFailure(ep) {
 // ================= 1. 默认 tab = 剧本 =================
 test('W344-1：单集工作区默认 tab = 剧本；hash 指定 stage 时以 hash 为准', () => {
   const src = read(PAGE);
-  const seg = src.slice(src.indexOf('const [tab, setTab] = useState<TabKey>'), src.indexOf('const [seasonListOpen'));
+  const seg = src.slice(src.indexOf('const [tab, setTab] = useState<TabKey>'), src.indexOf('const [ttsEnabled'));
   ok(/return globalTab \? STEPS\[0\]\.stage : 'script'/.test(seg), '单集默认剧本、全局默认大纲');
   ok(/EPISODE_TABS\.some\(t => t\.key === stage\) \? stage as TabKey/.test(seg), 'hash 的 stage 优先');
   ok(!/useState<TabKey>\(STEPS\[0\]\.stage\)/.test(src), '不再一律从大纲开始');
 });
 
-// ================= 2. 选集工具栏 =================
-test('W344-2：顶部选集 = 上一集/下一集 + 全集下拉（含标题与状态点）+ 左抽屉', () => {
+// ================= 2. 选集：W379 改版后为左栏常驻列表 =================
+test('W344-2 / W379：集数列表常驻 Tab 下方左栏，右上角选集与浮层抽屉已删除', () => {
   const src = read(PAGE);
-  ok(/aria-label="上一集"/.test(src) && /aria-label="下一集"/.test(src), '上一集 / 下一集按钮');
-  ok(/role="listbox" aria-label="选择集"/.test(src), '自定义下拉（原生 option 画不出状态点）');
-  ok(/\$\{currentEp\.idx\}\. \$\{episodeDisplayTitle\(currentEp\.title, currentEp\.idx\)\}/.test(src), '触发按钮显示 集号 + 标题');
-  ok(/text-ink-500 tabular-nums w-10 shrink-0">#\{e\.idx\}<\/span>/.test(src), '下拉项显示集号');
-  ok(/episodeDisplayTitle\(e\.title, e\.idx\)/.test(src), '下拉项显示集标题');
-  ok(/episodeProgressMeta\(e as any\)/.test(src), '下拉项带状态');
-  ok(/id="season-ep-list" role="dialog" aria-label="本季集列表"/.test(src), '左侧集列表抽屉');
-  ok(/aria-expanded=\{seasonListOpen\}/.test(src), '抽屉可收起');
-  ok(/本季集列表/.test(src) && /收起集列表/.test(src), '展开/收起文案');
-  ok(/\{sortedEpisodes\.map\(e =>/.test(src), '抽屉按集号顺序列出');
+  // 右上角那一组（本季集列表按钮 / ‹ / 下拉 / ›）必须消失
+  ok(!/aria-label="上一集"/.test(src) && !/aria-label="下一集"/.test(src), '上一集 / 下一集按钮已删');
+  ok(!/role="listbox" aria-label="选择集"/.test(src), '顶部自定义下拉已删');
+  ok(!/aria-expanded=\{seasonListOpen\}/.test(src), '「本季集列表」开合按钮已删');
+  ok(!/收起集列表/.test(src), '浮层抽屉已删');
+  ok(!/epMenuOpen/.test(src) && !/seasonListOpen/.test(src), '相关状态已删');
+  // 左栏常驻列表（Tab 栏下方）
+  ok(/data-episode-split/.test(src) && /lg:grid-cols-\[240px_minmax\(0,1fr\)\]/.test(src), '两栏：240px 列表 + 内容');
+  ok(/<aside data-season-list aria-label="本季集列表"/.test(src), '常驻左栏列表');
+  ok(/lg:sticky lg:top-4/.test(src), '随页面滚动保持可见');
+  ok(/lg:max-h-\[calc\(100vh-2rem\)\]/.test(src), '桌面列表内部滚动');
+  ok(/本季集列表/.test(src) && /\{sortedEpisodes\.length\} 集/.test(src), '表头「本季集列表 · N 集」');
+  ok(/\{sortedEpisodes\.map\(e =>/.test(src), '按集号顺序列出');
   ok(/aria-current=\{active \? 'true' : undefined\}/.test(src), '当前集高亮');
+  ok(/data-episode-row=\{e\.idx\}/.test(src), '行可点');
+  ok(/episodeProgressMeta\(e as any\)/.test(src), '状态圆点 + 状态文案');
+  ok(/w-8 shrink-0">#\{e\.idx\}<\/span>/.test(src), '行内集号');
+  ok(/episodeDisplayTitle\(e\.title, e\.idx\)/.test(src), '行内标题');
+  ok(/switchEpisode\(e\.id\)\.then\(\(\) => \{ setVolSeq\(undefined\); syncHash\(\{ ep: e\.idx, stage: tab \}\); \}\)/.test(src), '点选 = switchEpisode + 清卷号 + 写 hash');
+  // 顺序：Tab 栏 → 左列表 → 右内容
+  const iTabs = src.indexOf('EPISODE_TABS.map(t =>');
+  const iSplit = src.indexOf('data-episode-split');
+  const iAside = src.indexOf('data-season-list');
+  const iContent = src.indexOf('data-episode-content');
+  ok(iTabs > 0 && iSplit > iTabs && iAside > iSplit && iContent > iAside, 'Tab → 左列表 → 右内容');
+  // 键盘切集保留
   ok(/e\.key !== 'ArrowLeft' && e\.key !== 'ArrowRight'/.test(src), '监听 ←/→');
   ok(/tagName === 'INPUT' \|\| t\.tagName === 'TEXTAREA' \|\| t\.tagName === 'SELECT'/.test(src), '输入框里不抢键');
   ok(/stepEpisode\(e\.key === 'ArrowLeft' \? -1 : 1\)/.test(src), '← 上一集 → 下一集');
