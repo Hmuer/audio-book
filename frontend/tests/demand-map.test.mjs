@@ -592,8 +592,8 @@ test('R9 / W387：需求地图并入灵感页标签——侧栏无一级项、�
 
   // 灵感页标签
   const insp = read(new URL('../src/components/InspirationPage.tsx', import.meta.url));
-  ok(/type TabKey = 'library' \| 'demand-map' \| 'sources' \| 'runs'/.test(insp), 'TabKey 含 demand-map');
-  ok(/'library', label: '灵感库'[\s\S]*?'demand-map', label: '需求地图'[\s\S]*?'sources', label: '来源管理'[\s\S]*?'runs', label: '运行记录'/.test(insp), '标签顺序 灵感库|需求地图|来源管理|运行记录');
+  ok(/type TabKey = 'library' \| 'demand-map' \| 'naming' \| 'sources' \| 'runs'/.test(insp), 'TabKey 含 demand-map 与 naming（W396）');
+  ok(/'library', label: '灵感库'[\s\S]*?'demand-map', label: '需求地图'[\s\S]*?'naming', label: '起名'[\s\S]*?'sources', label: '来源管理'[\s\S]*?'runs', label: '运行记录'/.test(insp), '标签顺序 灵感库|需求地图|起名|来源管理|运行记录');
   ok(/initialTab === 'demand-map' \? 'demand-map' : 'library'/.test(insp), '#/demand-map 默认需求地图；#/inspiration 默认灵感库');
   ok(/useState<TabKey>\(initialTab === 'demand-map'/.test(insp), '初始标签由路由决定');
   ok(/window\.location\.hash = '\/demand-map'/.test(insp) && /window\.location\.hash = '\/inspiration'/.test(insp), '标签 ↔ 地址同步（切走回 #/inspiration）');

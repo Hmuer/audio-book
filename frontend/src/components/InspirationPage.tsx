@@ -11,6 +11,7 @@ import {
 import { PASSED_TOOLTIP, originalityChipClass, originalityChipStyle, originalityMeta } from '@/lib/drama';
 import { NOVEL_GENRES } from '@/lib/novelGenres';
 import DemandMapPage from '@/components/DemandMapPage';
+import NamingTab from '@/components/NamingTab';
 
 /* ============================================================
    灵感 · 列表页（灵感库 / 来源管理 / 运行记录）
@@ -172,11 +173,13 @@ function defaultDateRange(): { from: string; to: string } {
 }
 
 /* ============================ 主页面 ============================ */
-type TabKey = 'library' | 'demand-map' | 'sources' | 'runs';
+type TabKey = 'library' | 'demand-map' | 'naming' | 'sources' | 'runs';
 // W387：需求地图并入灵感页作为标签（灵感库之后，保持「先看哪里缺，再生成选题」的决策链）
+// W396：起名模块并入灵感页标签（需求地图之后、来源管理之前）
 const TABS: { key: TabKey; label: string }[] = [
   { key: 'library', label: '灵感库' },
   { key: 'demand-map', label: '需求地图' },
+  { key: 'naming', label: '起名' },
   { key: 'sources', label: '来源管理' },
   { key: 'runs', label: '运行记录' },
 ];
@@ -308,7 +311,7 @@ export default function InspirationPage({ initialTab }: { initialTab?: 'demand-m
         <div className="flex items-center gap-1 py-0.5">
           {TABS.map(t => (
             <button key={t.key} onClick={() => selectTab(t.key)}
-              className={`tab-indicator ${tab === t.key ? 'text-white' : 'text-ink-500 hover:text-ink-800'}`}
+              className={`tab-indicator shrink-0 whitespace-nowrap ${tab === t.key ? 'text-white' : 'text-ink-500 hover:text-ink-800'}`}
               style={tab === t.key ? { background: 'rgb(var(--brand-600))' } : undefined}>{t.label}</button>
           ))}
         </div>
@@ -317,6 +320,8 @@ export default function InspirationPage({ initialTab }: { initialTab?: 'demand-m
       {tab === 'library' && <LibraryTab reloadSignal={reloadSignal} push={push} onGenerate={generate} canGenerate={!!status?.enabled && !running} />}
       {/* W387：内嵌需求地图（embedded 隐藏它自带的大标题，避免双重页头；其余内容不变） */}
       {tab === 'demand-map' && <DemandMapPage embedded />}
+      {/* W396：起名（W393 合同；后端未就绪时 NamingTab 内部显示「起名服务未就绪」） */}
+      {tab === 'naming' && <NamingTab push={push} reloadSignal={reloadSignal} />}
       {tab === 'sources' && <SourcesTab reloadSignal={reloadSignal} push={push}
         onEdit={s => setSourceDlg({ mode: 'edit', source: s })} onApiHint={setApiSourceHint} />}
       {tab === 'runs' && <RunsTab reloadSignal={reloadSignal} push={push} />}

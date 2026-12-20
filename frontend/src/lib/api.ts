@@ -1,6 +1,7 @@
 // Thin fetch wrappers. In static export mode we call backend same origin (/api).
 
 import type { DemandMapResp } from './demandMap';
+import type { NamingGenerateReq, NamingGenerateResp, NamingKindsResp } from './naming';
 
 const BASE = '';
 const TOKEN_KEY = 'novel_tts_token';
@@ -1256,6 +1257,13 @@ export const api = {
     _fetch<{ ok: boolean; count: number; samples: string[]; elapsed_ms: number; error?: string }>(
       `/api/inspirations/sources/${id}/test`, { method: 'POST' }
     ),
+
+  // ---------- 起名（W396，后端 W393 合同） ----------
+  // 灵感页「起名」tab 用：GET 类型元数据（10 类 + 各 kind 有效筛选项 + 质量档 + 可用数）；
+  // POST 生成候选（无状态、不写库、无付费）。后端未上线时 404，调用方显示「起名服务未就绪」。
+  namingKinds: () => _fetch<NamingKindsResp>('/api/naming/kinds'),
+  namingGenerate: (body: NamingGenerateReq) =>
+    _fetch<NamingGenerateResp>('/api/naming/generate', { method: 'POST', body: JSON.stringify(body) }),
 
   // ---------- AI 漫剧（drama，PS docs/ai-manga-ps.md §7） ----------
   // 阶段/任务接口返回 202 + task_id；409 表示乐观锁冲突 / 未配置视频模型 / 该阶段已在运行；
