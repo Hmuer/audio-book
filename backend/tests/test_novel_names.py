@@ -841,3 +841,342 @@ async def test_select_api_errors_precede_confirm(db_session, admin_token):
 
         fresh = await _read_job(db_session, "n_api4")
         assert fresh.names_version == 0
+
+
+# ------------------------------------------------------------ W413 一键重抽
+@pytest.mark.asyncio
+async def test_reroll_preview_does_not_write(db_session):
+    """预览：不落库、不改名、不 bump names_version（角色名也不动）。"""
+    await _seed_job(db_session, jid="n_rl1")
+    job = await _read_job(db_session, "n_rl1")
+    ctx = await names_mod.ensure_names(db_session, job)
+    before = {e["slot"]: e["name"] for e in ctx["available_names"]}
+    db_session.add(NovelCharacter(
+        job_id="n_rl1", name=before["P1"], role="protagonist",
+        first_appear_idx=1, updated_at=_now(),
+    ))
+    await db_session.commit()
+
+    job = await _read_job(db_session, "n_rl1")
+    preview = await names_mod.reroll_names(db_session, job, confirm=False)
+    assert preview["applied"] is False
+    assert preview["requires_confirm"] is True
+    assert preview["no_change"] is False
+    assert preview["batch"] == 0
+    assert preview["names_version"] == 0
+    assert [c["slot"] for c in preview["changes"]] == ["P1", "P2", "WORK1"]
+    for change in preview["changes"]:
+        assert change["old_name"] == before[change["slot"]]
+        assert change["new_name"] and change["new_name"] != change["old_name"]
+        assert change["kind_label"]
+
+    fresh = await _read_job(db_session, "n_rl1")
+    assert fresh.names_version == 0
+    rows = [r for r in await _ledger_rows(db_session, "n_rl1") if not r.get("superseded")]
+    assert {r["slot"]: r["name"] for r in rows} == before
+    assert len(rows) == 3  # 预览没有产生新台账行
+    char = (await db_session.execute(
+        select(NovelCharacter).where(NovelCharacter.job_id == "n_rl1")
+    )).scalar_one()
+    await db_session.refresh(char)
+    assert char.name == before["P1"]
+
+
+@pytest.mark.asyncio
+async def test_reroll_confirm_applies_preview_names(db_session, admin_token, tmp_path):
+    """confirm 后生效：名字与预览一致、版本 +1、旧名 supersede、角色与受影响集同步。"""
+    await _seed_job(db_session, jid="n_rl2")
+    job = await _read_job(db_session, "n_rl2")
+    ctx = await names_mod.ensure_names(db_session, job)
+    before = {e["slot"]: e["name"] for e in ctx["available_names"]}
+    old_p1 = before["P1"]
+    body = tmp_path / "rl" / "ch1.md"
+    body.parent.mkdir(parents=True, exist_ok=True)
+    body.write_text(f"{old_p1}站在城头。", encoding="utf-8")
+    db_session.add(NovelCharacter(
+        job_id="n_rl2", name=old_p1, role="protagonist",
+        first_appear_idx=1, updated_at=_now(),
+    ))
+    db_session.add(NovelChapterDraft(
+        job_id="n_rl2", chapter_idx=1, version=1, title=f"{old_p1}初战",
+        body_path=str(body), status="draft", created_at=_now(), updated_at=_now(),
+    ))
+    payload = json.loads(job.payload_json or "{}")
+    payload["characters"] = [{"name": old_p1, "role": "protagonist"}]
+    payload["outline"] = {
+        "main_line": f"{old_p1}的成长线",
+        "chapters": [{"idx": 1, "title": f"{old_p1}初战"}],
+    }
+    job.payload_json = json.dumps(payload, ensure_ascii=False)
+    await db_session.commit()
+
+    async with _client(admin_token) as c:
+        r = await c.post("/api/novel/jobs/n_rl2/names/reroll", json={})
+        assert r.status_code == 200
+        preview = r.json()
+        assert preview["applied"] is False and preview["requires_confirm"] is True
+        assert preview["affected_chapter_idxs"] == [1]
+        assert preview["affected_outline_paths"]
+        planned = {ch["slot"]: ch["new_name"] for ch in preview["changes"]}
+
+        r = await c.post("/api/novel/jobs/n_rl2/names/reroll", json={"confirm": True})
+        assert r.status_code == 200
+        applied = r.json()
+        assert applied["applied"] is True
+        assert applied["names_version"] == 1
+        assert {ch["slot"]: ch["new_name"] for ch in applied["changes"]} == planned
+        assert applied["affected_chapter_idxs"] == preview["affected_chapter_idxs"]
+        assert applied["affected_outline_paths"] == preview["affected_outline_paths"]
+        assert applied["updated_characters"]
+        last_inv = applied["invalidations"][-1]
+        assert last_inv["source"] == "reroll"
+        assert last_inv["names_version"] == 1
+        assert applied["stale_after_rename"] is True
+
+    fresh = await _read_job(db_session, "n_rl2")
+    assert fresh.names_version == 1
+    rows = await _ledger_rows(db_session, "n_rl2")
+    active = {r["slot"]: r["name"] for r in rows if not r.get("superseded")}
+    assert active == planned
+    superseded = [r for r in rows if r.get("superseded")]
+    assert {r["slot"]: r["name"] for r in superseded} == before  # 旧名留痕
+    char = (await db_session.execute(
+        select(NovelCharacter).where(NovelCharacter.job_id == "n_rl2")
+    )).scalar_one()
+    await db_session.refresh(char)
+    assert char.name == planned["P1"]
+    payload = json.loads(fresh.payload_json or "{}")
+    assert payload["characters"][0]["name"] == planned["P1"]
+    assert payload["stale_after_rename"] is True
+
+    # 版本 bump 后 seed 变了 → 再预览是另一组名字（不是复读上一组）
+    async with _client(admin_token) as c:
+        r = await c.post("/api/novel/jobs/n_rl2/names/reroll", json={})
+        assert r.status_code == 200
+        again = {ch["slot"]: ch["new_name"] for ch in r.json()["changes"]}
+        assert again["P1"] != planned["P1"]
+        assert all(again[s] != planned[s] for s in planned)
+
+
+@pytest.mark.asyncio
+async def test_reroll_skips_locked_slots(db_session, admin_token):
+    """锁定槽位不动：仍报在 locked_skipped_slots，名字与台账不变。"""
+    await _seed_job(db_session, jid="n_rl3")
+    job = await _read_job(db_session, "n_rl3")
+    ctx = await names_mod.ensure_names(db_session, job)
+    before = {e["slot"]: e["name"] for e in ctx["available_names"]}
+    await names_mod.lock_name(db_session, job, "P2", True, owner_user_id=1)
+
+    async with _client(admin_token) as c:
+        r = await c.post("/api/novel/jobs/n_rl3/names/reroll", json={"confirm": True})
+        assert r.status_code == 200
+        data = r.json()
+        assert data["locked_skipped_slots"] == ["P2"]
+        touched = {ch["slot"] for ch in data["changes"]}
+        assert "P2" not in touched
+        assert touched == {"P1", "WORK1"}
+
+    fresh = await _read_job(db_session, "n_rl3")
+    assert fresh.names_version == 1
+    rows = [r for r in await _ledger_rows(db_session, "n_rl3") if not r.get("superseded")]
+    active = {r["slot"]: r["name"] for r in rows}
+    assert active["P2"] == before["P2"]
+    assert rows[[r["slot"] for r in rows].index("P2")]["locked"] is True
+
+
+@pytest.mark.asyncio
+async def test_reroll_clears_names_skipped(db_session):
+    """已跳过起名的项目重抽后 names_skipped=false。"""
+    await _seed_job(db_session, jid="n_rl4")
+    job = await _read_job(db_session, "n_rl4")
+    await names_mod.ensure_names(db_session, job)
+    job.names_skipped = True
+    await db_session.commit()
+
+    job = await _read_job(db_session, "n_rl4")
+    assert bool(job.names_skipped) is True
+    applied = await names_mod.reroll_names(db_session, job, confirm=True)
+    assert applied["changes"]
+    fresh = await _read_job(db_session, "n_rl4")
+    assert bool(fresh.names_skipped) is False
+
+
+@pytest.mark.asyncio
+async def test_reroll_no_unlocked_slot_is_noop(db_session, admin_token):
+    """全部锁定 → 200 applied=True + changes=[] + no_change=True，不 bump、不写台账。"""
+    await _seed_job(db_session, jid="n_rl5")
+    job = await _read_job(db_session, "n_rl5")
+    ctx = await names_mod.ensure_names(db_session, job)
+    before = {e["slot"]: e["name"] for e in ctx["available_names"]}
+    for slot in ("P1", "P2", "WORK1"):
+        await names_mod.lock_name(db_session, job, slot, True, owner_user_id=1)
+    rows_before = len(await _ledger_rows(db_session, "n_rl5"))
+
+    async with _client(admin_token) as c:
+        r = await c.post("/api/novel/jobs/n_rl5/names/reroll", json={"confirm": True})
+        assert r.status_code == 200
+        data = r.json()
+        assert data["applied"] is True
+        assert data["changes"] == []
+        assert data["no_change"] is True
+        assert data["requires_confirm"] is False
+        assert data["locked_skipped_slots"] == ["P1", "P2", "WORK1"]
+
+    fresh = await _read_job(db_session, "n_rl5")
+    assert fresh.names_version == 0
+    assert len(await _ledger_rows(db_session, "n_rl5")) == rows_before
+    rows = [r for r in await _ledger_rows(db_session, "n_rl5") if not r.get("superseded")]
+    assert {r["slot"]: r["name"] for r in rows} == before
+
+
+@pytest.mark.asyncio
+async def test_reroll_conflict_writes_nothing(db_session, admin_token, monkeypatch):
+    """重名冲突（撞锁定槽位现名 / 撞角色名）→ 既有错误码，一个槽位都不写。"""
+    await _seed_job(db_session, jid="n_rl6")
+    job = await _read_job(db_session, "n_rl6")
+    ctx = await names_mod.ensure_names(db_session, job)
+    before = {e["slot"]: e["name"] for e in ctx["available_names"]}
+    await names_mod.lock_name(db_session, job, "P1", True, owner_user_id=1)
+    rows_before = len(await _ledger_rows(db_session, "n_rl6"))
+
+    def _fake_generate(name):
+        def _gen(kind, count=1, **kwargs):
+            return {
+                "candidates": [{"name": name}],
+                "seed": 424242, "naming_version": "test", "quality_tier": "test",
+                "kind": kind, "count": 1,
+            }
+        return _gen
+
+    # 1) 撞「未重抽（锁定）」槽位的现名 → name_conflict
+    monkeypatch.setattr(names_mod._naming_core, "generate", _fake_generate(before["P1"]))
+    async with _client(admin_token) as c:
+        r = await c.post("/api/novel/jobs/n_rl6/names/reroll", json={"confirm": True})
+        assert r.status_code == 409
+        assert r.json()["detail"]["code"] == "name_conflict"
+
+    fresh = await _read_job(db_session, "n_rl6")
+    assert fresh.names_version == 0
+    rows = [r for r in await _ledger_rows(db_session, "n_rl6") if not r.get("superseded")]
+    assert {r["slot"]: r["name"] for r in rows} == before
+    assert len(await _ledger_rows(db_session, "n_rl6")) == rows_before
+
+    # 2) 撞角色名 → NAME_ASSET_CONFLICT（同样不半写）
+    db_session.add(NovelCharacter(
+        job_id="n_rl6", name="沈砚舟", role="supporting",
+        first_appear_idx=1, updated_at=_now(),
+    ))
+    await db_session.commit()
+    # 只让第一个槽位算成角色名，其余给不重复的名字（否则先被「变更之间重名」拦下）
+    calls = {"n": 0}
+
+    def _gen_char_conflict(kind, count=1, **kwargs):
+        idx = calls["n"]
+        calls["n"] += 1
+        name = "沈砚舟" if idx == 0 else f"备用角色名{idx}"
+        return {
+            "candidates": [{"name": name}],
+            "seed": 424242, "naming_version": "test", "quality_tier": "test",
+            "kind": kind, "count": 1,
+        }
+
+    monkeypatch.setattr(names_mod._naming_core, "generate", _gen_char_conflict)
+    async with _client(admin_token) as c:
+        r = await c.post("/api/novel/jobs/n_rl6/names/reroll", json={"confirm": True})
+        assert r.status_code == 409
+        assert r.json()["detail"]["code"] == "NAME_ASSET_CONFLICT"
+
+    fresh = await _read_job(db_session, "n_rl6")
+    assert fresh.names_version == 0
+    rows = [r for r in await _ledger_rows(db_session, "n_rl6") if not r.get("superseded")]
+    assert {r["slot"]: r["name"] for r in rows} == before
+
+
+@pytest.mark.asyncio
+async def test_reroll_seed_is_reproducible(db_session):
+    """同 job 两次预览给出同一组名字（seed 不含时间/自增）。"""
+    await _seed_job(db_session, jid="n_rl7")
+    job = await _read_job(db_session, "n_rl7")
+    await names_mod.ensure_names(db_session, job)
+
+    job = await _read_job(db_session, "n_rl7")
+    first = await names_mod.reroll_names(db_session, job, confirm=False)
+    job = await _read_job(db_session, "n_rl7")
+    second = await names_mod.reroll_names(db_session, job, confirm=False)
+    assert {c["slot"]: c["new_name"] for c in first["changes"]} == \
+           {c["slot"]: c["new_name"] for c in second["changes"]}
+    assert first["batch"] == second["batch"] == 0
+    assert first["names_version"] == second["names_version"] == 0
+
+
+# ------------------------------------------- W416 unresolved_slots 只算可命名槽位
+@pytest.mark.asyncio
+async def test_unresolved_slots_excludes_count_gt_one(db_session):
+    """W416：`count>1` 槽位只进 unsupported，不算「未命名」；ensure 后不残留。"""
+    slots = [
+        {"slot": "P1", "kind": "P", "role": "protagonist", "count": 2},
+        {"slot": "P2", "kind": "P", "role": "antagonist", "count": 1},
+        {"slot": "WORK1", "kind": "WORK", "role": "book_title", "count": 1},
+    ]
+    await _seed_job(db_session, jid="n_w416a", slots=slots)
+    job = await _read_job(db_session, "n_w416a")
+    ctx = await names_mod.load_name_context(db_session, job)
+    assert ctx["unsupported_slots"] == ["P1"]
+    assert ctx["unresolved_slots"] == ["P2", "WORK1"], "count>1 的槽位不得算未命名"
+
+    ctx = await names_mod.ensure_names(db_session, job)
+    assert ctx["unresolved_slots"] == [], "可命名槽位补齐后不应再有未命名"
+    assert ctx["unsupported_slots"] == ["P1"]
+    assert {r["slot"] for r in await _ledger_rows(db_session, "n_w416a")} == {"P2", "WORK1"}
+
+
+@pytest.mark.asyncio
+async def test_unresolved_slots_empty_when_only_unsupported(db_session):
+    """全是 `count>1` 槽位时 unresolved=[]（否则前端会永远显示未命名且无动作）。"""
+    slots = [
+        {"slot": "P1", "kind": "P", "role": "protagonist", "count": 2},
+        {"slot": "P2", "kind": "P", "role": "antagonist", "count": 3},
+    ]
+    await _seed_job(db_session, jid="n_w416b", slots=slots)
+    job = await _read_job(db_session, "n_w416b")
+    ctx = await names_mod.ensure_names(db_session, job)
+    assert ctx["has_slots"] is True
+    assert ctx["unresolved_slots"] == []
+    assert ctx["unsupported_slots"] == ["P1", "P2"]
+    assert await _ledger_rows(db_session, "n_w416b") == []
+
+
+@pytest.mark.asyncio
+async def test_unresolved_slots_api_and_reroll_reachable(db_session, admin_token):
+    """接口口径与重抽可达：count>1 槽位不挡「重新起名」，也不进 changes。"""
+    slots = [
+        {"slot": "P1", "kind": "P", "role": "protagonist", "count": 2},
+        {"slot": "P2", "kind": "P", "role": "antagonist", "count": 1},
+        {"slot": "WORK1", "kind": "WORK", "role": "book_title", "count": 1},
+    ]
+    await _seed_job(db_session, jid="n_w416c", slots=slots)
+    job = await _read_job(db_session, "n_w416c")
+    await names_mod.ensure_names(db_session, job)
+
+    async with _client(admin_token) as c:
+        r = await c.get("/api/novel/jobs/n_w416c/names", params={"candidates": 0})
+        assert r.status_code == 200
+        data = r.json()
+        assert data["unresolved_slots"] == []
+        assert data["unsupported_slots"] == ["P1"]
+        item = next(s for s in data["slots"] if s["slot"] == "P1")
+        assert item["count_supported"] is False and item["count"] == 2
+
+        # 可命名槽位全部已定名 + 一个 count>1 槽位 → 重抽照常生效
+        r = await c.post("/api/novel/jobs/n_w416c/names/reroll", json={"confirm": True})
+        assert r.status_code == 200
+        rr = r.json()
+        assert rr["applied"] is True
+        assert rr["unsupported_slots"] == ["P1"]
+        assert [ch["slot"] for ch in rr["changes"]] == ["P2", "WORK1"]
+        assert rr["names_version"] == 1
+
+        r = await c.get("/api/novel/jobs/n_w416c/names", params={"candidates": 0})
+        after = r.json()
+        assert after["unresolved_slots"] == []
+        assert after["unsupported_slots"] == ["P1"]

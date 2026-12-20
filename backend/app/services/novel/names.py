@@ -421,11 +421,15 @@ def _slot_generate_params(spec: Mapping[str, Any], *, count: int) -> tuple[str, 
 def _generate_with_fallback(
     job: CreationJob, spec: Mapping[str, Any], *, count: int,
     exclude: Iterable[str], used_names: Iterable[str], batch: int = 0,
+    seed_text: str | None = None,
 ) -> tuple[str, dict, str, list[str]]:
     """按确定性降级链生成候选：`full` → `relax_tone` → `relax_era` → `pool`。
 
     仅在 `insufficient_candidates` 时降级；仍不足则抛最后一次 NamingError
     （由调用方决定是否跳过该槽位，不让阶段卡死）。
+
+    `seed_text`：显式字符串 seed（W413 重抽用；core 走 sha256 派生，仍完全确定）。
+    给了它就不再走 `owner|slot|batch|naming_version|stage_version` 派生，其余不变。
     """
     kind, full = _slot_generate_params(spec, count=count)
     tiers: list[tuple[str, dict, list[str]]] = [("full", dict(full), [])]
@@ -446,9 +450,13 @@ def _generate_with_fallback(
     last: Exception | None = None
     for tier_name, kw, dropped in tiers:
         try:
+            if seed_text:
+                seed_kw: dict[str, Any] = {"seed": str(seed_text)}
+            else:
+                seed_kw = dict(_seed_kwargs(job, spec["slot"], batch))
             res = _naming_core.generate(
                 kind, count, exclude=list(exclude), used_names=list(used_names),
-                **_seed_kwargs(job, spec["slot"], batch), **kw,
+                **seed_kw, **kw,
             )
             return kind, res, tier_name, dropped
         except Exception as e:  # noqa: BLE001
@@ -522,6 +530,10 @@ async def load_name_context(
     - `names_skipped=true` 或没有台账名：不注入清单，映射为空
       （prompt 渲染器把占位符清掉；导出闸门按 `preserve_missing` 决定是否阻断）；
     - `NAMING_ENABLED=false` 只关闭新生成：已有台账名照常使用。
+    - `unresolved_slots` **只含可命名槽位**（`count<=1`）里还没有名字的；
+      `count>1` 槽位（一个 slot 只维护 1 个名字，不支持起名/重抽/选名）只进
+      `unsupported_slots`，不算「未命名」——否则前端会永远显示「还有 N 个未命名」
+      却既没有可点动作、也走不到补齐/重抽。
     """
     slots = job_slots(job)
     uid = _owner_uid(job, owner_user_id)
@@ -563,8 +575,10 @@ async def load_name_context(
                 "slot_label": slot_label(spec),
             })
             mapping[slot] = str(entry["name"])
-    unresolved = [s["slot"] for s in slots if s["slot"] not in mapping]
     unsupported = [s["slot"] for s in slots if _slot_count(s) > 1]
+    unsupported_set = set(unsupported)
+    unresolved = [s["slot"] for s in slots
+                  if s["slot"] not in mapping and s["slot"] not in unsupported_set]
     ctx = {
         "has_slots": bool(slots),
         "naming_enabled": bool(getattr(settings, "NAMING_ENABLED", True)),
@@ -1349,6 +1363,342 @@ async def select_name(
         "requires_confirm": bool(affected_chapters),
         "stale_after_rename": bool(payload.get("stale_after_rename")),
     }
+
+
+# ---------------------------------------------------------------- W413 一键重抽
+def _reroll_seed(job: CreationJob, slot: str, batch: int) -> str:
+    """重抽的确定性 seed 文本（显式字符串 → `naming/core.resolve_seed` 走 sha256）。
+
+    组成 `reroll|owner_id|slot|batch|naming_version|stage_version`：
+
+    - 带 `reroll` 标记 → 与 auto 首次起名、候选「换一批」的 seed 明显区分；
+    - `batch` 用**重抽时刻的 `job.names_version`** → 预览与确认同值，所以两次调用
+      必然算出同一组名字；成功后 `names_version` +1，下次重抽自然换一批；
+    - 全程不掺 current time / 自增计数器 / 随机数，同 job 同版本严格可复现。
+    """
+    return "reroll|{}|{}|{}|{}|{}".format(
+        str(job.job_id), str(slot), int(batch or 0),
+        _naming_banks.naming_version(), NAMES_STAGE_VERSION,
+    )
+
+
+async def reroll_names(
+    session: AsyncSession, job: CreationJob, *,
+    confirm: bool = True, actor_user_id: int | None = None,
+    owner_user_id: int | None = None, commit: bool = True,
+) -> dict:
+    """W413「一键重抽」：对所有**未锁定**槽位重新生成推荐名（两段式确认）。
+
+    与 `ensure_names` 的区别：ensure 只补缺失槽位、不碰已有名；重抽会把**未锁定**
+    槽位（`source` 为 auto 或 manual 都算）的当前名换成新推荐名，并留下旧名的
+    supersede 台账行（`write_entry` 自带）。
+
+    契约（HTTP 层 `confirm` 默认 `false`，与 `select` 两段式一致）：
+
+    - **确定性**：`seed` 由 `reroll|job|slot|batch(=names_version)|naming_version|
+      stage_version` 派生；预览与确认在同一 `names_version` 下生成 → 名字必然一致。
+    - **预览**（`confirm != True` 且有变化）：**不写库**（不换台账、不 bump
+      `names_version`、不改 `NovelCharacter.name`），返回 `applied=False,
+      requires_confirm=True` + `changes` + 受影响集。
+    - **生效**（`confirm=True`）：按同一 seed 复算并落库；旧行 supersede、角色名与
+      `payload["characters"]` 同步、`names_invalidations` 追加（保留 `[-20:]`）、
+      标 `stale_after_rename`；**有变化才** bump `names_version`、才清
+      `names_skipped`。
+    - **全有或全无（针对写入与冲突）**：先算完所有槽位的新名 + 在内存里做重名
+      预检（变更之间、与未重抽槽位现名、与角色名），全过才写；命中冲突抛既有
+      `NamingError(name_conflict)` / `NameAssetConflict`，一个槽位都不写。
+    - **锁定槽位不动**（进 `locked_skipped_slots`）；`count>1` 槽位无法在台账表达 →
+      进 `unsupported_slots`；某槽位候选耗尽（降级链走完仍不足）→ 只进
+      `failed_slots`、该槽位保持原样，其余槽位照常重抽（沿用 ensure「单槽失败不
+      阻塞」的哲学；这是对「全有或全无」的有意收窄，只保证**写入**不半写）。
+    - 没有可重抽的槽位 / 算出的名字与现名相同 → 200 `applied=True, changes=[],
+      no_change=True`，不写库、不 bump（无槽位任务由路由 409 `NO_NAME_SLOTS`）。
+    - `NAMING_ENABLED=false` → 不生成，返回 `changes=[]` + `naming_enabled=false`。
+    """
+    slots = job_slots(job)
+    uid = _owner_uid(job, owner_user_id)
+    payload = _payload(job)
+    base_version = int(getattr(job, "names_version", 0) or 0)
+    enabled = bool(getattr(settings, "NAMING_ENABLED", True))
+    result: dict[str, Any] = {
+        "applied": True,
+        "requires_confirm": False,
+        "batch": base_version,
+        "names_version": base_version,
+        "changes": [],
+        "locked_skipped_slots": [],
+        "unsupported_slots": [],
+        "failed_slots": [],
+        "affected_chapter_idxs": [],
+        "affected_outline_paths": [],
+        "updated_characters": [],
+        "invalidations": [],
+        "no_change": True,
+        "naming_enabled": enabled,
+        "stale_after_rename": bool(payload.get("stale_after_rename")),
+    }
+    if not slots or not enabled:
+        return result
+
+    entries = await _naming_ledger.list_entries(
+        session, owner_user_id=uid, owner_type=OWNER_TYPE, owner_id=str(job.job_id),
+    )
+    by_slot = {e["slot"]: e for e in entries if e.get("slot")}
+    existing_names = [str(e.get("name")) for e in entries if e.get("name")]
+    chars = list((await session.execute(
+        select(NovelCharacter).where(NovelCharacter.job_id == job.job_id)
+        .order_by(NovelCharacter.id)
+    )).scalars().all())
+    char_names = [str(c.name) for c in chars if str(c.name or "").strip()]
+
+    # ---- 1) 逐个未锁定槽位按确定性 seed 算新名（不写库）----
+    pending: list[dict] = []
+    locked_skipped: list[str] = []
+    unsupported: list[str] = []
+    failed: list[dict] = []
+    for spec in slots:
+        slot = str(spec["slot"])
+        if _slot_count(spec) > 1:
+            unsupported.append(slot)
+            continue
+        entry = by_slot.get(slot)
+        if entry is not None and bool(entry.get("locked")):
+            locked_skipped.append(slot)
+            continue
+        old_name = str(entry["name"]) if (entry and entry.get("name")) else None
+        # 排除：本项目台账里所有现有名 + 本槽位当前名 + 角色名（避免写入后角色重名）
+        exclude = list(existing_names)
+        if old_name:
+            exclude.append(old_name)
+        exclude.extend(char_names)
+        try:
+            kind, res, tier, dropped = _generate_with_fallback(
+                job, spec, count=1, exclude=exclude, used_names=exclude,
+                batch=base_version,
+                seed_text=_reroll_seed(job, slot, base_version),
+            )
+        except Exception as e:  # noqa: BLE001 - 单槽失败不拖死整次重抽
+            failed.append({
+                "slot": slot, "code": str(getattr(e, "code", "") or ""),
+                "error": f"{type(e).__name__}: {e}",
+            })
+            logger.warning(
+                "[novel.names] 重抽失败（保留原name）job=%s slot=%s: %s: %s",
+                str(job.job_id)[:8], slot, type(e).__name__, e,
+            )
+            continue
+        candidates = res.get("candidates") or []
+        new_name = str((candidates[0] or {}).get("name") or "").strip() if candidates else ""
+        if not new_name:
+            failed.append({"slot": slot, "code": "", "error": "no_candidate"})
+            continue
+        if old_name and _normalize_name(new_name) == _normalize_name(old_name):
+            continue  # 算出来还是同一个名字 → 该槽位视为无变化
+        if tier != "full":
+            logger.warning(
+                "[novel.names] 重抽候选不足已降级 job=%s slot=%s tier=%s dropped=%s",
+                str(job.job_id)[:8], slot, tier, ",".join(dropped) or "-",
+            )
+        pending.append({
+            "slot": slot,
+            "kind": kind,
+            "kind_label": _kind_label(kind),
+            "label": slot_label(spec),
+            "role": spec.get("role"),
+            "role_label": _role_label(spec.get("role")),
+            "old_name": old_name,
+            "new_name": new_name,
+            "seed": res.get("seed"),
+            "naming_version": res.get("naming_version"),
+            "tier": tier,
+            "degraded": tier != "full",
+            "dropped_filters": list(dropped),
+        })
+
+    result["locked_skipped_slots"] = locked_skipped
+    result["unsupported_slots"] = unsupported
+    result["failed_slots"] = failed
+    if not pending:
+        result["no_change"] = True
+        return result
+
+    # ---- 2) 写前全量预检（任何一条命中 → 一个槽位都不写）----
+    pending_slots = {c["slot"] for c in pending}
+    targets = [_normalize_name(str(c["new_name"])) for c in pending]
+    dupes = sorted({n for n in targets if targets.count(n) > 1})
+    if dupes:
+        raise NamingError(
+            _ERR_NAME_CONFLICT,
+            "重抽后多个槽位撞名：" + "、".join(
+                str(c["new_name"]) for c in pending
+                if _normalize_name(str(c["new_name"])) in dupes
+            ),
+        )
+    # 未重抽的槽位（锁定 / count>1 / 生成失败）的现名：重抽结果不许撞上去
+    kept_names: dict[str, str] = {}
+    for slot, entry in by_slot.items():
+        if slot in pending_slots or not entry.get("name"):
+            continue
+        kept_names[_normalize_name(str(entry["name"]))] = str(entry["name"])
+    for change, target in zip(pending, targets):
+        if target in kept_names:
+            owner_slot = next(
+                (s for s, e in by_slot.items()
+                 if s not in pending_slots and str(e.get("name") or "")
+                 and _normalize_name(str(e.get("name"))) == target),
+                "?",
+            )
+            raise NamingError(
+                _ERR_NAME_CONFLICT,
+                f"重抽后槽位「{change['slot']}」会与未重抽的槽位「{owner_slot}」"
+                f"撞名（「{kept_names[target]}」），同一项目不许重名",
+            )
+    for change, target in zip(pending, targets):
+        old_norm = _normalize_name(change["old_name"]) if change["old_name"] else None
+        for char in chars:
+            char_norm = _normalize_name(str(char.name or ""))
+            if char_norm != target or char_norm == old_norm:
+                continue
+            raise NameAssetConflict(
+                f"角色名称冲突：本书已有角色叫「{char.name}」，重抽会把槽位「"
+                f"{change['slot']}」改成同一个名字，请先处理同名角色再重抽"
+            )
+
+    # ---- 3) 受影响集（预览与生效同一口径，只读扫描）----
+    affected_chapters: set[int] = set()
+    affected_outline: list[str] = []
+    for change in pending:
+        if not change["old_name"]:
+            change["affected_chapter_idxs"] = []
+            change["affected_outline_paths"] = []
+            continue
+        hit_chapters, hit_paths = await _rename_impact(
+            session, str(job.job_id), payload, str(change["old_name"]),
+        )
+        change["affected_chapter_idxs"] = sorted(hit_chapters)
+        change["affected_outline_paths"] = hit_paths[:50]
+        affected_chapters.update(int(i) for i in hit_chapters)
+        for path in hit_paths:
+            if path not in affected_outline:
+                affected_outline.append(path)
+    result["affected_chapter_idxs"] = sorted(affected_chapters)
+    result["affected_outline_paths"] = affected_outline[:50]
+
+    def _changes_view() -> list[dict]:
+        return [
+            {
+                "slot": c["slot"],
+                "kind": c["kind"],
+                "kind_label": c["kind_label"],
+                "label": c["label"],
+                "role": c["role"],
+                "role_label": c["role_label"],
+                "old_name": c["old_name"],
+                "new_name": c["new_name"],
+                "tier": c["tier"],
+                "degraded": c["degraded"],
+                "dropped_filters": c["dropped_filters"],
+            }
+            for c in pending
+        ]
+
+    # ---- 4) 两段式：预览不写库 ----
+    if not confirm:
+        result["changes"] = _changes_view()
+        result["applied"] = False
+        result["requires_confirm"] = True
+        result["no_change"] = False
+        return result
+
+    # ---- 5) 生效：写台账（旧行 supersede 由 write_entry 自带）----
+    applied_changes: list[dict] = []
+    for change in pending:
+        written = await _naming_ledger.write_entry(
+            session, owner_user_id=uid, owner_type=OWNER_TYPE, owner_id=str(job.job_id),
+            slot=change["slot"], kind=change["kind"], name=change["new_name"],
+            source="auto", locked=False, seed=change["seed"],
+            naming_version=change["naming_version"],
+            stage_version=NAMES_STAGE_VERSION, commit=False,
+        )
+        entry = written.get("entry") or {}
+        final_name = str(entry.get("name") or change["new_name"])
+        row = {
+            "slot": change["slot"],
+            "kind": change["kind"],
+            "kind_label": change["kind_label"],
+            "label": change["label"],
+            "role": change["role"],
+            "role_label": change["role_label"],
+            "old_name": change["old_name"],
+            "new_name": final_name,
+            "tier": change["tier"],
+            "degraded": change["degraded"],
+            "dropped_filters": change["dropped_filters"],
+        }
+        applied_changes.append(row)
+        change["final_name"] = final_name
+
+    new_version = base_version + 1
+    job.names_version = new_version
+    if bool(getattr(job, "names_skipped", False)):
+        job.names_skipped = False
+
+    invalidations = payload.get("names_invalidations")
+    if not isinstance(invalidations, list):
+        invalidations = []
+    updated_characters: list[dict] = []
+    roster = payload.get("characters")
+    for change in pending:
+        old_name = change["old_name"]
+        if not old_name:
+            continue
+        final_name = change.get("final_name") or change["new_name"]
+        slot_updated: list[dict] = []
+        for char in chars:
+            if str(char.name or "") != old_name:
+                continue
+            char.name = final_name
+            char.updated_at = _utcnow()
+            item = {"id": int(char.id), "name": char.name, "slot": change["slot"]}
+            slot_updated.append(item)
+            updated_characters.append(item)
+        if isinstance(roster, list):
+            for item in roster:
+                if isinstance(item, dict) and str(item.get("name") or "") == old_name:
+                    item["name"] = final_name
+        invalidations.append({
+            "slot": change["slot"],
+            "kind": change["kind"],
+            "old_name": old_name,
+            "new_name": final_name,
+            "names_version": int(new_version),
+            "source": "reroll",
+            "affected_chapter_idxs": sorted(change.get("affected_chapter_idxs") or []),
+            "affected_outline_paths": (change.get("affected_outline_paths") or [])[:50],
+            "updated_characters": slot_updated,
+            "at": _iso(),
+        })
+    payload["names_invalidations"] = invalidations[-20:]
+    if affected_chapters or affected_outline or updated_characters:
+        payload["stale_after_rename"] = True
+    job.payload_json = _dump(payload)
+    job.updated_at = _utcnow()
+    if commit:
+        await session.commit()
+    else:
+        await session.flush()
+
+    result.update({
+        "applied": True,
+        "requires_confirm": False,
+        "names_version": new_version,
+        "changes": applied_changes,
+        "updated_characters": updated_characters,
+        "invalidations": payload.get("names_invalidations") or [],
+        "no_change": False,
+        "stale_after_rename": bool(payload.get("stale_after_rename")),
+    })
+    return result
 
 
 # ---------------------------------------------------------------------------

@@ -6,6 +6,7 @@
 | GET  | `/api/novel/jobs/{job_id}/names` | 槽位 + 当前名 + 候选（默认每个槽位 3 个）+ 跳过/锁定状态 |
 | GET  | `/api/novel/jobs/{job_id}/names/candidates` | 候选生成（换一个/换一批；`batch` 递增；不写库） |
 | POST | `/api/novel/jobs/{job_id}/names/{slot}/select` | 选名/改名（W409 两段式：改名需 `confirm=true` 才生效） |
+| POST | `/api/novel/jobs/{job_id}/names/reroll` | 一键重抽（W413 两段式：默认只预览所有未锁定槽位的新名） |
 | POST | `/api/novel/jobs/{job_id}/names/{slot}/lock` | 锁定/解锁槽位 |
 | POST | `/api/novel/jobs/{job_id}/names/skip` | 跳过/取消跳过起名 |
 
@@ -18,6 +19,16 @@ W409 两段式确认（`select`）：body `confirm` 默认 `false`。槽位已�
 requires_confirm=true` + 受影响集供前端确认；`confirm=true`（或非改名）才生效并返回
 `applied=true`。非法名/锁定/重名/角色重名等错误仍在写入前抛出（错误优先，不返回
 `requires_confirm`）。旧客户端不传 `confirm` 时改名不会生效，这是有意的行为变化。
+
+W413 一键重抽（`reroll`）：`POST .../names/reroll`，body `{confirm: false}`。
+对所有 `locked=false` 的槽位（`source` auto/manual 都算）按确定性 seed 重新生成推荐名
+（排除当前名与项目内已有名，候选不足走既有降级链），锁定/`count>1`/生成失败的槽位
+原样保留（分别回 `locked_skipped_slots` / `unsupported_slots` / `failed_slots`）。
+`confirm != true` 只返回预览（`applied=false, requires_confirm=true` + `changes`）；
+`confirm=true` 落库：旧名 supersede、角色名同步、有变化才 bump `names_version`、
+清 `names_skipped`。重名冲突等错误在写前抛出（409 `name_conflict` /
+`NAME_ASSET_CONFLICT`），**一个槽位都不写**。没有可重抽的槽位或名字无变化 →
+200 `applied=true, changes=[], no_change=true`。
 """
 from __future__ import annotations
 
@@ -96,6 +107,11 @@ class NameLockReq(BaseModel):
 
 class NameSkipReq(BaseModel):
     skipped: bool = True
+
+
+class NameRerollReq(BaseModel):
+    #: W413 两段式：默认只预览所有未锁定槽位将要换成的名字，显式 confirm=true 才写库
+    confirm: bool = False
 
 
 @router.get("/jobs/{job_id}/names")
@@ -253,3 +269,47 @@ async def skip_job_names(
         "unresolved_slots": state["unresolved_slots"],
         "unsupported_slots": state["unsupported_slots"],
     }
+
+
+@router.post("/jobs/{job_id}/names/reroll")
+async def reroll_job_names(
+    job_id: str, req: NameRerollReq | None = None,
+    user: User = Depends(get_current_user),
+):
+    """W413 一键重抽：所有未锁定槽位重新生成推荐名（两段式确认）。
+
+    body `{confirm: false}`（可省，默认 false）：
+
+    - `confirm != true` → 200 预览：`applied=false, requires_confirm=true`，
+      `changes[{slot,kind,kind_label,label,role,old_name,new_name,...}]`、
+      `locked_skipped_slots`、`unsupported_slots`、`failed_slots`、
+      `affected_chapter_idxs`、`affected_outline_paths`（**不写库、不 bump**）；
+    - `confirm=true` → 按同一 seed 复算并落库：`applied=true`、`names_version` 新值、
+      `updated_characters`、`invalidations`、`stale_after_rename`；
+    - 没有可重抽的槽位 / 名字无变化 → 200 `applied=true, changes=[], no_change=true`；
+    - 重名冲突（含角色重名）→ 409（`name_conflict` / `NAME_ASSET_CONFLICT`），
+      **一个槽位都不写**；锁定槽位不参与重抽，不会因此 409。
+    """
+    factory = get_session_factory()
+    async with factory() as s:
+        job = await _job_for_user(s, job_id, user, writable=True)
+        if not names_mod.job_slots(job):
+            raise _no_slots()
+        try:
+            result = await names_mod.reroll_names(
+                s, job, confirm=bool(req.confirm) if req is not None else False,
+                actor_user_id=user.id, owner_user_id=job.owner_user_id,
+            )
+        except names_mod.NameAssetConflict as exc:
+            await s.rollback()
+            raise HTTPException(409, detail={"code": exc.code, "detail": str(exc)})
+        except names_mod.NameSlotUnsupported as exc:
+            await s.rollback()
+            raise HTTPException(422, detail={"code": exc.code, "detail": str(exc)})
+        except NamingError as exc:
+            await s.rollback()
+            raise _fail(exc) from exc
+        except Exception:
+            await s.rollback()
+            raise
+    return {"novel_job_id": job_id, **result}
