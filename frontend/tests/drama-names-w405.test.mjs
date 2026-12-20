@@ -544,7 +544,9 @@ test('W405-12 项目文本渲染：已解析→实名 chip，未解析→label c
 
 test('W405-13 渲染器源码：使用共享 chunk 渲染、列表/页头/右栏/总纲均接入', () => {
   const comp = read(NAME_TEXT);
-  ok(comp.includes('dramaNameChunks(text, names, fallbackSlots)'));
+  ok(comp.includes('dramaNameChunks(text, names, fallbackSlots, { useLedgerNames })'));
+  ok(comp.includes('useLedgerNames?: boolean'));
+  ok(comp.includes('const useLedgerNames = !!data && !(data.skipped || data.names_skipped);'));
   ok(comp.includes('data-drama-name-chip'));
   ok(comp.includes("data-resolved={resolved ? 'true' : 'false'}"));
   ok(comp.includes('useDramaNames(dramaId, { candidates })'));
@@ -564,7 +566,7 @@ test('W405-13 渲染器源码：使用共享 chunk 渲染、列表/页头/右栏
   const inline = read(INLINE);
   ok(inline.includes("targetType === 'project_outline' ? String(targetId) : null"));
   ok(inline.includes('data-name-rendered={f.key}'));
-  ok(inline.includes('<DramaNameText text={val} names={namesState.data} fallbackSlots={fallbackNameSlots} />'));
+  ok(inline.includes('<DramaNameText text={val} names={namesState.data} fallbackSlots={fallbackNameSlots} useLedgerNames={!namesSkipped} />'));
   ok(inline.includes('含占位符的字段默认按已选名渲染展示；原文保留占位符模板，可点「编辑原文」修改'));
   ok(inline.includes('data-name-rendered-lines={f.key}'));
   ok(inline.includes('data-name-preview-note'));

@@ -116,8 +116,15 @@ export function dramaSlotMap(resp: DramaNamesResp | null | undefined): Map<strin
   return map;
 }
 
+export interface NameLookupLike {
+  slots?: Array<{ slot?: string; label?: string; name?: string | null }>;
+  available_names?: Array<Record<string, any>>;
+  skipped?: boolean;
+  names_skipped?: boolean;
+}
+
 /** 槽位 → 实名（slots[].name 优先；兼容 available_names 列表） */
-export function dramaAvailableNameMap(resp: DramaNamesResp | null | undefined): Record<string, string> {
+export function dramaAvailableNameMap(resp: NameLookupLike | null | undefined): Record<string, string> {
   const out: Record<string, string> = {};
   for (const item of resp?.available_names || []) {
     if (!item || typeof item !== 'object') continue;
@@ -126,8 +133,9 @@ export function dramaAvailableNameMap(resp: DramaNamesResp | null | undefined): 
     if (slot && name) out[slot] = name;
   }
   for (const s of resp?.slots || []) {
-    const name = String(s.name ?? '').trim();
-    if (name) out[s.slot] = name;
+    const slot = String(s?.slot ?? '').trim();
+    const name = String(s?.name ?? '').trim();
+    if (slot && name) out[slot] = name;
   }
   return out;
 }
@@ -296,6 +304,15 @@ export interface DramaNameChunk {
   tooltip?: string;
 }
 
+export interface DramaNameChunkOptions {
+  /**
+   * 显式开关：是否允许使用台账实名渲染。
+   * - false（如 names_skipped=true）：一律渲染为占位 label，不显示台账名；
+   * - 缺省：按 names.skipped / names.names_skipped 自动判断。
+   */
+  useLedgerNames?: boolean;
+}
+
 /**
  * 项目文本 → 可渲染片段：
  * - 已解析：实名 chip（slots[].name / available_names）；
@@ -304,11 +321,17 @@ export interface DramaNameChunk {
  */
 export function dramaNameChunks(
   text: unknown,
-  names?: DramaNamesResp | null,
+  names?: NameLookupLike | null,
   fallbackSlots?: NameSlotSpec[] | null,
+  opts: DramaNameChunkOptions = {},
 ): DramaNameChunk[] {
-  const slotMap = names ? dramaSlotMap(names) : new Map<string, DramaNameSlot>();
-  const nameMap = names ? dramaAvailableNameMap(names) : {};
+  const slotMap = new Map<string, { label?: string; name?: string | null }>();
+  for (const s of names?.slots || []) {
+    const slot = String(s?.slot ?? '').trim();
+    if (slot) slotMap.set(slot, s);
+  }
+  const useLedgerNames = opts.useLedgerNames ?? !(names?.skipped || names?.names_skipped);
+  const nameMap = useLedgerNames && names ? dramaAvailableNameMap(names) : {};
   return splitDramaNameText(text).map(seg => {
     if (seg.type === 'text') return { type: 'text' as const, text: seg.text };
     if (!seg.valid) {
@@ -318,7 +341,7 @@ export function dramaNameChunks(
       };
     }
     const s = slotMap.get(seg.slot);
-    const name = String(s?.name || nameMap[seg.slot] || '').trim();
+    const name = useLedgerNames ? String(s?.name || nameMap[seg.slot] || '').trim() : '';
     if (name) {
       return {
         type: 'chip' as const, slot: seg.slot, kind: seg.kind, name, resolved: true,

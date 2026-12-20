@@ -4,6 +4,7 @@ import type { DemandMapResp } from './demandMap';
 import type { NamingGenerateReq, NamingGenerateResp, NamingKindsResp } from './naming';
 import type { NamingLedgerPutResp, NamingLedgerResp } from './placeholder';
 import type { DramaNameCandidatesResp, DramaNamesResp } from './dramaNames';
+import type { NovelNameCandidatesResp, NovelNamesResp } from './novelNames';
 
 const BASE = '';
 const TOKEN_KEY = 'novel_tts_token';
@@ -1127,6 +1128,34 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(body || {}),
     }),
+  // ---------- 小说起名（W405 后端 / W408 前端） ----------
+  novelNames: (jobId: string, candidates = 3) =>
+    _fetch<NovelNamesResp>(
+      `/api/novel/jobs/${encodeURIComponent(jobId)}/names?candidates=${encodeURIComponent(String(candidates))}`,
+    ),
+  novelNameCandidates: (jobId: string, slot: string, batch = 0, count = 5) =>
+    _fetch<NovelNameCandidatesResp>(
+      `/api/novel/jobs/${encodeURIComponent(jobId)}/names/candidates?slot=${encodeURIComponent(slot)}&batch=${encodeURIComponent(String(batch))}&count=${encodeURIComponent(String(count))}`,
+    ),
+  novelNameSelect: (jobId: string, slot: string, name: string, opts?: { locked?: boolean; confirm?: boolean }) => {
+    const body: Record<string, unknown> = { name };
+    if (opts?.locked != null) body.locked = opts.locked;
+    if (opts?.confirm === true) body.confirm = true;
+    return _fetch<Record<string, any>>(
+      `/api/novel/jobs/${encodeURIComponent(jobId)}/names/${encodeURIComponent(slot)}/select`,
+      { method: 'POST', body: JSON.stringify(body) },
+    );
+  },
+  novelNameLock: (jobId: string, slot: string, locked: boolean) =>
+    _fetch<Record<string, any>>(
+      `/api/novel/jobs/${encodeURIComponent(jobId)}/names/${encodeURIComponent(slot)}/lock`,
+      { method: 'POST', body: JSON.stringify({ locked }) },
+    ),
+  novelNameSkip: (jobId: string, skipped: boolean) =>
+    _fetch<Record<string, any>>(
+      `/api/novel/jobs/${encodeURIComponent(jobId)}/names/skip`,
+      { method: 'POST', body: JSON.stringify({ skipped }) },
+    ),
   novelToAudiobook: (id: string, triggerBuild = false) =>
     _fetch<any>(`/api/novel/jobs/${id}/to-audiobook?trigger_build=${triggerBuild}`, { method: 'POST' }),
   novelCancel: (id: string) =>

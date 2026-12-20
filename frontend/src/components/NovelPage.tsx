@@ -5,6 +5,12 @@ import { createPortal } from 'react-dom';
 import { api, errToLog, downloadAuthed } from '@/lib/api';
 import { relativeTime } from '@/lib/time';
 import CreateNovelDialog from '@/components/CreateNovelDialog';
+import NovelNamesTab from '@/components/NovelNamesTab';
+import NovelNameText, { NovelJobNameText } from '@/components/NovelNameText';
+import { useNovelNames } from '@/lib/useNovelNames';
+import { novelNamesDone } from '@/lib/novelNames';
+import { dramaTextHasToken } from '@/lib/dramaNames';
+import type { NovelNamesResp } from '@/lib/novelNames';
 
 /* ============================================================
    AI 小说创作 · 工作台（对齐平台设计体系）
@@ -160,27 +166,28 @@ function Bar({ percent, indeterminate }: { percent: number; indeterminate?: bool
 // ---------------- 创作流程定义（含人话说明） ----------------
 const STAGE_DEFS = [
   { key: 'concept', label: '① 立意', desc: '生成书名、一句话卖点、题材定位（整本书的起点）' },
-  { key: 'bible', label: '② 设定圣经', desc: '生成世界观、力量体系、势力、时间线、术语表' },
-  { key: 'characters', label: '③ 角色', desc: '生成主角与重要配角的小传、目标、成长弧线' },
-  { key: 'outline', label: '④ 分卷大纲', desc: '按目标章数拆分每一章的剧情目标与章末钩子' },
-  { key: 'freeze', label: '⑤ 锁定大纲', desc: '确认并冻结大纲，之后的写作严格按它执行' },
+  { key: 'names', label: '② 起名', desc: '按灵感槽位生成/选定人名、地名、书名等专名（未解析占位符在此补齐）' },
+  { key: 'bible', label: '③ 设定圣经', desc: '生成世界观、力量体系、势力、时间线、术语表' },
+  { key: 'characters', label: '④ 角色', desc: '生成主角与重要配角的小传、目标、成长弧线' },
+  { key: 'outline', label: '⑤ 分卷大纲', desc: '按目标章数拆分每一章的剧情目标与章末钩子' },
+  { key: 'freeze', label: '⑥ 锁定大纲', desc: '确认并冻结大纲，之后的写作严格按它执行' },
 ] as const;
 
 const STAGE_SHORT: Record<string, string> = {
-  concept: '① 立意', bible: '② 设定', characters: '③ 角色', outline: '④ 大纲', freeze: '⑤ 锁定',
+  concept: '① 立意', names: '② 起名', bible: '③ 设定', characters: '④ 角色', outline: '⑤ 大纲', freeze: '⑥ 锁定',
 };
 
 const FLOW: { key: string; label: string }[] = [
-  { key: 'concept', label: '立意' }, { key: 'bible', label: '设定圣经' }, { key: 'characters', label: '角色' },
+  { key: 'concept', label: '立意' }, { key: 'names', label: '起名' }, { key: 'bible', label: '设定圣经' }, { key: 'characters', label: '角色' },
   { key: 'outline', label: '分卷大纲' }, { key: 'freeze', label: '锁定大纲' }, { key: 'writing', label: '写作' },
   { key: 'finalize', label: '定稿' },
 ];
 const STAGE_TO_STEP: Record<string, string> = {
-  concept: 'concept', bible: 'bible', characters: 'characters', outline: 'outline',
+  concept: 'concept', names: 'names', bible: 'bible', characters: 'characters', outline: 'outline',
   freeze: 'freeze', writing: 'writing', write: 'writing', qa: 'writing', finalize: 'finalize',
 };
 const STAGE_LABEL: Record<string, string> = {
-  concept: '立意', bible: '设定圣经', characters: '角色', outline: '分卷大纲', freeze: '锁定大纲',
+  concept: '立意', names: '起名', bible: '设定圣经', characters: '角色', outline: '分卷大纲', freeze: '锁定大纲',
   writing: '写作', write: '写作', qa: '写作', finalize: '定稿', run_all: '一键成书', chapter_plan: '章纲', build: '已完成', building: '已完成',
 };
 function stageLabel(s?: string) { return s ? (STAGE_LABEL[s] ?? s) : '—'; }
@@ -230,11 +237,17 @@ function cleanItem(v: unknown) {
   return String(v ?? '').replace(/^[、，,。；;：:\s]+/, '').replace(/[、，,；;：:\s]+$/, '').trim();
 }
 
-function stepState(key: string, st: any): '' | 'active' | 'done' {
+function stepState(key: string, st: any, namesDone?: boolean): '' | 'active' | 'done' {
   const steps = st?.steps || {};
   const total = st?.target_chapters || 0;
+  const job = st?.job || {};
   const doneMap: Record<string, boolean> = {
-    concept: !!steps.concept, bible: !!steps.bible, characters: !!steps.characters,
+    concept: !!steps.concept,
+    names: steps.names !== undefined ? !!steps.names
+      : (namesDone != null ? namesDone
+        : (job.has_name_slots === false || !!job.names_skipped || Number(job.names_version || 0) > 0
+          || !!steps.bible || !!steps.characters || !!steps.outline || !!steps.freeze)),
+    bible: !!steps.bible, characters: !!steps.characters,
     outline: !!steps.outline, freeze: !!steps.freeze,
     writing: total > 0 && (steps.qa?.done || 0) >= total,
     finalize: st?.job?.status === 'ready' || st?.job?.status === 'published',
@@ -246,7 +259,7 @@ function stepState(key: string, st: any): '' | 'active' | 'done' {
   return '';
 }
 
-function StepTimeline({ st }: { st: any }) {
+function StepTimeline({ st, namesDone }: { st: any; namesDone?: boolean }) {
   const gapPct = 50 / FLOW.length;
   return (
     <div className="w-full overflow-x-auto pb-1">
@@ -255,7 +268,7 @@ function StepTimeline({ st }: { st: any }) {
         <div className="absolute top-[17px] h-px" style={{ left: `${gapPct}%`, right: `${gapPct}%`, background: 'rgb(var(--ink-300))' }} />
         <div className="relative grid" style={{ gridTemplateColumns: `repeat(${FLOW.length}, minmax(0, 1fr))` }}>
           {FLOW.map((f, i) => {
-            const state = stepState(f.key, st);
+            const state = stepState(f.key, st, namesDone);
             return (
               <div key={f.key} className="flex flex-col items-center gap-1.5 px-1">
                 <div className={`step-dot ${state} ${state === 'active' ? 'animate-pulse-soft' : ''}`} style={{ background: state === '' ? 'rgb(var(--ink-100))' : undefined }}>
@@ -280,15 +293,16 @@ function fmtDur(sec?: number | null) {
   return `${m}m${String(s).padStart(2, '0')}s`;
 }
 
-function RunPanel({ st, log }: { st: any; log: { t: string; msg: string }[] }) {
+function RunPanel({ st, log, namesDone }: { st: any; log: { t: string; msg: string }[]; namesDone?: boolean }) {
   if (!st) return <div className="glass-panel p-5"><div className="skeleton h-5 w-40 mb-3" /><div className="skeleton h-2 w-full" /></div>;
   const steps = st.steps || {};
   const total = st.target_chapters || 0;
   let percent = st.job?.progress?.percent;
   if (typeof percent !== 'number') {
     const doneUnits = ['concept', 'bible', 'characters', 'outline', 'freeze'].filter(k => steps[k]).length
+      + (steps.names !== undefined ? (steps.names ? 1 : 0) : (namesDone ? 1 : 0))
       + Math.max(steps.writing?.done || 0, steps.qa?.done || 0);
-    const allUnits = 5 + total;
+    const allUnits = 6 + total;
     percent = allUnits ? Math.round(doneUnits * 100 / allUnits) : 0;
   }
   const running = st.running || st.queued > 0;
@@ -324,7 +338,7 @@ function RunPanel({ st, log }: { st: any; log: { t: string; msg: string }[] }) {
         <div className="text-[11px] text-ink-600 tabular-nums w-10 text-right">{Math.round(percent)}%</div>
       </div>
 
-      <StepTimeline st={st} />
+      <StepTimeline st={st} namesDone={namesDone} />
 
       {!running && (
         <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 mt-4">
@@ -444,7 +458,11 @@ function NovelList() {
                 return (
                   <tr key={j.job_id} onClick={() => goto(`#/novel/${j.job_id}`)}
                     className="border-b border-ink-300/40 hover:bg-ink-200/40 transition-colors cursor-pointer">
-                    <td className="px-4 py-3 text-white truncate max-w-[240px]">{j.title || '(未命名)'}</td>
+                    <td className="px-4 py-3 text-white truncate max-w-[240px]" data-novel-list-title>
+                      {dramaTextHasToken(j.title)
+                        ? <NovelJobNameText jobId={j.job_id} text={j.title} />
+                        : (j.title || '(未命名)')}
+                    </td>
                     <td className="px-4 py-3 text-ink-600">{j.genre || '—'}{j.subgenre ? ` · ${j.subgenre}` : ''}</td>
                     <td className="px-4 py-3 text-ink-600">{listStage(j)}</td>
                     <td className="px-4 py-3"><NovelStatusBadge status={statusView.status} label={statusView.label} /></td>
@@ -469,7 +487,7 @@ function NovelList() {
 
 // ============================ 工作台 ============================
 const TABS = [
-  { key: 'concept', label: '立意' }, { key: 'bible', label: '设定圣经' }, { key: 'characters', label: '角色' },
+  { key: 'concept', label: '立意' }, { key: 'names', label: '起名' }, { key: 'bible', label: '设定圣经' }, { key: 'characters', label: '角色' },
   { key: 'outline', label: '大纲' }, { key: 'chapters', label: '章节' },
 ] as const;
 type TabKey = typeof TABS[number]['key'];
@@ -480,12 +498,13 @@ function stageGate(stage: string, st: any): { ok: boolean; why?: string } {
     return { ok: false, why: '已定稿：不能再执行前置创作流程。如需重做，请新建或删除任务。' };
   }
   if (stage === 'concept') return { ok: true };
+  if (stage === 'names') return steps.concept ? { ok: true } : { ok: false, why: '请先完成「① 立意」' };
   if (stage === 'bible') return steps.concept ? { ok: true } : { ok: false, why: '请先完成「① 立意」' };
-  if (stage === 'characters') return steps.bible ? { ok: true } : { ok: false, why: '请先完成「② 设定圣经」' };
-  if (stage === 'outline') return steps.characters ? { ok: true } : { ok: false, why: '请先完成「③ 角色」' };
-  if (stage === 'freeze') return steps.outline ? { ok: true } : { ok: false, why: '请先生成「④ 分卷大纲」' };
+  if (stage === 'characters') return steps.bible ? { ok: true } : { ok: false, why: '请先完成「③ 设定圣经」' };
+  if (stage === 'outline') return steps.characters ? { ok: true } : { ok: false, why: '请先完成「④ 角色」' };
+  if (stage === 'freeze') return steps.outline ? { ok: true } : { ok: false, why: '请先生成「⑤ 分卷大纲」' };
   if (stage === 'write') {
-    if (!steps.freeze) return { ok: false, why: '请先「⑤ 锁定大纲」' };
+    if (!steps.freeze) return { ok: false, why: '请先「⑥ 锁定大纲」' };
     if ((st?.target_chapters || 0) > 0 && (steps.writing?.done || 0) >= st.target_chapters) {
       return { ok: false, why: '全部章节已生成；如需重写请到「章节」里单章重生成' };
     }
@@ -498,12 +517,17 @@ function stageGate(stage: string, st: any): { ok: boolean; why?: string } {
 function NovelStudio({ jobId }: { jobId: string }) {
   const { push, view } = useToasts();
   const [st, setSt] = useState<any>(null);
+  // W408：小说任务 names 状态（展示占位符 / 起名阶段共用缓存；旧任务 has_name_slots=false 不发展示请求）
+  const namesState = useNovelNames(jobId, {
+    candidates: 0,
+    enabled: st ? st.job?.has_name_slots !== false : false,
+  });
   const [payload, setPayload] = useState<any>(null);
   const [tab, setTab] = useState<TabKey>('chapters');
   const [busy, setBusy] = useState(false);
   const [log, setLog] = useState<{ t: string; msg: string }[]>([]);
   const prevRef = useRef<any>(null);
-  const [dlg, setDlg] = useState<{ open: boolean; title: string; desc?: string; danger?: boolean; onConfirm: () => void }>({ open: false, title: '', onConfirm: () => {} });
+  const [dlg, setDlg] = useState<{ open: boolean; title: string; desc?: string; danger?: boolean; confirmText?: string; onConfirm: () => void }>({ open: false, title: '', onConfirm: () => {} });
 
   const [bible, setBible] = useState(''); const [chars, setChars] = useState(''); const [outline, setOutline] = useState('');
   const dirty = useRef({ bible: false, chars: false, outline: false });
@@ -547,6 +571,14 @@ function NovelStudio({ jobId }: { jobId: string }) {
 
   const stepsSig = st ? JSON.stringify(st.steps) : '';
   useEffect(() => { loadPayload(); }, [stepsSig, loadPayload]);
+  // W408：起名阶段/改名后 job.title、names_version、names_skipped 变化时重新读取 payload
+  const namesJobSig = `${st?.job?.title || ''}|${st?.job?.names_version ?? 0}|${st?.job?.names_skipped ? 1 : 0}`;
+  useEffect(() => {
+    if (!st) return;
+    const t = setTimeout(() => { void loadPayload(); }, 500);
+    return () => clearTimeout(t);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [namesJobSig, loadPayload]);
 
   const loadChapter = useCallback(async (i: number) => {
     try {
@@ -621,6 +653,7 @@ function NovelStudio({ jobId }: { jobId: string }) {
   };
   const del = () => setDlg({
     open: true, title: '删除该创作任务？', desc: '将删除全部章节、设定、质检与文件，且不可恢复。', danger: true,
+    confirmText: '删除',
     onConfirm: async () => {
       setDlg(d => ({ ...d, open: false }));
       try { await api.novelDelete(jobId); push('success', '已删除'); goto('#/novel'); }
@@ -656,6 +689,12 @@ function NovelStudio({ jobId }: { jobId: string }) {
     setTimeout(() => loadChapter(chapterIdx), 900);
   };
 
+  const namesData = namesState.data;
+  const namesSkipped = !!(namesData?.skipped || namesData?.names_skipped);
+  const namesDone = namesData
+    ? novelNamesDone(namesData)
+    : (st ? (st.job?.has_name_slots === false || !!st.job?.names_skipped || Number(st.job?.names_version || 0) > 0) : false);
+
   if (!st) {
     return <div className="space-y-5"><div className="glass-panel p-6"><div className="skeleton h-6 w-48 mb-3" /><div className="skeleton h-2 w-full" /></div></div>;
   }
@@ -666,12 +705,41 @@ function NovelStudio({ jobId }: { jobId: string }) {
     : listStatus({ ...job, chapter_count: st.chapters?.length || 0,
         target_chapters: st.target_chapters, final_count: st.final_count, progress: job.progress, running: st.running });
   const dirtyChapter = content !== loadedContent;
+  const namedCount = (namesState.data?.slots || []).filter((s: any) => String(s.name ?? '').trim()).length;
+  const namesRunLabel = namedCount > 0 ? '重新起名' : '生成推荐名';
+  const namesRefreshKey = [
+    st.current_stage || '', st.running ? 'r' : '', st.queued || 0,
+    job.names_version ?? 0, job.names_skipped ? 1 : 0, job.has_name_slots === false ? 0 : 1,
+    st.steps?.concept ? 1 : 0, st.steps?.bible ? 1 : 0, st.steps?.characters ? 1 : 0,
+    st.steps?.outline ? 1 : 0, namesState.data?.names_version ?? 0,
+  ].join('|');
+  /** 运行后端现有 names 阶段（POST /stage/names）；按钮文案按是否已有定名切换 */
+  const runNamesStage = () => {
+    if (namesSkipped) {
+      push('info', '已跳过着名', '先取消跳过，再重新运行起名阶段');
+      return;
+    }
+    const label = namesRunLabel;
+    setDlg({
+      open: true,
+      title: `${label}？`,
+      desc: namedCount > 0
+        ? '会重跑起名阶段并影响下游（设定/大纲/正文）；已写正文不会自动替换。已锁定或手选的槽位不会覆盖，只补齐缺失槽位。'
+        : '会运行起名阶段为未选槽位生成推荐名，并影响后续设定/大纲/正文；已写正文不会自动替换。',
+      confirmText: label,
+      onConfirm: async () => {
+        setDlg(d => ({ ...d, open: false }));
+        await doAct('names', undefined, label);
+        setTimeout(() => { void namesState.refresh(); }, 900);
+      },
+    });
+  };
 
   return (
     <div className="space-y-5">
       {view}
       <ConfirmDialog open={dlg.open} title={dlg.title} desc={dlg.desc} danger={dlg.danger}
-        confirmText="删除" onConfirm={dlg.onConfirm} onCancel={() => setDlg(d => ({ ...d, open: false }))} />
+        confirmText={dlg.confirmText || '确认'} onConfirm={dlg.onConfirm} onCancel={() => setDlg(d => ({ ...d, open: false }))} />
 
       <div className="glass-panel p-5 sm:p-6">
         <div className="flex items-start justify-between gap-4 flex-wrap">
@@ -681,7 +749,11 @@ function NovelStudio({ jobId }: { jobId: string }) {
               返回作品列表
             </a>
             <div className="flex items-center gap-2 mt-1.5 flex-wrap">
-              <h1 className="headline text-xl sm:text-2xl truncate">{job.title || '(未命名作品)'}</h1>
+              <h1 className="headline text-xl sm:text-2xl truncate" data-novel-job-title>
+                {dramaTextHasToken(job.title)
+                  ? <NovelJobNameText jobId={jobId} text={job.title} />
+                  : (job.title || '(未命名作品)')}
+              </h1>
               <NovelStatusBadge status={studioStatus.status} label={studioStatus.label} />
               <span className="chip-soft">{job.genre || ''}{job.subgenre ? ` · ${job.subgenre}` : ''}</span>
               <span className="chip-soft">阶段 · {stageLabel(st.current_stage)}</span>
@@ -702,27 +774,31 @@ function NovelStudio({ jobId }: { jobId: string }) {
         </div>
       </div>
 
-      <RunPanel st={st} log={log} />
+      <RunPanel st={st} log={log} namesDone={namesDone} />
 
-      <div className="grid lg:grid-cols-[1fr_auto] gap-4">
-        <div className="glass-panel p-4">
+      <div className="grid grid-cols-1 lg:grid-cols-[1fr_auto] gap-4">
+        <div className="glass-panel p-4 min-w-0">
           <div className="flex items-center gap-2 mb-2.5">
-            <div className="eyebrow">创作流程（按 ①→⑤ 顺序，或直接「一键成书」）</div>
+            <div className="eyebrow">创作流程（按 ①→⑥ 顺序，或直接「一键成书」）</div>
             <HelpTip title="创作流程说明" width={430}>
               <div className="space-y-1">
                 {STAGE_DEFS.map(s => <div key={s.key}><b className="text-ink-800">{s.label}</b>：{s.desc}</div>)}
                 <div><b className="text-ink-800">生成全部章节</b>：按锁定后的大纲补齐第 1…N 章正文（只写作，不含质检；已定稿章节自动跳过）。</div>
                 <div><b className="text-ink-800">生成定稿</b>：汇总每章最新稿生成 final.md；只有全部章节存在且质检通过才置「已就绪」，未通过章节会自动返修。</div>
-                <div className="text-ink-500">已定稿后 ①–⑤ 会自动锁定。</div>
+                <div className="text-ink-500">已定稿后 ①–⑥ 会自动锁定。</div>
               </div>
             </HelpTip>
           </div>
           <div className="flex flex-nowrap items-center gap-1.5 overflow-x-auto pb-0.5">
             {STAGE_DEFS.map(s => {
               const g = stageGate(s.key, st);
+              const noSlots = s.key === 'names' && st.job?.has_name_slots === false;
               return (
-                <button key={s.key} className="btn-ghost !py-1 !px-2 text-[11.5px] whitespace-nowrap shrink-0" disabled={busy || !g.ok}
-                  title={g.ok ? s.desc : g.why} onClick={() => doAct(s.key)}>
+                <button key={s.key} className="btn-ghost !py-1 !px-2 text-[11.5px] whitespace-nowrap shrink-0"
+                  data-stage-button={s.key}
+                  disabled={busy || !g.ok || noSlots}
+                  title={noSlots ? '旧任务未带起名槽位，沿用原有流程' : (g.ok ? s.desc : g.why)}
+                  onClick={() => { if (s.key === 'names') runNamesStage(); else doAct(s.key); }}>
                   {STAGE_SHORT[s.key] || s.label}
                 </button>
               );
@@ -737,7 +813,7 @@ function NovelStudio({ jobId }: { jobId: string }) {
             ); })()}
           </div>
         </div>
-        <div className="glass-panel p-4">
+        <div className="glass-panel p-4 min-w-0">
           <div className="flex items-center gap-2 mb-2.5">
             <div className="eyebrow">交付与运维</div>
             <HelpTip title="交付与运维说明" align="right" width={360}>
@@ -767,18 +843,18 @@ function NovelStudio({ jobId }: { jobId: string }) {
         <div className="flex items-center gap-1 py-0.5">
           {TABS.map(t => (
             <button key={t.key} onClick={() => setTab(t.key)}
-              className={`tab-indicator ${tab === t.key ? 'text-white' : 'text-ink-500 hover:text-ink-800'}`}
+              className={`tab-indicator whitespace-nowrap shrink-0 ${tab === t.key ? 'text-white' : 'text-ink-500 hover:text-ink-800'}`}
               style={tab === t.key ? { background: 'rgb(var(--brand-600))' } : undefined}>{t.label}</button>
           ))}
         </div>
       </div>
 
       {tab === 'concept' && (
-        <div className="glass-panel p-5">
+        <div className="glass-panel p-5" data-novel-concept>
           {payload?.concept ? (
             <div className="space-y-3 text-[13.5px] text-ink-700">
-              <div><span className="text-ink-500 text-[11px] block mb-0.5">书名</span><span className="text-white font-medium text-[15px]">{payload.concept.title}</span></div>
-              <div><span className="text-ink-500 text-[11px] block mb-0.5">一句话</span>{payload.concept.premise}</div>
+              <div><span className="text-ink-500 text-[11px] block mb-0.5">书名</span><span className="text-white font-medium text-[15px]"><NovelNameText text={payload.concept.title} names={namesData} useLedgerNames={!namesSkipped} /></span></div>
+              <div><span className="text-ink-500 text-[11px] block mb-0.5">一句话</span><NovelNameText text={payload.concept.premise} names={namesData} useLedgerNames={!namesSkipped} /></div>
               <div className="flex flex-wrap gap-x-8 gap-y-2">
                 <div><span className="text-ink-500 text-[11px] block mb-0.5">题材 / 受众</span>
                   {payload.concept.genre}{payload.concept.subgenre ? ` · ${payload.concept.subgenre}` : ''} / {audienceLabel(payload.concept.audience)}
@@ -787,7 +863,7 @@ function NovelStudio({ jobId }: { jobId: string }) {
                   <span className="text-ink-500 text-[11px] block mb-0.5">卖点</span>
                   <ul className="space-y-1">
                     {(Array.isArray(payload.concept.selling_points) ? payload.concept.selling_points : []).map((sp: any, i: number) => (
-                      <li key={i} className="flex gap-2"><span style={{ color: 'rgb(var(--brand-300))' }}>·</span><span>{cleanItem(sp)}</span></li>
+                      <li key={i} className="flex gap-2"><span style={{ color: 'rgb(var(--brand-300))' }}>·</span><span><NovelNameText text={cleanItem(sp)} names={namesData} useLedgerNames={!namesSkipped} /></span></li>
                     ))}
                   </ul>
                 </div>
@@ -796,9 +872,21 @@ function NovelStudio({ jobId }: { jobId: string }) {
           ) : <Empty text="尚未生成立意，点击上方「① 立意」。" />}
         </div>
       )}
-      {tab === 'bible' && <PanelEditor hint="设定圣经 JSON：world / power_system / timeline / factions / glossary" value={bible} onChange={v => { setBible(v); dirty.current.bible = true; }} onSave={() => saveText('bible')} dirty={dirty.current.bible} />}
-      {tab === 'characters' && <PanelEditor hint="角色数组 JSON：name / role / personality / goal / arc / knowledge_boundary" value={chars} onChange={v => { setChars(v); dirty.current.chars = true; }} onSave={() => saveText('characters')} dirty={dirty.current.chars} />}
-      {tab === 'outline' && <PanelEditor hint="分卷章纲数组 JSON：idx / title / goal / conflict / key_events / hooks / word_target" value={outline} onChange={v => { setOutline(v); dirty.current.outline = true; }} onSave={() => saveText('outline')} dirty={dirty.current.outline} />}
+      {tab === 'names' && (
+        <NovelNamesTab
+          jobId={jobId}
+          push={push}
+          refreshKey={namesRefreshKey}
+          onChanged={() => { void loadDetail(); void loadPayload(); void namesState.refresh(); }}
+          onRunStage={runNamesStage}
+          stageBusy={busy || st.running || (st.queued || 0) > 0}
+          stageRunning={!!st.running}
+          currentStage={st.current_stage}
+        />
+      )}
+      {tab === 'bible' && <PanelEditor hint="设定圣经 JSON：world / power_system / timeline / factions / glossary" value={bible} onChange={v => { setBible(v); dirty.current.bible = true; }} onSave={() => saveText('bible')} dirty={dirty.current.bible} names={namesData} useLedgerNames={!namesSkipped} />}
+      {tab === 'characters' && <PanelEditor hint="角色数组 JSON：name / role / personality / goal / arc / knowledge_boundary" value={chars} onChange={v => { setChars(v); dirty.current.chars = true; }} onSave={() => saveText('characters')} dirty={dirty.current.chars} names={namesData} useLedgerNames={!namesSkipped} />}
+      {tab === 'outline' && <PanelEditor hint="分卷章纲数组 JSON：idx / title / goal / conflict / key_events / hooks / word_target" value={outline} onChange={v => { setOutline(v); dirty.current.outline = true; }} onSave={() => saveText('outline')} dirty={dirty.current.outline} names={namesData} useLedgerNames={!namesSkipped} />}
 
       {tab === 'chapters' && (
         <div className="space-y-3">
@@ -834,7 +922,7 @@ function NovelStudio({ jobId }: { jobId: string }) {
                         <tr key={c.chapter_idx} onClick={() => setIdx(c.chapter_idx)} tabIndex={0}
                           onKeyDown={e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); setIdx(c.chapter_idx); } }}
                           className="border-b border-ink-300/40 hover:bg-ink-200/40 focus:bg-ink-200/40 outline-none transition-colors cursor-pointer">
-                          <td className="px-3 py-2.5 text-white whitespace-nowrap">第{c.chapter_idx}章 {c.title || ''}</td>
+                          <td className="px-3 py-2.5 text-white whitespace-nowrap">第{c.chapter_idx}章 <NovelNameText text={c.title || ''} names={namesData} useLedgerNames={!namesSkipped} /></td>
                           <td className="px-2 py-2.5 text-ink-600 tabular-nums">{c.word_count}</td>
                           <td className="px-2 py-2.5"><NovelStatusBadge status={c.status} /></td>
                           <td className="px-2 py-2.5 text-ink-800 tabular-nums">{c.qa?.scores?.overall ?? c.overall ?? '—'}</td>
@@ -863,7 +951,7 @@ function NovelStudio({ jobId }: { jobId: string }) {
               <div className="min-w-0">
                 <div className="eyebrow">章节内容 · 质检详情</div>
                 <div className="flex items-center gap-2 flex-wrap mt-1">
-                  <h3 className="headline text-[17px] truncate">第{idx}章 {selChapter?.title || ''}</h3>
+                  <h3 className="headline text-[17px] truncate">第{idx}章 <NovelNameText text={selChapter?.title || ''} names={namesData} useLedgerNames={!namesSkipped} /></h3>
                   {version != null && <span className="chip-soft">v{version}</span>}
                   {selChapter && <NovelStatusBadge status={selChapter.status} />}
                   {dirtyChapter && <span className="chip" style={{ background: 'rgba(var(--status-warn-bg),0.14)', color: 'rgb(var(--status-warn-fg))' }}>未保存</span>}
@@ -950,7 +1038,19 @@ function Empty({ text }: { text: string }) {
   );
 }
 
-function PanelEditor({ hint, value, onChange, onSave, dirty }: { hint: string; value: string; onChange: (v: string) => void; onSave: () => void; dirty: boolean }) {
+function PanelEditor({ hint, value, onChange, onSave, dirty, names, useLedgerNames }: {
+  hint: string;
+  value: string;
+  onChange: (v: string) => void;
+  onSave: () => void;
+  dirty: boolean;
+  names?: NovelNamesResp | null;
+  /** 显式开关：names_skipped=true 时只渲染 label，不显示台账名 */
+  useLedgerNames: boolean;
+}) {
+  const [rawEdit, setRawEdit] = useState(false);
+  const hasToken = dramaTextHasToken(value);
+  const showRendered = hasToken && !rawEdit;
   return (
     <div className="glass-panel p-4">
       <div className="flex items-center justify-between gap-3 mb-2.5 flex-wrap">
@@ -959,8 +1059,28 @@ function PanelEditor({ hint, value, onChange, onSave, dirty }: { hint: string; v
         </div>
         <button className="btn-primary !py-1.5 !px-3 text-[12px]" onClick={onSave}>保存</button>
       </div>
-      <textarea className="textarea w-full !min-h-[460px] text-[12.5px] leading-6" style={{ fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace' }}
-        value={value} onChange={e => onChange(e.target.value)} />
+      {showRendered ? (
+        <div className="space-y-1.5" data-novel-json-preview>
+          <div className="input-base w-full whitespace-pre-wrap break-words text-[12.5px] leading-6 text-ink-600 !min-h-[200px] max-h-[460px] overflow-y-auto"
+            style={{ fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace' }}>
+            <NovelNameText text={value} names={names} useLedgerNames={useLedgerNames} />
+          </div>
+          <div className="flex items-center gap-2 flex-wrap text-[10.5px] text-ink-500">
+            <span>含占位符的字段按已选名渲染展示；原文保留占位符模板</span>
+            <button type="button" className="btn-ghost !py-0.5 !px-2 text-[10.5px]"
+              onClick={() => setRawEdit(true)}>编辑原文</button>
+          </div>
+        </div>
+      ) : (
+        <>
+          <textarea className="textarea w-full !min-h-[460px] text-[12.5px] leading-6" style={{ fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace' }}
+            value={value} onChange={e => onChange(e.target.value)} />
+          {hasToken && (
+            <button type="button" className="btn-ghost !py-0.5 !px-2 text-[10.5px] mt-1.5"
+              onClick={() => setRawEdit(false)}>返回渲染展示</button>
+          )}
+        </>
+      )}
     </div>
   );
 }

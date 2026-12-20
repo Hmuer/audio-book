@@ -64,6 +64,7 @@ export default function DramaInlineContent({
     targetType === 'project_outline' ? String(targetId) : null,
     { candidates: 0 },
   );
+  const namesSkipped = !!(namesState.data?.skipped || namesState.data?.names_skipped);
 
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState('');
@@ -349,7 +350,7 @@ export default function DramaInlineContent({
             {showRendered ? (
               <div className="space-y-1" data-name-rendered={f.key}>
                 <div className="input-base text-[12.5px] w-full whitespace-pre-wrap text-ink-600">
-                  <DramaNameText text={val} names={namesState.data} fallbackSlots={fallbackNameSlots} />
+                  <DramaNameText text={val} names={namesState.data} fallbackSlots={fallbackNameSlots} useLedgerNames={!namesSkipped} />
                 </div>
                 <button type="button" className="btn-ghost !py-0.5 !px-2 text-[10.5px]"
                   onClick={() => setRawEdit(e => ({ ...e, [f.key]: true }))}>编辑原文</button>
@@ -415,7 +416,7 @@ export default function DramaInlineContent({
               <div className="space-y-1" data-name-rendered-lines={f.key}>
                 {rows.map((row, i) => (
                   <div key={i} className="input-base text-[12px] w-full whitespace-pre-wrap text-ink-600">
-                    <DramaNameText text={row} names={namesState.data} fallbackSlots={fallbackNameSlots} />
+                    <DramaNameText text={row} names={namesState.data} fallbackSlots={fallbackNameSlots} useLedgerNames={!namesSkipped} />
                   </div>
                 ))}
                 <button type="button" className="btn-ghost !py-0.5 !px-2 text-[10.5px]"

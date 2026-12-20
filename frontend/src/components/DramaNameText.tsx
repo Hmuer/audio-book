@@ -11,12 +11,14 @@ import { useDramaNames } from '@/lib/useDramaNames';
  * - 非法/残留的花括号：待命名 chip，绝不把原始 {{...}} 显示给用户。
  * 非占位符文本原样输出，不额外包 DOM。
  */
-export default function DramaNameText({ text, names, fallbackSlots }: {
+export default function DramaNameText({ text, names, fallbackSlots, useLedgerNames }: {
   text: unknown;
   names?: DramaNamesResp | null;
   fallbackSlots?: NameSlotSpec[] | null;
+  /** 显式开关：false 时 names_skipped / 跳过状态下一律只渲染占位 label，不用台账名 */
+  useLedgerNames?: boolean;
 }) {
-  const chunks = dramaNameChunks(text, names, fallbackSlots);
+  const chunks = dramaNameChunks(text, names, fallbackSlots, { useLedgerNames });
   if (!chunks.length) return null;
   return (
     <>
@@ -58,5 +60,6 @@ export function DramaProjectNameText({ dramaId, text, fallbackSlots, candidates 
   candidates?: number;
 }) {
   const { data } = useDramaNames(dramaId, { candidates });
-  return <DramaNameText text={text} names={data} fallbackSlots={fallbackSlots} />;
+  const useLedgerNames = !!data && !(data.skipped || data.names_skipped);
+  return <DramaNameText text={text} names={data} fallbackSlots={fallbackSlots} useLedgerNames={useLedgerNames} />;
 }
