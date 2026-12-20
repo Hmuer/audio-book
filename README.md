@@ -220,7 +220,7 @@ audio-book/
 │   │   │   ├── models.py           # users / projects / builds / build_artifacts / project_characters / project_dialogues / project_pronunciation_rules / creation_jobs / agent_runs / name_ledger
 │   │   │   └── session.py          # aiosqlite + SQLAlchemy 2.0 async
 │   │   ├── resources/ximalaya_tags.json # 喜马拉雅标签原始配置
-│   │   ├── resources/naming/       # 起名词库（weights.json 约 61 KB + 10 个 bank json + 谐音表）
+│   │   ├── resources/naming/       # 起名词库（weights.json/person_names.json 各约 61 KB + 10 个 bank json + 谐音表）
 │   │   └── core/config.py          # pydantic-settings
 │   ├── scripts/build_naming_weights.py # 语料 → weights.json 离线聚合（原文不入库）
 │   ├── tests/                      # pytest（鉴权 + 归属 + 上传 + 任务恢复）
@@ -1288,6 +1288,26 @@ NOVEL_TTS_HOME="${NOVEL_TTS_HOME:-$HOME/.novel-tts}" \
   标 `estimated`）写入 `drama_usage.credits`。缓存指纹 `_request_hash` 加入 **provider + 实际模型名**，
   切通道后旧 GVLM 缓存不复活；已有 22 集 GVLM 落库结果不覆盖（A/B 对照组）。A/B 数据、切换与回滚见
   `verify/w377/report.md`。
+- **漫剧起名阶段接入（W399）**：新漫剧项目创建时从灵感 `name_slots_json` 复制一份槽位快照到
+  `drama_projects.name_slots_json`（旧项目/旧灵感 NULL → 仍走 LLM 自造名的旧行为，不追溯）。
+  `names` **不加入** `season_text.PHASES`、不改旧任务游标；在 `outline` 入口幂等调用
+  `ensure_names`：有 slots 且台账缺名时用 `services/naming` 确定性生成推荐名并写入
+  `name_ledger`（`owner_type='drama'`，seed 由 `owner|slot|batch|naming_version|stage_version`
+  派生），默认自动采用（`locked=false`），不覆盖已锁定/已选名，生成失败不阻塞后续阶段。
+  `NAMING_ENABLED`（设置页「AI漫剧」，默认 true）只关闭新生成，不关闭残留占位符拦截。
+  占位符（`{{P1}}` 等）在进入 LLM 前按台账名单趟渲染；大纲/卷纲/集纲/分集剧本 prompt 注入
+  「可用名清单」（只许用清单名、不得自造专名）；outline 落库时把命中的资产写入
+  `profile_json.name_slot`。显式跳过起名（`names_skipped=true`）时仍走旧行为并在进入 LLM 前
+  清掉占位符。前端项目级接口（不动 `/api/naming/*`）：
+  `GET /api/drama/projects/{id}/names`、`GET .../names/candidates?slot=&batch=&count=`、
+  `POST .../names/{slot}/select`、`POST .../names/{slot}/lock`、`POST .../names/skip`。
+  改名（非首次起名）bump `names_version`、更新绑定该槽位的资产名与 `asset_profile` 内容版本
+  hash、经 `content_invalidation` 的 `asset_profile` 路径产生 pending 失效并返回受影响集；
+  **不自动替换已生成的分集剧本/分镜/台词**（`rename_names.py` 仍是离线确定性脚本，不触发失效）。
+  服务端在分集剧本内容提交/回滚（`PATCH /api/drama/content/episode_script/...`）、分镜提交
+  （`PATCH /episodes/{ep}/shots`）、合成提交（`stage/compose` 与 compose 服务入口）、成片下载
+  （`download-ticket`/`download`）扫描残留 `{{...}}` 并返回 `PLACEHOLDER_RESIDUE` 阻断
+  （`NAMING_ENABLED=false` 同样阻断）。契约与未决项见 `verify/drama-names/report.md`。
 - **lint 码改名（W369）**：原「时长不符」码改为 **`dialogue_dense`**（语义已变成「太密」，
   旧名误导），**不做双码并存**：后端、测试、README 一次性改名，全仓 grep 旧名 **0 处**；
   前端当前没有按 lint code 聚合的地方（已 grep 确认）。历史 `risk_warn_json.text_lint`
@@ -1505,6 +1525,56 @@ W248 起生成侧已经只接收「需求格画像」（无书名/简介），�
   `manju|言情`，截断 32 字符），画像路径仍是既有的 `c_<hash>`；
 - 格子路径**不产生来源证据行**（`inspiration_item_sources` 为空）：选题不是从某条作品提炼来的，
   没有可引用的原始条目，这也是本改造的原创性收益。
+
+### 占位符与起名解耦（W398）
+
+新生成的灵感**一律不写实名**：人名 / 宗门 / 组织 / 宠物 / 妖兽 / 地名 / 功法 / 法宝 /
+称号 / 书名都用 ASCII 双花括号占位符 `{{KINDn}}`（10 类：`P/SECT/ORG/PET/BEAST/PLACE/
+SKILL/ITEM/TITLE/WORK`，同类从 1 编号、≤99）。契约与纯函数集中在
+`backend/app/services/naming/placeholders.py`（只新建该文件，未改 naming 包其它文件）。
+
+- **`inspiration_items.name_slots_json`**（可空）：新生成必写，存槽位规格数组
+  `[{slot, kind, role, gender, era, tone, count}]`（无具名实体写 `[]`，字段仍必须在）；
+  旧 31 条为 `NULL`：跳过占位符校验、不显示、不回溯、不回填。
+  - `role` 固定枚举（按 kind）：P `protagonist/antagonist/supporting/functional`；
+    SECT `protagonist_faction/antagonist_faction/neutral_faction`；
+    ORG `protagonist_org/antagonist_org/neutral_org`；
+    PET `companion/mascot/antagonist_pet`；BEAST `ally/enemy/mount/monster`；
+    PLACE `core_scene/recurring_scene/backdrop`；
+    SKILL `protagonist_skill/antagonist_skill/support_skill`；
+    ITEM `key_item/clue_item/macguffin`；
+    TITLE `protagonist_title/antagonist_title/honorific`；
+    WORK `core_work/referenced_work`（中英映射见 `ROLE_LABELS`）。
+  - `gender` ∈ `male/female/unknown` → 起名筛选值 `男/女/中性`；`era` ∈
+    `modern/ancient/xianxia` → `现代/古风/古风`；`null` 表示不限。
+    `slots_to_naming_params(slot)` 可直接产出 `/api/naming/generate` 的
+    `{kind, count, gender?, era?, tone?}` 参数：`tone` 按 `naming.kinds.filter_options`
+    / `TONE_VOCAB` 动态过滤，只取该 kind 词表内**第一个合法值**（单个字符串）；
+    槽位 tone 无合法值或未提供时不传 tone（不把灵感里的「孤绝」这类词直接喂给 generate）。
+- **`title` 保持工作标题语义**：零占位符、不得含人名/宗门/书名号《》；需要书名时在正文
+  用 `{{WORK1}}`，起名阶段再选；`theme` 仍是情绪短语。
+- **L0 硬校验**（`distill.validate_distilled`）：占位符语法；文本引用的 slot 必须在
+  `name_slots` 中声明（未声明 → 拒）；未被正文引用的 slot 自动裁掉、不整条拒；
+  slot 前缀与 kind 一致；role/gender/era/count 枚举合法；title 规则；W388 惯用名禁词表
+  仍扫整个 payload。不合法带纠正段重试（沿用 W388 重试链路），两次不干净不落库。
+- **L2 软告警**（只警告不拦）：`proper_collision.extract_names_from_text` 的结构性专名
+  抽取 + 常见姓启发式查未占位专名；写 warning 日志并随详情接口 `name_warnings` 返回。
+  中文无词边界，**不宣称 100%**；title 硬校验只用结构性抽取（姓氏启发式留给 L2，避免
+  「王牌」这类合法主题词被误杀）。
+- **比对归一化**：dedupe / originality 在标题、logline、theme、要素、elements_hash 比对
+  前把占位符替换为不可比 token（`normalize_for_comparison` → 空串），避免不同新条目因
+  `{{P1}}` 文本相同而全撞；纯占位符要素归一化为空、不参与重合。
+- **`novel_payload.theme` 长度**：按渲染后估算 `len − 3 × 占位符出现次数` 判 200–4000 字。
+- **详情接口**：`GET /api/inspirations/{item_id}` 追加 `name_slots`（解析后的规格数组；
+  旧行 `null`、新条目无专名 `[]`）与 `name_warnings`（L2 告警数组）；列表接口不变。
+- **编辑接口占位符保护（W402）**：`PATCH /api/inspirations/{item_id}` 对
+  `name_slots_json` 非 NULL 的新条目在保存前跑 L0（非法 `{{...}}`、引用未声明 slot、
+  slot 规格/前缀与 kind、title 规则）→ **422** 可读中文错误且不落库；编辑后文本不再
+  引用的 slot 自动从 `name_slots_json` 裁掉（与 distill 一致，不整条拒）；文本新增
+  `{{X9}}` 但 slots 未声明 → 拒；旧条目（`name_slots_json` 为 NULL）编辑保持旧行为、
+  不校验；PATCH 不提供 `name_slots` 写入口（UI 仍不可回写规格）。
+- **下游渲染**：起名完成后用 `render_text` / `render_payload` 把 `{{SLOT}}` 替换为真名；
+  下游 LLM 改写用 `check_slots_preserved(before, after)` 校验槽位不丢不增。
 
 ### 调度
 
@@ -2248,14 +2318,14 @@ until 07:32 UTC+0, not asked`——搜索后端是 gateway 侧的共享额度池
 |---|---|---|---|---|
 | `P` | 人名 | core | 20000（组合上界，cap 值） | `gender, era, tone, surname, length` |
 | `SECT` | 宗门/门派 | core | 637 | `era, tone, length` |
-| `ORG` | 组织/公司 | core | 576 | `era, tone, length` |
-| `PET` | 宠物 | core | 227 | `tone, length` |
+| `ORG` | 组织/公司 | core | 575 | `era, tone, length` |
+| `PET` | 宠物 | core | 378 | `tone, length` |
 | `BEAST` | 妖兽/怪兽 | core | 480 | `tone, length` |
-| `PLACE` | 地名 | core | 812 | `era, tone, length` |
-| `SKILL` | 功法/技能 | trial | 9147 | `tone, length` |
+| `PLACE` | 地名 | core | 808 | `era, tone, length` |
+| `SKILL` | 功法/技能 | trial | 9047 | `tone, length` |
 | `ITEM` | 法宝/道具 | trial | 1044 | `tone, length` |
-| `TITLE` | 称号 | trial | 1005 | `tone, length` |
-| `WORK` | 书名/剧名 | trial | 3480 | `tone, length` |
+| `TITLE` | 称号 | trial | 1002 | `tone, length` |
+| `WORK` | 书名/剧名 | trial | 3477 | `tone, length` |
 
 core = 每类过滤后可用候选 ≥200（`GET /api/naming/kinds` 实时算，改了词库就变）；
 trial = 先可用后扩。`available_count`：`P` 给组合上界（封顶 20000），模板类给过滤后真实条数。
@@ -2265,21 +2335,63 @@ trial = 先可用后扩。`available_count`：`P` 给组合上界（封顶 20000
 - **禁用 Python `hash()`**：seed = `sha256` 派生。显式传 `seed`（数字/字符串都收，对外回显
   32 位以内 int）时用该值；不传则 `sha256(owner|slot|batch|naming_version|stage_version)`。
 - 全部候选排序显式（不靠 dict 序/随机顺序），`random.Random(seed)` 单流。
-- `naming_version` = 全部词库文件（`weights.json` + 10 个 bank json + `homophones.json`）
+- `naming_version` = 全部词库文件（`weights.json` + `person_names.json` + 10 个 bank json + `homophones.json`）
   按 `name\x00sha256` 排序后再 sha256；随 `kinds`/`generate` 返回并写入台账。
   P0 **不存历史词库快照**，所以跨版本只能保证「同版本可复现」；台账里的 `naming_version`
   是 P1 复现的锚点。
+
+### P（人名）：真实名字组合驱动
+
+- 给定名不再是「逐字按边际字频独立抽样」：`person_names.json` 存的是语料里**整条出现过的**
+  名字组合（1 字名池 / 2 字名池，按性别与年代分池，只存组合 + 聚合频次、不含语料原文）。
+  现代池来自 Gender 120W 语料剥姓后的组合，古风池来自 Ancient 25W 语料剥姓后的组合；
+  两字名必须是语料里真实出现过的双字组合，不再由两个独立的字拼出来。
+- 抽样权重 `freq**0.5` × 性别权重（主池 1.0 / 中性 0.6，无性别时 male/female 1.0、neutral 0.8）
+  × 年代权重；候选分 = 0.5×组合分 + 0.5×姓氏分，再叠加气质/年代/多音字/已用名调整。
+- 同批多样性（硬上限）：同一给定名 ≤ `max(2, ceil(count/5))`（10→2、20→4、30→6、50→10）；
+  同一姓氏 ≤ 2（count≥40 时 3），因为姓氏池比给定名池大得多。**用户显式指定姓氏时上限放开为
+  count**（否则「史×4」之后就凑不满）。
+- 随机取姓只用 `weights.json` 里 `freq>=30` 的 267 个姓 + 30 个复姓白名单（`SURNAME_MIN_FREQ` /
+  `COMPOUND_SURNAMES`）。语料姓氏表 1074 条，尾部 freq=5 多是分词噪声（蕾/京/藤/飞），不过滤会
+  起出「蕾晨光」；复姓在语料里几乎全是 freq=5，靠白名单补回。
+- `person_names.json` 与 `weights.json` 一样 fail closed：sha256 硬编码在 `banks.py`，
+  文件被改动即加载失败（`banks_unavailable` / 503）。
 
 ### 六级过滤
 
 | 级 | 规则 |
 |---|---|
 | ① 常用字 | 只作用 `P` 的用字池（语料自动派生是唯一带进生僻字的入口）。官方 3500 字表离线拿不到，**改用 120 万语料派生的 2437 字常用集**（偏离已在 report 写明）；其余 9 类词根 100% 人工词库，不做字表闸 |
-| ② 多音字 | `pypinyin(heteronym=True)`，命中标 `polyphone:true` 并降权（`-8`），**不删** |
+| ② 多音字 | `pypinyin(heteronym=True)`，命中降权（`-8`），**不删**；`polyphone` 是候选上的**恒定布尔字段**（命中 true、未命中 false），不进公开 `tags` |
 | ③ 谐音/歧义 | 84 条手写黑名单，整名无声调音节 2–3 音节滑窗匹配，命中即弃 |
 | ④ 禁词 | 复用 W388 `inspiration/cliche_names.py`，生成侧**整名相等**（不误杀 `陆沉舟`/`林晚晴`/`楚风吟`）；自由文本才子串。另把 青/玄/天/云/霄/辰/轩/凡/婉/雪 从 `P` 主用字池剔除 |
 | ⑤ 已用名 | 跨项目只软降权（`-25` + `used_name_avoided`），不阻断；`exclude`/`used_names` 才是硬排除 |
 | ⑥ 去重 | 同批归一化去重；同项目重名由台账硬拦（`name_conflict`） |
+
+公开 `tags` 只放语义标签（`tone:*` / `era:*`）；内部备注（`polyphone`、`used_name_avoided`、
+`tone_mismatch`）只写进 `why`，前端不用再过滤兜底。
+
+模板类（除 P 外 9 类）同批多样性由**选择阶段的硬限量**保证：每个 part（词根/后缀）在同一批里
+出现次数 ≤ `max(floor, ceil(count/该 part 条目数))`；`count≤30` 时 `floor=1`（同一批不会出现
+紫府×2、剑骨×2、霜岚×2），`count≥40` 放宽到 2（SECT 这种「词根数≈count」的库否则会卡在 49 个）。
+相邻 part 直接拼接且首尾同字（空山+山→空山山、经+经→霜经经）在**枚举阶段**就被剔除；
+叠字模板 `{char}{char}`（咕咕/啾啾）是同一 part 重复，不受该规则影响。
+
+`PET`（W403）另外做了两条同批上限（只对 `PET` 生效）：叠字（两字且首尾同字，含别名里的糖糖/球球）
+整批 ≤ 约 `count/3`（非叠字不够填满时才补）；首字/尾字各 ≤1（`count≤30`）或 ≤2（`count` 49/50），
+词库池小到 `< 3×count` 时自动放宽。词库有 8 个模板（叠字、整体别名、`小X`、`阿X`、`X宝`、`X崽`、
+`X球`、`X儿`）加食物/物件类两字别名，`available_count` 378（W397 时 225）。
+
+拼音（W403）：候选的 `pinyin` / `tone_pattern` 不再直接取 `pypinyin` 默认音。
+- 姓氏位用人工核对的 `SURNAME_TONE_UNIT`（24 个单字多音姓：单 shàn、解 xiè、曾 zēng、仇 qiú、
+  区 ōu、查 zhā、乐 yuè、盖 gě、召 shào、种 chóng、繁 pó、朴 piáo、缪 miào、覃 qín、翟 zhái、
+  秘 bì、任 rén、华 huà、应 yìng、卜 bǔ、过 guō、藏 zàng、祭 zhài、燕 yān）+
+  `COMPOUND_SURNAME_TONE_UNIT`（尉迟 yù chí、令狐 líng hú、长孙 zhǎng sūn、澹台 tán tái），
+  只覆盖姓氏位，名字部分仍按词语读音（`曾长风` = zēng cháng fēng）。
+- 词库/名字位用 `WORD_TONE_UNIT`（长 X 系列、重楼/重阳、朝阳/朝辉/朝晖/朝霞、无相 wú xiàng、
+  旋风 xuàn fēng 等）+ `GIVEN_CHAR_TONE_UNIT`（名字位 长=cháng、朝=zhāo），最长词优先匹配；
+  未覆盖的词仍走 `pypinyin`。
+- `polyphone` 语义不变：只表示**名字部分**有多音字；姓氏位多音（覃/仇）不抬高该布尔（读音已由姓氏表确定）。
 
 `era`/`tone` 是**软筛选但有硬收窄**：用字池收窄后不足 12 字就放弃收窄（候选打
 `era_mismatch`/`tone_mismatch`），宁可给近似结果也不报错；数量凑不够 `count` 则抛
@@ -2305,13 +2417,16 @@ trial = 先可用后扩。`available_count`：`P` 给组合上界（封顶 20000
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| GET | `/api/naming/kinds` | `{items:[{kind,label,valid_filters,quality_tier,available_count}], naming_version}` |
+| GET | `/api/naming/kinds` | `{items:[{kind,label,valid_filters,quality_tier,available_count,length_range}], naming_version}` |
 | POST | `/api/naming/generate` | body `{kind,count,gender?,era?,tone?,surname?,length?,exclude?,seed?}` → `{candidates,seed,naming_version,quality_tier}`，**不写库** |
 | GET | `/api/naming/ledger?owner_type=&owner_id=` | 读台账（可 `include_superseded=true`） |
 | PUT | `/api/naming/ledger/{owner_type}/{owner_id}` | body `{slot,kind,name?,tone?,tags?,locked?,source?,seed?,naming_version?,stage_version?,action?}`，`action` = `write`(默认)/`lock`/`unlock`/`clear` |
 | GET | `/api/naming/ledger-names?owner_type=&owner_id=` | 本项目活跃名字列表（给「优先避开」用） |
 
-- `count` 1–50（前端固定 10/20/30）；`length` 按 kind 校验（`P` 2–10，模板类各异）。
+- `count` 1–50（前端固定 10/20/30）；`length` 按 kind 校验（`P` 2–3，模板类各异，见 `kinds` 的
+  `length_range`）。越界报**中文可读文案**（如「人名的字数只能是 2–3 字」「姓氏「欧阳」放不下
+  2 字的名字」），不出现 `P`/`SECT` 这类类别代码；机器错误码（`invalid_filter_value` /
+  `invalid_surname`）保持不变。
 - 性别/年代英文别名归一：`male/female` → 男/女；`modern/ancient/xianxia` → 现代/古风（`xianxia` 走古风）。
 - 错误码 → HTTP：`invalid_kind`/`invalid_filter`/`invalid_filter_value`/`invalid_name`/`invalid_surname`/`invalid_count` = 400；
   `insufficient_candidates`/`name_conflict`/`slot_locked` = 409；`banks_unavailable` = 503。
@@ -2321,14 +2436,16 @@ trial = 先可用后扩。`available_count`：`P` 给组合上界（封顶 20000
 
 ### 词库与许可
 
-- `backend/app/resources/naming/weights.json` 约 61 KB，只存 **聚合统计**
-  （姓氏频率、单字权重、气质/年代标注），**120 万条语料原文不进仓库、不进 SQLite**；
-  生成脚本 `backend/scripts/build_naming_weights.py` 记录源 URL/commit/取用文件。
+- `backend/app/resources/naming/weights.json` 约 61 KB + `person_names.json` 约 61 KB，只存
+  **聚合统计**（姓氏频率、单字权重、气质/年代标注，以及真实名字组合 + 频次），
+  **语料原文不进仓库、不进 SQLite**；生成脚本 `backend/scripts/build_naming_weights.py`
+  记录源 URL/commit/取用文件（`--names-out` 产出 person_names.json）。
 - 来源：`Chinese-Names-Corpus`（Apache-2.0）+ `random_chinese_fantasy_names`（MIT）词根作种子 + 手补。
   `gushi_namer` / `funNLP` 无 LICENSE，只借抽象规则（取字位/声调），条目与代码一律未取用。
 - 许可载体：`third_party/naming/<repo>/LICENSE` 原文 + `SOURCE.md`（URL、commit、取用日期、取用文件）；
   根 `NOTICE` 汇总。`weights.json` 伴随说明标 "Derived from Chinese-Names-Corpus (Apache-2.0)"，不挂自有产权。
-- **fail closed**：`weights.json` 的 sha256 硬编码在 `services/naming/banks.py`，不符即加载失败（503）。
+- **fail closed**：`weights.json` 与 `person_names.json` 的 sha256 硬编码在
+  `services/naming/banks.py`，不符即加载失败（503）。
 - 诗词出处字段 P0 未做（需逐字核验，前端 `source` 仅诗词类展示）。
 
 ### P0 明确不做
@@ -2344,7 +2461,9 @@ trial = 先可用后扩。`available_count`：`P` 给组合上界（封顶 20000
 core 类 `available_count ≥200`、禁词不误杀三字名、多音字标注、谐音拦截、`insufficient`、
 台账冲突/幂等/锁定/归属隔离、旧库迁移连跑两次、weights sha 篡改即失败、许可文件存在。
 已知粗糙点：`TITLE` 的 `{mod}{role}` 组合会出「九真人/魔真人」这类偏生硬的称号（trial 可接受）；
-`PET` 叠字偶尔撞姓氏用字（如 `李李`）；`P` 偶有叠字名（`芬芬`）。
+`P` 偶有叠字名（`芬芬`）；`PET` 的憨系/`length=3` 池小，count 较大时首尾字会放宽重复，
+`萌`/`凶萌` 配 `length=3` 会报 `insufficient_candidates`（词库里三字别名只有 12 个且全标憨）。
+拼音覆盖是人工白名单，新增多音词（长/重/朝/行/乐/藏 等）要同步登记进 `filters.py`，否则会退回默认音。
 
 ---
 

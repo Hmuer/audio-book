@@ -10,10 +10,11 @@ from pathlib import Path
 from sqlalchemy import select
 
 from ...core.config import settings
-from ...db.models import DramaShot
+from ...db.models import DramaEpisode, DramaProject, DramaShot
 from ...db.session import get_session_factory
 from ...core.mp3_util import mp3_duration_ms
 from . import dialogue_check, image_qa, postcheck, qa_gates
+from . import names as names_mod
 from .archive import archive_in_background, set_episode_key
 from .freeze import ensure_project_writable
 from .util import jload
@@ -552,6 +553,15 @@ async def compose_storyboard_mp4(
         shots = (await s.execute(
             select(DramaShot).where(DramaShot.episode_id == episode_id).order_by(DramaShot.idx)
         )).scalars().all()
+        # W399：合成前扫描残留占位符（NAMING_ENABLED=false 同样拦）
+        project = await s.get(DramaProject, drama_id)
+        episode = await s.get(DramaEpisode, episode_id)
+        if project is not None and episode is not None:
+            residues = await names_mod.episode_placeholder_residue(
+                s, project, episode, list(shots),
+            )
+            if residues:
+                raise names_mod.PlaceholderResidue(residues)
 
     _raise_if_dialogue_failed(shots)
 
@@ -1221,6 +1231,15 @@ async def compose_video_mp4(
         shots = (await s.execute(
             select(DramaShot).where(DramaShot.episode_id == episode_id).order_by(DramaShot.idx)
         )).scalars().all()
+        # W399：合成前扫描残留占位符（NAMING_ENABLED=false 同样拦）
+        project = await s.get(DramaProject, drama_id)
+        episode = await s.get(DramaEpisode, episode_id)
+        if project is not None and episode is not None:
+            residues = await names_mod.episode_placeholder_residue(
+                s, project, episode, list(shots),
+            )
+            if residues:
+                raise names_mod.PlaceholderResidue(residues)
 
     _raise_if_dialogue_failed(shots)
 

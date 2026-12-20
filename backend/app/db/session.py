@@ -154,6 +154,10 @@ _DRAMA_PROJECT_NEW_COLUMNS = {
     # W250 D：项目级原创风险 + 最近一次证据；旧行默认 NULL
     "originality_risk": "VARCHAR(8)",
     "originality_check_id": "INTEGER",
+    # W399：起名槽位快照 + 改名计数 + 跳过起名；旧行 NULL / 0 / 0
+    "name_slots_json": "TEXT",
+    "names_version": "INTEGER DEFAULT 0",
+    "names_skipped": "BOOLEAN DEFAULT 0",
 }
 
 # 五层剧本结构新增列（§6.2.1）——旧库启动自动 ALTER 补列

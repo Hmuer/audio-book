@@ -2072,6 +2072,8 @@ def build_director_prompt(
     def _lines_of(m) -> list:
         return list(getattr(m, "lines", None) or [])
 
+    from .names import sanitize_for_prompt
+
     names = {}
     for aid, name in (character_names or {}).items():
         try:
@@ -2084,7 +2086,7 @@ def build_director_prompt(
         no = str(getattr(block, "scene_no", "") or "")
         members = [s for s in shots if str(getattr(s, "scene_no", "") or "") == no]
         dur = sum(int(getattr(m, "duration_sec", 5) or 5) for m in members)
-        contents = str(getattr(block, "content", "") or "")
+        contents = sanitize_for_prompt(str(getattr(block, "content", "") or ""))
         detail_lines = []
         for m in members:
             aids = [int(x) for x in (getattr(m, "asset_ids", None) or [])]
@@ -2103,7 +2105,7 @@ def build_director_prompt(
                 f"画面资产id={aids}｜非零speaker={[x for x in speakers if x > 0]}｜"
                 f"角色名="
                 f"{ {aid: names.get(aid, '') for aid in aids if aid in names} or '（未知）'}｜"
-                f"{str(getattr(m, 'scene_desc', '') or '')[:120]}"
+                f"{sanitize_for_prompt(str(getattr(m, 'scene_desc', '') or ''))[:120]}"
             )
         detail = "\n".join(detail_lines)
         lines: list[str] = []
@@ -2111,13 +2113,13 @@ def build_director_prompt(
             for ln in _lines_of(m):
                 text = ln.get("text") if isinstance(ln, dict) else getattr(ln, "text", "")
                 if text:
-                    lines.append(str(text))
+                    lines.append(sanitize_for_prompt(str(text)))
         blocks.append(
             f"场号 {no}｜时长 {dur} 秒｜场景正文：{contents}\n现有短镜：\n{detail}\n"
             f"权威台词：{'；'.join(lines) if lines else '（无）'}"
         )
-    return f"""你是漫剧分镜导演。为《{project.title or ''}》第 {episode_idx} 集
-《{title or ''}》做整集镜头语言设计（共 {len(scenes)} 场）。
+    return f"""你是漫剧分镜导演。为《{sanitize_for_prompt(getattr(project, 'title', '') or '')}》第 {episode_idx} 集
+《{sanitize_for_prompt(title or '')}》做整集镜头语言设计（共 {len(scenes)} 场）。
 
 输出要求（每行一个短镜，宁可少而准）：
 - 每行 plotDescription 必须以「场号X-Y｜」开头（X-Y 用我给的场号），否则该行作废；

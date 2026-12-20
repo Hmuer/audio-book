@@ -32,6 +32,7 @@ from ...db.models import (
 from ...db.session import get_session_factory
 from .freeze import ensure_project_writable
 from . import facts as facts_mod
+from . import names as names_mod
 from . import outline as outline_mod
 from . import script as script_mod
 from . import volumes as volumes_mod
@@ -563,7 +564,11 @@ async def _run_unit(
     unit: Unit, state: SeasonState, llm, owner_user_id: int | None,
 ) -> dict:
     if unit.phase == "outline":
-        result = await outline_mod.generate_outline(llm, state.project)
+        # W399：outline 入口幂等自愈起名（旧游标停在 outline 也照样补）
+        name_ctx = await names_mod.ensure_names_for_project(state.project.id)
+        result = await outline_mod.generate_outline(
+            llm, state.project, name_ctx=name_ctx,
+        )
         return await outline_mod.persist_outline(
             state.project.id, owner_user_id, state.project, result,
         )
@@ -571,10 +576,11 @@ async def _run_unit(
     if unit.phase == "volume_outline":
         seq = int(unit.volume_index or 1)
         volumes = [state.volumes[k] for k in sorted(state.volumes)]
+        name_ctx = await names_mod.load_name_context_for_project(state.project.id)
         result = await volumes_mod.generate_volume_plan(
-            llm, state.project, seq, volumes,
+            llm, state.project, seq, volumes, name_ctx=name_ctx,
         )
-        prompt_chars = len(state.project.outline_json or "") + 800
+        prompt_chars = len(volumes_mod._outline_block(state.project, name_ctx)) + 800
         return await volumes_mod.persist_volume_plan(
             state.project.id, result, prompt_chars=prompt_chars,
         )
@@ -586,8 +592,9 @@ async def _run_unit(
         if volume is None:
             raise RuntimeError(f"第 {seq} 卷不存在")
         vol_eps = groups.get(seq) or []
+        name_ctx = await names_mod.load_name_context_for_project(state.project.id)
         batch = await volumes_mod.generate_episode_outlines(
-            llm, state.project, volume, vol_eps,
+            llm, state.project, volume, vol_eps, name_ctx=name_ctx,
         )
         res = await volumes_mod.persist_episode_outlines(
             state.project.id, volume, vol_eps, batch,
@@ -610,6 +617,7 @@ async def _run_unit(
         ctx = await script_mod.load_project_context(state.project.id)
         ep_ctx = await script_mod.load_episode_context(state.project.id, str(ep.id))
         hook = await script_mod.previous_hook(state.project.id, int(ep.idx))
+        name_ctx = await names_mod.load_name_context_for_project(state.project.id)
         result = await script_mod.generate_script(
             llm, state.project, int(ep.idx), ep.prev_summary or "",
             outline=ctx["outline"], characters=ctx["characters"],
@@ -620,6 +628,7 @@ async def _run_unit(
             # 失败会写集降级标记，不阻断剧本）。此前 allow_director=False 是
             # 「导演增强 0 次」的直接原因。
             allow_director=True,
+            name_ctx=name_ctx,
         )
         await script_mod.persist_script(
             state.project.id, owner_user_id, str(ep.id), result,

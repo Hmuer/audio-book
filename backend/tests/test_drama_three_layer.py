@@ -545,7 +545,7 @@ async def test_manual_volume_stage_unaffected_by_switch(_isolate_data_dir, db_se
     pid = await _seed_prefetch(db_session, scripted=0, target=5, summary="")
     monkeypatch.setattr(settings, "DRAMA_AUTO_PREFETCH", False)
 
-    async def _fake_plan(llm, project, seq, volumes):
+    async def _fake_plan(llm, project, seq, volumes, **kwargs):
         return VolumePlanResult(seq=seq, title="手动卷", summary="手动生成的卷纲")
 
     monkeypatch.setattr(volumes_mod, "generate_volume_plan", _fake_plan)

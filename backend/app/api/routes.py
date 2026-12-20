@@ -2430,6 +2430,10 @@ _EDITABLE_SETTINGS = {
     "INSPIRATION_RETENTION_DAYS": ("int", "灵感", "运行记录保留天数"),
     # ---- AI 漫剧（drama）----
     "DRAMA_ENABLED": ("bool", "AI漫剧", "启用 AI 漫剧功能（关闭后生成类接口 404、队列不启动）"),
+    "NAMING_ENABLED": (
+        "bool", "AI漫剧",
+        "起名阶段：true=自动生成推荐名（默认）/ false=只关闭新生成，仍拦截残留占位符",
+    ),
     "DRAMA_QUEUE_CONCURRENCY": ("int", "AI漫剧", "漫剧车道并发（同一项目内串行）"),
     "DRAMA_SHOT_SECONDS": ("int", "AI漫剧", "默认单镜时长（秒）"),
     "DRAMA_SHOT_MODE": ("str", "AI漫剧", "分镜粒度：scene=一场一镜 / shot=逐镜（回退）"),

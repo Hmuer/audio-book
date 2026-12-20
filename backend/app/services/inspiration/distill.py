@@ -11,8 +11,19 @@ from .constants import AUDIENCES, NOVEL_GENRES, RECOMMENDED_TYPES
 from .profile import DemandCell, assert_no_title_leak, normalize_text
 from .prompts import DISTILL_SYSTEM, render_distill_prompt, render_genre_map
 from .types import DistilledInspiration, InspirationError
+from ..naming import placeholders
+from ..naming.placeholders import (
+    PlaceholderValidationError,
+    estimate_rendered_length,
+    parse_name_slots,
+    validate_payload,
+)
 
 logger = logging.getLogger(__name__)
+
+
+class PlaceholderRuleError(PlaceholderValidationError, InspirationError):
+    """W398：L0 占位符校验失败（既是占位符错误、也是可预期灵感错误）。"""
 
 DISTILL_RETRIES = 2
 DISTILL_BACKOFF = (2.0, 8.0)
@@ -87,20 +98,54 @@ def validate_distilled(d: DistilledInspiration, *, cell: DemandCell) -> None:
     # 保证命中时不落库、只走重试。
     check_cliche_names(d)
 
+    # W398：L0 占位符硬校验（语法/一一对应/枚举/title 规则）；未引用 slot 自动裁掉。
+    _validate_placeholders(d)
+
     # 证据由代码回填：只引用格子内真实信号，上限 20 条
     valid_sids = [s.sid for s in cell.signals]
     d.source_ids = valid_sids[:20]
 
-    # novel_payload.theme 必须 200–4000 字
+    # novel_payload.theme 必须 200–4000 字（W398：按渲染后长度估算，
+    # 占位符 {{P1}} 6 字符按约 3 字名字计 → 文本长度 − 3 × 占位符次数）
     # 注意：novel_payload.theme 是「小说主题正文」（完整段落），
     # 不是顶层那个一句话的 theme —— 两者同名，失败信息必须点明，便于诊断
     np_theme = (d.novel_payload or {}).get("theme") or ""
-    np_len = len(np_theme.strip())
+    np_len = estimate_rendered_length(np_theme.strip())
     if np_len < 200 or np_len > 4000:
         raise InspirationError(
             f"novel_payload.theme 是「小说主题正文」（300–800 字完整段落），"
-            f"不是顶层一句话的 theme；当前 {np_len} 字，需 200–4000 字"
+            f"不是顶层一句话的 theme；当前按渲染后估算 {np_len} 字"
+            f"（占位符按 3 字/个折算），需 200–4000 字"
         )
+
+
+def _validate_placeholders(d: DistilledInspiration) -> None:
+    """W398 L0 占位符校验 + 未引用 slot 裁剪 + L2 软告警（只记 warning）。
+
+    - `name_slots` 缺失/非法 JSON/枚举错误/引用未声明 slot/语法错/title 违规 →
+      抛 `PlaceholderValidationError`（触发 distill 重试并带纠正段）；
+    - 未被正文引用的 slot 自动裁掉（`apply_validation` 写回），不整条拒；
+    - L2（未占位专名启发式）只写 warning 日志，不阻断。
+    """
+    try:
+        slots = parse_name_slots(getattr(d, "name_slots", None))
+    except PlaceholderValidationError as e:
+        raise PlaceholderRuleError([f"name_slots 非法：{e}"]) from None
+    if slots is None:
+        slots = []
+    validation = validate_payload(d, slots)
+    if not validation.ok:
+        raise PlaceholderRuleError(validation.errors)
+    if validation.dropped_slots:
+        logger.warning(
+            "[inspiration] name_slots 中未被正文引用的槽位已自动裁掉：%s",
+            ",".join(sorted(validation.dropped_slots)),
+        )
+    placeholders.apply_validation(d, validation)
+    warnings = placeholders.lint_payload(d, validation.kept_slots)
+    if warnings:
+        logger.warning("[inspiration] 未占位专名 L2 告警（不阻断）：%s",
+                       "；".join(warnings[:10]))
 
 
 # ---------------------------------------------------------------------------
@@ -374,6 +419,15 @@ def build_correction(error: Exception) -> str:
             "这些人名/组织名/功法名/地名必须全部替换成本次题材下的原创专名，"
             "不得再用同类模板（如「X宗」「X门」「X阁」），也不得只改一个字凑数；"
             "其余已经合格的内容保持不变，替换后全文保持一致。"
+        )
+    if isinstance(error, PlaceholderValidationError):
+        return (
+            "上一次输出的占位符不符合契约：" + "；".join(error.errors[:8]) + "。"
+            "请修正：所有具名实体一律写 {{KINDn}} 占位符（同类从 1 编号），"
+            "每个被正文引用的占位符在 name_slots 里恰好声明一条（slot 前缀与 kind 一致，"
+            "role/gender/era 从允许枚举取值），未引用的槽位删掉；"
+            "title 保持主题短语：零占位符、不含人名/宗门/书名号《》；"
+            "其余已经合格的内容保持不变。"
         )
     return f"上一次输出未通过硬性校验：{error}。请针对这一条修正后重新输出完整 JSON。"
 

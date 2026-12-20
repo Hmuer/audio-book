@@ -25,6 +25,7 @@ from pydantic import BaseModel, Field
 
 from .schemas import EpisodeOutlineBatch, VolumePlanResult
 from .llm_budget import chat_structured_for_stage
+from . import names as names_mod
 from .usage import estimate_cost, record_usage
 from .util import jdump, jload
 
@@ -40,14 +41,16 @@ def _volume_size() -> int:
     return max(1, int(settings.DRAMA_VOLUME_SIZE or 20))
 
 
-def _outline_block(project: DramaProject) -> str:
+def _outline_block(project: DramaProject, name_ctx: dict | None = None) -> str:
     data = jload(project.outline_json, {}) or {}
+    name_ctx = names_mod.resolve_name_ctx(project, name_ctx)
+    fields = names_mod.render_project_fields(project, name_ctx)
     lines = [
-        f"标题：{project.title or ''}",
-        f"卖点：{project.logline or ''}",
+        f"标题：{fields.get('title') or ''}",
+        f"卖点：{fields.get('logline') or ''}",
         f"受众：{project.audience or ''}",
         f"题材：{project.genre_major or ''} / {project.genre_minor or ''}",
-        f"主题：{project.theme or ''}",
+        f"主题：{fields.get('theme') or ''}",
         f"故事简介：{data.get('synopsis') or ''}",
         f"核心看点：{'；'.join(data.get('selling_points') or []) or '（未提供）'}",
         f"主角：{data.get('protagonist') or '（未提供）'}",
@@ -55,7 +58,10 @@ def _outline_block(project: DramaProject) -> str:
         f"题材与口味：{data.get('genre_taste') or ''}",
         f"总集数：{int(project.episodes_target or 1)}；单集时长：{int(project.duration_target_sec or 90)} 秒",
     ]
-    return "\n".join(x for x in lines if x.strip())
+    mapping = names_mod.normalize_name_context(name_ctx).get("mapping") or {}
+    return names_mod.sanitize_for_prompt(
+        "\n".join(x for x in lines if x.strip()), mapping,
+    )
 
 
 def _volumes_block(volumes: list[DramaVolume]) -> str:
@@ -112,7 +118,10 @@ def pick_volume_to_outline(
 
 async def generate_volume_plan(
     llm, project: DramaProject, seq: int, volumes: list[DramaVolume],
+    *, name_ctx: dict | None = None,
 ) -> VolumePlanResult:
+    if name_ctx is None:
+        name_ctx = await names_mod.load_name_context_for_project(str(project.id))
     size = _volume_size()
     first_ep = (seq - 1) * size + 1
     total_eps = max(1, int(project.episodes_target or 1))
@@ -120,7 +129,8 @@ async def generate_volume_plan(
     total_volumes = (total_eps + size - 1) // size
     prompt = VOLUME_PROMPT.format(
         seq=seq,
-        outline_block=_outline_block(project),
+        outline_block=_outline_block(project, name_ctx),
+        available_names_block=names_mod.available_names_block(name_ctx),
         volumes_block=_volumes_block(volumes),
         first_ep=first_ep,
         last_ep=last_ep,
@@ -360,7 +370,10 @@ def salvage_episode_outlines(
 
 async def generate_episode_outlines(
     llm, project: DramaProject, volume: DramaVolume, episodes: list[DramaEpisode],
+    *, name_ctx: dict | None = None,
 ) -> EpisodeOutlineBatch:
+    if name_ctx is None:
+        name_ctx = await names_mod.load_name_context_for_project(str(project.id))
     size = _volume_size()
     first_ep = (int(volume.seq) - 1) * size + 1
     last_ep = first_ep + max(1, len(episodes)) - 1
@@ -369,7 +382,8 @@ async def generate_episode_outlines(
         first_ep=first_ep,
         last_ep=last_ep,
         count=max(1, len(episodes)),
-        outline_block=_outline_block(project),
+        outline_block=_outline_block(project, name_ctx),
+        available_names_block=names_mod.available_names_block(name_ctx),
         volume_summary=(volume.summary or "")[:2000],
         characters_block=await _characters_block(project.id),
         prev_state=await _prev_volume_state(project.id, int(volume.seq)),
@@ -546,9 +560,12 @@ async def run_volumes_stage(drama_id: str, owner_user_id: int | None) -> dict:
         return {"skipped": True, "reason": "all_volumes_planned"}
     from ...ai.factory import get_llm
     llm = get_llm()
-    prompt_chars = len(_outline_block(project)) + 800
+    name_ctx = await names_mod.load_name_context_for_project(drama_id)
+    prompt_chars = len(_outline_block(project, name_ctx)) + 800
     try:
-        result = await generate_volume_plan(llm, project, int(target.seq), volumes)
+        result = await generate_volume_plan(
+            llm, project, int(target.seq), volumes, name_ctx=name_ctx,
+        )
     except Exception:
         async with get_session_factory()() as s:
             row = await s.get(DramaVolume, target.id)
@@ -584,10 +601,13 @@ async def run_episode_outline_stage(drama_id: str, owner_user_id: int | None) ->
             return {"skipped": True, "reason": "empty_volume"}
     from ...ai.factory import get_llm
     llm = get_llm()
+    name_ctx = await names_mod.load_name_context_for_project(drama_id)
     prompt_chars = 2000 + len(target.summary or "")
     batch: EpisodeOutlineBatch | None = None
     try:
-        batch = await generate_episode_outlines(llm, project, target, vol_eps)
+        batch = await generate_episode_outlines(
+            llm, project, target, vol_eps, name_ctx=name_ctx,
+        )
     except Exception as e:  # noqa: BLE001
         logger.warning("[drama] 整卷集纲失败，全部降级处理 卷=%s: %s: %s",
                        target.seq, type(e).__name__, e)

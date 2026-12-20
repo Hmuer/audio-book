@@ -6,7 +6,9 @@
 ## 1. Chinese-Names-Corpus
 
 - 用途：人名用字/姓氏频次统计，派生为 `backend/app/resources/naming/weights.json`
-  （约 61 KB，只有统计结果，**语料原文未入库**）
+  （约 61 KB，只有统计结果，**语料原文未入库**）；真实名字组合派生为
+  `backend/app/resources/naming/person_names.json`（约 61 KB，只含组合与聚合频次，
+  古风池的性别标签为现代语料推断的启发式），同样 **不含语料原文**
 - 许可：Apache License 2.0
 - 来源：https://github.com/wainshine/Chinese-Names-Corpus
 - commit：`47d4af8d816f6212787ddfc49173cac3b994b58d`

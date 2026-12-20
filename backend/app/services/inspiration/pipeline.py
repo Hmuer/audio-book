@@ -1056,6 +1056,10 @@ def _build_item(
         regenerated_from_id=regenerate_from_item_id,
         demand_cell_id=getattr(cell, "cell_id", "") or getattr(distilled, "demand_cell_id", "") or None,
         dedupe_key=dedupe_mod.topic_dedupe_key(distilled.genre_major, distilled.theme),
+        # W398：新生成必须带 name_slots（无具名实体为 []，字段必须在；旧行为 NULL 不回填）
+        name_slots_json=json.dumps(
+            list(getattr(distilled, "name_slots", None) or []), ensure_ascii=False,
+        ),
         created_at=now,
         updated_at=now,
     )

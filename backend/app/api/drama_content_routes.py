@@ -301,6 +301,17 @@ async def patch_content(target_type: str, target_id: str, req: ContentPatchReq,
         )
         try:
             expected = _expected_from_request(req.expected_version, request)
+            # W399：分集剧本提交入口拦截残留占位符（NAMING_ENABLED=false 同样拦）
+            if target_type == "episode_script":
+                from ..services.drama import names as names_mod
+
+                residues = names_mod.scan_content_value(req.content)
+                if residues:
+                    raise HTTPException(status_code=422, detail={
+                        "detail": names_mod.residue_message(residues),
+                        "code": "PLACEHOLDER_RESIDUE",
+                        "placeholders": residues[:20],
+                    })
             result = await versions_mod.append_content_version(
                 s, drama_id=drama, target_type=target_type,
                 target_id=tid, content=req.content,
@@ -377,6 +388,20 @@ async def rollback_content(target_type: str, target_id: str, req: RollbackReq,
         drama, tid = await _resolve_target(s, target_type, target_id, user)
         try:
             expected = _expected_from_request(req.expected_version, request)
+            # W399：回滚到的旧版本同样不得带残留占位符（仅分集剧本）
+            if target_type == "episode_script":
+                from ..services.drama import names as names_mod
+
+                target = await versions_mod.get_version(
+                    s, drama, target_type, tid, int(req.to_version),
+                )
+                residues = names_mod.scan_content_value(target.get("content"))
+                if residues:
+                    raise HTTPException(status_code=422, detail={
+                        "detail": names_mod.residue_message(residues),
+                        "code": "PLACEHOLDER_RESIDUE",
+                        "placeholders": residues[:20],
+                    })
             result = await versions_mod.rollback_content(
                 s, drama_id=drama, target_type=target_type,
                 target_id=tid, to_version=int(req.to_version),

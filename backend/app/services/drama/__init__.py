@@ -653,6 +653,18 @@ async def create_drama_project(
     elif not protagonist_json:
         protagonist_json = "{}"
 
+    # W399：新项目从灵感带走起名槽位快照（旧灵感 name_slots_json 为 NULL → 保持旧行为）
+    name_slots_json = None
+    if source_inspiration_id is not None:
+        try:
+            from ...db.models import InspirationItem
+
+            item = await session.get(InspirationItem, int(source_inspiration_id))
+            if item is not None:
+                name_slots_json = getattr(item, "name_slots_json", None) or None
+        except (TypeError, ValueError):
+            name_slots_json = None
+
     from ...core.config import settings as _settings
 
     now = _utcnow()
@@ -678,6 +690,9 @@ async def create_drama_project(
         narrator_voice_id=(narrator_voice_id or None),
         budget_cny=float(budget_cny if budget_cny is not None else _settings.DRAMA_BUDGET_CNY_PER_PROJECT),
         prompt_version=(prompt_version or _settings.DRAMA_PROMPT_VERSION),
+        name_slots_json=name_slots_json,
+        names_version=0,
+        names_skipped=False,
         created_at=now,
         updated_at=now,
     )
@@ -691,6 +706,16 @@ async def create_drama_project(
 
 def drama_public(p: DramaProject) -> dict:
     """漫剧项目公开视图（供 API 返回）。"""
+    raw_slots = getattr(p, "name_slots_json", None)
+    try:
+        name_slots = (
+            json.loads(raw_slots)
+            if isinstance(raw_slots, str) and raw_slots.strip() else None
+        )
+    except (TypeError, ValueError):
+        name_slots = None
+    if name_slots is not None and not isinstance(name_slots, list):
+        name_slots = None
     return {
         "id": p.id,
         "title": p.title,
@@ -716,6 +741,10 @@ def drama_public(p: DramaProject) -> dict:
         "frozen_at": (p.frozen_at.isoformat(sep=" ", timespec="seconds")
                       if getattr(p, "frozen_at", None) else None),
         "frozen_reason": getattr(p, "frozen_reason", None),
+        # W399：起名阶段（旧项目/旧灵感无 slots → null，走旧行为）
+        "name_slots": name_slots,
+        "names_version": int(getattr(p, "names_version", 0) or 0),
+        "names_skipped": bool(getattr(p, "names_skipped", False)),
         "created_at": p.created_at.isoformat(sep=" ", timespec="seconds") if p.created_at else None,
         "updated_at": p.updated_at.isoformat(sep=" ", timespec="seconds") if p.updated_at else None,
     }

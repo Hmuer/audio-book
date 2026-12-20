@@ -24,17 +24,21 @@ from .kinds import ERROR_BANKS, KINDS
 
 RESOURCES_DIR = Path(__file__).resolve().parents[2] / "resources" / "naming"
 
-#: 模板类 kind 的词库文件；人名（P）走 `weights.json` + `person.json`，不在其中。
+#: 模板类 kind 的词库文件；人名（P）走 `weights.json` + `person_names.json` + `person.json`，不在其中。
 BANK_FILES: dict[str, str] = {kind: f"{kind.lower()}.json" for kind in KINDS if kind != "P"}
 WEIGHTS_FILE = "weights.json"
+PERSON_NAMES_FILE = "person_names.json"
 PERSON_FILE = "person.json"
 HOMOPHONE_FILE = "homophones.json"
 
 SCHEMA_WEIGHTS = "naming-weights/1"
+SCHEMA_PERSON_NAMES = "naming-person-names/1"
 SCHEMA_BANK = "naming-bank/1"
 
 # 与 `backend/scripts/build_naming_weights.py` 的产物严格对应；改 weights.json 必须同步这里。
 WEIGHTS_SHA256 = "5a10315d7cd6776f35ba6ff256666c9fae0a75431a8d025d732d88ee0ba32ad6"
+# 真实名字组合池同样 fail closed：它是"起出来像不像真人"的核心数据。
+PERSON_NAMES_SHA256 = "66b3a264a57646fdd23325f04be5e9d984d3414a682cd00a63e5921559d7e82c"
 
 _CACHE: dict[str, Any] = {}
 
@@ -67,7 +71,7 @@ def current_naming_version() -> str:
     if "version" in _CACHE:
         return _CACHE["version"]
     lines: list[str] = []
-    for name in sorted({*BANK_FILES.values(), WEIGHTS_FILE, PERSON_FILE, HOMOPHONE_FILE}):
+    for name in sorted({*BANK_FILES.values(), WEIGHTS_FILE, PERSON_NAMES_FILE, PERSON_FILE, HOMOPHONE_FILE}):
         lines.append(f"{name}\x00{hashlib.sha256(_read_bytes(name)).hexdigest()}")
     version = hashlib.sha256("\n".join(lines).encode("utf-8")).hexdigest()
     _CACHE["version"] = version
@@ -178,6 +182,47 @@ def person() -> dict:
     return data
 
 
+def person_names() -> dict:
+    """真实名字组合池（按性别/年代，只含组合与聚合频次，不含语料原文；sha256 fail closed）。"""
+    if "person_names" in _CACHE:
+        return _CACHE["person_names"]
+    raw = _read_bytes(PERSON_NAMES_FILE)
+    digest = hashlib.sha256(raw).hexdigest()
+    if digest != PERSON_NAMES_SHA256:
+        raise NamingError(
+            ERROR_BANKS,
+            f"{PERSON_NAMES_FILE} 校验失败（期望 {PERSON_NAMES_SHA256[:12]}…，实际 {digest[:12]}…），"
+            "拒绝加载可能被篡改的名字组合池",
+        )
+    data = _load_json(PERSON_NAMES_FILE)
+    if data.get("schema") != SCHEMA_PERSON_NAMES:
+        raise NamingError(ERROR_BANKS, f"{PERSON_NAMES_FILE} schema 不符：{data.get('schema')!r}")
+    pools = data.get("pools")
+    if not isinstance(pools, dict) or not {"modern", "ancient"} <= set(pools):
+        raise NamingError(ERROR_BANKS, f"{PERSON_NAMES_FILE} 缺 pools.modern/ancient")
+    for era_name, era_pools in pools.items():
+        if not isinstance(era_pools, dict):
+            raise NamingError(ERROR_BANKS, f"{PERSON_NAMES_FILE} pools.{era_name} 非法")
+        for sex in ("male", "female", "neutral"):
+            sex_pools = era_pools.get(sex)
+            if not isinstance(sex_pools, dict):
+                raise NamingError(ERROR_BANKS, f"{PERSON_NAMES_FILE} 缺 pools.{era_name}.{sex}")
+            for length_key in ("1", "2"):
+                entries = sex_pools.get(length_key)
+                if not isinstance(entries, dict) or not entries:
+                    raise NamingError(
+                        ERROR_BANKS,
+                        f"{PERSON_NAMES_FILE} 的 pools.{era_name}.{sex}.{length_key} 为空",
+                    )
+                for given, freq in entries.items():
+                    if len(given) != int(length_key):
+                        raise NamingError(ERROR_BANKS, f"{PERSON_NAMES_FILE} 池里有非 {length_key} 字条目 {given!r}")
+                    if not isinstance(freq, int) or freq < 1:
+                        raise NamingError(ERROR_BANKS, f"{PERSON_NAMES_FILE} 的 {given!r} 频次非法：{freq!r}")
+    _CACHE["person_names"] = data
+    return data
+
+
 def homophones() -> dict[str, str]:
     """谐音/歧义黑名单：无声调拼音（音节用空格分隔）→ 说明。"""
     if "homophones" in _CACHE:
@@ -206,8 +251,8 @@ def sources(kind: str) -> dict[str, str]:
     kind = kind.upper()
     if kind == "P":
         return {
-            "bank": f"{WEIGHTS_FILE}+{PERSON_FILE}",
-            "license": "Apache-2.0 (weights, Chinese-Names-Corpus) / 本项目手写标注",
+            "bank": f"{WEIGHTS_FILE}+{PERSON_NAMES_FILE}+{PERSON_FILE}",
+            "license": "Apache-2.0 (weights/person_names, Chinese-Names-Corpus) / 本项目手写标注",
         }
     return {
         "bank": BANK_FILES[kind],

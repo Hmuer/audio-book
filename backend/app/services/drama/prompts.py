@@ -91,7 +91,7 @@ OUTLINE_PROMPT = """你是资深网文/漫剧主编与设定师。请为下面�
 
 主角设定（如有，请并入人物小传）：
 {protagonist}
-{source_block}{used_names_block}
+{source_block}{used_names_block}{available_names_block}
 输出 JSON 结构（不要输出任何其它文字/注释/markdown）：
 {{
   "outline": {{
@@ -159,7 +159,7 @@ def render_outline_prompt(
     *, title: str, logline: str, audience: str, genre_major: str, genre_minor: str,
     theme: str, hook: str, style: str, episodes_target: int, duration_target_sec: int,
     creation_mode: str, protagonist: str, source_block: str,
-    used_names_block: str = "",
+    used_names_block: str = "", available_names_block: str = "",
 ) -> str:
     return OUTLINE_PROMPT.format(
         title=title or "",
@@ -180,6 +180,7 @@ def render_outline_prompt(
         protagonist=protagonist or "（未提供）",
         source_block=source_block or "",
         used_names_block=used_names_block or "",
+        available_names_block=available_names_block or "",
     )
 
 
@@ -220,6 +221,7 @@ SCRIPT_PROMPT = """你是资深漫剧编剧与分镜导演。请为第 {idx} 集
 
 项目级设定（只读，不得改写）：
 {outline_block}
+{available_names_block}
 
 {context_pack}
 
@@ -437,6 +439,7 @@ VOLUME_PROMPT = """你是资深网文/漫剧主编。请为下面这部剧生成
 
 项目总纲（硬约束，不得改写）：
 {outline_block}
+{available_names_block}
 
 已生成卷纲（避免重复，保持递进）：
 {volumes_block}
@@ -469,6 +472,7 @@ EPISODE_OUTLINE_PROMPT = """你是资深漫剧编剧。请为第 {seq} 卷（第
 
 项目总纲（硬约束，不得改写）：
 {outline_block}
+{available_names_block}
 
 本卷卷纲：
 {volume_summary}

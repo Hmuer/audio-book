@@ -21,6 +21,7 @@ from .api.novel_routes import router as novel_router, public_router as novel_pub
 from .api.inspiration_routes import router as inspiration_router
 from .api.drama_routes import router as drama_router, ticket_router as drama_ticket_router
 from .api.drama_content_routes import router as drama_content_router
+from .api.drama_names_routes import router as drama_names_router
 from .api.drama_qa_routes import router as drama_qa_router
 from .api.demand_map_routes import router as demand_map_router
 from .api.naming_routes import router as naming_router
@@ -411,6 +412,7 @@ app.include_router(drama_router)
 # 下载票据路由：浏览器 <a href> 无法带 Authorization，入口自行校验 ticket/Bearer
 app.include_router(drama_ticket_router)
 app.include_router(drama_content_router)
+app.include_router(drama_names_router)
 app.include_router(drama_qa_router)
 app.include_router(api_router)
 

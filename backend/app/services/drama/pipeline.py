@@ -21,6 +21,7 @@ from . import facts as facts_mod
 from . import outline as outline_mod
 from . import postcheck
 from . import proper_collision
+from . import names as names_mod
 from . import script as script_mod
 from . import volumes as volumes_mod
 from . import risk as risk_mod
@@ -134,6 +135,9 @@ async def run_stage(
         narrator_voice_id = project.narrator_voice_id
 
     if stage == "outline":
+        # W399：outline 入口幂等自愈起名（有 slots 且台账缺名时生成推荐名并采用）
+        await _progress(task_id, stage, {"step": "names"})
+        name_ctx = await names_mod.ensure_names_for_project(drama_id)
         await _progress(task_id, stage, {"step": "llm"})
         llm = get_llm()
         # W375：生成侧注入「库内已用名清单」禁止跨作品重名（零成本、只读）
@@ -145,7 +149,7 @@ async def run_stage(
             logger.warning("[drama] 已用名清单读取失败（跳过注入）: %s: %s",
                            type(e).__name__, e)
         result = await outline_mod.generate_outline(
-            llm, project, used_names=used_names)
+            llm, project, used_names=used_names, name_ctx=name_ctx)
         counts = await outline_mod.persist_outline(
             drama_id, owner_user_id, project, result,
         )
@@ -178,11 +182,13 @@ async def run_stage(
             ctx = await script_mod.load_project_context(drama_id)
             ep_ctx = await script_mod.load_episode_context(drama_id, episode_id)
             hook = await script_mod.previous_hook(drama_id, int(episode.idx))
+            name_ctx = await names_mod.load_name_context_for_project(drama_id)
             result = await script_mod.generate_script(
                 llm, project, int(episode.idx), episode.prev_summary or "",
                 outline=ctx["outline"], characters=ctx["characters"],
                 scenes=ctx["scenes"], props=ctx["props"], prev_hook=hook,
                 context=ep_ctx, episode_id=episode_id, owner_user_id=owner_user_id,
+                name_ctx=name_ctx,
             )
             await script_mod.persist_script(drama_id, owner_user_id, episode_id, result)
             # 事实抽取 / 集末状态 / 使用记录（失败只 warning，不影响剧本任务）

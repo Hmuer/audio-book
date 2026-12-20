@@ -33,6 +33,75 @@ CLICHE_EXACT: frozenset[str] = frozenset(term for terms in CLICHE_TERMS.values()
 UNIVERSAL_SET: frozenset[str] = frozenset(UNIVERSAL_CHARS)
 DISCOURAGED_SURNAME_SET: frozenset[str] = frozenset(DISCOURAGED_SURNAMES)
 
+#: 带调元音 → 声调数字。pinyin_info 用**显示拼音**反推声调串，避免再跑一次 TONE3。
+_TONE_MARKS: dict[str, str] = {
+    "ā": "1", "á": "2", "ǎ": "3", "à": "4",
+    "ē": "1", "é": "2", "ě": "3", "è": "4",
+    "ī": "1", "í": "2", "ǐ": "3", "ì": "4",
+    "ō": "1", "ó": "2", "ǒ": "3", "ò": "4",
+    "ū": "1", "ú": "2", "ǔ": "3", "ù": "4",
+    "ǖ": "1", "ǘ": "2", "ǚ": "3", "ǜ": "4",
+}
+
+#: 多音姓读音表（**人工核对**，只用于姓氏位置；W403）。
+#: pypinyin 0.55.0 的默认读音在姓氏里读错，值一律是带调拼音。
+SURNAME_TONE_UNIT: dict[str, str] = {
+    "单": "shàn",  "解": "xiè",   "仇": "qiú",   "区": "ōu",
+    "查": "zhā",   "曾": "zēng",  "乐": "yuè",   "燕": "yān",
+    "盖": "gě",    "召": "shào",  "种": "chóng", "繁": "pó",
+    "朴": "piáo",  "缪": "miào",  "覃": "qín",   "翟": "zhái",
+    "秘": "bì",    "任": "rén",   "华": "huà",   "应": "yìng",
+    "卜": "bǔ",    "过": "guō",   "藏": "zàng",  "祭": "zhài",
+}
+
+#: 复姓整词覆盖（按 2 字整体读，单字逐个读会错；只收白名单里读音有歧义的）。
+COMPOUND_SURNAME_TONE_UNIT: dict[str, tuple[str, ...]] = {
+    "尉迟": ("yù", "chí"),
+    "令狐": ("líng", "hú"),
+    "长孙": ("zhǎng", "sūn"),
+    "澹台": ("tán", "tái"),
+}
+
+#: 词覆盖：词库里真实出现的多音词（最长优先匹配，适用任意位置）。
+#: 例：`长风集团` 曾读成 zhǎng fēng，`重楼` 曾读成 zhòng lóu。
+WORD_TONE_UNIT: dict[str, tuple[str, ...]] = {
+    "长风": ("cháng", "fēng"),
+    "长明": ("cháng", "míng"),
+    "长歌": ("cháng", "gē"),
+    "长夜": ("cháng", "yè"),
+    "长生": ("cháng", "shēng"),
+    "长庚": ("cháng", "gēng"),
+    "长林": ("cháng", "lín"),
+    "长华": ("cháng", "huá"),
+    "长空": ("cháng", "kōng"),
+    "长河": ("cháng", "hé"),
+    "长宁": ("cháng", "níng"),
+    "长平": ("cháng", "píng"),
+    "长春": ("cháng", "chūn"),
+    "长卿": ("cháng", "qīng"),
+    "长安": ("cháng", "ān"),
+    "长阳": ("cháng", "yáng"),
+    "重楼": ("chóng", "lóu"),
+    "重阳": ("chóng", "yáng"),
+    "重光": ("chóng", "guāng"),
+    "重明": ("chóng", "míng"),
+    "重华": ("chóng", "huá"),
+    "朝阳": ("zhāo", "yáng"),
+    "朝辉": ("zhāo", "huī"),
+    "朝晖": ("zhāo", "huī"),
+    "朝霞": ("zhāo", "xiá"),
+    # 无相（佛教语，无相禅师）：相读 xiàng，不读 xiāng。
+    "无相": ("wú", "xiàng"),
+    # 旋风：词典读 xuàn fēng（不是 xuán fēng）。
+    "旋风": ("xuàn", "fēng"),
+}
+
+#: 名字位单字覆盖（人名给定名里这些字按这个读；姓氏位另有 SURNAME_TONE_UNIT）。
+GIVEN_CHAR_TONE_UNIT: dict[str, str] = {
+    "长": "cháng",
+    "朝": "zhāo",
+}
+
 _MAX_NAME_LEN = 24
 _TONE3_DIGIT = re.compile(r"(\d)$")
 
@@ -125,15 +194,89 @@ def is_polyphone(ch: str) -> bool:
 
 
 # --------------------------------------------------------------------------- 读音
-def pinyin_info(name: str) -> tuple[str, str]:
-    """返回 (带声调拼音, 声调串如 '4-2-1')。"""
-    toned = lazy_pinyin(name, style=Style.TONE3, neutral_tone_with_five=True)
-    tones: list[str] = []
-    for seg in toned:
-        match = _TONE3_DIGIT.search(seg)
-        tones.append(match.group(1) if match else "?")
-    display = lazy_pinyin(name, style=Style.TONE)
-    return " ".join(display), "-".join(tones)
+_COMPOUND_SURNAME_BY_LEN: tuple[tuple[str, tuple[str, ...]], ...] = tuple(
+    sorted(COMPOUND_SURNAME_TONE_UNIT.items(), key=lambda kv: (-len(kv[0]), kv[0]))
+)
+_WORD_BY_LEN: tuple[tuple[str, tuple[str, ...]], ...] = tuple(
+    sorted(WORD_TONE_UNIT.items(), key=lambda kv: (-len(kv[0]), kv[0]))
+)
+_WORD_LENS: tuple[int, ...] = tuple(sorted({len(k) for k, _ in _WORD_BY_LEN}, reverse=True))
+
+
+def _tone_digit(unit: str) -> str:
+    """带调拼音 → 声调数字；无声调标记（轻声/非汉语拼音）记 '5'。"""
+    for mark, digit in _TONE_MARKS.items():
+        if mark in unit:
+            return digit
+    return "5"
+
+
+def _surname_units(name: str) -> tuple[tuple[str, ...], int]:
+    """姓氏位读音：复姓整词优先（长度降序），再查单字多音姓表；未命中返回 ((), 0)。"""
+    for compound, units in _COMPOUND_SURNAME_BY_LEN:
+        if name.startswith(compound):
+            return units, len(compound)
+    head = name[:1]
+    unit = SURNAME_TONE_UNIT.get(head)
+    if unit:
+        return (unit,), 1
+    return (), 0
+
+
+def _word_units(text: str, char_unit: dict[str, str]) -> list[str]:
+    """按「词覆盖 → 选定单字覆盖 → pypinyin 整段」切分取读音。
+
+    未命中的连续片段整段交给 pypinyin，保留它自带的多字短语表（如「长庚」以外的
+    常见词组、复姓后半段），只有命中覆盖表的片段才按人工核对结果拼装。
+    """
+    units: list[str] = []
+    index, length = 0, len(text)
+    while index < length:
+        for size in _WORD_LENS:
+            frag = text[index:index + size]
+            if len(frag) == size and frag in WORD_TONE_UNIT:
+                units.extend(WORD_TONE_UNIT[frag])
+                index += size
+                break
+        else:
+            ch = text[index]
+            if ch in char_unit:
+                units.append(char_unit[ch])
+                index += 1
+                continue
+            end = index + 1
+            while end < length and not _at_override(text, end, char_unit):
+                end += 1
+            units.extend(lazy_pinyin(text[index:end], style=Style.TONE))
+            index = end
+    return units
+
+
+def _at_override(text: str, index: int, char_unit: dict[str, str]) -> bool:
+    for size in _WORD_LENS:
+        if text[index:index + size] in WORD_TONE_UNIT:
+            return True
+    return text[index:index + 1] in char_unit
+
+
+def pinyin_info(name: str, *, surname_mode: bool = False) -> tuple[str, str]:
+    """返回 (带声调拼音, 声调串如 '4-2-1')。
+
+    `surname_mode=True`（人名）时首位按姓氏读音覆盖（多音姓表 + 复姓整词），
+    名字部分仍按词语读音（`WORD_TONE_UNIT` / `GIVEN_CHAR_TONE_UNIT`）。
+    未命中任何覆盖的名字行为与旧实现逐字相同（整段交给 pypinyin）。
+    """
+    name = str(name or "")
+    if surname_mode:
+        head, used = _surname_units(name)
+    else:
+        head, used = (), 0
+    body = _word_units(name[used:], GIVEN_CHAR_TONE_UNIT if surname_mode else {})
+    units = [*head, *body]
+    if not units:
+        return "", ""
+    tones = "-".join(_tone_digit(unit) for unit in units)
+    return " ".join(units), tones
 
 
 # --------------------------------------------------------------------------- ③ 谐音

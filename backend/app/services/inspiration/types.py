@@ -144,6 +144,9 @@ class DistilledInspiration(BaseModel):
     inference_missing_fields: SkipJsonSchema[list] = Field(default_factory=list)
     # W248：本条灵感来自哪个需求格（代码置位，不进 schema）
     demand_cell_id: SkipJsonSchema[str] = ""
+    # W398：占位符槽位规格（slot/kind/role/gender/era/tone/count），LLM 必须输出；
+    # 旧行 name_slots_json 为 NULL，新生成始终落 [] 或规格数组。
+    name_slots: list = Field(default_factory=list)
     scores: dict = Field(default_factory=dict)
     source_ids: list = Field(default_factory=list)
 

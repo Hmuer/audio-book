@@ -1115,6 +1115,12 @@ class DramaProject(Base):
     # W250 D：项目级原创风险（high 时付费入口拒绝；null = 未标记）
     originality_risk: Mapped[str | None] = mapped_column(String(8), nullable=True)
     originality_check_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # W399：起名槽位快照（创建项目时从灵感 name_slots_json 复制；旧项目 NULL）
+    name_slots_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # W399：非首次起名（改名）次数；改名时 +1 并走 asset_profile 下游失效
+    names_version: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    # W399：用户显式跳过起名 → 走旧行为（LLM 自造名；进入 LLM 前清掉占位符）
+    names_skipped: Mapped[bool] = mapped_column(Boolean, default=False, server_default="0")
 
 
 # =====================================================================

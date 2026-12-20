@@ -46,8 +46,17 @@ def url_key(url: str) -> str:
 
 
 def _norm_title(title: str) -> str:
-    """标题近似比较用的规整：去空白、去常见标点、小写。"""
-    text = re.sub(r"[\s\-—_|:：,，.。!！?？\"'“”‘’()（）\[\]【】]+", "", title or "")
+    """标题近似比较用的规整：占位符先归一为不可比 token（空串），再去空白/标点、小写。
+
+    W398：`{{P1}}…` 这类占位符文本在不同新条目里完全相同，不归一会让跨天去重
+    把结构相似的新条目全部误判为重复。
+    """
+    from ..naming.placeholders import normalize_for_comparison
+
+    text = re.sub(
+        r"[\s\-—_|:：,，.。!！?？\"'“”‘’()（）\[\]【】]+", "",
+        normalize_for_comparison(title or ""),
+    )
     return text.lower()
 
 
@@ -80,7 +89,17 @@ def topic_dedupe_key(genre_major: str, theme: str) -> str:
 
     核心主题词取 theme 的规整形式（去空白/标点，截断）。
     """
-    core = re.sub(r"[\s\-—_|:：,，.。!！?？\"'“”‘’()（）\[\]【】]+", "", theme or "")
+    from ..naming.placeholders import normalize_for_comparison
+
+    core = re.sub(
+        r"[\s\-—_|:：,，.。!！?？\"'“”‘’()（）\[\]【】]+", "",
+        normalize_for_comparison(theme or ""),
+    )
+    if not core:
+        # 全占位符主题：退回原始规整（仍去掉花括号），避免所有条目都退化成同一空 key
+        core = re.sub(
+            r"[\s\-—_|:：,，.。!！?？\"'“”‘’()（）\[\]【】{}]+", "", theme or "",
+        )
     raw = f"{genre_major}:{core}"
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:64]
 

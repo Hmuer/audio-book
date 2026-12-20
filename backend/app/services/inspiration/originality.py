@@ -264,7 +264,11 @@ class SearchResult:
 # ---------------------------------------------------------------------------
 
 def normalize_text(text: Any) -> str:
-    return _PUNCT_RE.sub("", str(text or "")).lower()
+    # W398：占位符先归一为不可比 token（空串），避免不同新条目因 `{{P1}}` 文本
+    # 相同而 elements_hash / 要素重合全部撞车；纯占位符字段归一化为空串，会被跳过。
+    from ..naming.placeholders import normalize_for_comparison
+
+    return _PUNCT_RE.sub("", normalize_for_comparison(str(text or ""))).lower()
 
 
 def normalize_title(title: Any) -> str:
@@ -616,19 +620,28 @@ def _item_get(item: Any, key: str, default: Any = None) -> Any:
 
 
 def local_elements(item: Any) -> OriginalityElements:
-    """确定性抽取（零 LLM）：protagonist_json 四要素 + 题材 + 标题核心。"""
+    """确定性抽取（零 LLM）：protagonist_json 四要素 + 题材 + 标题核心。
+
+    W398：要素先做占位符归一（占位符→不可比空串），否则两条新灵感的
+    identity/obstacle/golden_finger 都是 `{{P1}}`，elements_hash 与要素重合会全部撞车。
+    """
+    from ..naming.placeholders import normalize_for_comparison
+
     p = _json_load(_item_get(item, "protagonist_json", "{}"))
-    title = str(_item_get(item, "title", "") or "")
-    genre_major = str(_item_get(item, "genre_major", "") or "")
+    title = normalize_for_comparison(str(_item_get(item, "title", "") or ""))
     genre_minor = str(_item_get(item, "genre_minor", "") or "")
-    identity = str(p.get("identity") or "")
-    desire = str(p.get("desire") or "")
-    obstacle = str(p.get("obstacle") or "")
-    finger = str(p.get("golden_finger") or "")
+    identity = normalize_for_comparison(str(p.get("identity") or ""))
+    desire = normalize_for_comparison(str(p.get("desire") or ""))
+    obstacle = normalize_for_comparison(str(p.get("obstacle") or ""))
+    finger = normalize_for_comparison(str(p.get("golden_finger") or ""))
     # E3/E4 只认主角设定里的实字段，不拿 logline/theme 兜底：否则任何同题材同文案
     # 的两条都会凑出 3 个「要素」，库内直接判重误杀。
     core_conflict = obstacle
     unique = "；".join(x for x in (identity, finger, genre_minor) if x)
+    if not identity and not finger:
+        # W398：identity/finger 归一后为空（纯占位符）→ 只剩题材不算「独特组合」，
+        # 否则同题材的新条目会在 E6 上互相重合。
+        unique = ""
     proper: list[str] = []
     for i in (identity, desire, obstacle, finger):
         # 取「」/《》里的专有名词 + 3 字以上人名片段（保守，仅作检索补充）

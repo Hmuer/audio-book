@@ -234,6 +234,43 @@ def _json_obj(raw: str | None) -> Any:
         return {}
 
 
+def _placeholder_patch_view(
+    item: InspirationItem, fields: set[str], req: "PatchItemReq",
+) -> dict:
+    """W402：PATCH 之后的正文视图（只用于占位符 L0 校验，不写库）。"""
+    def _text(name: str) -> str:
+        if name in fields:
+            return str(getattr(req, name) or "")
+        return str(getattr(item, name) or "")
+
+    def _payload(req_name: str, attr: str) -> dict:
+        if req_name in fields:
+            return _json_obj(_json_field(getattr(req, req_name), item.id, req_name))
+        return _json_obj(getattr(item, attr) or "{}")
+
+    return {
+        "title": _text("title"),
+        "logline": _text("logline"),
+        "theme": _text("theme"),
+        "hook": _text("hook"),
+        "rhythm": _text("rhythm"),
+        "platform_advice": _text("platform_advice"),
+        "monetization_advice": _text("monetization_advice"),
+        "protagonist_json": _payload("protagonist_json", "protagonist_json"),
+        "novel_payload": _payload("novel_payload_json", "novel_payload_json"),
+        "drama_payload": _payload("drama_payload_json", "drama_payload_json"),
+    }
+
+
+def _placeholder_errors_text(errors: list[str]) -> str:
+    return (
+        "占位符校验失败：" + "；".join(errors[:8])
+        + "。请修正后再保存：占位符格式为 {{KINDn}}（如 {{P1}}、{{SECT1}}），"
+        "且在 name_slots 中有对应声明；不需要的占位符从文本中删除即可，"
+        "未引用的槽位会自动清理。"
+    )
+
+
 def _json_any(raw: str | None, default: Any) -> Any:
     try:
         return json.loads(raw or "null") if raw else default
@@ -246,6 +283,34 @@ def _item_detail(
     originality: dict | None = None, needs_human_confirm: bool = False,
 ) -> dict:
     gen = gen or {}
+    # W398：name_slots 解析（旧行 name_slots_json 为 NULL → None，不显示占位符 chip）；
+    # L2 软告警（未占位专名启发式）只提示，不阻断；旧行不算。
+    name_slots = None
+    name_warnings: list[str] = []
+    raw_slots = getattr(item, "name_slots_json", None)
+    if raw_slots is not None:
+        from ..services.naming import placeholders as _ph
+
+        try:
+            name_slots = _ph.parse_name_slots(raw_slots)
+        except Exception:  # noqa: BLE001  坏数据不拖垮详情接口
+            name_slots = None
+        if name_slots is not None:
+            try:
+                name_warnings = _ph.lint_payload({
+                    "title": item.title,
+                    "logline": item.logline,
+                    "theme": item.theme,
+                    "hook": item.hook,
+                    "rhythm": item.rhythm,
+                    "platform_advice": item.platform_advice,
+                    "monetization_advice": item.monetization_advice,
+                    "protagonist_json": _json_obj(item.protagonist_json),
+                    "novel_payload": _json_obj(item.novel_payload_json),
+                    "drama_payload": _json_obj(item.drama_payload_json),
+                }, name_slots)
+            except Exception:  # noqa: BLE001
+                name_warnings = []
     return {
         "id": item.id,
         "item_date": item.item_date.isoformat() if item.item_date else None,
@@ -296,6 +361,10 @@ def _item_detail(
         "needs_human_confirm": bool(needs_human_confirm),
         "originality": originality,
         "duplicate_of_id": getattr(item, "duplicate_of_id", None),
+        # W398：占位符槽位规格（slot/kind/role/gender/era/tone/count 的解析后数组）
+        # + L2 未占位专名软告警；旧 31 条 name_slots 为 None。
+        "name_slots": name_slots,
+        "name_warnings": name_warnings,
         "created_project_type": item.created_project_type,
         "created_project_id": item.created_project_id,
         "regenerated_from_id": item.regenerated_from_id,
@@ -1004,6 +1073,27 @@ async def patch_item(item_id: int, req: PatchItemReq, user: User = Depends(get_c
             ok, msg = validate_genre(genre_major, genre_minor)
             if not ok:
                 raise HTTPException(422, msg)
+
+        # W402：占位符保护（仅新条目 name_slots_json 非 NULL；旧行保持旧行为不校验）
+        if getattr(item, "name_slots_json", None) is not None:
+            from ..services.naming import placeholders as ph
+
+            try:
+                view = _placeholder_patch_view(item, fields, req)
+            except ValueError as e:
+                raise HTTPException(422, str(e))
+            try:
+                slots = ph.parse_name_slots(item.name_slots_json) or []
+            except ph.PlaceholderValidationError as e:
+                raise HTTPException(422, f"name_slots 数据损坏：{e}")
+            result = ph.validate_payload(view, slots)
+            if not result.ok:
+                raise HTTPException(422, _placeholder_errors_text(result.errors))
+            if result.dropped_slots:
+                # 与 distill 一致：文本不再引用的 slot 自动裁掉，不整条拒
+                item.name_slots_json = json.dumps(
+                    result.kept_slots, ensure_ascii=False,
+                )
 
         for field in (
             "title", "logline", "audience", "genre_major", "genre_minor",

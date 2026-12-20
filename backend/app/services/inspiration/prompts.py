@@ -8,6 +8,15 @@ import json
 
 from .cliche_names import render_cliche_block
 from .constants import NOVEL_GENRES
+from ..naming.placeholders import KIND_LABELS, ROLES_BY_KIND
+
+
+def render_slot_roles() -> str:
+    """10 类占位符的 kind 标签 + role 允许值（注入提炼 prompt，约束 name_slots）。"""
+    return "；".join(
+        f"{kind}（{KIND_LABELS.get(kind, kind)}）：{'/'.join(roles)}"
+        for kind, roles in ROLES_BY_KIND.items()
+    )
 
 
 SCORE_SYSTEM = (
@@ -139,6 +148,27 @@ DISTILL_PROMPT = """你是资深网文/漫剧主编。请根据下面一个「�
      不堆复姓）；名字要贴合题材年代与地域，不要用与设定时代错位的词；
    - 同一张卡里的人名/组织名必须前后一致，同一角色不要出现两个名字；
    - 输出前逐字自检：清单与模板里出现任何一项都必须换掉，换成贴合本格题材的自造名。
+12. **所有具名实体一律用占位符，不写实名**：人名 / 宗门 / 组织 / 宠物 / 妖兽 / 地名 /
+    功法 / 法宝 / 称号 / 书名全部写成 ASCII 双花括号占位符 `{{{{KINDn}}}}`，同类从 1 编号
+    （n ≤ 99）。KIND 只能是：P（人名）、SECT（宗门/门派）、ORG（组织/公司）、PET（宠物）、
+    BEAST（妖兽/怪兽）、PLACE（地名）、SKILL（功法/技能）、ITEM（法宝/道具）、
+    TITLE（称号）、WORK（书名/剧名）。
+    - logline / theme / hook / rhythm / protagonist_json / novel_payload.theme /
+      drama_payload.visual_refs / platform_advice / monetization_advice / inference_notes
+      等所有自由文本里出现具名实体，一律写 `{{{{...}}}}`，不得写任何人名、宗门名、地名等实名
+      （第 11 条的禁词表同样适用于任何残留的实名文本）；
+    - 同一实体全卡复用同一占位符（男主始终 {{{{P1}}}}，他的宗门始终 {{{{SECT1}}}}）；
+    - `title` 是「工作标题」：**零占位符**、不得含人名/宗门/书名号《》，只写主题短语
+      （如「至亲背叛后的隐忍反杀」）；需要书名时在正文用 {{{{WORK1}}}}，由起名阶段再选；
+    - 必须输出 `name_slots` 数组，每个被正文引用的占位符对应一条：
+      {{"slot":"P1","kind":"P","role":"protagonist","gender":"female","era":"ancient",
+        "tone":["清冷"],"count":1}}。字段仅限 slot/kind/role/gender/era/tone/count：
+      slot 前缀必须与 kind 一致；role 必须是该 kind 的允许值（见下）；
+      gender ∈ male/female/unknown（可 null）；era ∈ modern/ancient/xianxia（可 null）；
+      tone 为 1–3 个气质词数组；count 为 ≥1 整数；
+    - name_slots 里的每个 slot 必须至少被正文引用一次；正文引用的每个槽位也必须在
+      name_slots 中声明。无具名实体时 name_slots 输出空数组 []；
+    - role 允许值：{slot_roles}。
 
 {genre_pref}
 {target_block}
@@ -150,22 +180,23 @@ DISTILL_PROMPT = """你是资深网文/漫剧主编。请根据下面一个「�
 
 JSON 结构：
 {{
-  "title": "工作标题",
-  "logline": "一句话卖点",
+  "title": "工作标题（主题短语，零占位符，不含人名/宗门/书名号）",
+  "logline": "{{{{P1}}}}被{{{{SECT1}}}}逐出后……一句话卖点（具名实体一律占位符）",
   "recommended_type": "drama",
   "audience": "male",
   "audience_detail": "18-30 岁男性，通勤/睡前刷竖屏短剧",
   "genre_major": "玄幻",
   "genre_minor": "东方玄幻",
-  "theme": "至亲背叛后的隐忍反杀（一句话核心情绪价值，≤40 字）",
-  "hook": "前 3 秒/前三章钩子",
-  "protagonist_json": {{"identity": "", "desire": "", "obstacle": "", "golden_finger": ""}},
+  "theme": "至亲背叛后的隐忍反杀（一句话核心情绪价值，≤40 字；如涉及具名实体用占位符）",
+  "hook": "前 3 秒/前三章钩子（如：{{{{P1}}}}被{{{{SECT1}}}}当众逐出）",
+  "protagonist_json": {{"identity": "{{{{P1}}}}——被{{{{SECT1}}}}逐出的……", "desire": "……", "obstacle": "……", "golden_finger": "……"}},
+  "name_slots": [{{"slot": "P1", "kind": "P", "role": "protagonist", "gender": "female", "era": "ancient", "tone": ["清冷"], "count": 1}}, {{"slot": "SECT1", "kind": "SECT", "role": "antagonist_faction", "gender": null, "era": "ancient", "tone": ["邪道"], "count": 1}}],
   "rhythm": "爽点/反转密度",
   "platform_advice": "平台建议",
   "monetization_advice": "变现建议",
   "scale_json": {{"episodes": "<按叙事容量推断>", "duration_sec": "<按平台受众推断>"}},
   "novel_payload": {{"audience": "male", "genre": "玄幻", "subgenre": "东方玄幻", "theme": "<300-800 字小说主题正文，不是一句话>", "notes": "", "target_chapters": "<按题材篇幅推断>", "words_per_chapter": "<按叙事密度推断>"}},
-  "drama_payload": {{"style": "<按题材受众推断：写实电影质感/水墨/2D国漫厚涂/赛璐璐/写实生活/冷调写实>", "episodes_target": "<按叙事容量推断>", "duration_target_sec": "<按平台受众推断>", "aspect_ratio": "9:16", "visual_refs": ""}},
+  "drama_payload": {{"style": "<按题材受众推断：写实电影质感/水墨/2D国漫厚涂/赛璐璐/写实生活/冷调写实>", "episodes_target": "<按叙事容量推断>", "duration_target_sec": "<按平台受众推断>", "aspect_ratio": "9:16", "visual_refs": "画面元素（场景可写 {{{{PLACE1}}}}，角色可写 {{{{P1}}}}）"}},
   "inference_notes": "episodes_target：…；duration_target_sec：…；style：…（逐项引用信号线索；画幅固定 9:16 无需推断）",
   "scores": {{"heat": 88, "competition": 62, "gap": 79, "feasibility": 90, "total": 76}},
   "source_ids": []
@@ -208,6 +239,7 @@ def render_distill_prompt(
     genre_map: str = "",
     target_block: str = "",
     cliche_block: str = "",
+    slot_roles: str = "",
 ) -> str:
     """渲染提炼 prompt。cell 为 `DemandCell.to_view()`（无标题/摘录/链接）。
 
@@ -222,5 +254,6 @@ def render_distill_prompt(
         genre_pref=genre_pref,
         target_block=target_block,
         cliche_block=cliche_block or render_cliche_block(),
+        slot_roles=slot_roles or render_slot_roles(),
         cell_json=json.dumps(cell, ensure_ascii=False),
     )

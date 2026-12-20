@@ -1383,6 +1383,17 @@ async def submit_stage(
             if ep.drama_id != drama_id:
                 raise HTTPException(422, "该集不属于此项目")
             await _check_stage_dep(s, project, ep, stage)
+            # W399：合成提交入口拦截残留占位符（NAMING_ENABLED=false 同样拦）
+            if stage == "compose":
+                from ..services.drama import names as names_mod
+
+                residues = await names_mod.episode_placeholder_residue(s, project, ep)
+                if residues:
+                    raise HTTPException(409, detail={
+                        "detail": names_mod.residue_message(residues),
+                        "code": "PLACEHOLDER_RESIDUE",
+                        "placeholders": residues[:20],
+                    })
             paid_rerun = _stage_is_paid_rerun(ep, stage)
             running = (await s.execute(
                 select(DramaGenerationTask.id).where(
@@ -1569,6 +1580,27 @@ async def patch_shots(ep_id: str, req: ShotsPatchReq, user: User = Depends(get_c
         ep = await _get_episode_checked(s, ep_id, user)
         if int(ep.shots_version or 0) != int(req.shots_version):
             raise HTTPException(409, "分镜表已被修改，请刷新后重试")
+        # W399：分镜文本提交同样不得残留占位符（NAMING_ENABLED=false 也拦）
+        from ..services.drama import names as names_mod
+
+        for idx, spec in enumerate(req.shots, 1):
+            residues = names_mod.scan_content_value({
+                "scene_desc": spec.scene_desc,
+                "lines": spec.lines,
+                "character_action": spec.character_action,
+                "scene_tags": spec.scene_tags,
+                "lighting_and_atmosphere": spec.lighting_and_atmosphere,
+                "audio_effects": spec.audio_effects,
+                "shot_language_json": spec.shot_language_json,
+                "staging": spec.staging,
+                "eyeline": spec.eyeline,
+            }, path=f"shot[{idx}]")
+            if residues:
+                raise HTTPException(422, detail={
+                    "detail": names_mod.residue_message(residues),
+                    "code": "PLACEHOLDER_RESIDUE",
+                    "placeholders": residues[:20],
+                })
         existing = {x.id: x for x in (await s.execute(
             select(DramaShot).where(DramaShot.episode_id == ep_id)
         )).scalars().all()}
@@ -2185,9 +2217,11 @@ async def create_download_ticket(
     factory = get_session_factory()
     async with factory() as s:
         ep = await _get_episode_checked(s, ep_id, user)
-        await _get_checked(s, ep.drama_id, user)
+        project = await _get_checked(s, ep.drama_id, user)
         # W246：冻结项目不得导出成片
         await _ensure_writable(s, ep.drama_id, "导出成片")
+        # W399：导出前扫描残留占位符（在 QA 闸门之前先给可读原因）
+        await _raise_if_placeholder_residue(s, project, ep)
         await _raise_if_qa_blocked(s, ep, variant)
     ticket = _make_download_ticket(ep_id, variant)
     return {
@@ -2213,14 +2247,18 @@ def _safe_filename_part(text: str, limit: int = _FILENAME_TITLE_LIMIT) -> str:
     return cleaned[:limit].strip(" ._") or "漫剧"
 
 
-def _download_filename(ep: DramaEpisode, project: DramaProject, variant: str = "full") -> str:
+def _download_filename(
+    ep: DramaEpisode, project: DramaProject, variant: str = "full",
+    *, title: str | None = None,
+) -> str:
     """规范下载名：`{项目名}_第NN集_完整版_YYYYMMDD.mp4`。
 
     - 不带内部 id、不出现 `ep1_full` 这类英文内部名；
     - 集号补零，跨集下载后排序稳定（100 以上自然进位为三位）；
     - 日期取成片文件 mtime（重新合成后能区分版本），取不到时用今天。
     """
-    title = _safe_filename_part(getattr(project, "title", "") or "")
+    raw_title = title if title is not None else (getattr(project, "title", "") or "")
+    title = _safe_filename_part(raw_title)
     idx = int(getattr(ep, "idx", 0) or 0)
     label = "完整版" if variant == "full" else "图文版"
     day = time.strftime("%Y%m%d")
@@ -2262,8 +2300,24 @@ async def _archived_compose_key(storage, ep: DramaEpisode, keys: list[str]) -> s
     return None
 
 
-async def _download_response(ep: DramaEpisode, project: DramaProject, variant: str):
-    filename = _download_filename(ep, project, variant)
+async def _raise_if_placeholder_residue(session, project: DramaProject, ep: DramaEpisode) -> None:
+    """W399：导出/合成前的残留占位符闸门（NAMING_ENABLED=false 同样拦）。"""
+    from ..services.drama import names as names_mod
+
+    residues = await names_mod.episode_placeholder_residue(session, project, ep)
+    if residues:
+        raise HTTPException(status_code=409, detail={
+            "detail": names_mod.residue_message(residues),
+            "code": "PLACEHOLDER_RESIDUE",
+            "placeholders": residues[:20],
+        })
+
+
+async def _download_response(
+    ep: DramaEpisode, project: DramaProject, variant: str,
+    *, title: str | None = None,
+):
+    filename = _download_filename(ep, project, variant, title=title)
     local_name = f"ep{ep.id[:8]}_{variant}.mp4"
     local = Path(settings.DATA_DIR) / "drama" / project.id / "compose" / local_name
     canonical = drama_archive.object_key(project.id, "compose", local_name)
@@ -2324,6 +2378,7 @@ async def download_episode(
 ):
     """下载成片：有效 ticket 与 Bearer 登录二选一（旧 Bearer 路径行为不变）。"""
     factory = get_session_factory()
+    rendered_title: str | None = None
     async with factory() as s:
         if ticket:
             _validate_download_ticket(ticket, ep_id, variant)
@@ -2335,6 +2390,11 @@ async def download_episode(
                 raise HTTPException(404, "漫剧项目不存在")
             # W246：冻结项目不得导出成片（ticket 路径同样拦）
             await _ensure_writable(s, ep.drama_id, "导出成片")
+            await _raise_if_placeholder_residue(s, project, ep)
+            from ..services.drama import names as names_mod
+
+            name_ctx = await names_mod.load_name_context(s, project)
+            rendered_title = names_mod.render_project_fields(project, name_ctx).get("title") or ""
             inspection = await _raise_if_qa_blocked(s, ep, variant)
         else:
             user = await get_current_user(creds=creds, token=token)
@@ -2342,8 +2402,13 @@ async def download_episode(
             project = await _get_checked(s, ep.drama_id, user)
             # W246：冻结项目不得导出成片
             await _ensure_writable(s, ep.drama_id, "导出成片")
+            await _raise_if_placeholder_residue(s, project, ep)
+            from ..services.drama import names as names_mod
+
+            name_ctx = await names_mod.load_name_context(s, project)
+            rendered_title = names_mod.render_project_fields(project, name_ctx).get("title") or ""
             inspection = await _raise_if_qa_blocked(s, ep, variant)
-    response = await _download_response(ep, project, variant)
+    response = await _download_response(ep, project, variant, title=rendered_title)
     return _apply_inspection_header(response, inspection)
 
 

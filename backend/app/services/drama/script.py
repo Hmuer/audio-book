@@ -25,6 +25,7 @@ from pydantic import BaseModel
 
 from . import postprocess
 from . import precheck
+from . import names as names_mod
 from . import text_lint
 from . import model_capabilities as cap_mod
 from . import shot_language as lang_mod
@@ -502,21 +503,28 @@ def shots_for_persist(result, *, character_ids: set[int] | None = None,
                                  capability=capability)
 
 
-def _outline_block(project: DramaProject, outline: dict | None) -> str:
+def _outline_block(
+    project: DramaProject, outline: dict | None, name_ctx: dict | None = None,
+) -> str:
     data = outline if isinstance(outline, dict) else {}
+    name_ctx = names_mod.resolve_name_ctx(project, name_ctx)
+    fields = names_mod.render_project_fields(project, name_ctx)
     lines = [
-        f"标题：{project.title or ''}",
-        f"卖点：{project.logline or ''}",
+        f"标题：{fields.get('title') or ''}",
+        f"卖点：{fields.get('logline') or ''}",
         f"受众：{project.audience or ''}",
         f"题材：{project.genre_major or ''} / {project.genre_minor or ''}",
         f"视觉风格：{project.style or '2D国漫厚涂'}",
-        f"故事简介：{data.get('synopsis') or project.theme or ''}",
+        f"故事简介：{data.get('synopsis') or fields.get('theme') or ''}",
         f"核心看点：{'；'.join(data.get('selling_points') or []) or '（未提供）'}",
         f"主角：{data.get('protagonist') or '（未提供）'}",
         f"主要阻力：{data.get('antagonist_force') or '（未提供）'}",
         f"题材与口味：{data.get('genre_taste') or ''}",
     ]
-    return "\n".join(x for x in lines if x.strip())
+    mapping = names_mod.normalize_name_context(name_ctx).get("mapping") or {}
+    return names_mod.sanitize_for_prompt(
+        "\n".join(x for x in lines if x.strip()), mapping,
+    )
 
 
 def _key_note(asset: DramaAsset, idx: int) -> str:
@@ -658,13 +666,17 @@ def build_script_prompt(
     props: list[DramaAsset] | None = None,
     prev_hook: str = "",
     context: dict | None = None,
+    name_ctx: dict | None = None,
 ) -> str:
     shot_seconds = max(1, int(settings.DRAMA_SHOT_SECONDS))
     max_shots = max(6, int(settings.DRAMA_MAX_SHOTS_PER_EPISODE))
     duration_sec = int(project.duration_target_sec or 90)
+    name_ctx = names_mod.resolve_name_ctx(project, name_ctx)
+    fields = names_mod.render_project_fields(project, name_ctx)
+    mapping = names_mod.normalize_name_context(name_ctx).get("mapping") or {}
     source_block = ""
-    if (project.script_source_text or "").strip():
-        source = (project.script_source_text or "")[:20000]
+    if (fields.get("script_source_text") or "").strip():
+        source = (fields.get("script_source_text") or "")[:20000]
         source_block = f"原著文本（节选，供改编参考，不得改写用户原文）：\n{source}\n"
 
     # 只在「首次出场 ≤ 本集」的资产里选，减少无关干扰；关键集提示在 _assets_block 标注
@@ -679,9 +691,12 @@ def build_script_prompt(
     dialogue = precheck.dialogue_floor_budget(duration_sec)
     return SCRIPT_PROMPT.format(
         idx=idx,
-        outline_block=_outline_block(project, outline),
-        context_pack=render_context_pack(context),
-        assets_block=_assets_block(characters, scenes, props, idx),
+        outline_block=_outline_block(project, outline, name_ctx),
+        available_names_block=names_mod.available_names_block(name_ctx),
+        context_pack=names_mod.sanitize_for_prompt(render_context_pack(context), mapping),
+        assets_block=names_mod.sanitize_for_prompt(
+            _assets_block(characters, scenes, props, idx), mapping,
+        ),
         duration_sec=duration_sec,
         shot_seconds=shot_seconds,
         shot_count=_shot_count(duration_sec, shot_seconds, max_shots),
@@ -940,6 +955,7 @@ async def generate_script(
     episode_id: str | None = None,
     owner_user_id: int | None = None,
     allow_director: bool = True,
+    name_ctx: dict | None = None,
 ) -> ScriptResult:
     """LLM 生成 ⑤（外层）：单轮生成 + **文本体检纠偏**（W195）。
 
@@ -947,6 +963,10 @@ async def generate_script(
     保证全季纯文本编排不产生任何积分消耗（contracts.md §1）。
     """
     characters = characters or []
+    if name_ctx is None:
+        name_ctx = await names_mod.load_name_context_for_project(
+            str(getattr(project, "id", "") or "")
+        )
     quality = ""
     result: ScriptResult | None = None
     for round_no in range(_TEXT_LINT_RETRY_LIMIT + 1):
@@ -955,7 +975,7 @@ async def generate_script(
             outline=outline, characters=characters, scenes=scenes, props=props,
             prev_hook=prev_hook, context=context, episode_id=episode_id,
             owner_user_id=owner_user_id, allow_director=allow_director,
-            quality_correction=quality,
+            quality_correction=quality, name_ctx=name_ctx,
         )
         issues = text_lint.lint_result(
             result, list(characters or []) + list(scenes or []) + list(props or []),
@@ -1062,6 +1082,7 @@ async def _generate_script_once(
     owner_user_id: int | None = None,
     allow_director: bool = True,
     quality_correction: str = "",
+    name_ctx: dict | None = None,
 ) -> ScriptResult:
     """单轮生成（结构/引用校验失败自动重试 2 次）。外层 `generate_script` 再按
     文本体检（W195）补纠偏重试。"""
@@ -1072,7 +1093,7 @@ async def _generate_script_once(
     prompt = build_script_prompt(
         project, idx, prev_summary, outline=outline,
         characters=characters, scenes=scenes, props=props, prev_hook=prev_hook,
-        context=context,
+        context=context, name_ctx=name_ctx,
     )
     max_shots = script_max_shots()
     char_ids, scene_ids, prop_ids = _id_sets(characters, scenes, props)

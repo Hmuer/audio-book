@@ -527,6 +527,8 @@ class Settings(BaseSettings):
     # AI 漫剧（drama）—— 见 docs/ai-manga-ps.md §5.5
     # =====================================================================
     DRAMA_ENABLED: bool = True  # 总开关（关闭后生成类接口 404、队列不启动）
+    # W399：起名阶段开关。false = 只关闭「自动生成推荐名」，不关闭残留占位符拦截。
+    NAMING_ENABLED: bool = True
     DRAMA_QUEUE_CONCURRENCY: int = 1  # 漫剧车道并发（同一项目内串行）
     DRAMA_SHOT_SECONDS: int = 5  # 默认单镜时长（秒），用于推导镜数
     DRAMA_SHOT_MODE: str = "scene"  # 分镜粒度：scene=一场一镜（默认）/ shot=逐镜（旧行为）
