@@ -1156,6 +1156,12 @@ export const api = {
       `/api/novel/jobs/${encodeURIComponent(jobId)}/names/skip`,
       { method: 'POST', body: JSON.stringify({ skipped }) },
     ),
+  // W413 一键重抽（两段式）：默认 {confirm:false} 只预览；显式 confirm:true 才写库
+  novelNameReroll: (jobId: string, confirm = false) =>
+    _fetch<Record<string, any>>(
+      `/api/novel/jobs/${encodeURIComponent(jobId)}/names/reroll`,
+      { method: 'POST', body: JSON.stringify({ confirm: confirm === true }) },
+    ),
   novelToAudiobook: (id: string, triggerBuild = false) =>
     _fetch<any>(`/api/novel/jobs/${id}/to-audiobook?trigger_build=${triggerBuild}`, { method: 'POST' }),
   novelCancel: (id: string) =>

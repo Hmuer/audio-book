@@ -1,6 +1,6 @@
 'use client';
 
-import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { api, errToLog, downloadAuthed } from '@/lib/api';
 import { relativeTime } from '@/lib/time';
@@ -8,9 +8,14 @@ import CreateNovelDialog from '@/components/CreateNovelDialog';
 import NovelNamesTab from '@/components/NovelNamesTab';
 import NovelNameText, { NovelJobNameText } from '@/components/NovelNameText';
 import { useNovelNames } from '@/lib/useNovelNames';
-import { novelNamesDone } from '@/lib/novelNames';
+import {
+  novelNamesDone, novelNamesAction, novelStageButtonLabel, normalizeNovelReroll,
+  novelNameErrorText, novelRerollNoChangeReason, novelRerollNotice, novelRerollChangesDiffer,
+  novelRerollConfirmedOk, novelRerollLockedText, novelRerollUnsupportedText, novelRerollFailedText,
+  novelRerollImpactMessage, NOVEL_REROLL_NO_CHANGE_TEXT,
+} from '@/lib/novelNames';
 import { dramaTextHasToken } from '@/lib/dramaNames';
-import type { NovelNamesResp } from '@/lib/novelNames';
+import type { NovelNamesResp, NovelRerollView } from '@/lib/novelNames';
 
 /* ============================================================
    AI 小说创作 · 工作台（对齐平台设计体系）
@@ -126,6 +131,105 @@ function ConfirmDialog({ open, title, desc, confirmText = '确认', danger, onCo
       </div>
     </div>
   );
+}
+
+function rerollWarnStyle(): CSSProperties {
+  return {
+    background: 'rgba(var(--status-warn-bg),0.08)',
+    border: '1px solid rgba(var(--status-warn-bg),0.35)',
+    color: 'rgb(var(--status-warn-fg))',
+  };
+}
+
+/**
+ * W414 重新起名确认框（reroll 两段式）：
+ * 列出每个槽位「旧名 → 新名」、受影响章/大纲、锁定未动与失败槽位；
+ * 只有点「确定重抽」才发 {confirm:true}；取消不发。
+ */
+function NovelRerollDialog({ view, skipped, busy, error, labelOf, onConfirm, onCancel }: {
+  view: NovelRerollView;
+  skipped: boolean;
+  busy: boolean;
+  error: string;
+  labelOf: (slot: string) => string;
+  onConfirm: () => void;
+  onCancel: () => void;
+}) {
+  const lockedText = novelRerollLockedText(view, labelOf);
+  const unsupportedText = novelRerollUnsupportedText(view, labelOf);
+  const failedText = novelRerollFailedText(view, labelOf);
+  const content = (
+    <div className="fixed inset-0 z-[95] flex items-center justify-center p-3"
+      style={{ background: 'rgba(0,0,0,0.62)' }}
+      role="dialog" aria-modal="true" aria-label="确认重新起名" data-novel-reroll-confirm>
+      <div className="glass-panel w-full max-w-lg max-h-[86vh] overflow-y-auto p-4 space-y-3 min-w-0" onClick={e => e.stopPropagation()}>
+        <div className="text-[14px] font-semibold text-white">确认重新起名</div>
+        <div className="text-[12px] text-ink-600 leading-6">
+          将重抽 {view.changes.length} 个未锁定槽位；锁定、count&gt;1 与未能生成的槽位保持原名。
+        </div>
+        <div className="rounded-lg space-y-1.5 max-h-[34vh] overflow-y-auto pr-0.5" data-reroll-changes>
+          {view.changes.map(c => (
+            <div key={c.slot} className="rounded-lg px-2.5 py-2 min-w-0"
+              style={{ background: 'rgba(var(--ink-200),0.55)', border: '1px solid rgb(var(--ink-300))' }}
+              data-reroll-change={c.slot}>
+              <div className="flex items-center gap-1.5 flex-wrap min-w-0">
+                <span className="text-[12px] text-white font-medium break-words">{c.label || c.slot}</span>
+                <span className="chip-soft chip !py-0 text-[10px]">{c.slot}</span>
+                {c.role_label && <span className="chip-soft chip !py-0 text-[10px]">{c.role_label}</span>}
+                {c.degraded && (
+                  <span className="chip !py-0 text-[10px]" style={rerollWarnStyle()}>
+                    已降级{c.dropped_filters.length ? `：放弃 ${c.dropped_filters.join('/')}` : ''}
+                  </span>
+                )}
+              </div>
+              <div className="flex items-baseline gap-1.5 flex-wrap mt-1 text-[12px] min-w-0">
+                <span className="text-ink-500 break-all" data-reroll-old={c.old_name}>{c.old_name || '待命名'}</span>
+                <span className="text-ink-500">→</span>
+                <span className="text-white font-medium break-all" data-reroll-new={c.new_name}>{c.new_name}</span>
+              </div>
+            </div>
+          ))}
+        </div>
+        <div className="rounded-lg px-3 py-2 text-[12px] leading-6" style={rerollWarnStyle()} data-reroll-impact>
+          {novelRerollImpactMessage(view)}
+        </div>
+        {view.chapterIdxs.length > 0 && (
+          <div className="text-[11px] text-ink-500 leading-5 break-words" data-affected-chapters>
+            受影响章节：{view.chapterIdxs.map(i => `第 ${i} 章`).join('、')}
+          </div>
+        )}
+        {view.outlinePaths.length > 0 && (
+          <div className="text-[11px] text-ink-500 leading-5 break-words max-h-[120px] overflow-y-auto" data-affected-outline>
+            受影响大纲：{view.outlinePaths.slice(0, 20).join('、')}
+            {view.outlinePaths.length > 20 ? ` 等 ${view.outlinePaths.length} 条` : ''}
+          </div>
+        )}
+        {lockedText && <div className="text-[11px] text-ink-500 leading-5 break-words" data-reroll-locked>{lockedText}</div>}
+        {unsupportedText && <div className="text-[11px] text-ink-500 leading-5 break-words" data-reroll-unsupported>{unsupportedText}</div>}
+        {failedText && (
+          <div className="rounded-lg px-2.5 py-2 text-[11px] leading-5 break-words" style={rerollWarnStyle()} data-reroll-failed>
+            {failedText}
+          </div>
+        )}
+        {skipped && (
+          <div className="text-[11px] text-ink-500 leading-5" data-reroll-skipped-hint>
+            当前已跳过着名：确认后会恢复使用新名字（取消跳过状态）。
+          </div>
+        )}
+        {error && (
+          <div className="text-[11px] break-words" style={{ color: 'rgb(var(--status-error-fg))' }} data-reroll-error>{error}</div>
+        )}
+        <div className="flex items-center gap-2 justify-end flex-wrap">
+          <button type="button" className="btn-ghost !py-1 !px-2.5 text-[11.5px]" disabled={busy}
+            data-reroll-cancel onClick={onCancel}>取消</button>
+          <button type="button" className="btn-primary !py-1 !px-3 text-[11.5px]" disabled={busy}
+            data-reroll-confirm-button onClick={() => { void onConfirm(); }}>{busy ? '提交中…' : '确定重抽'}</button>
+        </div>
+      </div>
+    </div>
+  );
+  if (typeof document === 'undefined') return null;
+  return createPortal(content, document.body);
 }
 
 function HelpTip({ title, align = 'left', width = 380, children }: {
@@ -528,6 +632,11 @@ function NovelStudio({ jobId }: { jobId: string }) {
   const [log, setLog] = useState<{ t: string; msg: string }[]>([]);
   const prevRef = useRef<any>(null);
   const [dlg, setDlg] = useState<{ open: boolean; title: string; desc?: string; danger?: boolean; confirmText?: string; onConfirm: () => void }>({ open: false, title: '', onConfirm: () => {} });
+  // W414 重新起名（reroll）两段式：预览结果 → 确认框 → 确认请求
+  const [reroll, setReroll] = useState<NovelRerollView | null>(null);
+  const [rerollSkipped, setRerollSkipped] = useState(false);
+  const [rerollBusy, setRerollBusy] = useState(false);
+  const [rerollError, setRerollError] = useState('');
 
   const [bible, setBible] = useState(''); const [chars, setChars] = useState(''); const [outline, setOutline] = useState('');
   const dirty = useRef({ bible: false, chars: false, outline: false });
@@ -706,25 +815,118 @@ function NovelStudio({ jobId }: { jobId: string }) {
         target_chapters: st.target_chapters, final_count: st.final_count, progress: job.progress, running: st.running });
   const dirtyChapter = content !== loadedContent;
   const namedCount = (namesState.data?.slots || []).filter((s: any) => String(s.name ?? '').trim()).length;
-  const namesRunLabel = namedCount > 0 ? '重新起名' : '生成推荐名';
+  const namesRunLabel = novelStageButtonLabel(namesState.data);
+  const namesAction = novelNamesAction(namesState.data);
+  const rerollSlotLabel = (slot: string) => {
+    const s = (namesState.data?.slots || []).find(x => x.slot === slot);
+    return s?.label || slot;
+  };
   const namesRefreshKey = [
     st.current_stage || '', st.running ? 'r' : '', st.queued || 0,
     job.names_version ?? 0, job.names_skipped ? 1 : 0, job.has_name_slots === false ? 0 : 1,
     st.steps?.concept ? 1 : 0, st.steps?.bible ? 1 : 0, st.steps?.characters ? 1 : 0,
     st.steps?.outline ? 1 : 0, namesState.data?.names_version ?? 0,
   ].join('|');
-  /** 运行后端现有 names 阶段（POST /stage/names）；按钮文案按是否已有定名切换 */
+  /** 预览重抽：只发 {confirm:false}，有 changes 才弹确认框；无变化/关闭给提示 */
+  const startReroll = async () => {
+    if (rerollBusy) return;
+    setRerollBusy(true);
+    setRerollError('');
+    try {
+      const resp = await api.novelNameReroll(jobId, false);
+      const view = normalizeNovelReroll(resp);
+      const reason = novelRerollNoChangeReason(view);
+      if (reason) {
+        const extra = [novelRerollLockedText(view, rerollSlotLabel), novelRerollUnsupportedText(view, rerollSlotLabel)]
+          .filter(Boolean).join('；');
+        push('info', reason === NOVEL_REROLL_NO_CHANGE_TEXT ? '没有可重抽的槽位' : '无法重抽',
+          extra ? `${reason}；${extra}` : reason);
+        return;
+      }
+      setRerollSkipped(namesSkipped);
+      setReroll(view);
+    } catch (e) {
+      const msg = novelNameErrorText(e);
+      push('error', '重抽预览失败', msg);
+      void namesState.refresh({ candidates: 5 });
+      void loadDetail();
+    } finally {
+      setRerollBusy(false);
+    }
+  };
+
+  /** 确认重抽：发 {confirm:true} 按同一 seed 复算并落库；按确认结果刷新 names/台账/占位符与页面 */
+  const confirmReroll = async () => {
+    if (!reroll || rerollBusy) return;
+    setRerollBusy(true);
+    setRerollError('');
+    const preview = reroll;
+    try {
+      const resp = await api.novelNameReroll(jobId, true);
+      if (!novelRerollConfirmedOk(resp)) {
+        setRerollError('后端未确认重抽生效，请稍后重试');
+        return;
+      }
+      const view = normalizeNovelReroll(resp);
+      const reason = novelRerollNoChangeReason(view);
+      if (reason) {
+        setReroll(null);
+        push('info', reason === NOVEL_REROLL_NO_CHANGE_TEXT ? '没有可重抽的槽位' : '无法重抽', reason);
+      } else {
+        const differed = novelRerollChangesDiffer(preview.changes, view.changes);
+        setReroll(null);
+        push('success', '重新起名已生效', novelRerollNotice(view, differed));
+      }
+      await namesState.refresh({ candidates: 5 });
+      void loadDetail();
+      void loadPayload();
+    } catch (e) {
+      const msg = novelNameErrorText(e);
+      setRerollError(msg);
+      push('error', '重新起名失败', msg);
+      void namesState.refresh({ candidates: 5 });
+      void loadDetail();
+    } finally {
+      setRerollBusy(false);
+    }
+  };
+
+  /**
+   * 起名阶段按钮（阶段条与起名面板共用）：
+   * - 没生成过 / 仍有未命名槽位 → 补齐推荐名（POST /stage/names，只补缺失）；
+   * - 全部已定名（或已跳过着名）→ reroll 两段式（POST /names/reroll，先预览再确认）。
+   */
   const runNamesStage = () => {
-    if (namesSkipped) {
-      push('info', '已跳过着名', '先取消跳过，再重新运行起名阶段');
+    if (!namesState.data) {
+      push('info', '起名状态尚未加载', '请稍后重试');
+      return;
+    }
+    if (!namesState.data.has_slots) {
+      push('info', '该任务未带起名槽位', '沿用原有流程');
+      return;
+    }
+    if (!namesState.data.naming_enabled) {
+      push('info', '起名生成已关闭', '无法补齐或重抽推荐名');
+      return;
+    }
+    if (namesAction === 'none') {
+      push('info', '没有可操作的槽位', '请先刷新起名状态');
       return;
     }
     const label = namesRunLabel;
+    if (namesAction === 'reroll') {
+      void startReroll();
+      return;
+    }
+    if (namesSkipped) {
+      push('info', '已跳过着名', '先取消跳过，再补齐推荐名');
+      return;
+    }
     setDlg({
       open: true,
       title: `${label}？`,
       desc: namedCount > 0
-        ? '会重跑起名阶段并影响下游（设定/大纲/正文）；已写正文不会自动替换。已锁定或手选的槽位不会覆盖，只补齐缺失槽位。'
+        ? '会运行起名阶段补齐缺失槽位的推荐名，并影响后续设定/大纲/正文；已写正文不会自动替换。已锁定或手选的槽位不会覆盖。'
         : '会运行起名阶段为未选槽位生成推荐名，并影响后续设定/大纲/正文；已写正文不会自动替换。',
       confirmText: label,
       onConfirm: async () => {
@@ -740,6 +942,17 @@ function NovelStudio({ jobId }: { jobId: string }) {
       {view}
       <ConfirmDialog open={dlg.open} title={dlg.title} desc={dlg.desc} danger={dlg.danger}
         confirmText={dlg.confirmText || '确认'} onConfirm={dlg.onConfirm} onCancel={() => setDlg(d => ({ ...d, open: false }))} />
+      {reroll && (
+        <NovelRerollDialog
+          view={reroll}
+          skipped={rerollSkipped}
+          busy={rerollBusy}
+          error={rerollError}
+          labelOf={rerollSlotLabel}
+          onConfirm={() => { void confirmReroll(); }}
+          onCancel={() => { if (!rerollBusy) { setReroll(null); setRerollError(''); } }}
+        />
+      )}
 
       <div className="glass-panel p-5 sm:p-6">
         <div className="flex items-start justify-between gap-4 flex-wrap">
@@ -797,7 +1010,9 @@ function NovelStudio({ jobId }: { jobId: string }) {
                 <button key={s.key} className="btn-ghost !py-1 !px-2 text-[11.5px] whitespace-nowrap shrink-0"
                   data-stage-button={s.key}
                   disabled={busy || !g.ok || noSlots}
-                  title={noSlots ? '旧任务未带起名槽位，沿用原有流程' : (g.ok ? s.desc : g.why)}
+                  title={noSlots ? '旧任务未带起名槽位，沿用原有流程'
+                    : s.key === 'names' ? `${s.desc}；当前按钮：${namesRunLabel}`
+                      : (g.ok ? s.desc : g.why)}
                   onClick={() => { if (s.key === 'names') runNamesStage(); else doAct(s.key); }}>
                   {STAGE_SHORT[s.key] || s.label}
                 </button>

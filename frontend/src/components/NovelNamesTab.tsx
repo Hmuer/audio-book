@@ -8,6 +8,8 @@ import { namingCandidateTags } from '@/lib/naming';
 import { useNovelNames } from '@/lib/useNovelNames';
 import {
   novelAdoptTargets, novelNameErrorText, novelNextBatch,
+  novelNamesAction, novelStageButtonLabel,
+  novelNamedCount, novelUnsupportedSlots,
   novelRenameConfirmView, novelRenameNotice, novelSelectConfirmedOk, novelSelectNeedsConfirm,
   novelSlotGenerateDisabled, novelSlotLockActionDisabled, novelSlotSelectDisabled,
   novelUnresolvedSlots, type NovelNameSlot, type NovelRenameConfirmView,
@@ -175,9 +177,11 @@ export default function NovelNamesTab({
   }, [slots]);
 
   const unresolved = novelUnresolvedSlots(data);
+  const unsupported = novelUnsupportedSlots(data);
   const adoptTargets = novelAdoptTargets(data);
-  const namedCount = slots.filter(s => String(s.name ?? '').trim()).length;
-  const stageLabel = namedCount > 0 ? '重新起名' : '生成推荐名';
+  const namedCount = novelNamedCount(data);
+  const stageLabel = novelStageButtonLabel(data);
+  const stageAction = novelNamesAction(data);
 
   const reload = async () => {
     await refresh();
@@ -393,7 +397,7 @@ export default function NovelNamesTab({
             <div className="text-[12.5px] font-semibold text-white">起名</div>
             <div className="text-[11.5px] text-ink-500 mt-1 leading-5">
               为任务里的专名槽位选定名字；未命名的槽位在书名、一句话卖点、角色与大纲中显示为占位标签。
-              改名不会自动替换已写正文。
+              改名不会自动替换已写正文；「重新起名」会先预览所有未锁定槽位的新名，确认后才生效（锁定槽位不动）。
             </div>
           </div>
           <div className="flex items-center gap-1.5 shrink-0 flex-wrap">
@@ -403,8 +407,12 @@ export default function NovelNamesTab({
             {onRunStage && (
               <button type="button" className="btn-ghost !py-1 !px-2.5 text-[11.5px]"
                 data-run-names-stage
-                disabled={stageBusy || skipBusy || adoptBusy || skipped}
-                title={skipped ? '已跳过着名：先取消跳过' : (stageBusy ? '任务正在运行中' : '运行起名阶段（后端现有接口）')}
+                disabled={stageBusy || skipBusy || adoptBusy || stageAction === 'none'}
+                title={stageAction === 'none'
+                  ? (!data.naming_enabled ? '起名生成已关闭' : '该任务没有可补齐或可重抽的槽位')
+                  : skipped ? '已跳过着名：重新起名会恢复使用新名字'
+                    : stageAction === 'reroll' ? '重新抽取未锁定槽位：先预览旧名→新名，确认后才生效'
+                      : stageBusy ? '任务正在运行中' : '补齐缺失槽位的推荐名（后端现有起名阶段接口）'}
                 onClick={onRunStage}>
                 {stageRunning && currentStage === 'names' ? '起名阶段运行中…' : stageLabel}
               </button>
@@ -463,6 +471,13 @@ export default function NovelNamesTab({
               onClick={() => { void doSkip(true); }}>{skipBusy ? '处理中…' : '跳过起名'}</button>
           )}
         </div>
+        {unsupported.length > 0 && (
+          <div className="text-[11px] leading-5" data-novel-names-unsupported>
+            <span className="chip !py-0.5" style={warnStyle()}>
+              不支持多名字槽位（count&gt;1）：{unsupported.length} 个，已跳过
+            </span>
+          </div>
+        )}
       </div>
 
       {slots.length === 0 ? (

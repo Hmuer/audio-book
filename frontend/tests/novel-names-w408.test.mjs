@@ -73,21 +73,46 @@ function normalizeNovelNamesResp(raw) {
     job_placeholders: Array.isArray(r.job_placeholders) ? r.job_placeholders : [],
   };
 }
+// W417：count>1（count_supported=false）槽位不算未命名；unsupported 单列
+function novelUnsupportedSlots(resp) {
+  if (!resp) return [];
+  const seen = new Set();
+  const out = [];
+  const push = (v) => {
+    const s = String(v ?? '').trim();
+    if (s && !seen.has(s)) { seen.add(s); out.push(s); }
+  };
+  for (const s of resp.unsupported_slots || []) push(s);
+  for (const s of resp.slots || []) if (s.count_supported === false) push(s.slot);
+  return out;
+}
 function novelUnresolvedSlots(resp) {
   if (!resp) return [];
-  const f = (resp.unresolved_slots || []).filter(Boolean);
-  if (f.length) return f;
-  return (resp.slots || []).filter(s => !String(s.name ?? '').trim()).map(s => s.slot);
+  const unsupported = new Set(novelUnsupportedSlots(resp));
+  const bySlot = new Map((resp.slots || []).map(s => [s.slot, s]));
+  const fromField = (resp.unresolved_slots || [])
+    .map(x => String(x ?? '').trim())
+    .filter(s => s && !unsupported.has(s) && bySlot.get(s)?.count_supported !== false);
+  if (fromField.length) return Array.from(new Set(fromField));
+  return (resp.slots || [])
+    .filter(s => s.count_supported !== false && !unsupported.has(s.slot) && !String(s.name ?? '').trim())
+    .map(s => s.slot);
+}
+function novelNameableSlots(resp) {
+  return (resp?.slots || []).filter(s => s.count_supported !== false);
+}
+function novelActionableUnresolved(resp) {
+  return novelNameableSlots(resp).filter(s => !String(s.name ?? '').trim());
 }
 function novelNamedCount(resp) {
-  return (resp?.slots || []).filter(s => String(s.name ?? '').trim()).length;
+  return novelNameableSlots(resp).filter(s => String(s.name ?? '').trim()).length;
 }
 function novelNamesDone(resp) {
   if (!resp) return false;
   if (!resp.has_slots) return true;
   if (resp.skipped || resp.names_skipped) return true;
-  if (!resp.slots.length) return true;
-  return novelUnresolvedSlots(resp).length === 0;
+  if (!novelNameableSlots(resp).length) return true;
+  return novelActionableUnresolved(resp).length === 0;
 }
 function novelSlotGenerateDisabled(resp, slot) {
   if (!resp || !slot) return true;
@@ -125,7 +150,23 @@ function novelAdoptTargets(resp) {
   return out;
 }
 function novelStageButtonLabel(resp) {
-  return novelNamedCount(resp) > 0 ? '重新起名' : '生成推荐名';
+  const nameable = (resp?.slots || []).filter(s => s.count_supported !== false);
+  const named = nameable.filter(s => String(s.name ?? '').trim()).length;
+  const unresolved = nameable.filter(s => !String(s.name ?? '').trim()).length;
+  if (named === 0) return '生成推荐名';
+  if (resp?.skipped || resp?.names_skipped) return '重新起名';
+  if (unresolved > 0) return '补齐推荐名';
+  return '重新起名';
+}
+function novelNamesAction(resp) {
+  if (!resp || !resp.has_slots || !resp.naming_enabled) return 'none';
+  const nameable = (resp?.slots || []).filter(s => s.count_supported !== false);
+  if (!nameable.length) return 'none';
+  if (resp.skipped || resp.names_skipped) return 'reroll';
+  const named = nameable.filter(s => String(s.name ?? '').trim()).length;
+  if (named === 0) return 'fill';
+  if (nameable.filter(s => !String(s.name ?? '').trim()).length > 0) return 'fill';
+  return 'reroll';
 }
 const NOVEL_NAME_ERROR_HINT = {
   NAME_CONFLICT: '本书已有同名角色或同名槽位，请换一个名字',
@@ -299,19 +340,34 @@ test('W408-1 小说阶段顺序注册 names（concept → names → bible → �
   ok(page.includes("names: steps.names !== undefined ? !!steps.names"));
 });
 
-test('W408-2 起名阶段按钮文案按真实状态：无定名「生成推荐名」/已定名「重新起名」，确认提示不自动替换正文', () => {
+test('W408-2 起名阶段按钮文案按真实状态：无定名「生成推荐名」/部分定名「补齐推荐名」/全部定名「重新起名」', () => {
   const RES_NO_NAMES = { ...RES, slots: RES.slots.map(s => ({ ...s, name: null })) };
+  const RES_PARTIAL = normalizeNovelNamesResp({
+    ...RES,
+    slots: [{ ...SLOTS[0], name: '沈砚舟' }, { ...SLOTS[1], name: null }],
+    unresolved_slots: ['SECT1'],
+  });
   strictEqual(novelStageButtonLabel(RES_NO_NAMES), '生成推荐名');
+  strictEqual(novelStageButtonLabel(RES_PARTIAL), '补齐推荐名');
   strictEqual(novelStageButtonLabel(RES_NAMED), '重新起名');
+  strictEqual(novelNamesAction(RES_NO_NAMES), 'fill');
+  strictEqual(novelNamesAction(RES_PARTIAL), 'fill');
+  strictEqual(novelNamesAction(RES_NAMED), 'reroll');
+  strictEqual(novelNamesAction({ ...RES_NAMED, skipped: true }), 'reroll');
   const tab = read(NAMES_TAB);
-  ok(tab.includes("const stageLabel = namedCount > 0 ? '重新起名' : '生成推荐名';"));
+  ok(tab.includes('const stageLabel = novelStageButtonLabel(data);'));
+  ok(tab.includes('const stageAction = novelNamesAction(data);'));
   ok(tab.includes('data-run-names-stage'));
-  ok(tab.includes("title={skipped ? '已跳过着名：先取消跳过'"));
+  ok(tab.includes("disabled={stageBusy || skipBusy || adoptBusy || stageAction === 'none'}"));
+  ok(tab.includes("skipped ? '已跳过着名：重新起名会恢复使用新名字'"));
   const page = read(NOVEL_PAGE);
-  ok(page.includes("const namesRunLabel = namedCount > 0 ? '重新起名' : '生成推荐名';"));
-  ok(page.includes('会重跑起名阶段并影响下游（设定/大纲/正文）；已写正文不会自动替换。已锁定或手选的槽位不会覆盖，只补齐缺失槽位。'));
+  ok(page.includes('const namesRunLabel = novelStageButtonLabel(namesState.data);'));
+  ok(page.includes('const namesAction = novelNamesAction(namesState.data);'));
+  ok(page.includes('会运行起名阶段补齐缺失槽位的推荐名，并影响后续设定/大纲/正文；已写正文不会自动替换。已锁定或手选的槽位不会覆盖。'));
   ok(page.includes('会运行起名阶段为未选槽位生成推荐名，并影响后续设定/大纲/正文；已写正文不会自动替换。'));
   ok(page.includes('confirmText: label,'));
+  ok(page.includes("if (namesAction === 'reroll') {"));
+  ok(page.includes('void startReroll();'));
   // 阶段按钮旧任务无槽位禁用
   ok(page.includes("const noSlots = s.key === 'names' && st.job?.has_name_slots === false;"));
   ok(page.includes("noSlots ? '旧任务未带起名槽位，沿用原有流程'"));
