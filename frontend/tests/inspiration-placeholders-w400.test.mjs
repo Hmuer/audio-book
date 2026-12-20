@@ -719,7 +719,7 @@ test('W400-11：列表、面包屑、浏览器标题继续用工作标题（不�
   ok(!/InspirationRichText|@\/lib\/placeholder|name_slots|data-name-chip/.test(appSrc), '路由/面包屑不渲染占位符');
   ok(/R\.name === 'inspiration-detail' && '灵感 · 灵感详情'/.test(appSrc), '面包屑仍是静态「灵感 · 灵感详情」');
   ok(!/document\.title/.test(appSrc), '浏览器标题不写占位符内容');
-  // 详情页的编辑弹窗保持原始文本（不在本单范围，报告已说明）
+  // 详情页的编辑弹窗仍以原始文本回显（W427 只追加占位符提示/校验/二次确认，不改回显来源）
   const detailSrc = read(DETAIL);
   ok(/const \[title, setTitle\] = useState\(String\(item\.title \|\| ''\)\);/.test(detailSrc));
 });

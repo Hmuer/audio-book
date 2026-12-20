@@ -541,3 +541,203 @@ export function unresolvedSlotsInItem(item: any, ledgerMap?: LedgerMap | null): 
   const names = resolvedNamesFromLedger(ledgerMap);
   return inspirationPlaceholderSlots(item).filter(slot => !names[slot]);
 }
+
+/* ---------------------- W427：编辑弹窗占位符保护 ---------------------- */
+
+const ANY_BRACE_SOURCE = '\\{\\{[^{}\\n]*\\}\\}';
+
+/**
+ * 与后端 `placeholders.find_bad_placeholders` 同口径：
+ * 返回不合法的 `{{...}}` 原样片段；若去掉所有 `{{...}}` 后仍残留孤立的 `{{` / `}}`，
+ * 追加 `'halves:{{/}}'` 标记（表示花括号不成对）。
+ */
+export function findBadPlaceholders(text: unknown): string[] {
+  const raw = String(text ?? '');
+  if (!raw) return [];
+  const goodSpans: Array<[number, number]> = [];
+  const goodRe = new RegExp(PLACEHOLDER_SOURCE, 'g');
+  let gm: RegExpExecArray | null;
+  while ((gm = goodRe.exec(raw)) !== null) goodSpans.push([gm.index, gm.index + gm[0].length]);
+  const bad: string[] = [];
+  const anyRe = new RegExp(ANY_BRACE_SOURCE, 'g');
+  let am: RegExpExecArray | null;
+  while ((am = anyRe.exec(raw)) !== null) {
+    const start = am.index;
+    const end = start + am[0].length;
+    if (goodSpans.some(([s, e]) => s <= start && end <= e)) continue;
+    bad.push(am[0]);
+  }
+  const stripped = raw.replace(new RegExp(ANY_BRACE_SOURCE, 'g'), '');
+  if (stripped.includes('{{') || stripped.includes('}}')) bad.push('halves:{{/}}');
+  return bad;
+}
+
+export interface PlaceholderFieldScanOptions {
+  /** 槽位清单（name_slots 的 slot）；null/undefined 表示不检查「未声明」 */
+  declaredSlots?: Iterable<string> | null;
+  /** 工作标题：W398 约定零占位符（后端 validate_payload(check_title=True) 同口径） */
+  forbidPlaceholders?: boolean;
+}
+
+/**
+ * W427 保存前字段级语法校验（前端兜底，镜像后端 W402）：
+ * - `{{`/`}}` 不成对、`{{...}}` 无法解析为合法 `{{KINDn}}`；
+ * - 合法占位符但未在 name_slots 声明（declaredSlots 非 null 时）；
+ * - 工作标题不得含占位符。
+ * 返回中文错误消息数组（为空即通过）。
+ */
+export function scanPlaceholderField(text: unknown, opts: PlaceholderFieldScanOptions = {}): string[] {
+  const raw = String(text ?? '');
+  if (!raw) return [];
+  const out: string[] = [];
+  const add = (msg: string) => { if (!out.includes(msg)) out.push(msg); };
+  for (const bad of findBadPlaceholders(raw)) {
+    if (bad === 'halves:{{/}}') {
+      add('花括号不成对：存在多余的 {{ 或 }}，占位符须完整写成 {{KINDn}}（如 {{P1}}）');
+    } else {
+      add(`占位符「${bad}」无法解析：应为 {{KINDn}}（如 {{P1}}、{{SECT1}}），KIND 须为大写、序号 1–99；不需要请直接删除`);
+    }
+  }
+  const tokens = findPlaceholderSlots(raw);
+  if (opts.declaredSlots != null) {
+    const declared = new Set<string>();
+    for (const s of opts.declaredSlots) declared.add(String(s));
+    for (const slot of tokens) {
+      if (!declared.has(slot)) add(`占位符 {{${slot}}} 未在槽位清单中声明，请从文本中删除或恢复原有占位符`);
+    }
+  }
+  if (opts.forbidPlaceholders && tokens.length) {
+    add(`工作标题不能包含占位符（${tokens.map(t => `{{${t}}}`).join('、')}），请删除或移到正文`);
+  }
+  return out;
+}
+
+export interface NestedTextValue {
+  label: string;
+  value: string;
+}
+
+/** 递归展开 JSON 里的字符串值（跳过 name_slots 键，与后端 iter_text_values 同口径） */
+export function collectNestedTextValues(
+  value: unknown,
+  prefix = '',
+  out: NestedTextValue[] = [],
+): NestedTextValue[] {
+  if (value == null) return out;
+  if (typeof value === 'string') {
+    out.push({ label: prefix, value });
+    return out;
+  }
+  if (Array.isArray(value)) {
+    value.forEach((v, i) => collectNestedTextValues(v, `${prefix}[${i}]`, out));
+    return out;
+  }
+  if (typeof value === 'object') {
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      if (k === 'name_slots') continue;
+      collectNestedTextValues(v, prefix ? `${prefix}.${k}` : k, out);
+    }
+  }
+  return out;
+}
+
+/** 弹窗内的槽位可读标签：已定名→「已定名：张三」；否则复用 slotPendingLabel（待命名·主角（女·古风）） */
+export function slotEditLabel(spec: NameSlotSpec | null | undefined, ledgerMap?: LedgerMap | null): string {
+  const slot = String(spec?.slot ?? '').trim();
+  const name = slot ? String(resolvedNamesFromLedger(ledgerMap)[slot] ?? '').trim() : '';
+  return name ? `已定名：${name}` : slotPendingLabel(spec);
+}
+
+export interface PlaceholderGuideItem {
+  slot: string;
+  token: string;
+  spec: NameSlotSpec;
+  label: string;
+  resolvedName: string | null;
+  fields: string[];
+  tooltip: string;
+}
+
+export interface GuideFieldInput {
+  label: string;
+  value: unknown;
+}
+
+/**
+ * 收集当前编辑内容里出现的合法占位符（跨字段），按首次出现顺序去重：
+ * 每项带 token、可读标签（台账已定名优先，否则 slotPendingLabel）与出现字段。
+ */
+export function collectPlaceholderGuide(
+  fields: GuideFieldInput[],
+  slots?: NameSlotSpec[] | null,
+  ledgerMap?: LedgerMap | null,
+): PlaceholderGuideItem[] {
+  const map = nameSlotMap(slots);
+  const names = resolvedNamesFromLedger(ledgerMap);
+  const order: string[] = [];
+  const fieldsBySlot = new Map<string, string[]>();
+  for (const f of fields) {
+    for (const t of collectNestedTextValues(f.value)) {
+      for (const slot of findPlaceholderSlots(t.value)) {
+        if (!fieldsBySlot.has(slot)) {
+          fieldsBySlot.set(slot, []);
+          order.push(slot);
+        }
+        const label = t.label ? `${f.label}·${t.label}` : f.label;
+        const arr = fieldsBySlot.get(slot)!;
+        if (!arr.includes(label)) arr.push(label);
+      }
+    }
+  }
+  return order.map(slot => {
+    const spec: NameSlotSpec = map.get(slot) || { slot, kind: slot.replace(/[0-9]+$/, '') };
+    const name = String(names[slot] ?? '').trim();
+    return {
+      slot,
+      token: `{{${slot}}}`,
+      spec,
+      label: slotEditLabel(spec, ledgerMap),
+      resolvedName: name || null,
+      fields: fieldsBySlot.get(slot) || [],
+      tooltip: slotRequirementText(spec),
+    };
+  });
+}
+
+/** 把一组 slot 转成 token + 可读标签（用于删除占位符的确认提示） */
+export function describePlaceholderSlots(
+  slotNames: Iterable<string>,
+  slots?: NameSlotSpec[] | null,
+  ledgerMap?: LedgerMap | null,
+): Array<{ slot: string; token: string; label: string }> {
+  const map = nameSlotMap(slots);
+  const out: Array<{ slot: string; token: string; label: string }> = [];
+  const seen = new Set<string>();
+  for (const raw of slotNames) {
+    const slot = String(raw ?? '').trim();
+    if (!slot || seen.has(slot)) continue;
+    seen.add(slot);
+    const spec: NameSlotSpec = map.get(slot) || { slot, kind: slot.replace(/[0-9]+$/, '') };
+    out.push({ slot, token: `{{${slot}}}`, label: slotEditLabel(spec, ledgerMap) });
+  }
+  return out;
+}
+
+/**
+ * 删除占位符检测（W427）：
+ * - 旧条目 name_slots=null → 恒空（不追溯旧文本）；
+ * - 原本被正文引用且在 name_slots 声明的 slot，若当前提交文本里已不再引用 → 返回（按原顺序）。
+ * 未提到内容的槽位原本就会被后端自动裁掉，不在这里算「删除」。
+ */
+export function removedPlaceholderSlots(
+  originalItem: any,
+  currentReferenced: Iterable<string>,
+): string[] {
+  const slots = normalizeNameSlots(originalItem?.name_slots);
+  if (slots == null) return [];
+  const declared = new Set(slots.map(s => s.slot));
+  const before = inspirationPlaceholderSlots(originalItem).filter(s => declared.has(s));
+  const now = new Set<string>();
+  for (const s of currentReferenced) now.add(String(s));
+  return before.filter(s => !now.has(s));
+}

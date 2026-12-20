@@ -6,7 +6,9 @@ import { api, errToLog, InspirationCreateValidationError } from '@/lib/api';
 import { formatDateTime } from '@/lib/time';
 import { copyToClipboard } from '@/lib/naming';
 import {
-  buildInspirationCopyText, mergeLedgerEntries, normalizeNameSlots, prefillSafeText,
+  buildInspirationCopyText, collectNestedTextValues, collectPlaceholderGuide,
+  describePlaceholderSlots, inspirationPlaceholderSlots, mergeLedgerEntries,
+  normalizeNameSlots, prefillSafeText, removedPlaceholderSlots, scanPlaceholderField,
   unresolvedSlotsInItem, upsertLedgerEntry,
   type LedgerMap, type NameLedgerEntry, type NameSlotSpec,
 } from '@/lib/placeholder';
@@ -1245,6 +1247,7 @@ export default function InspirationDetailPage({ id }: { id: string }) {
       {editing && (
         <EditInspirationDialog
           item={d}
+          ledgerMap={ledgerMap}
           onClose={() => setEditing(false)}
           push={push}
           onSaved={() => { setEditing(false); load(); notifyInspirationRefreshed(); }}
@@ -1338,8 +1341,25 @@ export default function InspirationDetailPage({ id }: { id: string }) {
 }
 
 /* ============================ 编辑弹窗（§5.2 编辑） ============================ */
-function EditInspirationDialog({ item, onClose, push, onSaved }: {
+function EditFieldError({ field, message }: { field: string; message?: string }) {
+  if (!message) return null;
+  return (
+    <div className="mt-1.5 text-[11px] leading-snug" role="alert" data-field-error={field}
+      style={{ color: 'rgb(var(--status-error-fg))' }}>{message}</div>
+  );
+}
+
+function tryJsonObject(text: string): Record<string, any> | null {
+  if (!text.trim()) return {};
+  try {
+    const p = JSON.parse(text);
+    return p && typeof p === 'object' && !Array.isArray(p) ? p : null;
+  } catch { return null; }
+}
+
+function EditInspirationDialog({ item, ledgerMap, onClose, push, onSaved }: {
   item: Record<string, any>;
+  ledgerMap: LedgerMap;
   onClose: () => void;
   push: (t: Toast['type'], title: string, desc?: string) => void;
   onSaved: () => void;
@@ -1370,9 +1390,53 @@ function EditInspirationDialog({ item, onClose, push, onSaved }: {
   const [novelJson, setNovelJson] = useState(() => JSON.stringify(novelPayload, null, 2));
   const [dramaJson, setDramaJson] = useState(() => JSON.stringify(dramaPayload, null, 2));
   const [error, setError] = useState('');
+  const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
+  const [removalPending, setRemovalPending] = useState<null | { slots: string[] }>(null);
   const [busy, setBusy] = useState(false);
 
   const minorOptions = subsOf(genreMajor);
+  const slots = useMemo(() => normalizeNameSlots(item.name_slots), [item.name_slots]);
+  const slotsEnabled = slots !== null;
+  const declaredSlots = useMemo(() => (slots ?? []).map(s => s.slot), [slots]);
+
+  // W427：当前编辑内容里出现的占位符 → token + 可读标签 + 出现字段（含 payload 嵌套文本）
+  const placeholderGuide = useMemo(() => {
+    if (!slotsEnabled || !slots || !slots.length) return [];
+    return collectPlaceholderGuide([
+      { label: '工作标题', value: title },
+      { label: '一句话卖点', value: logline },
+      { label: '主题', value: theme },
+      { label: '核心钩子', value: hook },
+      { label: '主角设定·身份', value: protagFields.identity ?? '' },
+      { label: '主角设定·欲望', value: protagFields.desire ?? '' },
+      { label: '主角设定·阻碍', value: protagFields.obstacle ?? '' },
+      { label: '主角设定·金手指', value: protagFields.golden_finger ?? '' },
+      { label: '节奏', value: rhythm },
+      { label: '平台建议', value: platformAdvice },
+      { label: '变现建议', value: monetizationAdvice },
+      { label: '小说 payload', value: tryJsonObject(novelJson) ?? novelJson },
+      { label: '漫剧 payload', value: tryJsonObject(dramaJson) ?? dramaJson },
+    ], slots, ledgerMap);
+  }, [slotsEnabled, slots, ledgerMap, title, logline, theme, hook, protagFields, rhythm,
+    platformAdvice, monetizationAdvice, novelJson, dramaJson]);
+
+  const pendingRemovalItems = useMemo(
+    () => (removalPending ? describePlaceholderSlots(removalPending.slots, slots, ledgerMap) : []),
+    [removalPending, slots, ledgerMap],
+  );
+
+  // 任何字段改动都作废上一次删除确认，避免确认内容与当前文本不一致
+  useEffect(() => {
+    setRemovalPending(prev => (prev ? null : prev));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [title, logline, theme, hook, protagFields, rhythm, platformAdvice, monetizationAdvice, novelJson, dramaJson]);
+
+  const clearFieldError = (key: string) => setFieldErrors(prev => {
+    if (!(key in prev)) return prev;
+    const next = { ...prev };
+    delete next[key];
+    return next;
+  });
 
   useEffect(() => {
     if (!minorOptions.includes(genreMinor)) setGenreMinor(minorOptions[0]);
@@ -1388,6 +1452,7 @@ function EditInspirationDialog({ item, onClose, push, onSaved }: {
 
   const save = async () => {
     setError('');
+    setFieldErrors({});
     if (!title.trim()) { setError('请填写工作标题。'); return; }
     if (!logline.trim()) { setError('请填写一句话卖点。'); return; }
     let novelObj: any, dramaObj: any;
@@ -1401,6 +1466,65 @@ function EditInspirationDialog({ item, onClose, push, onSaved }: {
     // protagonist：保留原对象中可能的附加键
     const protag = { ...protagonist };
     for (const [k] of PROTAGONIST_FIELDS) protag[k] = protagFields[k] ?? '';
+
+    // W427：新条目（name_slots 非 null）保存前做占位符语法/声明校验与删除确认；
+    // 旧条目（name_slots=null）保持原行为（后端 W402 同样跳过旧行）。
+    if (slotsEnabled) {
+      const errs: Record<string, string> = {};
+      const scanInto = (key: string, text: unknown, forbidPlaceholders = false) => {
+        const msgs = scanPlaceholderField(text, { declaredSlots, forbidPlaceholders });
+        if (msgs.length) errs[key] = msgs.join('；');
+      };
+      scanInto('title', title, true);
+      scanInto('logline', logline);
+      scanInto('theme', theme);
+      scanInto('hook', hook);
+      for (const [k] of PROTAGONIST_FIELDS) scanInto(`protagonist.${k}`, protag[k] ?? '');
+      const extraProtag: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(protag)) {
+        if (!PROTAGONIST_FIELDS.some(([pk]) => pk === k)) extraProtag[k] = v;
+      }
+      const extraProtagMsgs: string[] = [];
+      for (const t of collectNestedTextValues(extraProtag)) {
+        const msgs = scanPlaceholderField(t.value, { declaredSlots });
+        if (msgs.length) extraProtagMsgs.push(`${t.label}：${msgs.join('；')}`);
+      }
+      if (extraProtagMsgs.length) errs['protagonist_extra'] = extraProtagMsgs.join('；');
+      scanInto('rhythm', rhythm);
+      scanInto('platform_advice', platformAdvice);
+      scanInto('monetization_advice', monetizationAdvice);
+      const scanPayload = (key: string, rootLabel: string, obj: Record<string, unknown>) => {
+        const msgs: string[] = [];
+        for (const t of collectNestedTextValues(obj)) {
+          const sub = scanPlaceholderField(t.value, { declaredSlots });
+          if (sub.length) msgs.push(`${rootLabel}${t.label ? `「${t.label}」` : ''}：${sub.join('；')}`);
+        }
+        if (msgs.length) errs[key] = msgs.join('；');
+      };
+      scanPayload('novel_payload', '小说 payload', novelObj);
+      scanPayload('drama_payload', '漫剧 payload', dramaObj);
+
+      if (Object.keys(errs).length) {
+        setFieldErrors(errs);
+        setError('占位符格式有误，请按字段下方的提示修正后再保存。');
+        return;
+      }
+
+      const currentView = {
+        title, logline, theme, hook, rhythm,
+        platform_advice: platformAdvice,
+        monetization_advice: monetizationAdvice,
+        protagonist_json: protag,
+        novel_payload: novelObj,
+        drama_payload: dramaObj,
+      };
+      const removed = removedPlaceholderSlots(item, inspirationPlaceholderSlots(currentView));
+      const confirmed = !!removalPending && removalPending.slots.join(',') === removed.join(',');
+      if (removed.length && !confirmed) {
+        setRemovalPending({ slots: removed });
+        return;
+      }
+    }
 
     setBusy(true);
     try {
@@ -1449,14 +1573,48 @@ function EditInspirationDialog({ item, onClose, push, onSaved }: {
 
         {/* 内容 */}
         <div className="flex-1 min-h-0 overflow-y-auto px-5 py-4 space-y-4">
+          {slotsEnabled && slots && slots.length > 0 && (
+            <div className="rounded-lg px-3 py-2 text-[11px] leading-relaxed"
+              style={{ background: 'rgb(var(--ink-50))', border: '1px solid rgb(var(--ink-300))' }}
+              data-edit-placeholder-guide>
+              <div className="text-[12px] font-medium text-white mb-1">占位符保护</div>
+              <div className="text-ink-500 mb-2">
+                本灵感用占位符表示待起名对象，起名后会自动替换为真实名称。请保留双花括号写法（如 <code className="text-ink-800">{'{{P1}}'}</code>），不要改成小写、单个花括号或删掉一半，否则保存会被拦下。
+              </div>
+              {placeholderGuide.length > 0 ? (
+                <ul className="space-y-1">
+                  {placeholderGuide.map(g => (
+                    <li key={g.slot} className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5"
+                      data-edit-placeholder={g.slot} title={g.tooltip}>
+                      <code className="px-1 py-0.5 text-[11px] shrink-0"
+                        style={{ background: 'rgb(var(--ink-200))', borderRadius: 'var(--radius-xs)', color: 'rgb(var(--ink-900))' }}>
+                        {g.token}
+                      </code>
+                      <span style={{ color: 'rgb(var(--ink-800))' }}>{g.label}</span>
+                      {g.fields.length > 0 && (
+                        <span className="text-ink-500 break-words">出现于：{g.fields.join('、')}</span>
+                      )}
+                    </li>
+                  ))}
+                </ul>
+              ) : (
+                <div className="text-ink-500">当前文本中没有占位符。</div>
+              )}
+            </div>
+          )}
+
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
             <div>
               <label className={fieldLabel}>工作标题</label>
-              <input className="input" value={title} onChange={e => setTitle(e.target.value)} maxLength={256} />
+              <input className="input" value={title} onChange={e => { setTitle(e.target.value); clearFieldError('title'); }}
+                maxLength={256} aria-invalid={fieldErrors.title ? true : undefined} />
+              <EditFieldError field="title" message={fieldErrors.title} />
             </div>
             <div>
               <label className={fieldLabel}>一句话卖点（logline）</label>
-              <input className="input" value={logline} onChange={e => setLogline(e.target.value)} maxLength={512} />
+              <input className="input" value={logline} onChange={e => { setLogline(e.target.value); clearFieldError('logline'); }}
+                maxLength={512} aria-invalid={fieldErrors.logline ? true : undefined} />
+              <EditFieldError field="logline" message={fieldErrors.logline} />
             </div>
           </div>
 
@@ -1487,12 +1645,16 @@ function EditInspirationDialog({ item, onClose, push, onSaved }: {
           <div>
             <label className={fieldLabel}>主题（核心情绪价值）</label>
             <textarea className="textarea w-full !min-h-[80px] text-[12.5px]" value={theme} maxLength={2048}
-              onChange={e => setTheme(e.target.value)} />
+              onChange={e => { setTheme(e.target.value); clearFieldError('theme'); }}
+              aria-invalid={fieldErrors.theme ? true : undefined} />
+            <EditFieldError field="theme" message={fieldErrors.theme} />
           </div>
           <div>
             <label className={fieldLabel}>核心钩子（前 3 秒 / 前三章）</label>
             <textarea className="textarea w-full !min-h-[64px] text-[12.5px]" value={hook} maxLength={1024}
-              onChange={e => setHook(e.target.value)} />
+              onChange={e => { setHook(e.target.value); clearFieldError('hook'); }}
+              aria-invalid={fieldErrors.hook ? true : undefined} />
+            <EditFieldError field="hook" message={fieldErrors.hook} />
           </div>
 
           <div>
@@ -1502,36 +1664,52 @@ function EditInspirationDialog({ item, onClose, push, onSaved }: {
                 <div key={k}>
                   <label className="block text-[11px] text-ink-500 mb-1">{label}</label>
                   <input className="input !py-2 text-[12.5px]" value={protagFields[k] ?? ''}
-                    onChange={e => setProtagFields(f => ({ ...f, [k]: e.target.value }))} maxLength={256} />
+                    onChange={e => {
+                      setProtagFields(f => ({ ...f, [k]: e.target.value }));
+                      clearFieldError(`protagonist.${k}`);
+                      clearFieldError('protagonist_extra');
+                    }} maxLength={256} aria-invalid={fieldErrors[`protagonist.${k}`] ? true : undefined} />
+                  <EditFieldError field={`protagonist.${k}`} message={fieldErrors[`protagonist.${k}`]} />
                 </div>
               ))}
             </div>
+            <EditFieldError field="protagonist_extra" message={fieldErrors.protagonist_extra} />
           </div>
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
             <div>
               <label className={fieldLabel}>节奏（爽点 / 反转密度）</label>
-              <input className="input" value={rhythm} onChange={e => setRhythm(e.target.value)} maxLength={512} />
+              <input className="input" value={rhythm} onChange={e => { setRhythm(e.target.value); clearFieldError('rhythm'); }}
+                maxLength={512} aria-invalid={fieldErrors.rhythm ? true : undefined} />
+              <EditFieldError field="rhythm" message={fieldErrors.rhythm} />
             </div>
             <div>
               <label className={fieldLabel}>平台建议</label>
-              <input className="input" value={platformAdvice} onChange={e => setPlatformAdvice(e.target.value)} maxLength={512} />
+              <input className="input" value={platformAdvice} onChange={e => { setPlatformAdvice(e.target.value); clearFieldError('platform_advice'); }}
+                maxLength={512} aria-invalid={fieldErrors.platform_advice ? true : undefined} />
+              <EditFieldError field="platform_advice" message={fieldErrors.platform_advice} />
             </div>
           </div>
           <div>
             <label className={fieldLabel}>变现建议</label>
-            <input className="input" value={monetizationAdvice} onChange={e => setMonetizationAdvice(e.target.value)} maxLength={512} />
+            <input className="input" value={monetizationAdvice} onChange={e => { setMonetizationAdvice(e.target.value); clearFieldError('monetization_advice'); }}
+              maxLength={512} aria-invalid={fieldErrors.monetization_advice ? true : undefined} />
+            <EditFieldError field="monetization_advice" message={fieldErrors.monetization_advice} />
           </div>
 
           <div>
             <label className={fieldLabel}>小说 payload（JSON，一键创建小说时使用）</label>
             <textarea className="textarea w-full !min-h-[120px] font-mono text-[11.5px] leading-5" value={novelJson}
-              onChange={e => setNovelJson(e.target.value)} spellCheck={false} />
+              onChange={e => { setNovelJson(e.target.value); clearFieldError('novel_payload'); }}
+              spellCheck={false} aria-invalid={fieldErrors.novel_payload ? true : undefined} />
+            <EditFieldError field="novel_payload" message={fieldErrors.novel_payload} />
           </div>
           <div>
             <label className={fieldLabel}>漫剧 payload（JSON，一键创建漫剧时使用）</label>
             <textarea className="textarea w-full !min-h-[120px] font-mono text-[11.5px] leading-5" value={dramaJson}
-              onChange={e => setDramaJson(e.target.value)} spellCheck={false} />
+              onChange={e => { setDramaJson(e.target.value); clearFieldError('drama_payload'); }}
+              spellCheck={false} aria-invalid={fieldErrors.drama_payload ? true : undefined} />
+            <EditFieldError field="drama_payload" message={fieldErrors.drama_payload} />
           </div>
 
           <div className="rounded-lg px-3 py-2 text-[11px] leading-relaxed"
@@ -1547,13 +1725,31 @@ function EditInspirationDialog({ item, onClose, push, onSaved }: {
           )}
         </div>
 
+        {/* W427：删除原有占位符的二次确认（第一次点保存只提示，不落库） */}
+        {removalPending && (
+          <div className="shrink-0 px-5 py-2.5 text-[11.5px] leading-relaxed" role="alert" data-removal-confirm
+            style={{ background: 'rgba(var(--status-warn-bg),0.12)', borderTop: '1px solid rgba(var(--status-warn-bg),0.4)', color: 'rgb(var(--status-warn-fg))' }}>
+            <div className="font-medium text-[12px]">
+              将移除占位符：{pendingRemovalItems.map(it => `${it.token}（${it.label}）`).join('、')}
+            </div>
+            <div className="mt-1 text-ink-500">
+              继续保存会同时从槽位清单里移除这些槽位，已选的名字不再用于本灵感；其余修改照常保存。若想保留，请点「返回修改」并把占位符加回文本。
+            </div>
+          </div>
+        )}
+
         {/* 底部操作栏 */}
         <div className="shrink-0 px-5 py-3 flex items-center justify-between gap-3"
           style={{ borderTop: '1px solid rgb(var(--ink-300))', background: 'rgb(var(--ink-50))' }}>
-          <span className="text-[10.5px] text-ink-500">题材判错可直接改受众/题材，无需重新生成</span>
-          <div className="flex items-center gap-2">
-            <button type="button" className="btn-ghost" disabled={busy} onClick={onClose}>取消</button>
-            <button type="button" className="btn-primary" disabled={busy} onClick={save}>{busy ? '保存中…' : '保存'}</button>
+          <span className="hidden sm:inline text-[10.5px] text-ink-500">题材判错可直接改受众/题材，无需重新生成</span>
+          <div className="flex items-center gap-2 ml-auto shrink-0">
+            <button type="button" className="btn-ghost whitespace-nowrap" disabled={busy}
+              onClick={() => { if (removalPending) setRemovalPending(null); else onClose(); }}>
+              {removalPending ? '返回修改' : '取消'}
+            </button>
+            <button type="button" className="btn-primary whitespace-nowrap" disabled={busy} onClick={save} data-edit-save>
+              {busy ? '保存中…' : removalPending ? '确认移除并保存' : '保存'}
+            </button>
           </div>
         </div>
       </div>
