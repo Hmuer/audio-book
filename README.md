@@ -463,7 +463,7 @@ P1 待做：建项目 / 导入书库 / 启动构建 / 保存文案 / 质检 / �
   不覆盖已锁定/已手选名；候选不足按 `full → relax_tone → relax_era → pool` 确定性降级，
   仍不足只记 `failed_slots` 不阻塞后续阶段（`count>1` 的槽位显式 422 `UNSUPPORTED_SLOT_COUNT`）。
   `unresolved_slots` 只算**可命名槽位**（`count<=1`）里还没有名字的；`count>1` 槽位只进
-  `unsupported_slots`，不算「未命名」（否则前端会一直显示「还有 N 个未命名」却无动作可点）。
+  `unsupported_slots`，不算「未命名」（否则前端会一直显示「未命名」却无动作可点）。
   后续 LLM prompt（bible/characters/卷纲/章纲/正文）注入「可用名清单」硬约束（只许用清单名、
   不得自造专名），concept 书名为 `{{WORK1}}` 时用台账渲染成正式书名；`gen_characters` 校验清单里的
   人名必须出现在角色表，缺失按 role 确定性回填。
@@ -480,12 +480,18 @@ P1 待做：建项目 / 导入书库 / 启动构建 / 保存文案 / 质检 / �
   需与前端 W409 同步上线。
   W413 起 `POST .../names/reroll` 支持**一键重抽**所有未锁定槽位（`source` auto/manual 都算）：
   body `confirm` 默认 `false` 只返回预览（`applied=false, requires_confirm=true` + `changes`）；
-  `confirm=true` 才按同一确定性 seed（`reroll|job|slot|names_version|naming_version|stage_version`，
-  不含时间/随机）复算并落库——旧名 supersede 留痕、`novel_characters.name` 与 `payload.characters`
-  同步、有变化才 bump `names_version`、清 `names_skipped`、标 `stale_after_rename`。锁定槽位不动
+  `confirm=true` 才按同一确定性 seed（`reroll|<job_id>|<slot>|<batch>|<naming_version>|<stage_version>`，
+  `batch` = 重抽时刻的 `job.names_version`，不含时间/随机）复算并落库——旧名 supersede 留痕、
+  `novel_characters.name` 与 `payload.characters` 同步；有变化才 bump `names_version` 并清
+  `names_skipped`；仅当受影响章节/大纲或改过角色非空时才置 `stale_after_rename=true`（否则保持原值）。
+  锁定槽位不动
   （`locked_skipped_slots`）、`count>1` 槽位不支持（`unsupported_slots`）、单槽候选耗尽只进
   `failed_slots` 且该槽保持原样；重名/角色重名在写前统一 409（`name_conflict`/`NAME_ASSET_CONFLICT`），
   **一个槽位都不写**（不半写）。重抽不重写已生成正文，只回受影响集供上层重生成。
+  响应字段：`batch` 为重抽时刻的 `names_version`（整数，预览与确认同值）；`no_change` 为布尔
+  （无未锁定槽位、新名与现名相同、全部失败或仅 `count>1` 时为 `true`，此时 `applied=true, changes=[]`
+  且不 bump）；`unsupported_slots` 为 `count>1` 槽位字符串数组；`failed_slots` 为
+  `[{slot, code, error}]` 数组（单槽失败不阻塞其余）。
   服务端在导出（`GET /jobs/{id}/export`）、上架包、有声书合成入口扫描残留 `{{...}}`，
   409 `PLACEHOLDER_RESIDUE`（`detail.placeholders` 带字段路径与 token），`NAMING_ENABLED=false` 同样阻断。
   前端任务级接口（新文件 `api/novel_names_routes.py`，不动 `/api/naming/*`）：
