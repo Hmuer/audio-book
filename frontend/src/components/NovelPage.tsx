@@ -9,13 +9,14 @@ import NovelNamesTab from '@/components/NovelNamesTab';
 import NovelNameText, { NovelJobNameText } from '@/components/NovelNameText';
 import { useNovelNames } from '@/lib/useNovelNames';
 import {
-  novelNamesDone, novelNamesAction, novelStageButtonLabel, normalizeNovelReroll,
+  novelNamesAction, novelStageButtonLabel, normalizeNovelReroll,
+  novelNamesStepView,
   novelNameErrorText, novelRerollNoChangeReason, novelRerollNotice, novelRerollChangesDiffer,
   novelRerollConfirmedOk, novelRerollLockedText, novelRerollUnsupportedText, novelRerollFailedText,
   novelRerollImpactMessage, NOVEL_REROLL_NO_CHANGE_TEXT,
 } from '@/lib/novelNames';
 import { dramaTextHasToken } from '@/lib/dramaNames';
-import type { NovelNamesResp, NovelRerollView } from '@/lib/novelNames';
+import type { NovelNamesResp, NovelRerollView, NovelNamesStepView } from '@/lib/novelNames';
 
 /* ============================================================
    AI 小说创作 · 工作台（对齐平台设计体系）
@@ -341,29 +342,42 @@ function cleanItem(v: unknown) {
   return String(v ?? '').replace(/^[、，,。；;：:\s]+/, '').replace(/[、，,；;：:\s]+$/, '').trim();
 }
 
-function stepState(key: string, st: any, namesDone?: boolean): '' | 'active' | 'done' {
+function stepState(key: string, st: any, namesView?: NovelNamesStepView): { state: '' | 'active' | 'done'; title?: string; skipped?: boolean } {
   const steps = st?.steps || {};
   const total = st?.target_chapters || 0;
   const job = st?.job || {};
+  const activeKey = STAGE_TO_STEP[st?.current_stage] || null;
+  // W420：时间线「起名」节点由 GET names 的真实状态驱动（W417 口径），不靠本地猜
+  if (key === 'names') {
+    if (namesView && namesView.state !== 'pending') {
+      if (namesView.state === 'done') return { state: 'done', title: namesView.title };
+      if (namesView.state === 'active') return { state: 'active', title: namesView.title };
+      // 旧任务无槽位：保持灰色（不显示对勾），但带 title 提示
+      return { state: '', title: namesView.title, skipped: true };
+    }
+    // 后端若未来在 status.steps 提供 names：优先它；旧任务仍按跳过显示
+    if (steps.names !== undefined) {
+      if (job.has_name_slots === false) return { state: '', title: '旧任务未带槽位，跳过起名', skipped: true };
+      if (steps.names) return { state: 'done', title: '起名已完成' };
+      return { state: st?.running && activeKey === 'names' ? 'active' : '' };
+    }
+    // 状态尚未返回：中性（灰），不闪错状态
+    return { state: '', title: namesView?.title || '起名状态读取中…' };
+  }
   const doneMap: Record<string, boolean> = {
     concept: !!steps.concept,
-    names: steps.names !== undefined ? !!steps.names
-      : (namesDone != null ? namesDone
-        : (job.has_name_slots === false || !!job.names_skipped || Number(job.names_version || 0) > 0
-          || !!steps.bible || !!steps.characters || !!steps.outline || !!steps.freeze)),
     bible: !!steps.bible, characters: !!steps.characters,
     outline: !!steps.outline, freeze: !!steps.freeze,
     writing: total > 0 && (steps.qa?.done || 0) >= total,
     finalize: st?.job?.status === 'ready' || st?.job?.status === 'published',
   };
-  if (doneMap[key]) return 'done';
-  const activeKey = STAGE_TO_STEP[st?.current_stage] || null;
-  if (st?.running && activeKey === key) return 'active';
-  if (key === 'writing' && (steps.writing?.done || 0) > 0) return 'active';
-  return '';
+  if (doneMap[key]) return { state: 'done' };
+  if (st?.running && activeKey === key) return { state: 'active' };
+  if (key === 'writing' && (steps.writing?.done || 0) > 0) return { state: 'active' };
+  return { state: '' };
 }
 
-function StepTimeline({ st, namesDone }: { st: any; namesDone?: boolean }) {
+function StepTimeline({ st, namesView }: { st: any; namesView?: NovelNamesStepView }) {
   const gapPct = 50 / FLOW.length;
   return (
     <div className="w-full overflow-x-auto pb-1">
@@ -372,15 +386,18 @@ function StepTimeline({ st, namesDone }: { st: any; namesDone?: boolean }) {
         <div className="absolute top-[17px] h-px" style={{ left: `${gapPct}%`, right: `${gapPct}%`, background: 'rgb(var(--ink-300))' }} />
         <div className="relative grid" style={{ gridTemplateColumns: `repeat(${FLOW.length}, minmax(0, 1fr))` }}>
           {FLOW.map((f, i) => {
-            const state = stepState(f.key, st, namesDone);
+            const view = stepState(f.key, st, namesView);
+            const state = view.state;
+            const dataState = state === 'done' ? 'done' : state === 'active' ? 'active' : (view.skipped ? 'skipped' : 'pending');
             return (
-              <div key={f.key} className="flex flex-col items-center gap-1.5 px-1">
+              <div key={f.key} className="flex flex-col items-center gap-1.5 px-1"
+                title={view.title} data-flow-step={f.key} data-step-state={dataState}>
                 <div className={`step-dot ${state} ${state === 'active' ? 'animate-pulse-soft' : ''}`} style={{ background: state === '' ? 'rgb(var(--ink-100))' : undefined }}>
                   {state === 'done' ? (
                     <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="3" strokeLinecap="round" strokeLinejoin="round"><polyline points="20 6 9 17 4 12" /></svg>
                   ) : String(i + 1)}
                 </div>
-                <div className={`text-[10.5px] whitespace-nowrap ${state === 'active' ? 'text-white font-medium' : 'text-ink-500'}`}>{f.label}</div>
+                <div className={`text-[10.5px] whitespace-nowrap ${state === 'active' ? 'text-white font-medium' : (view.skipped ? 'text-ink-500/70' : 'text-ink-500')}`}>{f.label}</div>
               </div>
             );
           })}
@@ -397,14 +414,16 @@ function fmtDur(sec?: number | null) {
   return `${m}m${String(s).padStart(2, '0')}s`;
 }
 
-function RunPanel({ st, log, namesDone }: { st: any; log: { t: string; msg: string }[]; namesDone?: boolean }) {
+function RunPanel({ st, log, namesView }: { st: any; log: { t: string; msg: string }[]; namesView?: NovelNamesStepView }) {
   if (!st) return <div className="glass-panel p-5"><div className="skeleton h-5 w-40 mb-3" /><div className="skeleton h-2 w-full" /></div>;
   const steps = st.steps || {};
   const total = st.target_chapters || 0;
+  // 旧任务无起名槽位按「已处理」计入进度（保持旧任务百分比不倒退）；其余按真实状态
+  const namesUnit = namesView ? (namesView.state === 'done' || namesView.state === 'skipped' ? 1 : 0) : 0;
   let percent = st.job?.progress?.percent;
   if (typeof percent !== 'number') {
     const doneUnits = ['concept', 'bible', 'characters', 'outline', 'freeze'].filter(k => steps[k]).length
-      + (steps.names !== undefined ? (steps.names ? 1 : 0) : (namesDone ? 1 : 0))
+      + (steps.names !== undefined ? (steps.names ? 1 : 0) : namesUnit)
       + Math.max(steps.writing?.done || 0, steps.qa?.done || 0);
     const allUnits = 6 + total;
     percent = allUnits ? Math.round(doneUnits * 100 / allUnits) : 0;
@@ -442,7 +461,7 @@ function RunPanel({ st, log, namesDone }: { st: any; log: { t: string; msg: stri
         <div className="text-[11px] text-ink-600 tabular-nums w-10 text-right">{Math.round(percent)}%</div>
       </div>
 
-      <StepTimeline st={st} namesDone={namesDone} />
+      <StepTimeline st={st} namesView={namesView} />
 
       {!running && (
         <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 mt-4">
@@ -800,9 +819,12 @@ function NovelStudio({ jobId }: { jobId: string }) {
 
   const namesData = namesState.data;
   const namesSkipped = !!(namesData?.skipped || namesData?.names_skipped);
-  const namesDone = namesData
-    ? novelNamesDone(namesData)
-    : (st ? (st.job?.has_name_slots === false || !!st.job?.names_skipped || Number(st.job?.names_version || 0) > 0) : false);
+  // W420：顶部时间线「② 起名」节点状态（GET names 驱动；加载中保持中性，不闪错）
+  const namesView = novelNamesStepView(namesData, {
+    hasSlots: st ? st.job?.has_name_slots !== false : null,
+    loading: namesState.loading,
+    error: !!namesState.error,
+  });
 
   if (!st) {
     return <div className="space-y-5"><div className="glass-panel p-6"><div className="skeleton h-6 w-48 mb-3" /><div className="skeleton h-2 w-full" /></div></div>;
@@ -987,7 +1009,7 @@ function NovelStudio({ jobId }: { jobId: string }) {
         </div>
       </div>
 
-      <RunPanel st={st} log={log} namesDone={namesDone} />
+      <RunPanel st={st} log={log} namesView={namesView} />
 
       <div className="grid grid-cols-1 lg:grid-cols-[1fr_auto] gap-4">
         <div className="glass-panel p-4 min-w-0">

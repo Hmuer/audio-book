@@ -450,10 +450,7 @@ export default function NovelNamesTab({
         <div className="flex items-center gap-2 flex-wrap text-[11.5px] text-ink-500" data-novel-names-summary>
           <span>槽位 {slots.length}</span>
           <span>· 已命名 {namedCount}</span>
-          <span>· 未命名 {unresolved.length}</span>
-          {unresolved.length > 0 && (
-            <span className="chip-soft chip !py-0.5" data-novel-names-unresolved>还有 {unresolved.length} 个未命名</span>
-          )}
+          <span data-novel-names-unresolved={unresolved.length > 0 ? '' : undefined}>· 未命名 {unresolved.length}</span>
           <span className="flex-1" />
           {unresolved.length > 0 && data.naming_enabled && !skipped && (
             <button type="button" className="btn-primary !py-1 !px-3 text-[11.5px]"

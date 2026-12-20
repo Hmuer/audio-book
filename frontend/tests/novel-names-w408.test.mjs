@@ -337,7 +337,10 @@ test('W408-1 小说阶段顺序注册 names（concept → names → bible → �
   ok(page.includes('<NovelNamesTab'));
   // StepTimeline 有 names 步骤
   ok(page.includes("{ key: 'names', label: '起名' }"));
-  ok(page.includes("names: steps.names !== undefined ? !!steps.names"));
+  // W420：起名节点状态改由 GET names 驱动的 stepState 分支；后端 steps.names 作为兼容兜底
+  ok(page.includes('function stepState(key: string, st: any, namesView?: NovelNamesStepView)'));
+  ok(page.includes('if (steps.names !== undefined) {'));
+  ok(page.includes("if (job.has_name_slots === false) return { state: '', title: '旧任务未带槽位，跳过起名', skipped: true };"));
 });
 
 test('W408-2 起名阶段按钮文案按真实状态：无定名「生成推荐名」/部分定名「补齐推荐名」/全部定名「重新起名」', () => {

@@ -605,8 +605,10 @@ test('W417-3 起名面板摘要：已命名/未命名用可命名口径，count>
   ok(tab.includes('const unsupported = novelUnsupportedSlots(data);'));
   ok(tab.includes('const namedCount = novelNamedCount(data);'));
   ok(tab.includes('<span>· 已命名 {namedCount}</span>'));
-  ok(tab.includes('<span>· 未命名 {unresolved.length}</span>'));
-  ok(tab.includes('还有 {unresolved.length} 个未命名'));
+  // W420：保留摘要「未命名 Y」一处，去掉重复的「还有 N 个未命名」chip
+  ok(tab.includes("<span data-novel-names-unresolved={unresolved.length > 0 ? '' : undefined}>· 未命名 {unresolved.length}</span>"));
+  ok(!tab.includes('还有 {unresolved.length} 个未命名'));
+  ok(!tab.includes('还有 {'));
   ok(!tab.includes('slots.filter(s => String(s.name ?? \'\').trim()).length'));
   ok(tab.includes('data-novel-names-unsupported'));
   ok(tab.includes('不支持多名字槽位（count&gt;1）：{unsupported.length} 个，已跳过'));
@@ -633,4 +635,121 @@ test('W417-4 novelNamesDone 与可命名槽位同口径：count>1 不阻塞起�
   const lib = read(NOVEL_LIB);
   ok(lib.includes('if (!novelNameableSlots(resp).length) return true;'));
   ok(lib.includes('return novelActionableUnresolved(resp).length === 0;'));
+});
+
+// ---------------- W420：时间线「② 起名」节点状态 + 摘要去重 ----------------
+function novelNamesStepView(resp, opts = {}) {
+  if (resp) {
+    if (!resp.has_slots) return { state: 'skipped', title: '旧任务未带槽位，跳过起名', legacy: true };
+    if (resp.skipped || resp.names_skipped) return { state: 'done', title: '已跳过着名', legacy: false };
+    if (novelNamesDone(resp)) return { state: 'done', title: '起名已完成', legacy: false };
+    const left = novelActionableUnresolved(resp).length;
+    return { state: 'active', title: left > 0 ? `还有 ${left} 个槽位待命名` : '起名尚未完成', legacy: false };
+  }
+  if (opts.hasSlots === false) return { state: 'skipped', title: '旧任务未带槽位，跳过起名', legacy: true };
+  return {
+    state: 'pending',
+    title: opts.error ? '起名状态暂不可用' : (opts.loading === false ? '起名状态待确认' : '起名状态读取中…'),
+    legacy: false,
+  };
+}
+const RES_LEGACY_NO_SLOTS = {
+  novel_job_id: 'old', naming_enabled: true, has_slots: false, skipped: false, names_skipped: false,
+  names_version: 0, slots: [], unresolved_slots: [], unsupported_slots: [],
+};
+
+test('W420-1 时间线「② 起名」节点四态：已定名/已跳过→done；仍有未命名→active；旧任务无槽位→灰色 skipped；加载中→中性 pending', () => {
+  // 有槽位 + 可命名槽位全部定名（count>1 不算未命名）
+  const done = novelNamesStepView(ALL_NAMED_OLD_BACKEND);
+  strictEqual(done.state, 'done');
+  strictEqual(done.title, '起名已完成');
+  strictEqual(done.legacy, false);
+  // 有槽位 + 已跳过 → 绿色对勾
+  const skipped = novelNamesStepView({ ...MIXED_OLD_BACKEND, skipped: true, names_skipped: true });
+  strictEqual(skipped.state, 'done');
+  strictEqual(skipped.title, '已跳过着名');
+  // 有槽位 + 仍有未命名 → 进行中样式（active），不显示为完成
+  const active = novelNamesStepView(MIXED_OLD_BACKEND);
+  strictEqual(active.state, 'active');
+  strictEqual(active.title, '还有 1 个槽位待命名');
+  // 无槽位旧任务（GET names has_slots=false）→ 保持灰色 skipped，不显示对勾，带 title 提示
+  const legacy = novelNamesStepView(RES_LEGACY_NO_SLOTS);
+  strictEqual(legacy.state, 'skipped');
+  strictEqual(legacy.title, '旧任务未带槽位，跳过起名');
+  strictEqual(legacy.legacy, true);
+  // 旧任务在 names 数据返回前（hook 未启用，resp=null）也按 skipped
+  const legacyNoResp = novelNamesStepView(null, { hasSlots: false });
+  strictEqual(legacyNoResp.state, 'skipped');
+  strictEqual(legacyNoResp.title, '旧任务未带槽位，跳过起名');
+  // 加载中/未就绪 → 中性 pending，不闪错 done/active
+  const loading = novelNamesStepView(null, { hasSlots: true, loading: true });
+  strictEqual(loading.state, 'pending');
+  strictEqual(loading.title, '起名状态读取中…');
+  const loadFailed = novelNamesStepView(null, { hasSlots: true, loading: false, error: true });
+  strictEqual(loadFailed.state, 'pending');
+  strictEqual(loadFailed.title, '起名状态暂不可用');
+  // 只剩 count>1 槽位未命名不算未完成
+  const onlyUnsupported = novelNamesStepView({ ...ALL_NAMED_OLD_BACKEND, unresolved_slots: ['ITEM1'] });
+  strictEqual(onlyUnsupported.state, 'done');
+  // 没有可命名槽位（has_slots=true 但全是 count>1）→ done
+  strictEqual(novelNamesStepView({ has_slots: true, naming_enabled: true, skipped: false, names_skipped: false, slots: [ITEM_UNSUPPORTED], unresolved_slots: ['ITEM1'], unsupported_slots: ['ITEM1'] }).state, 'done');
+  const lib = read(NOVEL_LIB);
+  ok(lib.includes("export type NovelNamesStepState = 'done' | 'active' | 'skipped' | 'pending';"));
+  ok(lib.includes("if (!resp.has_slots) return { state: 'skipped', title: '旧任务未带槽位，跳过起名', legacy: true };"));
+  ok(lib.includes("if (opts.hasSlots === false) {"));
+  ok(lib.includes("if (resp.skipped || resp.names_skipped) return { state: 'done', title: '已跳过着名', legacy: false };"));
+});
+
+test('W420-2 时间线源码：stepState 由 namesView 驱动、节点带 data-step-state 与 title、进度按真实状态、不闪错', () => {
+  const page = read(NOVEL_PAGE);
+  ok(page.includes('function stepState(key: string, st: any, namesView?: NovelNamesStepView)'));
+  ok(page.includes("if (namesView && namesView.state !== 'pending') {"));
+  ok(page.includes("if (namesView.state === 'done') return { state: 'done', title: namesView.title };"));
+  ok(page.includes("if (namesView.state === 'active') return { state: 'active', title: namesView.title };"));
+  ok(page.includes("return { state: '', title: namesView.title, skipped: true };"));
+  // 后端未来 steps.names 兼容兜底；旧任务仍灰色跳过
+  ok(page.includes('if (steps.names !== undefined) {'));
+  ok(page.includes("if (job.has_name_slots === false) return { state: '', title: '旧任务未带槽位，跳过起名', skipped: true };"));
+  ok(page.includes("return { state: '', title: namesView?.title || '起名状态读取中…' };"));
+  // 节点渲染 data 属性与 title 便于烟测/无障碍
+  ok(page.includes('const view = stepState(f.key, st, namesView);'));
+  ok(page.includes("const dataState = state === 'done' ? 'done' : state === 'active' ? 'active' : (view.skipped ? 'skipped' : 'pending');"));
+  ok(page.includes('title={view.title} data-flow-step={f.key} data-step-state={dataState}'));
+  ok(page.includes('function StepTimeline({ st, namesView }'));
+  ok(page.includes('<StepTimeline st={st} namesView={namesView} />'));
+  // RunPanel 用 namesView；进度百分比：done/skipped 计 1（旧任务不倒退），active/pending 计 0
+  ok(page.includes('function RunPanel({ st, log, namesView }'));
+  ok(page.includes("const namesUnit = namesView ? (namesView.state === 'done' || namesView.state === 'skipped' ? 1 : 0) : 0;"));
+  ok(page.includes('+ (steps.names !== undefined ? (steps.names ? 1 : 0) : namesUnit)'));
+  ok(page.includes('<RunPanel st={st} log={log} namesView={namesView} />'));
+  // NovelStudio 构造 namesView（GET names + loading/error），不再用旧 namesDone 推导
+  ok(page.includes('const namesView = novelNamesStepView(namesData, {'));
+  ok(page.includes('loading: namesState.loading,'));
+  ok(page.includes('error: !!namesState.error,'));
+  ok(!page.includes('namesDone'));
+  ok(!page.includes("!!job.names_skipped || Number(job.names_version || 0) > 0"));
+  // gate 不受影响（② 起名仍要求先完成立意）
+  ok(page.includes("if (stage === 'names') return steps.concept ? { ok: true } : { ok: false, why: '请先完成「① 立意」' };"));
+});
+
+test('W420-3 摘要去重：只保留「未命名 Y」一处，不再有「还有 N 个未命名」chip，其他按钮/count>1 标签不变', () => {
+  const tab = read(NAMES_TAB);
+  const sumStart = tab.indexOf('data-novel-names-summary');
+  const sumEnd = tab.indexOf('</div>', sumStart);
+  const sumBlock = tab.slice(sumStart, sumEnd);
+  ok(sumBlock.includes('<span>槽位 {slots.length}</span>'));
+  ok(sumBlock.includes('<span>· 已命名 {namedCount}</span>'));
+  ok(sumBlock.includes("<span data-novel-names-unresolved={unresolved.length > 0 ? '' : undefined}>· 未命名 {unresolved.length}</span>"));
+  ok(!sumBlock.includes('还有'), '摘要里不应再有「还有 N 个未命名」重复文案');
+  strictEqual((sumBlock.match(/未命名/g) || []).length, 1, '摘要中「未命名」只出现一次');
+  ok(!tab.includes('还有 {unresolved.length} 个未命名'));
+  // data-novel-names-unresolved 仅在 Y>0 时挂出（Y=0 不渲染）
+  ok(sumBlock.includes('data-novel-names-unresolved={unresolved.length > 0 ? \'\' : undefined}'));
+  // 「采用推荐名」/阶段按钮逻辑不变
+  ok(tab.includes('{unresolved.length > 0 && data.naming_enabled && !skipped && ('));
+  ok(tab.includes('const stageLabel = novelStageButtonLabel(data);'));
+  ok(tab.includes('const stageAction = novelNamesAction(data);'));
+  // count>1 单列标签保留
+  ok(tab.includes('data-novel-names-unsupported'));
+  ok(tab.includes('不支持多名字槽位（count&gt;1）：{unsupported.length} 个，已跳过'));
 });

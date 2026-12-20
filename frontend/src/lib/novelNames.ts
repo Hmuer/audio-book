@@ -140,6 +140,47 @@ export function novelNamesDone(resp: NovelNamesResp | null | undefined): boolean
   return novelActionableUnresolved(resp).length === 0;
 }
 
+/* ------------------------------ 顶部时间线「② 起名」节点（W420） ------------------------------ */
+
+export type NovelNamesStepState = 'done' | 'active' | 'skipped' | 'pending';
+
+export interface NovelNamesStepView {
+  /** done=绿色对勾；active=进行中样式；skipped=旧任务无槽位，保持灰色；pending=状态未就绪 */
+  state: NovelNamesStepState;
+  /** 节点 hover 提示 */
+  title: string;
+  /** 旧任务（has_slots=false）：无起名槽位，不参与起名 */
+  legacy: boolean;
+}
+
+/**
+ * 起名节点状态，全部以 GET names（has_slots / names_skipped / slots）为准（W417 口径）：
+ * - 旧任务 has_slots=false → skipped（灰色，不显示对勾），title「旧任务未带槽位，跳过起名」；
+ * - 已跳过着名 或 可命名槽位全部已定名 → done（绿色对勾）；
+ * - 仍有可命名槽位未命名 → active（进行中样式）；
+ * - 数据尚未返回 → pending（中性，不闪错状态）。
+ */
+export function novelNamesStepView(
+  resp: NovelNamesResp | null | undefined,
+  opts: { hasSlots?: boolean | null; loading?: boolean; error?: boolean } = {},
+): NovelNamesStepView {
+  if (resp) {
+    if (!resp.has_slots) return { state: 'skipped', title: '旧任务未带槽位，跳过起名', legacy: true };
+    if (resp.skipped || resp.names_skipped) return { state: 'done', title: '已跳过着名', legacy: false };
+    if (novelNamesDone(resp)) return { state: 'done', title: '起名已完成', legacy: false };
+    const left = novelActionableUnresolved(resp).length;
+    return { state: 'active', title: left > 0 ? `还有 ${left} 个槽位待命名` : '起名尚未完成', legacy: false };
+  }
+  if (opts.hasSlots === false) {
+    return { state: 'skipped', title: '旧任务未带槽位，跳过起名', legacy: true };
+  }
+  return {
+    state: 'pending',
+    title: opts.error ? '起名状态暂不可用' : (opts.loading === false ? '起名状态待确认' : '起名状态读取中…'),
+    legacy: false,
+  };
+}
+
 export function novelSlotGenerateDisabled(resp: NovelNamesResp | null | undefined, slot: NovelNameSlot | null | undefined): boolean {
   if (!resp || !slot) return true;
   if (!resp.has_slots) return true;
