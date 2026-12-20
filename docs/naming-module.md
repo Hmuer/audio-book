@@ -1,7 +1,7 @@
 # 起名模块（naming）技术文档
 
-**版本：** v1.0 · 2026-12-20
-**代码基线：** `/opt/audio-book/audio-book`，HEAD `0e8a4a8`（W404 / W407 已部署）；另外已并入截至 2026-12-20 22:15 工作区的 W408（小说前端起名步骤）/ W409（小说改名两段式确认）/ W410（漫剧项目源字段 PATCH 占位符校验）改动——**这三项尚未提交/部署**
+**版本：** v1.2 · 2026-12-21
+**代码基线：** `/opt/audio-book/audio-book`，HEAD=origin `b8effa6`；W408（小说前端起名步骤）/ W409（小说改名两段式确认）/ W410（漫剧项目源字段 PATCH 占位符校验）/ W411（本文档）已于 2026-12-20 23:05 部署（提交 `775fbf8`、`ae796d3`、`b8effa6`，部署报告 `verify/w412/report.md`）。W413（小说一键重抽后端）/ W414（前端重抽按钮/确认框）/ W416（`unresolved_slots` 口径）/ W417（前端未命名与 `count>1` 计数）已实现，**随 2026-12-21 凌晨批次部署上线**（随本批部署，2026-12-21）。
 **范围：** 起名内核 `services/naming/`、灵感占位符契约、小说 / 漫剧起名接入、前端展示
 **依据：** 以仓库代码为准（每条结论附 `文件:行号`）；`verify/` 下各报告的出入记在 `/opt/audio-book/verify/docs-naming/report.md`
 
@@ -43,9 +43,13 @@
 |---|---|
 | 起名内核 10 类 + 台账 + `/api/naming/*` | 已实现并部署（W393 / W397 / W403，HEAD 已含） |
 | 灵感占位符契约与旧数据兼容 | 已实现并部署（W398 / W402） |
-| 小说起名阶段（后端） | 已实现并部署（W405）；改名两段式确认（W409）在工作区、**尚未部署** |
-| 小说 names 步骤 UI（W408，含两段式确认弹窗） | 工作区已实现、**尚未部署** |
-| 漫剧起名接入（后端）+ 起名标签 UI | 已实现并部署（W399 / W401 / W406）；项目源字段 PATCH 占位符校验（W410）在工作区、**尚未部署** |
+| 小说起名阶段（后端） | 已实现并部署（W405，`4224832`）；改名两段式确认（W409）已部署（`775fbf8`） |
+| 小说 names 步骤 UI（W408，含两段式确认弹窗） | 已实现并部署（`ae796d3`） |
+| 漫剧起名接入（后端）+ 起名标签 UI | 已实现并部署（W399 / W401 / W406，`0e8a4a8`）；项目源字段 PATCH 占位符校验（W410）已部署（`775fbf8`） |
+| 小说一键重抽（后端 W413） | 已实现，随 2026-12-21 凌晨批次部署上线；契约见 §7.7 |
+| 小说一键重抽前端（W414） | 已实现，随 2026-12-21 凌晨批次部署上线；见 §9 |
+| `unresolved_slots` / `unsupported_slots` 口径（W416） | 已实现，随 2026-12-21 凌晨批次部署上线；见 §7.8 |
+| 前端未命名计数 / `count>1` 单列（W417） | 已实现，随 2026-12-21 凌晨批次部署上线；见 §9 |
 | 人工抽检 | **core 6 类尚未完成人工抽检验收**；`trial` 4 类（SKILL/ITEM/TITLE/WORK）标注「试运行」 |
 | 真实 LLM 全链路效果验收 | 未做（报告均为 stub LLM / 夹具） |
 
@@ -292,7 +296,7 @@ naming_version = sha256("\n".join(lines))
 
 ### 5.1 表结构
 
-定义：`backend/app/db/models.py:1649-1703`；`create_all` 建表，**19 列**：
+定义：`backend/app/db/models.py:1649-1702`；`create_all` 建表，**19 列**：
 
 `id` / `owner_user_id`（FK users SET NULL, index）/ `owner_type` / `owner_id` / `slot` / `kind` / `name` / `normalized_name` / `name_pinyin` / `tone_json` / `tags_json` / `source` / `locked` / `superseded` / `seed` / `naming_version` / `stage_version` / `created_at` / `updated_at`。
 
@@ -362,7 +366,7 @@ naming_version = sha256("\n".join(lines))
 - `validate_distilled(d, cell)`（`distill.py:63`）顺序：标题复述检查 → `check_cliche_names`（W388）→ `_validate_placeholders(d)`（W398）→ source_ids 回填 → `novel_payload.theme` 按渲染后长度校验（`:99-119`）。
 - `_validate_placeholders`（`:122-149`）：`parse_name_slots` → `validate_payload`（L0）→ 不通过抛 `PlaceholderRuleError`；未引用 slot 自动裁掉并写日志；`apply_validation` 写回；L2 `lint_payload` 只 warning。
 - 重试：`distill()` 循环 `range(DISTILL_RETRIES + 1)`，`DISTILL_RETRIES=2`（`:28`、`:470-497`）；每次重试从基准 prompt 重建 + `CORRECTION_HEADER` + 针对性纠正段（`build_correction` 占位符分支）；两次仍不过 → 抛错不落库。
-- 落库：`_build_item` 写 `name_slots_json`（新生成始终写 `[]` 或规格数组；旧行 NULL 不回填）（`pipeline.py:1059-1062`）。
+- 落库：`_build_item` 写 `name_slots_json`（新生成始终写 `[]` 或规格数组；旧行 NULL 不回填）（`services/inspiration/pipeline.py:1059-1062`）。
 
 ### 6.3 详情 API 与列表
 
@@ -400,43 +404,43 @@ naming_version = sha256("\n".join(lines))
 ### 7.2 `ensure_names_for_job`（`services/novel/names.py`）
 
 - 旧任务 `name_slots_json IS NULL`：`gen_names` 记 `reason=no_slots, skipped=true` 并把 stage 推到 `names` 后继续，不追溯、不阻塞（`orchestrator.py:388-399`）。
-- 每个槽位按 `full → relax_tone（丢 tone）→ relax_era（丢 tone+era）→ pool（不传筛选）` 确定性降级链生成（`names.py:421-460`），**仅对 `insufficient_candidates` 降级**；其余错误不降。仍不足 → 记 `failed_slots` + `error`，**不抛、不阻塞**。
+- 每个槽位按 `full → relax_tone（丢 tone）→ relax_era（丢 tone+era）→ pool（不传筛选）` 确定性降级链生成（`names.py:421-468`），**仅对 `insufficient_candidates` 降级**；其余错误不降。仍不足 → 记 `failed_slots` + `error`，**不抛、不阻塞**。
 - 幂等：已锁定（`locked=true`）或已手选（`source=manual`）的槽位不覆盖；重跑只补缺名槽位。首次生成默认采用（`locked=false`）。自动采用名字写 `name_ledger`（`owner_type='novel'`、`owner_id=str(job_id)`）。
 - `count>1` 槽位显式不支持：候选/选名/锁定 422 `UNSUPPORTED_SLOT_COUNT`，`names` 状态里 `count_supported=false` + 中文 warning。
-- `concept` 阶段若 LLM 输出了 `{{WORK1}}` 书名，`gen_names` 用台账渲染后的书名回填 `job.title`（`render_concept_title`，`names.py:662`）；仍有残留则保持建项目时的标题。
+- `concept` 阶段若 LLM 输出了 `{{WORK1}}` 书名，`gen_names` 用台账渲染后的书名回填 `job.title`（`render_concept_title`，`names.py:676`）；仍有残留则保持建项目时的标题。
 
 ### 7.3 渲染与 prompt 注入
 
-- 渲染在**消费处**做，不改 `payload_json` 原文：`render_job_fields`（`names.py:615`）默认 `preserve_missing=False` → 进 LLM 的文本用 `sanitize_for_prompt` 清掉未解析占位符；导出闸门用 `preserve_missing=True` 保留残留供扫描阻断。
-- 「可用名清单」块 `available_names_block`（`:675`）注入 7 个 prompt 模板：`bible.md / characters.md / outline_chunk.md / outline_single.md / outline_repair.md / chapter_prose.md / chapter_segment.md`（各含 `${available_names}`）；要求「只用清单里的名字、不得自造专名、不得改名」；跳过起名时该块为空串。
+- 渲染在**消费处**做，不改 `payload_json` 原文：`render_job_fields`（`names.py:629`）默认 `preserve_missing=False` → 进 LLM 的文本用 `sanitize_for_prompt` 清掉未解析占位符；导出闸门用 `preserve_missing=True` 保留残留供扫描阻断。
+- 「可用名清单」块 `available_names_block`（`:689`）注入 7 个 prompt 模板：`bible.md / characters.md / outline_chunk.md / outline_single.md / outline_repair.md / chapter_prose.md / chapter_segment.md`（各含 `${available_names}`）；要求「只用清单里的名字、不得自造专名、不得改名」；跳过起名时该块为空串。
 - `concept.md` 补「占位符原样保留」硬规则；`gen_concept` 的 slot 保留检查只诊断（写 `payload.concept_slot_warnings`，不阻断，`orchestrator.py:361-370`）。
 - `gen_characters`：清单人名必须出现在角色表，缺失先重试、重试耗尽做确定性回填（替换同名分量角色，不新建角色）；台账来源的名字不再按「模板名/跨书重名」硬拦（降级为 soft 提示）。
 
 ### 7.4 跳过 / 取消跳过 / 改名
 
-- 跳过（`names_skipped=true`）：回退旧行为（LLM 自造名），进 LLM 前清 `{{...}}`，导出可正常；台账不动（`names.py:1101-1120`）。
+- 跳过（`names_skipped=true`）：回退旧行为（LLM 自造名），进 LLM 前清 `{{...}}`，导出可正常；台账不动（`names.py:1115-1126`）。
 - 取消跳过：`POST .../names/skip {skipped:false}` → 先把 `names_skipped=0`，再幂等 `ensure_names_for_job` 补齐缺失槽位。
-- 改名（非首次选名，`select_name`，`:1183-1352`）：
+- 改名（非首次选名，`select_name`，`:1197-1365`）：
   1. `job.names_version += 1`；
   2. 同步 `NovelCharacter.name`（带同书同名冲突检查，409 `NAME_CONFLICT`）与 `payload.characters[i].name`；
   3. 扫描已生成大纲（`volume[..]` / `chapter[..]` / `outline.main_line`）与章节标题/正文（读 `body_path`），返回 `affected_chapter_idxs` / `affected_outline_paths`；
   4. payload 追加 `names_invalidations[]`（只留最近 20 条）与 `stale_after_rename=true`；
   5. **不自动替换已生成正文**。
-- **改名两段式确认（W409，最新代码）**：`select_name(..., confirm=True)` 服务函数默认 `True`（内部调用/旧测试保持语义），**HTTP 层默认 `confirm=false`**（`novel_names_routes.py:86-90`）。规则：
+- **改名两段式确认（W409，已部署 `775fbf8`）**：`select_name(..., confirm=True)` 服务函数默认 `True`（内部调用/旧测试保持语义），**HTTP 层默认 `confirm=false`**（`novel_names_routes.py:97-101`）。规则：
   - **错误优先**：非法名 / 槽位锁定 / 台账重名 / 角色重名，无论 `confirm` 是什么都在写入前抛出（返回码不变，不返回 `requires_confirm`）；
-  - 槽位已有不同的当前名（改名）且 `confirm!=true` → **不写库**（不改台账、不 bump `names_version`、不改角色），HTTP 200 返回 `{applied:false, requires_confirm:true, affected_chapter_idxs, affected_outline_paths, renamed:true, entry:<旧行>}`（预览，`names.py:1253-1275`）；
-  - `confirm=true`（或首次起名/同名）→ 走生效路径，返回 `applied:true`（`:1341`），才 bump / 改角色 / 写 `names_invalidations`；
-  - 预览与生效用同一个 `_rename_impact` 扫描函数（`names.py:1129-1180`），受影响列表口径一致；
+  - 槽位已有不同的当前名（改名）且 `confirm!=true` → **不写库**（不改台账、不 bump `names_version`、不改角色），HTTP 200 返回 `{applied:false, requires_confirm:true, affected_chapter_idxs, affected_outline_paths, renamed:true, entry:<旧行>}`（预览，`names.py:1267-1288`）；
+  - `confirm=true`（或首次起名/同名）→ 走生效路径，返回 `applied:true`（`:1355`），才 bump / 改角色 / 写 `names_invalidations`；
+  - 预览与生效用同一个 `_rename_impact` 扫描函数（`names.py:1143-1194`），受影响列表口径一致；
   - 旧客户端不传 `confirm` 时改名不会生效——这是有意的行为变化。
-  - 前端 `NovelNamesTab.tsx` 按此实现：先发 `{name}`，若 `applied=false && requires_confirm` 弹「确认改名影响」，点「确定改名」才发同一请求 + `confirm:true`；取消不发（`NovelNamesTab.tsx:41-112`、`:237`）。
+  - 前端 `NovelNamesTab.tsx` 按此实现：先发 `{name}`，若 `applied=false && requires_confirm` 弹「确认改名影响」，点「确定改名」才发同一请求 + `confirm:true`；取消不发（`NovelNamesTab.tsx:43-120`、`:228-252`）。
 - **没有 `content_versions` / `content_invalidation`**：小说侧不存在这套表，**不伪造**；用 `names_version` + `payload.names_invalidations` + `stale_after_rename` 表达失效，不自动替换正文。
 
 ### 7.5 导出闸门（4 个入口，全部 409 `PLACEHOLDER_RESIDUE`）
 
 | 入口 | 扫描实现 | 位置 |
 |---|---|---|
-| `GET /api/novel/jobs/{id}/export` | `chapter_text_residues(chapters, title)`（最新版本正文 + 书名） | `novel_routes.py:734-760`、`names.py:1436` |
-| `GET /api/novel/jobs/{id}/publish-package` | `job_placeholder_residue(session, job)`（concept/角色/大纲/章节/标题全字段） | `novel_routes.py:771-783`、`names.py:1491` |
+| `GET /api/novel/jobs/{id}/export` | `chapter_text_residues(chapters, title)`（最新版本正文 + 书名） | `novel_routes.py:734-760`、`names.py:1786` |
+| `GET /api/novel/jobs/{id}/publish-package` | `job_placeholder_residue(session, job)`（concept/角色/大纲/章节/标题全字段） | `novel_routes.py:771-783`、`names.py:1841` |
 | `POST /api/novel/jobs/{id}/to-audiobook` | `audiobook_bridge.to_audiobook` → `build_full_text` 抛 `PlaceholderResidueError` | `novel_routes.py:719-731`、`audiobook_bridge.py:24-53` |
 | `POST /api/agent/novel/jobs/{id}/to-audiobook` | 同上 | `agent_routes.py:702-710` |
 
@@ -444,22 +448,69 @@ naming_version = sha256("\n".join(lines))
 - 不受 `NAMING_ENABLED` 影响（关只关新生成；已落库残留照样拦）。
 - 粒度：`export` 只扫书名 + 最新章节正文；`publish-package` / 有声书扫全字段；历史版本残留不拦导出（只取最新版本）。
 
-### 7.6 接口契约（`api/novel_names_routes.py`，prefix `/api/novel`，`:40`；鉴权同小说路由）
+### 7.6 接口契约（`api/novel_names_routes.py`，prefix `/api/novel`，`:57`；鉴权同小说路由）
 
 | 方法 | 路径 | 参数 / 说明 |
 |---|---|---|
 | GET | `/api/novel/jobs/{job_id}/names` | `candidates` 0..10 默认 3；返回槽位 + 当前名 + 候选 + 跳过/锁定状态 |
 | GET | `/api/novel/jobs/{job_id}/names/candidates` | `slot` 必填 ≤32、`batch` ≥0、`count` 1..20 默认 5；不写库 |
 | POST | `/api/novel/jobs/{job_id}/names/{slot}/select` | `{name:1..64, locked?:bool, confirm?:bool=false}`；首次起名/同名直接生效；改名不传 `confirm:true` 只返回预览（`applied=false, requires_confirm=true`），不写库（W409） |
+| POST | `/api/novel/jobs/{job_id}/names/reroll` | `{confirm?:bool=false}`；对所有未锁定槽位一键重抽，默认只预览、`confirm:true` 才生效（W413，随 2026-12-21 凌晨批次部署上线；契约见 §7.7） |
 | POST | `/api/novel/jobs/{job_id}/names/{slot}/lock` | `{locked:bool=true}` |
 | POST | `/api/novel/jobs/{job_id}/names/skip` | `{skipped:bool=true}` |
 
-`GET .../names` 顶层字段（`names_state`，`names.py:1045-1061`）：`novel_job_id / stage / status / naming_enabled / has_slots / skipped / names_skipped / names_version / naming_version / slots[] / entries / unresolved_slots / unsupported_slots / available_names / job_placeholders`。`slots[]` 每项：`slot / kind(upper code 如 P) / kind_label / role / role_label / label / gender / era / tone / count / count_supported / name / current / locked / source / missing / candidates / next_batch`，异常时带 `candidate_error`，`count>1` 时带 `warning`。
+`GET .../names` 顶层字段（`names_state`，`names.py:1058-1074`）：`novel_job_id / stage / status / naming_enabled / has_slots / skipped / names_skipped / names_version / naming_version / slots[] / entries / unresolved_slots / unsupported_slots / available_names / job_placeholders`。`slots[]` 每项：`slot / kind(upper code 如 P) / kind_label / role / role_label / label / gender / era / tone / count / count_supported / name / current / locked / source / missing / candidates / next_batch`，异常时带 `candidate_error`，`count>1` 时带 `warning`。**`unresolved_slots` / `unsupported_slots` 的口径见 §7.8（W416）；`slots[].missing` 未随 W416 改口径。**
 （注：W405 报告示例里把 `kind` 写成 `"person"`，**实际返回大写 kind 代码**，如 `"P"`，中文在 `kind_label`。）
 
-- `POST select` 返回：`novel_job_id, slot, kind, name, old_name, renamed, applied, names_version, locked, entry, affected_chapter_idxs, affected_outline_paths, updated_characters, invalidations, requires_confirm, stale_after_rename`（预览分支 `names.py:1253-1275`，生效分支 `:1335-1352`）。**以 `applied=true` 为成功信号**；生效分支里的 `requires_confirm` 仍表示 `bool(affected_chapters)`，不要用它判断是否已改。
+- `POST select` 返回：`novel_job_id, slot, kind, name, old_name, renamed, applied, names_version, locked, entry, affected_chapter_idxs, affected_outline_paths, updated_characters, invalidations, requires_confirm, stale_after_rename`（预览分支 `names.py:1267-1288`，生效分支 `:1349-1365`）。**以 `applied=true` 为成功信号**；生效分支里的 `requires_confirm` 仍表示 `bool(affected_chapters)`，不要用它判断是否已改。
 - `GET /api/novel/jobs/{id}` 的 `_job_public` 新增 `has_name_slots / names_skipped / names_version`（`novel_routes.py:160-162`），旧任务 `has_name_slots=false`。
-- 错误码：404 `NAME_SLOT_NOT_FOUND`；409 `NO_NAME_SLOTS`（旧任务无 slots 调候选/选名/锁定）、`NAME_CONFLICT`、`SLOT_LOCKED`、`INSUFFICIENT`、`PLACEHOLDER_RESIDUE`；422 `UNSUPPORTED_SLOT_COUNT`；400/503 复用命名内核码。
+- 错误码：404 `NAME_SLOT_NOT_FOUND`；409 `NO_NAME_SLOTS`（旧任务无 slots 调候选/选名/锁定/重抽）、`NAME_CONFLICT`、`NAME_ASSET_CONFLICT`、`SLOT_LOCKED`、`INSUFFICIENT`、`PLACEHOLDER_RESIDUE`；422 `UNSUPPORTED_SLOT_COUNT`；400/503 复用命名内核码。
+
+### 7.7 一键重抽（W413，随 2026-12-21 凌晨批次部署上线）
+
+`ensure_names_for_job` 只补缺失槽位、不碰已有名；重抽会把**所有未锁定槽位**（`source=auto` 与 `source=manual` 都算）的当前名换成新推荐名，旧名在台账留 supersede 记录。入口 `POST /api/novel/jobs/{job_id}/names/reroll`（`api/novel_names_routes.py:274-315`），请求体 `NameRerollReq`（`novel_names_routes.py:112-114`，`confirm` 默认 `false`）；服务层 `reroll_names`（`services/novel/names.py:1385-1701`）与 `_reroll_seed`（`novel/names.py:1369-1383`）；**HTTP 层默认预览，服务层 `confirm` 默认 `True`**（内部调用沿用直接生效语义）。
+
+| 场景 | `confirm` | 行为 | HTTP / 响应关键字段 |
+|---|---|---|---|
+| 有未锁定槽位、新名与现名不同 | 缺省 / `false` | **不写库**：不换台账、不 bump `names_version`、不改 `NovelCharacter.name`；只算新名 + 受影响集 | 200 `applied=false, requires_confirm=true, batch=<当前 names_version>, names_version=<当前>, changes[], locked_skipped_slots[], unsupported_slots[], failed_slots[], affected_chapter_idxs, affected_outline_paths, updated_characters=[], invalidations=[], no_change=false` |
+| 同上 | `true` | 按同一 seed 复算并落库 | 200 `applied=true, requires_confirm=false, names_version=<旧+1>, changes[], updated_characters[], invalidations[], stale_after_rename, affected_chapter_idxs, affected_outline_paths` |
+| 无未锁定槽位 / 算出的名字与现名相同 / 全是失败或 `count>1` | 任意 | 不改名、不 bump、不清 `names_skipped` | 200 `applied=true, requires_confirm=false, changes=[], no_change=true`（仍回 `locked_skipped_slots` / `unsupported_slots` / `failed_slots`） |
+| `NAMING_ENABLED=false` | 任意 | 不生成 | 200 `applied=true, changes=[], no_change=true, naming_enabled=false` |
+| 任务没有起名槽位（`name_slots_json` 为空） | 任意 | 路由先判 `job_slots(job)` | 409 `detail.code="NO_NAME_SLOTS"`（`novel_names_routes.py:296-297`、`:93-94`） |
+| 重名（变更之间 / 撞未重抽槽位现名） | 任意 | 写前全量预检，**一个槽位都不写** | 409 `detail.code="name_conflict"`（`novel/names.py:1529-1556`） |
+| 撞已有角色名（非该槽位旧名对应角色） | 任意 | 同上，不写 | 409 `detail.code="NAME_ASSET_CONFLICT"`（`novel/names.py:1556-1565`；路由 `novel_names_routes.py:303-305`） |
+| 未登录 / 非本人任务 | 任意 | 与既有 names 路由一致（`writable=True`） | 401 / 403 / 404（`_job_for_user`，`novel_names_routes.py:82-91`） |
+
+响应顶层固定带 `novel_job_id`，其余字段即服务层 `result`（路由 `novel_names_routes.py:315`）。
+
+`changes[]` 单项（预览与生效同一视图，`novel/names.py:1587-1603`）：
+
+```json
+{"slot": "P1", "kind": "P", "kind_label": "主角", "label": "待命名·主角（女·古代）",
+ "role": "protagonist", "role_label": "主角",
+ "old_name": "沈砚舟", "new_name": "陆子虞",
+ "tier": "full", "degraded": false, "dropped_filters": []}
+```
+
+- `old_name=null` = 该槽位原本没有名字（重抽等同首次起名，不产生 supersede 行）；`tier != "full"` 表示命中了既有降级链（`relax_tone` / `relax_era` / `pool`），`dropped_filters` 列出被放弃的筛选。
+- `failed_slots[]` 每项 `{slot, code, error}`；单槽异常 / 候选为空只进这里、该槽保持原样，**不阻塞其余槽位**（`novel/names.py:1474-1496`）。`count>1` 槽位进 `unsupported_slots`（不是 422），锁定槽位进 `locked_skipped_slots`（`novel/names.py:1459-1467`）。
+- **未锁定即重抽**：`source=manual` 的手选/手填名只要没锁也会被换掉（旧名留 supersede）；要保住某个名字先 `POST .../{slot}/lock`。锁定槽位的现名仍算「占位名」，其它槽位的新名不许撞它（409）。
+- **确定性 seed**（`_reroll_seed`，`novel/names.py:1369-1383`）：`reroll|<job_id>|<slot>|<batch>|<naming_version>|<NAMES_STAGE_VERSION>`，其中 `batch` = **重抽时刻的 `job.names_version`**、`naming_version` = 当前词库版本、`NAMES_STAGE_VERSION="1"`（`novel/names.py:59`）；不含时间/随机数。预览与确认在同一 `names_version` 下派生同一组名字；确认成功后 `names_version+1`，下一次预览自然换一批。**预览→确认之间若版本被别的操作 bump（如 `select` 改名），确认结果可能与预览不同**——前端 W414 会对比并提示「确认结果与预览不一致」。
+- **生效动作**（`novel/names.py:1613-1701`）：逐槽位 `write_entry(source="auto", locked=False, …)`（旧行 supersede 由 `write_entry` 自带）→ 有变化才 `names_version = base+1`、才清 `names_skipped` → 把该 job 下**旧名等于 `old_name`** 的 `NovelCharacter.name` 改成新名（`updated_characters[]` 含 `{id, name, slot}`）→ 同步 `payload["characters"][].name` → 追加 `payload["names_invalidations"]`（含 `source="reroll"`、`names_version`、受影响集、`updated_characters`、`at`，保留 `[-20:]`）→ 受影响章节/大纲或改过角色才置 `stale_after_rename=true`。**不自动替换已写正文**，`affected_*` 只是提示。
+- **写入「全有或全无」**：所有槽位先算完 + 内存预检（变更之间重名、撞未重抽槽位现名、撞角色名）通过才写；冲突/异常回滚，一个槽位都不写。候选耗尽是按槽位粒度的非致命失败（`failed_slots`），其余槽位照常生效。
+- **错误映射**：`NamingError(name_conflict)` 经 `_fail` → 409（`novel_names_routes.py:59-80`）；`NameAssetConflict` → 409 `NAME_ASSET_CONFLICT`；`NameSlotUnsupported` → 422（重抽当前不抛，`count>1` 走 `unsupported_slots`）。
+- **测试**：`backend/tests/test_novel_names.py:848-1112` 共 7 个 `reroll` 用例（预览不写库、确认与预览同组、锁槽不动、清 `names_skipped`、全锁无操作、冲突不半写、同 seed 可复现）。
+
+### 7.8 `unresolved_slots` / `unsupported_slots` 口径（W416，随 2026-12-21 凌晨批次部署上线）
+
+`load_name_context`（`services/novel/names.py:523-601`）按槽位数与台账映射计算两个字段（`:578-581`）：
+
+- `unsupported_slots` = 所有 `count>1` 的槽位（`[s["slot"] for s in slots if _slot_count(s) > 1]`，`:578-579`）；这类槽位一个 slot 只能维护 1 个名字，起名/选名/重抽/锁定都不支持（`_ensure_supported_slot` 抛 422 `UNSUPPORTED_SLOT_COUNT`，`:357-365`）。
+- `unresolved_slots` = `count<=1` 且**没有当前名**（不在 `mapping`）的槽位（`:580-581`）。`count>1` 槽位即使没有名字也**不进** `unresolved_slots`。
+- 两者**互斥**：同一槽位不会同时出现在两个数组里；任务只有 `count>1` 槽位时 `has_slots=true`、`unresolved_slots=[]`、`unsupported_slots=[...]`。
+- `unresolved_slots` 自动跟随：`load_name_context` 写入 ctx（`:592-593`），`names_state` 直接回 `ctx["unresolved_slots"]` / `ctx.get("unsupported_slots")`（`:1070-1071`）；`POST .../names/skip` 取自 `state`（`novel_names_routes.py:269`）；小说 `gen_names` 的返回值与 `payload["names"]["unresolved_slots"]` 同样取 `ctx.get(...)`（`services/novel/orchestrator.py:419`、`:434`）。没有第二处计算点。
+- **`slots[].missing` 未改**（`names_state` 中仍是 `"missing": not bool(current_name)`，`names.py:1019`）：`count>1` 且无名时 `missing=true` 仍成立。前端计数不要直接用 `missing`，用 `unresolved_slots` 或 `count_supported !== false` 过滤（§9 W417）。
+- `names_skipped=true`：`load_name_context` 不建 `mapping`（`:560` 条件为 `not skipped`），因此 `unresolved_slots` 等于全部 `count<=1` 槽位（跳过时前端显示「已跳过」，不渲染未命名提示）；导出/上架闸门不看 `unresolved_slots`（仍扫 `{{...}}` 残留）。
 
 ---
 
@@ -467,9 +518,9 @@ naming_version = sha256("\n".join(lines))
 
 ### 8.1 `ensure_names` 位置与幂等
 
-- `names` **不是**一个阶段：`season_text.PHASES` 仍是 `("outline","volume_outline","episode_outline","script","shots")`（`services/drama/season_text.py:46`），`pipeline.STAGES` 不含 names（`pipeline.py:74`）；**游标/task/`content_version` 不动**。
+- `names` **不是**一个阶段：`season_text.PHASES` 仍是 `("outline","volume_outline","episode_outline","script","shots")`（`services/drama/season_text.py:46`），`pipeline.STAGES` 不含 names（`services/drama/pipeline.py:74`）；**游标/task/`content_version` 不动**。
 - 入口调用（幂等、永不抛）：
-  - 普通阶段：`pipeline.run_stage` 的 `outline` 分支开头 `await ensure_names_for_project(drama_id)`（`pipeline.py:139-141`）；
+  - 普通阶段：`pipeline.run_stage` 的 `outline` 分支开头 `await ensure_names_for_project(drama_id)`（`services/drama/pipeline.py:139-141`）；
   - 全季文本：`season_text._run_unit` 的 `outline` 单元开头（`season_text.py:566-570`）——**旧游标停在 outline 也照样补**。
   - 入口函数 `ensure_names_for_project`（`services/drama/names.py:956-972`），内部 try/except 记 warning 返回空 ctx。
 - 规则：无 slots → 旧行为；`NAMING_ENABLED=false` → 不生成新名（已有台账仍可用于渲染/注入）；`names_skipped=true` → 不生成也不注入；台账已有活跃名或已锁定 → 不覆盖；缺失槽位用 `naming.generate` 生成 1 个并 `adopt_entry(..., source="auto", locked=False)`；seed 派生同 `owner_id=项目id|slot|batch=0|naming_version|stage_version="1"`；重复调用第二次 `generated=[]`、台账行数不变。
@@ -489,7 +540,7 @@ naming_version = sha256("\n".join(lines))
 - 未解析/非法 `{{...}}` 在 prompt 中一律清掉（`missing="empty"` + 去残留 `{{`），不把占位符交给 LLM；跳过后 `available_names_block` 返回空串，走旧行为。
 - 可用名清单注入：`available_names_block`（`drama/names.py:795`）进 `OUTLINE_PROMPT / VOLUME_PROMPT / EPISODE_OUTLINE_PROMPT / SCRIPT_PROMPT` 的 `{available_names_block}`。
 - **落库形态**：`drama_projects.title/logline/theme/hook/protagonist_json/script_source_text` 仍是 `{{P1}}` 模板（`drama_public` 返回原始模板字段）；导出文件名、prompt 用渲染后文本。前端用 `GET .../names` 的 `project_placeholders` / `slots[].label` 渲染展示。
-- 项目源字段编辑校验（W410，工作区）：`PATCH /api/drama/projects/{id}` 在 `name_slots_json` 非 NULL 且请求改了文本字段（`title/logline/audience/genre_major/genre_minor/theme/hook/style`，`PROJECT_PATCH_TEXT_FIELDS`，`drama/names.py:74-78`）时，对「改动后的整体文本视图」（含 `protagonist_json`/`script_source_text`，`PROJECT_VALIDATION_FIELDS`，`:80-84`；JSON 字段先解析避免嵌套 `}}` 误报）跑占位符 L0 校验；不通过 → 422 `PLACEHOLDER_INVALID`（`detail.errors` 逐条含字段+占位符+修正建议，`drama_routes.py:445-465`）。**未引用槽位不裁剪**（项目槽位与台账绑定）；旧项目不校验；只改非文本字段（预算/集数等）不触发。
+- 项目源字段编辑校验（W410，已部署 `775fbf8`）：`PATCH /api/drama/projects/{id}` 在 `name_slots_json` 非 NULL 且请求改了文本字段（`title/logline/audience/genre_major/genre_minor/theme/hook/style`，`PROJECT_PATCH_TEXT_FIELDS`，`drama/names.py:74-78`）时，对「改动后的整体文本视图」（含 `protagonist_json`/`script_source_text`，`PROJECT_VALIDATION_FIELDS`，`:80-84`；JSON 字段先解析避免嵌套 `}}` 误报）跑占位符 L0 校验；不通过 → 422 `PLACEHOLDER_INVALID`（`detail.errors` 逐条含字段+占位符+修正建议，`drama_routes.py:445-463`）。**未引用槽位不裁剪**（项目槽位与台账绑定）；旧项目不校验；只改非文本字段（预算/集数等）不触发。
 
 ### 8.4 改名失效
 
@@ -510,15 +561,15 @@ naming_version = sha256("\n".join(lines))
 
 | 入口 | HTTP / code | 位置 |
 |---|---|---|
-| `PATCH /api/drama/projects/{id}` 改源字段（仅 `name_slots_json` 非 NULL） | 422 `PLACEHOLDER_INVALID`（`errors[]` 逐条） | `drama_routes.py:445-465`、`drama/names.py:353-460` |
+| `PATCH /api/drama/projects/{id}` 改源字段（仅 `name_slots_json` 非 NULL） | 422 `PLACEHOLDER_INVALID`（`errors[]` 逐条） | `drama_routes.py:445-463`、`drama/names.py:353-460` |
 | `PATCH /api/drama/content/episode_script/{ep}` 与回滚到带占位符旧版本 | 422 `PLACEHOLDER_RESIDUE` | `drama_content_routes.py:312`、`:402` |
-| `PATCH /api/drama/episodes/{ep}/shots` | 422 `PLACEHOLDER_RESIDUE` | `drama_routes.py:1601` |
-| `POST /api/drama/projects/{id}/stage/{stage}` 且 `stage=compose` | 409 `PLACEHOLDER_RESIDUE` | `drama_routes.py:1390-1398` |
+| `PATCH /api/drama/episodes/{ep}/shots` | 422 `PLACEHOLDER_RESIDUE` | `drama_routes.py:1606-1622` |
+| `POST /api/drama/projects/{id}/stage/{stage}` 且 `stage=compose` | 409 `PLACEHOLDER_RESIDUE` | `drama_routes.py:1406-1415` |
 | `compose_storyboard_mp4` / `compose_video_mp4` 服务入口 | 抛 `PlaceholderResidue` | `compose.py:560-564`、`:1238-1242` |
-| `POST /api/drama/episodes/{ep}/download-ticket` | 409 `PLACEHOLDER_RESIDUE`（先于 QA 闸门） | `drama_routes.py:2224`、helper `:2303-2315` |
-| `GET /api/drama/episodes/{ep}/download`（ticket / Bearer 两条） | 409 `PLACEHOLDER_RESIDUE`（先于 QA） | `drama_routes.py:2393`、`:2405` |
+| `POST /api/drama/episodes/{ep}/download-ticket` | 409 `PLACEHOLDER_RESIDUE`（先于 QA 闸门） | `drama_routes.py:2228`（调用 `:2243`）、helper `:2322-2332` |
+| `GET /api/drama/episodes/{ep}/download`（ticket / Bearer 两条） | 409 `PLACEHOLDER_RESIDUE`（先于 QA） | `drama_routes.py:2390`（调用 `:2412`、`:2424`） |
 
-错误 detail：`{"detail":"<中文>","code":"PLACEHOLDER_RESIDUE","placeholders":[{"path","token"}]}`（最多 20 条）；下载文件名使用渲染后的项目标题（`drama_routes.py:2395-2400`）。
+错误 detail：`{"detail":"<中文>","code":"PLACEHOLDER_RESIDUE","placeholders":[{"path","token"}]}`（最多 20 条）；下载文件名使用渲染后的项目标题（`drama_routes.py:2416`、`:2428`）。
 
 ### 8.6 接口契约（`api/drama_names_routes.py`，prefix `/api/drama`，`:39`）
 
@@ -547,7 +598,9 @@ naming_version = sha256("\n".join(lines))
 | 灵感详情（`InspirationDetailPage.tsx`） | `name_slots !== null` 时按槽位显示占位符 chip（`InspirationRichText.tsx`）：已解析=实名实底 chip，未解析=虚线 chip + 语义标签（`主角·女·古风`），tooltip 含槽位与要求；`name_warnings` 一行软提示；chip 点击开选名弹层（`NameSlotPopover.tsx`：portal 到 body、桌面锚定/窄屏底部抽屉、8 个候选、换一批、手填、锁定/解锁、错误可读）；台账 GET 失败显示可读错误 + 重试，全部按未命名 |
 | 灵感详情操作 | 新增「复制为成稿」（已解析→实名，未解析→保留 `{{SLOT}}`；旁显示「还有 N 个未命名」+ toast）与「复制为占位符」两个按钮（桌面操作区 + 移动「⋯」菜单）；旧条目 `name_slots=null` 不渲染 chip、不读台账 |
 | 创建弹窗预填 | `CreateNovelDialog`（补全后创建）的 `theme/notes` 走 `prefillSafeText`；`CreateDramaDialog`（灵感导入）的 `title/logline/theme/style` 走 `prefillSafeText`；未解析占位符替换为「待命名·主角（女·古风）」语义标签，**不留 `{{...}}`**；仅 `name_slots !== null` 才 GET 台账 |
-| 小说（W408，工作区未部署） | 工作台步骤条新增 `② 起名`（`NovelPage.tsx:167-190`）；`NovelNamesTab.tsx`：槽位/当前名/候选（换一批、手填、锁定/解锁）、跳过/取消跳过、「采用推荐名」（逐槽 `select` 首候选）、**改名两段式确认弹窗**（先预览受影响集，再 `confirm:true`）；任务标题/概念字段用 `NovelNameText` 渲染占位符 chip（已解析=实名；未解析/读取失败=占位标签；`names_skipped=true` 时一律只显示标签 `useLedgerNames=false`，`NovelPage.tsx:692-693`、`:856-866`）；`api.ts` 新增 `novelNames/novelNameCandidates/novelNameSelect/novelNameLock/novelNameSkip`（`:1132-1157`） |
+| 小说（W408 已部署 `ae796d3`；W414 重抽交互随 2026-12-21 凌晨批次部署上线） | 工作台步骤条新增 `② 起名`（`NovelPage.tsx:271-278`）；`NovelNamesTab.tsx`：槽位/当前名/候选（换一批、手填、锁定/解锁）、跳过/取消跳过、「采用推荐名」（逐槽 `select` 首候选）、**改名两段式确认弹窗**（先预览受影响集，再 `confirm:true`）；任务标题/概念字段用 `NovelNameText` 渲染占位符 chip（已解析=实名；未解析/读取失败=占位标签；`names_skipped=true` 时一律只显示标签 `useLedgerNames=false`，`NovelPage.tsx:801-802`、`:1071-1081`）；`api.ts` 新增 `novelNames/novelNameCandidates/novelNameSelect/novelNameLock/novelNameSkip`（`:1132-1158`） |
+| 小说重抽按钮（W414，随 2026-12-21 凌晨批次部署上线） | 主按钮按后端真实状态分流：无槽位/关闭→禁用；已跳过或全部可命名槽位已定名→reroll；未生成或仍有可命名缺名→fill（`novelNames.ts:200-232`、`NovelNamesTab.tsx:183-184`、`:408-419`）。点「重新起名」先 `api.novelNameReroll(jobId, false)` 预览（`api.ts:1160-1164`、`NovelPage.tsx:831-856`）；有 `changes` 才弹 `NovelRerollDialog`：逐槽「旧名 → 新名」、降级标记、受影响章/大纲、锁/count>1/失败槽位说明、已跳过会恢复提示（`NovelPage.tsx:149-233`）；点「确定重抽」才发 `{confirm:true}`（`NovelPage.tsx:859-892`），按返回刷新 names/台账/占位符；无变化/关闭给可读提示（`novelNames.ts:486-491`）；确认结果与预览不一致时提示「已按本次结果刷新」（`novelNames.ts:494-507`、`:544-553`） |
+| 未命名 / `count>1` 计数（W417，随 2026-12-21 凌晨批次部署上线） | 面板摘要第一段「槽位 N」**仍含 `count>1` 槽位**；「已命名 / 未命名 / 还有 N 个未命名 / 采用推荐名」只算可命名槽位（`count_supported !== false`）；`count>1` 单列 warn 标签「不支持多名字槽位（count>1）：N 个，已跳过」（`NovelNamesTab.tsx:179-184`、`:474-480`），行内 `count_supported=false` 的禁用/说明保持。函数口径：`novelUnsupportedSlots` 以后端 `unsupported_slots` 为主、再合并 `slots[].count_supported===false` 去重（`novelNames.ts:98-111`）；`novelUnresolvedSlots` 以后端 `unresolved_slots` 为主但过滤 `count>1`，字段缺失或过滤后为空时回退推断（`:116-128`）；`novelNamedCount` 只算可命名槽位（`:130-132`）；`novelNamesDone` 把「仅 `count>1` 槽位」判为完成（`:134-141`）；动作/文案用 `novelNameableSlots` / `novelActionableUnresolved`（`:200-207`） |
 | 漫剧 | 全局工作区标签新增「起名」（`#/drama/:id/global/names`，`drama.ts:453-461`），`DramaNamesTab.tsx`：`has_slots=false` 文案、`names_skipped` 横幅 + 取消跳过、`naming_enabled=false` 禁用生成、`count_supported=false` 提示、「采用推荐名」只点击才写（逐槽 `select` 首候选）、换一批用 `next_batch`、手填、锁定/解锁、改名确认弹窗（`RenameConfirmDialog`） |
 | 漫剧项目文本 | 项目源字段/列表标题/卖点/总纲默认按已选名渲染（`DramaNameText.tsx`、`DramaInlineContent.tsx`、`DramaPage.tsx`），未解析/读取失败回退占位标签，不留 `{{`；「编辑原文」才显示 `{{...}}` 模板（保存保留模板）；`names_skipped=true` 时 `useLedgerNames=false` 一律只显示占位标签（`DramaNameText.tsx:14-19`、`DramaInlineContent.tsx:67`） |
 | 编辑弹窗的限制 | 灵感 `EditInspirationDialog` 仍按原始字符串回显占位符（未做编辑期保护）；服务端 PATCH 才会校验（§6.4） |
@@ -578,6 +631,7 @@ flowchart TB
 
 - 灵感侧：`name_slots_json` 三态——`null`（旧条，不显示不校验）/ `[]`（新条无具名实体）/ 数组（有槽位）。
 - 小说 / 漫剧侧：`name_slots_json IS NULL` = 旧任务/旧项目（永远跳过，不追溯）；非空数组 = 按槽位起名；`names_skipped=true` = 显式跳过（旧行为，导出放行，台账保留）。
+- 小说一键重抽（W413）：所有未锁定槽位（含 `source=manual`）按同一确定性 seed 重新推荐 → 旧名 supersede → 有变化才 `names_version+1`、清 `names_skipped` → 角色名/payload 同步、记 `names_invalidations`、标 stale；锁定 / `count>1` / 候选耗尽槽位原样保留（分别回 `locked_skipped_slots` / `unsupported_slots` / `failed_slots`）。
 - `NAMING_ENABLED=false`：只关闭自动生成新名（候选/选名接口仍可用？——`generate` 与 `/api/naming/*` 不受开关影响；小说/漫剧 `ensure_names` 不生成），**残留占位符拦截照常生效**（`novel/names.py:18`、`drama/names.py:15`）。
 
 ---
@@ -594,10 +648,11 @@ flowchart TB
 | `drama_projects` | 同上 3 列 | `models.py:1127-1131`；`session.py:162-164` |
 
 旧行取值：`NULL / 0 / 0`（W404/W407 部署副本验证两次 `init_db()` 幂等、表数不变、数据零改写）。
+W413 重抽、W414 前端、W416/W417 口径对齐只复用既有列/接口，**无新列、无新表、无迁移**（`verify/novel-names/report.md` §8.4、§9；`verify/fe-reroll/report.md` §9）。
 
 ### 11.2 回滚
 
-- 代码回滚：`git revert` 注意依赖顺序——`aac7619`（前端）、`6cab887`（起名全链路后端）、`4224832`（W405 小说 + 拼音）、`0e8a4a8`（W406 漫剧 UI）；回滚前端后要重新 `next build`。
+- 代码回滚：`git revert` 注意依赖顺序——`aac7619`（前端）、`6cab887`（起名全链路后端）、`4224832`（W405 小说 + 拼音）、`0e8a4a8`（W406 漫剧 UI）、`775fbf8`（W409/W410）、`ae796d3`（W408 小说 UI）、`b8effa6`（W411 文档）；回滚前端后要重新 `next build`。W413/W414/W416/W417 随 2026-12-21 凌晨批次上线；上线后要退回按对应提交 revert 并重建前端（后端改动只涉及只读口径与重抽接口，无 schema 迁移）。
 - 迁移只加列/建表：回滚代码可保留列；要彻底回到迁移前用部署前备份（`/root/db-backup/app.db.<时间戳>.predeploy-<hash>`，停服务后替换并清 `-wal/-shm`）。
 - 开关：`NAMING_ENABLED=false`（设置页「系统 → 设置 → AI漫剧」或 `.env`，`config.py:531`、`api/routes.py:2433`）可立即停自动生成；项目级 `names_skipped=true` 让单个项目走旧行为。
 
@@ -621,6 +676,10 @@ flowchart TB
 | 改名确认不对称 | 小说为**两段式**（W409：不 confirm 不写库）；漫剧仍是**提交后确认**（`select` 立即生效并产生 pending 失效，弹窗只决定失效处理，`DramaNamesTab.tsx:49-112`）。两者前端流程不同，别按同一套写文档/用例 |
 | 漫剧项目源字段编辑校验（W410） | 只校验占位符语法/未声明槽位/title 规则，不裁剪槽位、不做语义校验；旧项目（`name_slots_json IS NULL`）不校验 |
 | 归一化去重 | 删除占位符后文本相同的短 logline/theme 仍可能按 0.65 相似度判重（未上调阈值） |
+| 一键重抽（W413，随 2026-12-21 凌晨批次部署上线） | **未锁定即重抽**：`source=manual` 手选/手填名只要没锁也会被换（旧名留 supersede）；要保护先锁定。候选耗尽按槽位放行（`failed_slots`），其余槽位照常生效；重抽不校验新名与书名的语义匹配；预览→确认间若 `names_version` 被别的操作 bump，确认结果可能与预览不同 |
+| 重抽前端（W414，随 2026-12-21 凌晨批次部署上线） | 尚无「手选名默认锁定」策略；无变化/全锁给提示不弹框；确认结果与预览不一致时以后端本次结果为准并提示 |
+| `unresolved_slots` 口径（W416，随 2026-12-21 凌晨批次部署上线） | `count>1` 只进 `unsupported_slots`，不再算「未命名」；`slots[].missing` **未改**（`count>1` 无名仍 `true`），依赖 `missing` 计数的地方仍会把 `count>1` 当未命名；`names_skipped=true` 时 `unresolved_slots` 等于全部可命名槽位（跳过语义） |
+| 前端计数与动作（W417，随 2026-12-21 凌晨批次部署上线） | 面板摘要「槽位 N」仍含 `count>1`（与「已命名+未命名」之差即不支持数）；纯 `count>1` 任务没有可命名槽位，主按钮 `none`（无提示文案）；行内 `count>1` 禁用/说明保持；「未命名/已命名/采用推荐名/完成判定」已按可命名槽位过滤 |
 
 ---
 
@@ -644,6 +703,18 @@ NOVEL_TTS_HOME=/tmp/naming-test-home \
   backend/tests/test_inspiration_placeholders.py \
   backend/tests/test_novel_names.py \
   backend/tests/test_drama_w399_names.py
+
+# 1b) 仅 W413 一键重抽用例（7 个，约 30s；stub naming，不触网）
+cd "$REPO"
+NOVEL_TTS_HOME=/tmp/naming-test-home \
+  env -u ENV -u SEED_ADMIN_PASS -u SEED_ADMIN_USER $PY -m pytest -q \
+  backend/tests/test_novel_names.py -k reroll
+
+# 1c) 仅 W416 unresolved/count>1 口径用例（4 个，约 10s）
+cd "$REPO"
+NOVEL_TTS_HOME=/tmp/naming-test-home \
+  env -u ENV -u SEED_ADMIN_PASS -u SEED_ADMIN_USER $PY -m pytest -q \
+  backend/tests/test_novel_names.py -k "unresolved or count_gt_one"
 
 # 2) 全量后端回归（生产 .env 是 ENV=prod，直接 source 会污染认证/设置相关用例）
 cd "$REPO/backend"
