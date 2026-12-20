@@ -447,7 +447,7 @@ P1 待做：建项目 / 导入书库 / 启动构建 / 保存文案 / 质检 / �
 **接口**（`backend/app/api/novel_routes.py`，浏览器 JWT）：
 - `POST /api/novel/jobs` 新建；`GET /api/novel/jobs`；`GET /api/novel/jobs/{id}`
 - `GET /api/novel/jobs/{id}/chapters`、`GET /api/novel/jobs/{id}/chapters/{idx}`
-- `POST /api/novel/jobs/{id}/stage/{stage}`（stage: concept/bible/characters/outline/freeze/write/qa/finalize，异步入队）
+- `POST /api/novel/jobs/{id}/stage/{stage}`（stage: concept/names/bible/characters/outline/freeze/write/qa/finalize，异步入队）
 - `POST /api/novel/jobs/{id}/to-audiobook`、`GET /api/novel/jobs/{id}/export?format=md|txt`
 - `POST /api/novel/jobs/{id}/cancel|pause|resume`、`DELETE /api/novel/jobs/{id}`
 
@@ -455,6 +455,27 @@ P1 待做：建项目 / 导入书库 / 启动构建 / 保存文案 / 质检 / �
 **P1（已实现）**：故事圣经/角色状态/章节摘要/事实台账(双轨+伏笔)/质检报告落库；RAG-lite 事实锚点；检查型质检 + 定向返修循环 + 去 AI 味；按角色模型路由（`NOVEL_DEFAULT_ROLE_MODELS`）；分卷大纲 + 章纲冻结；HITL 编辑（乐观锁 409）；epub/docx 导出 + AI 标识；一键成书(run-all)；封面/元信息接入；DSH `/api/agent/novel/*` 接口；统计接口 `/api/novel/stats`；删除清理数据文件。
 **生产级硬化**：队列可重跑/重试不再 500；取消/暂停协作式中断且不覆盖状态；真实成本计费+预算熔断；质检失败→人工复核、finalize 校验每章 final 否则 in_review；断点续跑+台账去重+进度；版本原子性；输入上限/NOVEL_MAX_CHAPTERS 接线；per-user 限流；越权读收紧；导出/上架包走鉴权头下载；级联删除；完整创作台（编辑/重生成/版本回滚/质检/批量/统计/上架包）；工作台 UI 对齐平台设计体系，含步骤条+进度%+过程日志+结果摘要+Toast 反馈；题材内置二级分类下拉；创作流程按 ①→⑤ 顺序校验、定稿后前置步骤锁定；质检页为全章列表（中文维度）；目标章数上限可配置（默认 10000）、每章字数上限可配置（默认 100000，超过 3500 字自动分段生成）；创建时支持「AI 推荐目标章数」（按主题/题材/受众/每章字数分析，给出推荐值、区间、理由与结构建议）；主题为多行 TXT 输入并支持「AI 润色扩写」（保留原意，补全主角/目标/冲突/世界/钩子）。
 **队列**：`services/novel_queue.py` 独立串行车道（不复用 prepare/build 的 `TaskQueueItem`），支持重启续跑。
+
+- **小说起名阶段（W405）**：小说把 `names` 正式放进阶段序列，位置在 `concept` 之后、`bible` 之前。
+  灵感一键创建时把 `name_slots_json` 快照复制到 `CreationJob.name_slots_json`（旧任务该列为
+  NULL → 永远跳过、不追溯、不阻塞）；`names` 阶段按槽位规格用 `services/naming` 确定性生成推荐名，
+  默认自动采用并写 `name_ledger`（`owner_type='novel'`、`owner_id=job_id`），重复执行幂等、
+  不覆盖已锁定/已手选名；候选不足按 `full → relax_tone → relax_era → pool` 确定性降级，
+  仍不足只记 `failed_slots` 不阻塞后续阶段（`count>1` 的槽位显式 422 `UNSUPPORTED_SLOT_COUNT`）。
+  后续 LLM prompt（bible/characters/卷纲/章纲/正文）注入「可用名清单」硬约束（只许用清单名、
+  不得自造专名），concept 书名为 `{{WORK1}}` 时用台账渲染成正式书名；`gen_characters` 校验清单里的
+  人名必须出现在角色表，缺失按 role 确定性回填。
+  `NAMING_ENABLED` 只关新生成，不关残留拦截。显式跳过起名（`names_skipped=true`）回退旧行为
+  （进入 LLM 前把 `{{...}}` 清掉，可正常导出），取消跳过会补齐缺失槽位推荐名。
+  改名（非首次选名）bump `names_version`、改 `novel_characters.name`、在 payload 记
+  `names_invalidations`/`stale_after_rename` 并返回受影响章节/大纲路径供确认，**不自动替换已生成正文**
+  （小说侧没有 `content_invalidation` 表，未伪造该机制）。
+  服务端在导出（`GET /jobs/{id}/export`）、上架包、有声书合成入口扫描残留 `{{...}}`，
+  409 `PLACEHOLDER_RESIDUE`（`detail.placeholders` 带字段路径与 token），`NAMING_ENABLED=false` 同样阻断。
+  前端任务级接口（新文件 `api/novel_names_routes.py`，不动 `/api/naming/*`）：
+  `GET /api/novel/jobs/{id}/names?candidates=0..10`、`GET .../names/candidates?slot=&batch=&count=`、
+  `POST .../names/{slot}/select`、`POST .../names/{slot}/lock`、`POST .../names/skip`；
+  无槽位任务的写接口 409 `NO_NAME_SLOTS`。契约见 `verify/novel-names/report.md`。
 
 ---
 

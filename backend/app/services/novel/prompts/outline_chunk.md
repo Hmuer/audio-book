@@ -3,6 +3,7 @@
 【立意卡】${concept}
 【设定圣经】${bible}
 【角色】${characters}
+${available_names}
 【全书已有标题（不得重复，按全书顺序）】${existing_titles}
 【全书主线（必须贯穿）】${main_line}
 【全书目标章数】${target_chapters}

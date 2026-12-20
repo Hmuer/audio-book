@@ -18,6 +18,7 @@ from .api.routes import router as api_router, auth_router, public_router
 from .api.agent_routes import router as agent_router
 from .api.daily_routes import router as daily_router, public_router as daily_public_router
 from .api.novel_routes import router as novel_router, public_router as novel_public_router
+from .api.novel_names_routes import router as novel_names_router
 from .api.inspiration_routes import router as inspiration_router
 from .api.drama_routes import router as drama_router, ticket_router as drama_ticket_router
 from .api.drama_content_routes import router as drama_content_router
@@ -401,6 +402,8 @@ app.include_router(daily_router)
 # AI 小说创作（浏览器 JWT；NOVEL_ENABLED=false 时各端点返回 404）
 app.include_router(novel_public_router)
 app.include_router(novel_router)
+# 小说起名阶段（浏览器 JWT；旧任务无槽位时走「无槽位」分支）
+app.include_router(novel_names_router)
 # 「灵感」功能（浏览器 JWT）
 app.include_router(inspiration_router)
 # 需求地图统计（只读；浏览器 JWT）

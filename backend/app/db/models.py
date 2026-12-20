@@ -544,6 +544,14 @@ class CreationJob(Base):
     final_md_key: Mapped[str | None] = mapped_column(String(512), nullable=True)
     result_json: Mapped[str | None] = mapped_column(Text, nullable=True)
 
+    # W405：小说起名阶段——灵感带入的槽位规格快照（只存规格，不存候选）；
+    # 旧行 NULL = 无槽位，起名阶段跳过、不追溯、不阻塞。
+    name_slots_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # 改名计数：选名/改名的失效标记（小说不建 content_invalidation 表，见 services/novel/names.py）
+    names_version: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    # 跳过起名：回退旧行为（LLM 自造名），占位符在进 LLM/导出前被清掉
+    names_skipped: Mapped[bool] = mapped_column(Boolean, default=False, server_default="0")
+
     # 成本控制（元）：上报 run 累加；超过 budget 后置 blocked
     budget_cny: Mapped[float] = mapped_column(Float, default=0.0)
     spent_cny: Mapped[float] = mapped_column(Float, default=0.0)

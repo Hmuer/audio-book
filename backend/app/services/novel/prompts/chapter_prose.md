@@ -4,6 +4,7 @@
 【当前进度】第 ${chapter_index} 章 / 共 ${target_chapters} 章（必须按大纲所处阶段写，不能提前跳到后期/结局）
 【设定圣经】${bible}
 【角色】${characters}
+${available_names}
 【前情摘要】${recent_summaries}
 【相关事实锚点（务必与之一致，勿矛盾）】${rag_facts}
 【本章章纲】${chapter_plan}

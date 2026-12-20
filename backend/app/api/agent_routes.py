@@ -701,5 +701,12 @@ async def agent_novel_run_all(job_id: str):
 
 @router.post("/novel/jobs/{job_id}/to-audiobook")
 async def agent_novel_to_audiobook(job_id: str):
-    from ..services.novel.audiobook_bridge import to_audiobook
-    return await to_audiobook(job_id, trigger_build=False)
+    from ..services.novel.audiobook_bridge import PlaceholderResidueError, to_audiobook
+    try:
+        return await to_audiobook(job_id, trigger_build=False)
+    except PlaceholderResidueError as e:
+        raise HTTPException(409, detail={
+            "detail": e.message,
+            "code": "PLACEHOLDER_RESIDUE",
+            "placeholders": e.residues[:20],
+        })

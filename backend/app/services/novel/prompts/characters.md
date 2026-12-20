@@ -4,6 +4,7 @@
 设定圣经：${bible}
 【近期作品已使用角色名（不得复用）】${existing_names}
 【本次命名纠错反馈】${name_feedback}
+${available_names}
 
 要求：
 1. 只围绕本书主题；禁止复用其他作品的角色、地名或设定。

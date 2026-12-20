@@ -131,6 +131,10 @@ _CREATION_JOB_NEW_COLUMNS = {
     "owner_user_id": "INTEGER REFERENCES users(id) ON DELETE SET NULL",
     "progress_json": "TEXT",
     "final_md_key": "VARCHAR(512)",
+    # W405：小说起名槽位快照 + 改名计数 + 跳过起名；旧行 NULL / 0 / 0
+    "name_slots_json": "TEXT",
+    "names_version": "INTEGER DEFAULT 0",
+    "names_skipped": "BOOLEAN DEFAULT 0",
 }
 
 # 小说章节草稿：正文对象存储 key（本地 body_path 语义不变）

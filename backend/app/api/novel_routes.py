@@ -32,9 +32,10 @@ from ..core.config import settings
 from ..services.ownership import is_admin_user
 from ..ai.factory import get_llm
 from ..services.novel import orchestrator, exporter, prompts, schemas
+from ..services.novel import names as novel_names
 from ..services.novel import files as novel_files
 from ..services import artifacts
-from ..services.novel.audiobook_bridge import to_audiobook
+from ..services.novel.audiobook_bridge import PlaceholderResidueError, to_audiobook
 from ..services import novel_queue
 from ..services.purge import purge_novel_job
 from .routes import get_current_user
@@ -155,6 +156,10 @@ def _job_public(job: CreationJob) -> dict:
         "has_bible": bool(payload.get("bible")),
         "has_characters": bool(payload.get("characters")),
         "has_outline": bool(payload.get("outline")),
+        # W405 起名阶段：前端据此决定是否显示「起名」页签（旧任务无槽位 → False）
+        "has_name_slots": bool(novel_names.job_slots(job)),
+        "names_skipped": bool(getattr(job, "names_skipped", False)),
+        "names_version": int(getattr(job, "names_version", 0) or 0),
         "target_chapters": int(payload.get("params", {}).get("target_chapters")
                                or concept.get("target_chapters") or 0),
         "chapter_count": 0, "total_words": 0, "final_count": 0,
@@ -184,6 +189,15 @@ async def _get_job_checked(session, job_id: str, user: User, *, writable: bool =
 def _ensure_enabled() -> None:
     if not getattr(settings, "NOVEL_ENABLED", False):
         raise HTTPException(404, "AI 小说创作未启用（NOVEL_ENABLED=false）")
+
+
+def _residue_error(residues: list[dict]) -> HTTPException:
+    """W405 残留占位符闸门：409 + 可读原因 + 位置列表（不受 NAMING_ENABLED 影响）。"""
+    return HTTPException(409, detail={
+        "detail": novel_names.residue_message(residues),
+        "code": "PLACEHOLDER_RESIDUE",
+        "placeholders": residues[:20],
+    })
 
 
 def _create_job_row(session, user_id: int | None, req: CreateNovelReq, mode: str | None = None) -> CreationJob:
@@ -711,7 +725,10 @@ async def to_audiobook_ep(job_id: str, trigger_build: bool = False,
         job = await _get_job_checked(s, job_id, user, writable=True)
         if job.status != "ready":
             raise HTTPException(409, "请先定稿（status=ready）再转有声书")
-    return await to_audiobook(job_id, trigger_build=trigger_build)
+    try:
+        return await to_audiobook(job_id, trigger_build=trigger_build)
+    except PlaceholderResidueError as e:
+        raise _residue_error(e.residues)
 
 
 @router.get("/jobs/{job_id}/export")
@@ -737,6 +754,10 @@ async def export_job(job_id: str, format: str = "md", user: User = Depends(get_c
         except Exception:
             body = ""
         chapters.append((idx, r.title, body))
+    # W405 残留占位符闸门：导出前扫描最终文本，`{{...}}` 一律阻断（NAMING_ENABLED=false 也拦）
+    residues = novel_names.chapter_text_residues(chapters, title=title)
+    if residues:
+        raise _residue_error(residues)
     try:
         content, filename, media_type = exporter.export_bytes(title, chapters, format)
     except ValueError as e:
@@ -756,6 +777,10 @@ async def publish_package(job_id: str, user: User = Depends(get_current_user)):
         payload = json.loads(job.payload_json or "{}")
         title = job.title or "未命名"
         concept = payload.get("concept", {})
+        # 上架包覆盖 metadata/说明/分章全文 → 用任务级残留扫描（含已生成章节正文）
+        residues = await novel_names.job_placeholder_residue(s, job)
+        if residues:
+            raise _residue_error(residues)
         rows = (await s.execute(
             select(NovelChapterDraft).where(NovelChapterDraft.job_id == job_id)
         )).scalars().all()

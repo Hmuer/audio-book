@@ -24,6 +24,7 @@ from ...db.models import (
 from ...core.config import settings
 from ...ai.factory import get_llm
 from . import schemas, prompts, memory, qa, exporter
+from . import names as novel_names
 from .usage import record_usage, check_budget
 from .model_router import role_model
 
@@ -74,6 +75,41 @@ async def _set_payload(job_id: str, payload: dict) -> None:
         if job:
             job.payload_json = json.dumps(payload, ensure_ascii=False)
             await s.commit()
+
+
+async def _name_view(job_id: str) -> dict:
+    """起名阶段的只读视图：台账上下文 + 渲染后的灵感字段 + 可用名清单块。
+
+    任何异常都返回空视图（渲染器把占位符清掉，按旧行为继续），不影响创作主流程。
+    """
+    try:
+        return await novel_names.prompt_name_context(job_id)
+    except Exception as e:  # noqa: BLE001
+        logger.warning(f"[novel] name view failed job={str(job_id)[:8]}: {type(e).__name__}: {e}")
+        return {}
+
+
+def _name_mapping(view: dict | None) -> dict:
+    return dict((view or {}).get("mapping") or {})
+
+
+def _name_san(view: dict | None, text) -> str:
+    """LLM 输入文本：已起名的槽位换成台账真名，未解析的占位符直接清掉。"""
+    return novel_names.sanitize_for_prompt(text, _name_mapping(view))
+
+
+def _name_avail(view: dict | None) -> str:
+    return str((view or {}).get("available_names") or "")
+
+
+def _name_theme(payload: dict, view: dict | None) -> str:
+    """主题文本：优先用渲染后的主题（含真实人名），跳过起名时退回原文清理版。"""
+    fields = (view or {}).get("fields") or {}
+    theme = str(fields.get("theme") or "")
+    if theme.strip():
+        return theme
+    raw = str((payload.get("params", {}) or {}).get("theme") or "")
+    return _name_san(view, raw) if raw else ""
 
 
 async def _set_job(job_id: str, **fields) -> None:
@@ -295,27 +331,117 @@ async def _recent_summaries(job_id: str, before_idx: int, k: int) -> list[dict]:
 async def gen_concept(job_id: str) -> dict:
     payload = await _get_payload(job_id)
     p = payload.get("params", {})
+    view = await _name_view(job_id)
+    raw_theme = str(p.get("theme", "") or "")
+    raw_notes = str(p.get("notes", "") or "")
+    # 起名阶段在 concept 之后：此时台账通常还没有名字。灵感带入的 theme/notes
+    # 若带 {{...}}，就原样交给 concept 模板（模板要求原样保留、书名一律 {{WORK1}}），
+    # 不注入「可用名清单」，避免「保留占位符」与「只许用清单名」互相打架。
+    unresolved = bool(novel_names.find_residue_tokens(raw_theme)
+                      or novel_names.find_residue_tokens(raw_notes))
+    if (view or {}).get("has_slots") and not (view or {}).get("skipped") and not unresolved:
+        theme = _name_theme(payload, view)
+        notes = _name_san(view, raw_notes)
+    else:
+        theme = raw_theme
+        notes = raw_notes
     prompt = prompts.render(
         "concept", genre=p.get("genre", ""), subgenre=p.get("subgenre", ""),
         audience=p.get("audience", "general"),
         target_chapters=p.get("target_chapters", 20),
         words_per_chapter=p.get("words_per_chapter", settings.NOVEL_CHAPTER_WORDS),
-        theme=p.get("theme", ""),
-        notes=p.get("notes", ""),
+        theme=theme,
+        notes=notes,
     )
     card = await _call_structured(job_id, "concept", prompt, schemas.ConceptCard,
                                   system_prompt="你是资深中文网文策划", temperature=0.9, max_tokens=2000,
                                   role="concept")
     payload["concept"] = card.model_dump()
+    # L0 slot 保留检查：只诊断（写进 payload 供界面提示），不阻断后续阶段
+    warnings = novel_names.concept_slot_report(
+        {"title": "", "theme": raw_theme, "notes": raw_notes}, card.model_dump(),
+        novel_names.job_slots(await _get_job(job_id)),
+    )
+    if warnings:
+        payload["concept_slot_warnings"] = warnings
+        logger.warning(f"[novel] concept slot warn job={str(job_id)[:8]}: {warnings[:3]}")
+    else:
+        payload.pop("concept_slot_warnings", None)
     await _set_payload(job_id, payload)
-    await _set_job(job_id, stage="concept", status="in_review", title=card.title or "")
-    return {"stage": "concept", "title": card.title}
+    # concept 书名可能是 {{WORK1}} 这类占位符：起名完成前不写 job.title，
+    # 保留建项目时的标题；gen_names 会用渲染后的书名回填。
+    _title = str(card.title or "").strip()
+    if novel_names.find_residue_tokens(_title):
+        await _set_job(job_id, stage="concept", status="in_review")
+    else:
+        await _set_job(job_id, stage="concept", status="in_review", title=_title)
+    return {"stage": "concept", "title": _title, "slot_warnings": warnings}
+
+
+async def gen_names(job_id: str) -> dict:
+    """起名阶段：概念卡之后、设定圣经之前，按槽位规格自动采用推荐名。
+
+    幂等：已锁定/已手选的名字一律不覆盖；旧任务无 `name_slots_json` 直接跳过。
+    失败不抛：候选不足/台账异常都按旧行为继续（保留占位符→导出前拦截）。
+    """
+    job = await _get_job(job_id)
+    if job is None:
+        return {"stage": "names", "has_slots": False, "skipped": True, "reason": "job_missing"}
+    slots = novel_names.job_slots(job)
+    if not slots:
+        payload = await _get_payload(job_id)
+        payload.pop("names", None)
+        payload.pop("names_error", None)
+        await _set_payload(job_id, payload)
+        await _set_job(job_id, stage="names", status="in_review")
+        return {"stage": "names", "has_slots": False, "skipped": True,
+                "reason": "no_slots", "generated": 0}
+    ctx = await novel_names.ensure_names_for_job(job_id)
+    if ctx.get("skipped"):
+        # 用户显式跳过：不动台账、不补名
+        await _set_job(job_id, stage="names", status="in_review")
+        payload = await _get_payload(job_id)
+        payload["names"] = {"skipped": True, "has_slots": True,
+                            "names_version": int(getattr(job, "names_version", 0) or 0)}
+        await _set_payload(job_id, payload)
+        return {"stage": "names", "has_slots": True, "skipped": True,
+                "reason": "user_skipped", "generated": 0}
+    view = await _name_view(job_id)
+    concept_title = str((view or {}).get("concept_title") or "").strip()
+    payload = await _get_payload(job_id)
+    payload["names"] = {
+        "has_slots": True,
+        "skipped": False,
+        "generated": len(ctx.get("generated") or []),
+        "degraded_slots": ctx.get("degraded_slots") or [],
+        "failed_slots": ctx.get("failed_slots") or [],
+        "unsupported_slots": ctx.get("unsupported_slots") or [],
+        "unresolved_slots": ctx.get("unresolved_slots") or [],
+        "naming_version": ctx.get("naming_version"),
+        "names_version": int(getattr(job, "names_version", 0) or 0),
+    }
+    if ctx.get("error"):
+        payload["names_error"] = ctx["error"]
+    await _set_payload(job_id, payload)
+    fields: dict = {"stage": "names", "status": "in_review"}
+    if concept_title:
+        fields["title"] = concept_title[:256]
+    await _set_job(job_id, **fields)
+    return {"stage": "names", "has_slots": True, "skipped": False,
+            "generated": len(ctx.get("generated") or []),
+            "degraded_slots": ctx.get("degraded_slots") or [],
+            "failed_slots": ctx.get("failed_slots") or [],
+            "unresolved_slots": ctx.get("unresolved_slots") or [],
+            "concept_title": concept_title}
 
 
 async def gen_bible(job_id: str) -> dict:
     payload = await _get_payload(job_id)
-    prompt = prompts.render("bible", concept=json.dumps(payload.get("concept", {}), ensure_ascii=False),
-                            theme=(payload.get("params", {}) or {}).get("theme", ""))
+    view = await _name_view(job_id)
+    prompt = prompts.render("bible",
+                            concept=_name_san(view, json.dumps(payload.get("concept", {}), ensure_ascii=False)),
+                            theme=_name_theme(payload, view),
+                            available_names=_name_avail(view))
     bible = await _call_structured(job_id, "bible", prompt, schemas.StoryBible,
                                    system_prompt="你是小说世界观架构师", temperature=0.8, max_tokens=3000,
                                    role="bible")
@@ -365,53 +491,148 @@ def _character_surname(name: str) -> str:
     return name[:1]
 
 
-def _character_name_issues(chars: list[dict], existing_names: list[str]) -> list[str]:
-    issues: list[str] = []
+def _character_name_issues(chars: list[dict], existing_names: list[str],
+                           ledger_names: set[str] | None = None) -> list[str]:
+    """向后兼容入口：硬问题 + 软提示一起返回（老测试直接 join 用）。"""
+    hard, soft = _name_issue_split(chars, existing_names, ledger_names)
+    return hard + soft
+
+
+def _name_issue_split(chars: list[dict], existing_names: list[str],
+                      ledger_names: set[str] | None = None) -> tuple[list[str], list[str]]:
+    """角色命名校验分流。
+
+    hard：空名/称号词/本书重名 —— 必须重试，重试耗尽也要拦住；
+    soft：模板名/跨书重名/姓氏集中 —— 名字来自起名台账时只能提示（改了就违背台账），
+          其余情况仍按硬问题处理（保持原有质量闸门）。
+    """
+    ledger = {str(n).strip() for n in (ledger_names or set()) if str(n).strip()}
+    hard: list[str] = []
+    soft: list[str] = []
     names = [str(c.get("name") or "").strip() for c in chars]
     for name in names:
         if not name:
-            issues.append("存在空角色名")
+            hard.append("存在空角色名")
         elif name in _CHARACTER_TITLE_WORDS:
-            issues.append(f"角色名是称号/占位词：{name}")
+            hard.append(f"角色名是称号/占位词：{name}")
         elif name in CLICHED_CHARACTER_NAMES:
-            issues.append(f"使用了高频模板名：{name}")
+            if name in ledger:
+                soft.append(f"高频模板名来自起名台账，按台账保留：{name}")
+            else:
+                hard.append(f"使用了高频模板名：{name}")
         elif name in existing_names:
-            issues.append(f"角色名与近期作品重复：{name}")
+            if name in ledger:
+                soft.append(f"与近期作品重名但来自起名台账，按台账保留：{name}")
+            else:
+                hard.append(f"角色名与近期作品重复：{name}")
     duplicates = sorted({n for n in names if n and names.count(n) > 1})
     if duplicates:
-        issues.append("本书角色名重复：" + "、".join(duplicates))
+        hard.append("本书角色名重复：" + "、".join(duplicates))
     surnames = [_character_surname(n) for n in names if n]
     if len(names) >= 3 and len(set(surnames)) < 3:
-        issues.append("主要角色姓氏过于集中，至少需要 3 个不同姓氏")
-    return issues
+        if ledger and all(n in ledger for n in names if n):
+            soft.append("主要角色姓氏过于集中，但名字全部来自起名台账，按台账保留")
+        else:
+            hard.append("主要角色姓氏过于集中，至少需要 3 个不同姓氏")
+    return hard, soft
+
+
+_ROLE_PRIORITY = {"protagonist": 0, "main": 0, "antagonist": 1, "villain": 1, "supporting": 2}
+
+
+def _missing_ledger_people(chars: list[dict], ledger_people: list[dict]) -> list[str]:
+    """台账人物槽位里还没出现在角色表的名字。"""
+    if not ledger_people:
+        return []
+    used = {_normalized_cast_name(c.get("name")) for c in chars if isinstance(c, dict)}
+    return [p["name"] for p in ledger_people if _normalized_cast_name(p["name"]) not in used]
+
+
+def _backfill_ledger_people(chars: list[dict], ledger_people: list[dict]) -> list[dict]:
+    """重试耗尽的确定性回填：把缺失的台账人名换进同名分量的角色，尽量不造重复。
+
+    只在「角色表里存在可替换角色」时替换名字；替换后仍缺的人名留作 warning，
+    不新建角色、不改角色其他字段，保证阶段不会卡死。
+    """
+    out = [dict(c) for c in chars]
+    used = {_normalized_cast_name(c.get("name")) for c in out}
+    ledger_names = {_normalized_cast_name(p["name"]) for p in ledger_people}
+    for person in sorted(ledger_people,
+                         key=lambda p: _ROLE_PRIORITY.get(str(p.get("role") or ""), 3)):
+        name = _normalized_cast_name(person["name"])
+        if not name or name in used:
+            continue
+        target_role = str(person.get("role") or "")
+        candidates = []
+        for i, c in enumerate(out):
+            cname = _normalized_cast_name(c.get("name"))
+            if cname in ledger_names and cname:
+                continue
+            if str(c.get("role") or "") == target_role:
+                candidates.insert(0, i)
+            else:
+                candidates.append(i)
+        if not candidates:
+            continue
+        i = candidates[0]
+        old = _normalized_cast_name(out[i].get("name"))
+        if old:
+            used.discard(old)
+        out[i]["name"] = person["name"]
+        used.add(name)
+        logger.info(f"[novel] ledger name backfilled role={target_role or '-'} name={person['name']}")
+    return out
 
 
 async def gen_characters(job_id: str) -> dict:
     payload = await _get_payload(job_id)
+    view = await _name_view(job_id)
+    theme = _name_theme(payload, view)
+    avail = _name_avail(view)
+    ledger_people = novel_names.person_ledger_names((view or {}).get("ctx"))
+    ledger_names = {p["name"] for p in ledger_people}
     existing_names = await _existing_character_names(job_id)
     feedback = "（无，按命名要求生成）"
     chars: list[dict] = []
-    issues: list[str] = []
+    hard: list[str] = []
+    soft: list[str] = []
     for attempt in range(3):
         prompt = prompts.render(
             "characters",
-            theme=(payload.get("params", {}) or {}).get("theme", ""),
-            concept=json.dumps(payload.get("concept", {}), ensure_ascii=False),
-            bible=json.dumps(payload.get("bible", {}), ensure_ascii=False),
+            theme=theme,
+            concept=_name_san(view, json.dumps(payload.get("concept", {}), ensure_ascii=False)),
+            bible=_name_san(view, json.dumps(payload.get("bible", {}), ensure_ascii=False)),
             existing_names="、".join(existing_names) or "（无）",
             name_feedback=feedback,
+            available_names=avail,
         )
         roster = await _call_structured(job_id, "characters", prompt, schemas.CharacterRoster,
                                         system_prompt="你是小说角色设计师", temperature=0.8, max_tokens=3000,
                                         role="characters")
         chars = [c.model_dump() for c in roster.characters]
-        issues = _character_name_issues(chars, existing_names)
-        if not issues:
+        hard, soft = _name_issue_split(chars, existing_names, ledger_names)
+        missing = _missing_ledger_people(chars, ledger_people)
+        if missing:
+            hard = hard + [f"起名清单里的角色名必须原样出现在角色表：{'、'.join(missing)}"]
+        if not hard:
             break
-        feedback = "上次命名不合格：" + "；".join(issues[:8]) + "。请重新设计所有角色姓名，避免重复和模板化。"
-        logger.warning(f"[novel] character naming rejected attempt={attempt+1} issues={issues}")
-    if issues:
-        raise CharacterQualityError("角色命名自动优化未通过：" + "；".join(issues[:8]))
+        feedback = "上次命名不合格：" + "；".join(hard[:8]) + "。请重新设计所有角色姓名，避免重复和模板化；清单里的名字必须原样使用。"
+        logger.warning(f"[novel] character naming rejected attempt={attempt+1} issues={hard}")
+    if hard:
+        # 清单名未落表属于「可用名清单」与模型发挥的冲突：确定性回填，不卡死阶段
+        if ledger_people:
+            chars = _backfill_ledger_people(chars, ledger_people)
+            hard, soft = _name_issue_split(chars, existing_names, ledger_names)
+            missing = _missing_ledger_people(chars, ledger_people)
+            if missing:
+                soft.append("起名清单角色名未能全部落入角色表：" + "、".join(missing))
+        if hard:
+            raise CharacterQualityError("角色命名自动优化未通过：" + "；".join(hard[:8]))
+    if soft:
+        payload["character_name_warnings"] = soft
+        logger.warning(f"[novel] character naming warnings job={str(job_id)[:8]}: {soft[:5]}")
+    else:
+        payload.pop("character_name_warnings", None)
     payload["characters"] = chars
     await _set_payload(job_id, payload)
     await _persist_characters(job_id, chars)
@@ -494,9 +715,11 @@ async def _repair_outline_title(job_id: str, idx: int, target: int, last: "schem
 async def _repair_outline_plan(job_id: str, idx: int, target: int, concept_s: str, bible_s: str,
                                chars_s: str, previous: str, existing: list[str], last: "schemas.ChapterPlan",
                                reason: str, main_line: str, theme: str,
-                               character_names: set[str] | None = None) -> "schemas.ChapterPlan | None":
+                               character_names: set[str] | None = None,
+                               available_names: str = "") -> "schemas.ChapterPlan | None":
     prompt = prompts.render(
         "outline_repair", idx=idx, target_chapters=target, theme=theme,
+        available_names=available_names,
         concept=concept_s, bible=bible_s, characters=chars_s,
         main_line=main_line or "（见立意卡）",
         existing_titles="、".join(existing) or "（无）", previous=previous or "（开篇）",
@@ -524,14 +747,16 @@ async def _repair_outline_plan(job_id: str, idx: int, target: int, concept_s: st
 async def _outline_single(job_id: str, idx: int, target: int, concept_s: str, bible_s: str,
                           chars_s: str, previous: str, existing: list[str],
                           theme: str = "", main_line: str = "",
-                          character_names: set[str] | None = None) -> "schemas.ChapterPlan":
+                          character_names: set[str] | None = None,
+                          available_names: str = "") -> "schemas.ChapterPlan":
     last = None
     for _ in range(3):
         prompt = prompts.render("outline_single", idx=idx, target_chapters=target,
                                 theme=theme, concept=concept_s, bible=bible_s, characters=chars_s,
                                 previous=previous or "（开篇）",
                                 existing_titles="、".join(existing) or "（无）",
-                                main_line=main_line or "（见立意卡）")
+                                main_line=main_line or "（见立意卡）",
+                                available_names=available_names)
         try:
             c = await _call_structured(job_id, "outline", prompt, schemas.ChapterPlan,
                                        system_prompt="你是小说大纲策划", temperature=0.8,
@@ -562,7 +787,7 @@ async def _outline_single(job_id: str, idx: int, target: int, concept_s: str, bi
                 return last
         repaired = await _repair_outline_plan(job_id, idx, target, concept_s, bible_s, chars_s,
                                               previous, existing, last, reason, main_line, theme,
-                                              character_names)
+                                              character_names, available_names=available_names)
         if repaired is not None:
             logger.info(f"[novel] outline plan repaired ch={idx} title={repaired.title}")
             return repaired
@@ -593,9 +818,12 @@ async def gen_outline(job_id: str) -> dict:
     concept = payload.get("concept", {})
     params = payload.get("params", {}) or {}
     target = int(params.get("target_chapters") or concept.get("target_chapters") or 20)
-    concept_s = json.dumps(concept, ensure_ascii=False)
-    bible_s = json.dumps(payload.get("bible", {}), ensure_ascii=False)
-    chars_s = json.dumps(payload.get("characters", []), ensure_ascii=False)
+    view = await _name_view(job_id)
+    avail = _name_avail(view)
+    theme = _name_theme(payload, view)
+    concept_s = _name_san(view, json.dumps(concept, ensure_ascii=False))
+    bible_s = _name_san(view, json.dumps(payload.get("bible", {}), ensure_ascii=False))
+    chars_s = _name_san(view, json.dumps(payload.get("characters", []), ensure_ascii=False))
     character_names = {
         _normalized_cast_name(c.get("name"))
         for c in (payload.get("characters") or []) if isinstance(c, dict) and c.get("name")
@@ -615,9 +843,10 @@ async def gen_outline(job_id: str) -> dict:
                                 target_chapters=target, concept=concept_s, bible=bible_s,
                                 characters=chars_s, previous=previous,
                                 existing_titles="、".join(existing) or "（无）",
-                                main_line=main_line or concept.get("premise", "") or "（见立意卡）",
+                                main_line=_name_san(view, main_line or concept.get("premise", "") or "（见立意卡）"),
                                 phase_plan=_outline_phase_plan(target),
-                                theme=(params.get("theme") or concept.get("premise", "")))
+                                theme=theme or _name_san(view, concept.get("premise", "")),
+                                available_names=avail)
             try:
                 tree = await _call_structured(job_id, "outline", cp, schemas.OutlineTree,
                                               system_prompt="你是小说大纲策划", temperature=0.85,
@@ -655,9 +884,10 @@ async def gen_outline(job_id: str) -> dict:
                 prev = "\n".join(f"第{c.idx}章 {c.title}：{c.goal}" for c in chapters[-8:]) or "（开篇）"
                 c = await _outline_single(job_id, idx, target, concept_s, bible_s, chars_s,
                                           prev, local_existing,
-                                          theme=(params.get("theme") or concept.get("premise", "")),
-                                          main_line=main_line or concept.get("premise", ""),
-                                          character_names=character_names)
+                                          theme=theme or _name_san(view, concept.get("premise", "")),
+                                          main_line=_name_san(view, main_line or concept.get("premise", "")),
+                                          character_names=character_names,
+                                          available_names=avail)
                 if c is None:
                     raise OutlineQualityError(
                         f"大纲第 {idx} 章自动修复后仍未通过质量校验，系统将继续自动重试优化"
@@ -669,6 +899,7 @@ async def gen_outline(job_id: str) -> dict:
             chapters.append(c)
     if not main_line:
         main_line = concept.get("premise", "") or ""
+    main_line = _name_san(view, main_line)
     chapters = chapters[:target]
     for i, c in enumerate(chapters, start=1):
         c.idx = i
@@ -880,6 +1111,9 @@ async def gen_chapter(job_id: str, chapter_idx: int, force: bool = False) -> dic
     payload = await _get_payload(job_id)
     outline = payload.get("outline", {})
     plan = _find_plan(outline, chapter_idx)
+    view = await _name_view(job_id)
+    avail = _name_avail(view)
+    story_premise = _name_theme(payload, view) or (payload.get("concept", {}) or {}).get("premise", "")
     k = int(settings.NOVEL_SUMMARY_LAST_K or 8)
     recent = await _recent_summaries(job_id, chapter_idx, k)
     rag = await _rag_facts(job_id, plan, int(settings.NOVEL_RAG_TOP_K or 6))
@@ -890,16 +1124,17 @@ async def gen_chapter(job_id: str, chapter_idx: int, force: bool = False) -> dic
     if total_segments <= 1:
         prompt = prompts.render(
             "chapter_prose",
-            story_premise=(payload.get("params", {}) or {}).get("theme") or (payload.get("concept", {}) or {}).get("premise", ""),
-            main_line=(payload.get("outline", {}) or {}).get("main_line", ""),
+            story_premise=story_premise,
+            main_line=_name_san(view, (payload.get("outline", {}) or {}).get("main_line", "")),
             chapter_index=chapter_idx,
             target_chapters=int((payload.get("params", {}) or {}).get("target_chapters") or 40),
-            bible=memory.format_bible(payload.get("bible")),
-            characters=memory.format_characters(payload.get("characters")),
-            recent_summaries=memory.format_recent_summaries(recent, k),
-            rag_facts=rag,
-            chapter_plan=memory.format_chapter_plan(plan),
+            bible=_name_san(view, memory.format_bible(payload.get("bible"))),
+            characters=_name_san(view, memory.format_characters(payload.get("characters"))),
+            recent_summaries=_name_san(view, memory.format_recent_summaries(recent, k)),
+            rag_facts=_name_san(view, rag),
+            chapter_plan=_name_san(view, memory.format_chapter_plan(plan)),
             word_target=word_target,
+            available_names=avail,
         )
         prose = await _chat_text(job_id, "prose", prompt, role="prose", chapter_idx=chapter_idx,
                                  max_tokens=max_tokens)
@@ -911,16 +1146,17 @@ async def gen_chapter(job_id: str, chapter_idx: int, force: bool = False) -> dic
                 return {"stage": "writing", "chapter_idx": chapter_idx, "status": _st, "skipped": True}
             seg_prompt = prompts.render(
                 "chapter_segment",
-                story_premise=(payload.get("params", {}) or {}).get("theme") or (payload.get("concept", {}) or {}).get("premise", ""),
-                main_line=(payload.get("outline", {}) or {}).get("main_line", ""),
+                story_premise=story_premise,
+                main_line=_name_san(view, (payload.get("outline", {}) or {}).get("main_line", "")),
                 chapter_index=chapter_idx,
                 target_chapters=int((payload.get("params", {}) or {}).get("target_chapters") or 40),
-                bible=memory.format_bible(payload.get("bible")),
-                characters=memory.format_characters(payload.get("characters")),
-                recent_summaries=memory.format_recent_summaries(recent, k),
-                chapter_plan=memory.format_chapter_plan(plan),
+                bible=_name_san(view, memory.format_bible(payload.get("bible"))),
+                characters=_name_san(view, memory.format_characters(payload.get("characters"))),
+                recent_summaries=_name_san(view, memory.format_recent_summaries(recent, k)),
+                chapter_plan=_name_san(view, memory.format_chapter_plan(plan)),
                 segment_no=seg, segment_total=total_segments, segment_words=segment_words,
                 previous_tail=(parts[-1][-1200:] if parts else "（本章开头，请起笔）"),
+                available_names=avail,
             )
             part = await _chat_text(job_id, "prose", seg_prompt, role="prose", chapter_idx=chapter_idx,
                                     max_tokens=max_tokens)
@@ -958,6 +1194,7 @@ async def run_qa(job_id: str, chapter_idx: int) -> dict:
     prose = _read_body(draft.body_path)
     payload = await _get_payload(job_id)
     plan = _find_plan(payload.get("outline", {}), chapter_idx)
+    view = await _name_view(job_id)
     word_target = int(plan.get("word_target") or settings.NOVEL_CHAPTER_WORDS)
     max_rev = int(settings.NOVEL_MAX_REVISIONS or 3)
 
@@ -970,8 +1207,11 @@ async def run_qa(job_id: str, chapter_idx: int) -> dict:
         llm_scores = None
         qa_failed = False
         try:
-            check_prompt = prompts.render("chapter_check",
-                                          bible=memory.format_bible(payload.get("bible")), prose=prose[:8000])
+            check_prompt = prompts.render(
+                "chapter_check",
+                bible=_name_san(view, memory.format_bible(payload.get("bible"))),
+                prose=_name_san(view, prose[:8000]),
+            )
             rep = await _call_structured(job_id, "qa", check_prompt, schemas.QAReport,
                                          system_prompt="你是严格的小说质检编辑", temperature=0.1,
                                          max_tokens=1500, chapter_idx=chapter_idx, role="checker")
@@ -1001,9 +1241,13 @@ async def run_qa(job_id: str, chapter_idx: int) -> dict:
             break
         # 定向返修：只改问题处（重新生成全章文本，附问题清单）
         issues_text = "\n".join(f"- [{i.severity}] {i.dimension}: {i.suggestion}" for i in final_report.issues)
-        revise_prompt = prompts.render("revise_patch", bible=memory.format_bible(payload.get("bible")),
-                                       prose=prose, issues=issues_text or "（整体质量偏低，请提升可读性与钩子）",
-                                       word_target=word_target)
+        revise_prompt = prompts.render(
+            "revise_patch",
+            bible=_name_san(view, memory.format_bible(payload.get("bible"))),
+            prose=_name_san(view, prose),
+            issues=_name_san(view, issues_text) or "（整体质量偏低，请提升可读性与钩子）",
+            word_target=word_target,
+        )
         try:
             prose = await _chat_text(job_id, "revise", revise_prompt, role="prose",
                                      chapter_idx=chapter_idx, max_tokens=int(settings.NOVEL_CHAPTER_MAX_TOKENS or 6000))
@@ -1101,23 +1345,41 @@ async def finalize_job(job_id: str) -> dict:
         _dup_ids = sorted({i for ids in _dup_titles.values() for i in ids})
         if _dup_ids:
             blocking = sorted(set(blocking + _dup_ids))
-        final_status = "ready" if not blocking else "in_review"
+        # 占位符残留属于「还没起名」而不是「章节质量不合格」：不进 blocking_chapters，
+        # 否则 _auto_finalize 会把整章重写一遍也修不好。
+        residues: list[dict] = []
+        if job is not None:
+            try:
+                residues = await novel_names.job_placeholder_residue(s, job, include_chapters=True)
+            except Exception as e:  # noqa: BLE001
+                logger.warning(f"[novel] finalize residue scan failed job={str(job_id)[:8]}: "
+                               f"{type(e).__name__}: {e}")
+        if residues:
+            logger.warning(f"[novel] finalize blocked by placeholder residue job={str(job_id)[:8]} "
+                           f"count={len(residues)} first={residues[:3]}")
+        final_status = "ready" if (not blocking and not residues) else "in_review"
         if job:
             job.title = title
             job.result_json = json.dumps({"chapter_count": len(chapters),
                                           "final_md": str(out_dir / "final.md"), "prompt_version": prompts.PROMPT_VERSION,
                                           "workflow_version": (job.workflow_version if job else ""),
-                                          "blocking_chapters": blocking}, ensure_ascii=False)
+                                          "blocking_chapters": blocking,
+                                          "placeholder_residues": residues[:50]}, ensure_ascii=False)
             job.stage = "finalize"
             if blocking:
                 job.status = "in_review"
                 job.error = f"{len(blocking)} 章未通过自动质检，系统可继续自动返修：{blocking[:20]}"
+            elif residues:
+                job.status = "in_review"
+                _where = "、".join(sorted({str(r.get("path") or "") for r in residues})[:6])
+                job.error = ("内容里还有未渲染的占位符（{{...}}），已阻断定稿：请先完成起名/选名，"
+                             "或用「跳过起名」按旧行为重跑；位置：" + _where)[:500]
             else:
                 job.status = "ready"
                 job.error = None
             await s.commit()
     return {"stage": "finalize", "chapters": len(chapters), "status": final_status,
-            "blocking_chapters": blocking}
+            "blocking_chapters": blocking, "placeholder_residues": residues[:50]}
 
 
 async def _job_status(job_id: str) -> str:
@@ -1165,6 +1427,12 @@ async def run_full_pipeline(job_id: str) -> dict:
     if not payload.get("concept"):
         await gen_concept(job_id)
         payload = await _get_payload(job_id)
+    # 起名阶段永远执行（幂等：已锁定/已手选不动，旧任务无槽位直接跳过）
+    _a = await aborted()
+    if _a:
+        return {"stage": "run_all", "status": _a, "chapter_done": 0, "chapter_total": 0}
+    await gen_names(job_id)
+    payload = await _get_payload(job_id)
     if not payload.get("bible"):
         await gen_bible(job_id)
         payload = await _get_payload(job_id)
@@ -1202,7 +1470,7 @@ async def run_full_pipeline(job_id: str) -> dict:
     return await _auto_finalize(job_id)
 
 
-EARLY_LOCK_STAGES = {"concept", "bible", "characters", "outline", "freeze", "write", "run_all"}
+EARLY_LOCK_STAGES = {"concept", "names", "bible", "characters", "outline", "freeze", "write", "run_all"}
 
 
 def stage_precondition(job_status: str | None, payload: dict | None, stage: str) -> str | None:
@@ -1210,6 +1478,8 @@ def stage_precondition(job_status: str | None, payload: dict | None, stage: str)
     payload = payload or {}
     if job_status in ("ready", "published") and stage in EARLY_LOCK_STAGES:
         return "已定稿：不能再执行前置创作流程。如需重做，请新建任务或删除后重来。"
+    if stage == "names" and not payload.get("concept"):
+        return "请先完成「① 立意」。"
     if stage == "bible" and not payload.get("concept"):
         return "请先完成「① 立意」。"
     if stage == "characters" and not payload.get("bible"):
@@ -1249,6 +1519,7 @@ async def gen_all_chapters(job_id: str) -> dict:
 
 STAGE_HANDLERS = {
     "concept": lambda jid, idx: gen_concept(jid),
+    "names": lambda jid, idx: gen_names(jid),
     "bible": lambda jid, idx: gen_bible(jid),
     "characters": lambda jid, idx: gen_characters(jid),
     "outline": lambda jid, idx: gen_outline(jid),

@@ -15,9 +15,19 @@ from ...db.models import CreationJob, NovelChapterDraft, Project
 from ...services.project import create_project, import_text, trigger_prepare_project
 from . import exporter
 from . import files as novel_files
+from . import names as novel_names
 from .orchestrator import _get_payload, _read_body
 
 logger = logging.getLogger("novel.bridge")
+
+
+class PlaceholderResidueError(ValueError):
+    """最终文本仍有未渲染的 `{{...}}` 占位符：阻断有声书合成（附位置与可读原因）。"""
+
+    def __init__(self, residues: list[dict]) -> None:
+        self.residues = list(residues or [])
+        self.message = novel_names.residue_message(self.residues)
+        super().__init__(self.message)
 
 
 async def build_full_text(job_id: str) -> tuple[str, str]:
@@ -35,6 +45,12 @@ async def build_full_text(job_id: str) -> tuple[str, str]:
         if r.chapter_idx not in latest or r.version > latest[r.chapter_idx].version:
             latest[r.chapter_idx] = r
     chapters = [(idx, latest[idx].title, _read_body(latest[idx].body_path)) for idx in sorted(latest)]
+    # 残留占位符闸门：`{{...}}` 落进合成长文本会直接污染配音稿，必须在合成前阻断
+    residues = novel_names.chapter_text_residues(chapters, title=title)
+    if residues:
+        logger.warning("[novel] audiobook blocked by placeholder residue job=%s count=%s first=%s",
+                       job_id[:8], len(residues), residues[:1])
+        raise PlaceholderResidueError(residues)
     text = exporter.assemble_txt(title, chapters, {"description": payload.get("concept", {}).get("premise", "")})
     return title, text
 

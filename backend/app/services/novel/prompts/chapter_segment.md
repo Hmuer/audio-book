@@ -5,6 +5,7 @@
 【当前进度】第 ${chapter_index} 章 / 共 ${target_chapters} 章
 【设定圣经】${bible}
 【角色】${characters}
+${available_names}
 【前情摘要】${recent_summaries}
 【本章计划】${chapter_plan}
 【上文结尾（务必自然承接，不要重复）】

@@ -43,7 +43,8 @@ def test_no_dead_default_prompt_copy():
 
 
 def test_bible_prompt_uses_current_theme():
-    text = prompts.render("bible", concept="临时立意卡", theme="少年剑修在雪山得到一柄断剑")
+    text = prompts.render("bible", concept="临时立意卡", theme="少年剑修在雪山得到一柄断剑",
+                          available_names="")
     assert "少年剑修在雪山得到一柄断剑" in text
     for term in ("静默日", "囤货", "陈默"):
         assert term not in text

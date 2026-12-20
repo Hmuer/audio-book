@@ -38,6 +38,7 @@ def create_job_row(
     idempotency_key: str | None = None,
     auto_approve: bool = False,
     workflow_version: str = "novel-v1",
+    name_slots_json: str | None = None,
 ) -> CreationJob:
     """创建一条 content_type=novel 的 CreationJob（不 commit，由调用方控制事务）。"""
     job_id = uuid.uuid4().hex
@@ -52,11 +53,14 @@ def create_job_row(
         if budget_cny is not None and budget_cny > 0
         else float(settings.NOVEL_BUDGET_CNY_PER_BOOK or 0.0)
     )
+    # W405：灵感侧 name_slots_json 原样复制到小说项目（只存规格；None/空 = 无槽位走旧行为）
+    slots = str(name_slots_json).strip() if name_slots_json else ""
     job = CreationJob(
         job_id=job_id, content_type="novel", workflow_version=workflow_version,
         stage="concept", status="draft", title=title or "",
         owner_user_id=user_id, idempotency_key=idempotency_key,
         payload_json=json.dumps({"params": params}, ensure_ascii=False),
+        name_slots_json=slots or None,
         budget_cny=budget,
         created_at=_utcnow(), updated_at=_utcnow(),
     )

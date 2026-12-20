@@ -4,6 +4,7 @@
 【立意卡】${concept}
 【设定圣经】${bible}
 【角色】${characters}
+${available_names}
 【前情（上一章）】${previous}
 【全书已有标题（不能重复，按全书顺序）】${existing_titles}
 【全书主线（必须贯穿）】${main_line}

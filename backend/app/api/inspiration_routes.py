@@ -1414,6 +1414,8 @@ async def create_project(item_id: int, req: CreateReq, user: User = Depends(get_
                     goal="audiobook",
                     title=item.title,
                     idempotency_key=key,
+                    # W405：起名槽位规格随建项目复制到小说（旧灵感 NULL → 小说跳过起名）
+                    name_slots_json=getattr(item, "name_slots_json", None),
                 )
                 item.status = "adopted"
                 item.created_project_type = "novel"
@@ -1548,5 +1550,4 @@ async def create_project(item_id: int, req: CreateReq, user: User = Depends(get_
             "style": project.style,
             "episodes_target": project.episodes_target,
         }
-
 

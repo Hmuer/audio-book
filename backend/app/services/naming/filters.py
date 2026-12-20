@@ -50,8 +50,11 @@ SURNAME_TONE_UNIT: dict[str, str] = {
     "查": "zhā",   "曾": "zēng",  "乐": "yuè",   "燕": "yān",
     "盖": "gě",    "召": "shào",  "种": "chóng", "繁": "pó",
     "朴": "piáo",  "缪": "miào",  "覃": "qín",   "翟": "zhái",
-    "秘": "bì",    "任": "rén",   "华": "huà",   "应": "yìng",
+    "秘": "bì",    "任": "rén",   "华": "huà",   # W405：姓氏「应」读 yīng（应采儿=Yīng Cǎi'ér），不是 yìng
+    "应": "yīng",
     "卜": "bǔ",    "过": "guō",   "藏": "zàng",  "祭": "zhài",
+    # W405：漏登的两个常见多音姓（pypinyin 默认读错）
+    "肖": "xiāo",  "纪": "jǐ",
 }
 
 #: 复姓整词覆盖（按 2 字整体读，单字逐个读会错；只收白名单里读音有歧义的）。
@@ -100,6 +103,9 @@ WORD_TONE_UNIT: dict[str, tuple[str, ...]] = {
 GIVEN_CHAR_TONE_UNIT: dict[str, str] = {
     "长": "cháng",
     "朝": "zhāo",
+    # W405：名字位的「子」读本调 zǐ（pypinyin 在常用词里给轻声 zi，如「钟子思」）；
+    # 词覆盖（WORD_TONE_UNIT）优先命中，故「孔子/老子」等既有短语不受影响。
+    "子": "zǐ",
 }
 
 _MAX_NAME_LEN = 24
