@@ -29,6 +29,7 @@ from ..services.inspiration import backoff as backoff_mod
 from ..services.inspiration import collect as collect_mod
 from ..services.inspiration import originality as originality_mod
 from ..services.inspiration import pipeline
+from ..services.inspiration import searxng as searxng_mod
 from ..services.inspiration.constants import (
     NOVEL_GENRES,
     parse_daily_time,
@@ -306,12 +307,26 @@ def _item_detail(
     }
 
 
+def _searxng_search_endpoint() -> str:
+    """searxng 通道下 api 源实际请求的地址（`{SEARXNG_BASE_URL}/search`）。
+
+    与 `services/inspiration/searxng.py::searx_search` 的拼法**逐字一致**
+    （`strip()` + 去尾斜杠后拼 `/search`），否则列表页显示与真实请求会差一个斜杠。
+    `SEARXNG_BASE_URL` 为空时返回 `""`（检索侧此时抛 `config_error`），不拿 DB 里的
+    旧 magpie 地址顶替——那会让页面继续显示一个**根本不会被请求**的地址。
+    """
+    base = str(getattr(settings, "SEARXNG_BASE_URL", "") or "").strip().rstrip("/")
+    return f"{base}/search" if base else ""
+
+
 def _source_public(
     s: InspirationSource, backoff_state: dict[str, dict] | None = None,
+    provider: str | None = None,
 ) -> dict:
     """来源公开字段；`backoff_state` 为 backoff.load_state() 的结果（可省略）。
 
-    仅在原字段之后追加退避相关字段，不修改/删除任何既有字段（前端无需改动）。
+    仅在原字段之后追加字段（退避状态 / W385 的 `effective_url` + `search_provider`），
+    不修改/删除任何既有字段——`url` 仍是 DB 原值，老前端照旧能读。
     """
     entry = (backoff_state or {}).get(str(s.id)) or {}
     next_at = backoff_mod.entry_next_at(entry)
@@ -322,6 +337,17 @@ def _source_public(
     backoff_kind = str(entry.get("kind") or "").strip()
     row_ok = str(s.last_status or "") == "ok"
     kind = row_kind or ("" if row_ok else backoff_kind) or None
+    # W385：`url` 是 DB 原值（api 源在 W382 后已不再使用它，仍是历史上那个 magpie 地址），
+    # 页面要显示的是「当前实际会打到哪里」。`provider` 由调用方一次算好传进来，避免逐行
+    # 调 `provider_name()` 重复告警；单独调用（create/patch）时这里现算。
+    provider_cur = provider if provider is not None else searxng_mod.provider_name()
+    is_api = str(s.source_type or "") == "api"
+    if not is_api:
+        effective_url, search_provider = str(s.url or ""), ""
+    elif provider_cur == "magpie":
+        effective_url, search_provider = str(s.url or ""), "magpie"
+    else:
+        effective_url, search_provider = _searxng_search_endpoint(), "searxng"
     return {
         "id": s.id,
         "name": s.name,
@@ -339,6 +365,9 @@ def _source_public(
         "next_fetch_at": _dt(next_at),
         "in_backoff": bool(next_at is not None and next_at > pipeline._utcnow()),
         "last_error_kind": kind,
+        # W385：实际检索地址 + 当前搜索通道（纯追加；`url` 保持 DB 原值不动）
+        "effective_url": effective_url,
+        "search_provider": search_provider,
         "created_at": _dt(s.created_at),
         "updated_at": _dt(s.updated_at),
     }
@@ -741,7 +770,8 @@ async def list_sources(user: User = Depends(get_current_user)):
             stmt = stmt.where(InspirationSource.owner_user_id == user.id)
         rows = (await s.execute(stmt.order_by(InspirationSource.id))).scalars().all()
         state = await backoff_mod.load_state()
-        return {"items": [_source_public(r, state) for r in rows]}
+        provider = searxng_mod.provider_name()
+        return {"items": [_source_public(r, state, provider) for r in rows]}
 
 
 def _validate_source_in(req: SourceIn) -> None:

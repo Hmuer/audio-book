@@ -1560,6 +1560,19 @@ W248 起生成侧已经只接收「需求格画像」（无书名/简介），�
   JSON）、`config_error`（`SEARXNG_BASE_URL` 为空）、`no_results`（查询执行成功但一条候选
   都没有）。多查询合并为一轮时按「轮转」取数并去重截断 `max_results`；全部查询失败时报
   第一个失败的 kind/status/retry_after，保证来源退避能按真实原因记账。
+- **来源列表透出「实际请求地址」（W385）**：`GET /api/inspirations/sources`，以及
+  `POST`/`PATCH /api/inspirations/sources[/{id}]` 的单条返回，每条 item **追加**两个只读
+  字段，原有字段（含 `url`）一律保持原值、不做改名/删除：
+  - `effective_url`：该来源当前**实际会请求/抓取**的地址——`api` 源在 `searxng` 通道下是
+    `{SEARXNG_BASE_URL}/search`（去尾斜杠后拼，与 `searx_search` 逐字一致），在
+    `magpie` 回滚路下等于 DB 的 `url`；`html`/`rss` 恒等于 `url`；
+  - `search_provider`：仅 `api` 源有值（`searxng` | `magpie`），其它类型为 `""`。
+
+  通道名只从 `services/inspiration/searxng.py::provider_name()` 取，与检索侧同一口径
+  （不另写一份判空/回退逻辑）。`url` 仍是 DB 原值——W382 之后 api 源已不再使用它，库里
+  那条 `https://magpie.ls-lh.cn/v1/responses` 是历史值，页面应展示 `effective_url`，
+  否则会继续显示一个根本不会被请求的地址。`SEARXNG_BASE_URL` 被配成空时
+  `effective_url` 返回 `""`（检索侧同时抛 `config_error`），不拿旧 magpie 地址顶替。
 - **抓取超时按来源类型分开**：`INSPIRATION_FETCH_TIMEOUT_SECONDS`（默认 20s）
   只用于 `html`/`rss` 榜单源，可在「系统设置 → 灵感」改。`api` 源 W382 起用
   `SEARXNG_TIMEOUT_SECONDS`（默认 **15s**，只读 `.env`）；旧的

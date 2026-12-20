@@ -253,6 +253,129 @@ async def test_sources_crud_and_test(_isolate_data_dir, admin_token, monkeypatch
 
 
 # ---------------------------------------------------------------------------
+# W385：来源列表透出「实际检索地址」+ 当前搜索通道
+# ---------------------------------------------------------------------------
+
+def _magpie_url() -> str:
+    """DB 里 api 源的历史地址（W382 后已不再被请求，但列值不动）。"""
+    return "https://magpie.ls-lh.cn/v1/responses"
+
+
+async def _seed_three_sources(client) -> dict[str, dict]:
+    """建 api / html / rss 各一条，返回列表（按 source_type 索引）。"""
+    payloads = [
+        ("灵感搜索 · q", "api", _magpie_url(), {"query": "q", "max_results": 20}),
+        ("起点月票榜", "html", "https://m.qidian.com/rank/yuepiao/",
+         {"item_selector": "li"}),  # html 必须有 item_selector，否则 422
+        ("某 RSS", "rss", "https://example.com/rss", {}),
+    ]
+    for name, stype, url, cfg in payloads:
+        r = await client.post("/api/inspirations/sources", json={
+            "name": name, "source_type": stype, "url": url, "weight": 1.0,
+            "enabled": True, "config_json": cfg, "headers_json": {},
+        })
+        assert r.status_code == 200, (stype, r.text)
+    items = (await client.get("/api/inspirations/sources")).json()["items"]
+    return {x["source_type"]: x for x in items}
+
+
+@pytest.mark.asyncio
+async def test_sources_effective_url_searxng_default(_isolate_data_dir, admin_token, monkeypatch):
+    """默认 searxng：api 源 `effective_url` 是本地检索端点，`url` 原值不变。"""
+    from backend.app.core import config as cfgmod
+
+    monkeypatch.setattr(cfgmod.settings, "INSPIRATION_SEARCH_PROVIDER", "searxng")
+    monkeypatch.setattr(cfgmod.settings, "SEARXNG_BASE_URL", "http://127.0.0.1:8080")
+    async with _client(admin_token) as c:
+        items = await _seed_three_sources(c)
+        api = items["api"]
+        assert api["url"] == _magpie_url(), "`url` 必须是 DB 原值，不能被改写"
+        assert api["effective_url"] == "http://127.0.0.1:8080/search"
+        assert api["search_provider"] == "searxng"
+        # html / rss 不走搜索通道：地址就是 DB 的 url，provider 为空串
+        for stype in ("html", "rss"):
+            assert items[stype]["effective_url"] == items[stype]["url"]
+            assert items[stype]["search_provider"] == ""
+
+        # 单条返回（POST/PATCH 也走同一个 _source_public，字段一致）
+        r = await c.patch(f"/api/inspirations/sources/{api['id']}", json={
+            "name": "改名", "source_type": "api", "url": _magpie_url(),
+            "weight": 2.0, "enabled": False,
+            "config_json": {"query": "q2"}, "headers_json": {},
+        })
+        assert r.status_code == 200
+        body = r.json()
+        assert body["effective_url"] == "http://127.0.0.1:8080/search"
+        assert body["search_provider"] == "searxng"
+        assert body["url"] == _magpie_url()
+
+
+@pytest.mark.asyncio
+async def test_sources_effective_url_magpie_rollback(_isolate_data_dir, admin_token, monkeypatch):
+    """回滚到 magpie：api 源显示 DB 的 url（旧字段含义），非 api 源不受影响。"""
+    from backend.app.core import config as cfgmod
+
+    monkeypatch.setattr(cfgmod.settings, "INSPIRATION_SEARCH_PROVIDER", "magpie")
+    async with _client(admin_token) as c:
+        items = await _seed_three_sources(c)
+        api = items["api"]
+        assert api["search_provider"] == "magpie"
+        assert api["effective_url"] == api["url"] == _magpie_url()
+        for stype in ("html", "rss"):
+            assert items[stype]["effective_url"] == items[stype]["url"]
+            assert items[stype]["search_provider"] == ""
+
+
+@pytest.mark.asyncio
+async def test_sources_effective_url_trailing_slash_and_empty_base(
+    _isolate_data_dir, admin_token, monkeypatch,
+):
+    """`SEARXNG_BASE_URL` 带尾斜杠不能拼出 `//search`；配成空时给空串（不顶替旧地址）。"""
+    from backend.app.core import config as cfgmod
+    from backend.app.api import inspiration_routes
+
+    monkeypatch.setattr(cfgmod.settings, "INSPIRATION_SEARCH_PROVIDER", "searxng")
+    endpoint = inspiration_routes._searxng_search_endpoint
+
+    monkeypatch.setattr(cfgmod.settings, "SEARXNG_BASE_URL", "http://searx.local:9999/")
+    assert endpoint() == "http://searx.local:9999/search"
+    monkeypatch.setattr(cfgmod.settings, "SEARXNG_BASE_URL", "  http://searx.local:9999/  ")
+    assert endpoint() == "http://searx.local:9999/search", "首尾空白也要吃掉"
+    monkeypatch.setattr(cfgmod.settings, "SEARXNG_BASE_URL", "")
+    assert endpoint() == ""
+
+    # 端到端：空 base 时 api 源的 effective_url 为空串，而不是回退成 DB 的 magpie 地址
+    async with _client(admin_token) as c:
+        items = await _seed_three_sources(c)
+        assert items["api"]["effective_url"] == ""
+        assert items["api"]["search_provider"] == "searxng"
+        assert items["api"]["url"] == _magpie_url()
+
+
+@pytest.mark.asyncio
+async def test_sources_effective_url_matches_searx_search_request(monkeypatch):
+    """列表显示的地址必须与检索侧真正请求的地址**逐字一致**（防两处拼法漂移）。"""
+    import httpx
+
+    from backend.app.api import inspiration_routes
+    from backend.app.core import config as cfgmod
+    from backend.app.services.inspiration import searxng as searxng_mod
+
+    monkeypatch.setattr(cfgmod.settings, "SEARXNG_BASE_URL", "http://127.0.0.1:8080/")
+    seen: dict[str, str] = {}
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        seen["url"] = str(request.url.copy_with(query=None))
+        return httpx.Response(200, json={"results": []})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        await searxng_mod.searx_search(client, "剑骨焚天 小说", limit=5)
+
+    assert seen["url"] == "http://127.0.0.1:8080/search"
+    assert inspiration_routes._searxng_search_endpoint() == seen["url"]
+
+
+# ---------------------------------------------------------------------------
 # 状态机约束 / 运行详情 / 生成信息 / 来源校验
 # ---------------------------------------------------------------------------
 
