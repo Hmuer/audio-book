@@ -29,9 +29,61 @@ DEFAULT_LIMIT = 20
 DEFAULT_TIMEOUT_SECONDS = 15
 DEFAULT_LANGUAGE = "zh-CN"
 DEFAULT_CATEGORIES = "general"
+#: 查询不含中文（英文专名 / 日英混排标题）时用的语言：`zh-CN` 会让上游引擎按中文
+#: 语料排序（实测 8 条英文专名查询：zh-CN 合计 153 条、en 236 条、all 222 条，
+#: 其中 Wednesday/Genshin/Re:Zero 三条 zh-CN 分别只有 21/17/17 条）。
+NON_CJK_LANGUAGE = "en"
 #: 查询并发上限：本地实例只是一层聚合，上游引擎（brave/quark/360search）已经出现
 #: 429 / CAPTCHA / Suspended，并发压到 3，别把限流当并发练习场。
 QUERY_CONCURRENCY = 3
+
+#: 命中即判定「查询里有中文」的区间（CJK 统一表意 + 扩展 A + 兼容表意）
+_CJK_RE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]")
+
+#: W423：真实查询里反复出现的无关/垃圾域名（2026-12-21 用 21+8 条真实查询统计，
+#: 只收「跨 ≥3 条不同查询都冒出来、且与网文/短剧选题无关」的站点，见
+#: `verify/w423/report.md` 的证表）。原则：
+#: - 成人站 / 盗版资源站 / 仿冒站 / 纯 SEO 聚合壳（标题就是域名或空的落地页）；
+#: - 搜索引擎自己的页面（bing.com 的 `Search - Microsoft Bing`、gemini.google.com）；
+#: - **不拉黑**真实内容源：起点/番茄/七猫/晋江（含 jjwxc 四域名）、抖音/头条/YouTube/
+#:   TikTok、dao search（起点榜单镜像，标题带榜名，实际可解析）、novelcatch、
+#:   duanjuradar / shortdramadata / duanjugongcheng 等榜单站——它们即使噪声也要
+#:   由下游解析/打分决定取舍，不能在检索层一刀切。
+DEFAULT_BLOCKED_DOMAINS: tuple[str, ...] = (
+    # 成人 / 盗版资源
+    "thisav01.cc",
+    "thisav02.com",
+    "missav666.net",
+    "njavtv.art",
+    "xpicvid.org",
+    "avjishi2024.cc",
+    "hgav69.com",
+    "asmrhoney.com",
+    "banshanren.org",
+    "ftc30event.com",
+    "dymax9.fit",
+    "dyhs8.fit",
+    # 搜索引擎自身页（结构化上就不是内容源）
+    "bing.com",
+    "gemini.google.com",
+    # SEO 聚合壳 / 仿冒站（标题等于域名、或落地页无正文）
+    "d1gzkfbv62hj5e.cloudfront.net",
+    "huangguoai.com",
+    "huangguodrama.ai",
+    "qgfhbtzekrm.cc",
+    "zvu4it.org",
+    "blw86x.wiki",
+    "whatshot.top",
+    "51djw.mom",
+    "youzidj.com",
+    "umnozhaj-ka.ru",
+    "mangolite.org",
+    "55haitaoshop.com",
+    "aijjxs.com",
+)
+
+#: settings 覆盖串里可以用它清空默认名单（写 `none` / `-` / `off`）
+_BLOCK_OFF_TOKENS = frozenset({"none", "-", "off", "0", "false"})
 
 #: `#1` / `#12` 类引用 fragment（与 `collect._clean_citation_url` 同语义）
 _CITATION_FRAGMENT_RE = re.compile(r"#\d+$")
@@ -136,6 +188,68 @@ def _settings_int(name: str, default: int) -> int:
     return value if value > 0 else default
 
 
+def _has_cjk(text: str) -> bool:
+    """查询里是否出现汉字（决定用中文语料还是英文语料检索）。"""
+    return bool(_CJK_RE.search(str(text or "")))
+
+
+def language_for_query(query: str) -> str:
+    """按查询内容挑 SearXNG `language` 参数。
+
+    含汉字 → 沿用 `settings.SEARXNG_LANGUAGE`（默认 `zh-CN`，配置口径不变）；
+    全是英文/数字/符号 → `en`。这样 `Squid Game season 3`、`Genshin Impact revenue`
+    不会再被按中文语料排序（实测条数 zh-CN 25/17 vs en 24/32）。
+    """
+    if _has_cjk(query):
+        return str(getattr(settings, "SEARXNG_LANGUAGE", "") or DEFAULT_LANGUAGE).strip() \
+            or DEFAULT_LANGUAGE
+    return NON_CJK_LANGUAGE
+
+
+def _normalize_domain(token: str) -> str:
+    """把配置项规整成裸域名：去协议、去路径、去端口、去前导点、小写。"""
+    raw = str(token or "").strip().lower()
+    if not raw:
+        return ""
+    raw = raw.split("://", 1)[-1]
+    raw = raw.split("/", 1)[0].split("@", 1)[-1]
+    raw = raw.split(":", 1)[0].strip(".")
+    if not raw or "." not in raw:
+        return ""
+    return raw
+
+
+def blocked_domains() -> tuple[str, ...]:
+    """当前生效的拉黑名单：`settings.SEARXNG_BLOCKED_DOMAINS` 非空则整体替换默认。
+
+    配置串支持逗号/分号/空白分隔，`none`/`-`/`off`/`0`/`false` 表示关闭拉黑。
+    """
+    raw = str(getattr(settings, "SEARXNG_BLOCKED_DOMAINS", "") or "").strip()
+    if not raw:
+        return DEFAULT_BLOCKED_DOMAINS
+    if raw.lower() in _BLOCK_OFF_TOKENS:
+        return ()
+    parts = re.split(r"[,;\s]+", raw)
+    cleaned: list[str] = []
+    for part in parts:
+        domain = _normalize_domain(part)
+        if domain and domain not in cleaned:
+            cleaned.append(domain)
+    return tuple(cleaned)
+
+
+def is_blocked_host(host: str | None, domains: Iterable[str] | None = None) -> bool:
+    """主机是否命中拉黑名单（含子域：`x.dyhs8.fit` 命中 `dyhs8.fit`）。"""
+    hostname = str(host or "").strip().lower().strip(".")
+    if not hostname:
+        return False
+    pool = tuple(domains) if domains is not None else blocked_domains()
+    for domain in pool:
+        if hostname == domain or hostname.endswith("." + domain):
+            return True
+    return False
+
+
 async def searx_search(
     client: httpx.AsyncClient, query: str, *, limit: int | None = None,
     timeout: float | None = None, language: str | None = None,
@@ -154,7 +268,8 @@ async def searx_search(
     if not base:
         raise _fail("SearXNG 未配置 SEARXNG_BASE_URL", kind="config_error")
     secs = float(timeout or _settings_int("SEARXNG_TIMEOUT_SECONDS", DEFAULT_TIMEOUT_SECONDS))
-    lang = str(language or getattr(settings, "SEARXNG_LANGUAGE", "") or DEFAULT_LANGUAGE).strip()
+    # W423：调用点不传 language 时按查询内容挑中文/英文语料（中文查询行为不变）。
+    lang = str(language or language_for_query(q)).strip() or DEFAULT_LANGUAGE
     params: dict[str, str] = {
         "q": q,
         "format": "json",
@@ -235,5 +350,21 @@ async def searx_search(
         seen[key] = len(deduped)
         deduped.append(hit)
     deduped.sort(key=lambda h: h.score, reverse=True)
+    # W423：垃圾域名在截断**之前**剔除，否则被拉黑的站点会白占 limit 名额。
+    domains = blocked_domains()
+    if domains:
+        kept: list[SearchHit] = []
+        dropped = 0
+        for hit in deduped:
+            host = urlsplit(hit.url).hostname
+            if is_blocked_host(host, domains):
+                dropped += 1
+                continue
+            kept.append(hit)
+        if dropped:
+            logger.info(
+                "[inspiration] SearXNG 查询「%s」拉黑 %d 条垃圾域名结果", q[:40], dropped,
+            )
+        deduped = kept
     cap = int(limit) if limit is not None else DEFAULT_LIMIT
     return deduped[:max(0, cap)]

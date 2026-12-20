@@ -51,8 +51,18 @@ MIN_SOURCE_INTERVAL = 1.2
 #: （正常是 21s / 590 条），典型症状是响应体只有几十字节。榜单页正常都在 100KB 以上，
 #: 小体量 200 一律当「空壳」而不是「今天没内容」。
 MIN_ROOT_BYTES = 4096
-#: 空壳重试间隔（秒）：对端瞬时降级时重试一次能自愈，也不至于把源站打疼。
-EMPTY_RETRY_DELAY = 2.5
+#: 空壳重试间隔（秒）。W423：原来是 2.5s——iqiyi 2026-12-20 那次两次尝试（总跨度
+#: 2651ms）都落在同一个 SSR 降级窗口里，等于没重试。实测该降级是「秒级窗口」：
+#: 同一时刻 root（CDN 边缘缓存）正常、11 个子榜（动态 SSR）全退化成 14.8KB SPA 空壳。
+#: 改成 20s 才能跨出同一次抖动，同时仍远小于一次采集的分钟级预算。
+EMPTY_RETRY_DELAY = 20.0
+#: 子榜「空壳」体量上限（W423）：正常子榜页 ≥100KB，iqiyi 降级窗口的 SPA 空壳约
+#: 14.8KB；<32KB 且解析 0 行的子榜记为 shell board，用于识别「整源没空、但大部分
+#: 子榜静默降级」这种会被 status=ok 掩盖的半失败。
+SHELL_BOARD_BYTES = 32768
+#: 半失败重试门槛：出现 ≥2 个 shell 子榜时整源再抓一次（仅在异常时触发，
+#: 不做「每板各重试一次」（11 板 × N 次会把源站打疼）。
+PARTIAL_SHELL_MIN_BOARDS = 2
 
 # 与现有采集器一致的起点移动端 UA/选择器；不另写一套解析。
 _QIDIAN_MOBILE_UA = (
@@ -1642,6 +1652,7 @@ async def fetch_source(
 
         rows: list[SnapshotRow] = []
         rows_by_key: dict[str, SnapshotRow] = {}
+        shell_boards = 0
         for idx, board in enumerate(boards):
             board_url = board.url or root_url
             current_board = board.list_name or board.list_id or spec.key
@@ -1666,6 +1677,8 @@ async def fetch_source(
                 http_status=status, fetched_at=fetched_at,
                 latency_ms=latency, raw_hash=rh, board=board,
             )
+            if not page_rows and len(body) < SHELL_BOARD_BYTES:
+                shell_boards += 1
             for row in page_rows:
                 existing = rows_by_key.get(row.item_key)
                 if existing is None:
@@ -1683,6 +1696,7 @@ async def fetch_source(
         return {
             "rows": rows, "boards": boards, "root_bytes": len(root_body),
             "root_url": root_url, "http_status": http_status,
+            "shell_boards": shell_boards,
         }
 
     try:
@@ -1692,6 +1706,11 @@ async def fetch_source(
             root_bytes=info["root_bytes"], boards=info["boards"], rows=info["rows"],
             multi_board=multi_board,
         )
+        # W423：整源有行、但多个子榜是空壳时也重试一次——否则 status=ok 会把
+        # 「大部分子榜静默降级」掩盖成「今天内容就是少」。
+        if not retryable and info["rows"] and info["shell_boards"] >= PARTIAL_SHELL_MIN_BOARDS:
+            retryable = True
+            kind = "partial_shell"
         retried = 0
         if retryable:
             retried = 1
@@ -1702,23 +1721,39 @@ async def fetch_source(
                 root_bytes=info["root_bytes"], boards=info["boards"], rows=info["rows"],
                 multi_board=multi_board,
             )
+            if not kind and info["rows"] and info["shell_boards"] >= PARTIAL_SHELL_MIN_BOARDS:
+                kind = "partial_shell"
         else:
             first_kind = kind
         rows = info["rows"]
         latency = int((time.monotonic() - started) * 1000)
+        shell_boards = info["shell_boards"]
         note: str | None = None
         if not rows:
             # 空返回必须留痕：以后一眼能分清「空壳 / 没子榜 / 解析器坏了」。
             note = (
                 f"empty:{kind or 'unknown'} root_bytes={info['root_bytes']} "
-                f"boards={len(info['boards'])} retried={retried} "
+                f"boards={len(info['boards'])} shell_boards={shell_boards} retried={retried} "
                 f"http={info['http_status']} elapsed_ms={latency}"
+            )[:512]
+        elif kind == "partial_shell":
+            # 重试后仍有多数字榜是空壳：数据是「部分成功」，不能算 ok 也不能整源丢。
+            note = (
+                f"partial_shell:boards={len(info['boards'])} shell_boards={shell_boards} "
+                f"root_bytes={info['root_bytes']} retried={retried} elapsed_ms={latency}"
             )[:512]
         elif retried:
             note = (
                 f"retry_recovered:{first_kind} attempts=2 "
                 f"root_bytes={info['root_bytes']} boards={len(info['boards'])} "
+                f"shell_boards={shell_boards} "
                 f"elapsed_ms={latency}"
+            )[:512]
+        elif shell_boards:
+            # 少量子榜空壳（未到重试门槛）：留痕不重试，避免为个别板多打源站。
+            note = (
+                f"partial:shell_boards={shell_boards} boards={len(info['boards'])} "
+                f"root_bytes={info['root_bytes']} elapsed_ms={latency}"
             )[:512]
         return SourceResult(
             source_key=spec.key, status="ok" if rows else "empty", rows=rows,
@@ -1728,6 +1763,7 @@ async def fetch_source(
             meta={
                 "boards": len(info["boards"]),
                 "root_bytes": info["root_bytes"],
+                "shell_boards": shell_boards,
                 "retried": retried,
                 "empty_kind": kind or None,
             },

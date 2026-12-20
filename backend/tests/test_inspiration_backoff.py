@@ -515,3 +515,49 @@ async def test_real_failure_after_gateway_failure_still_escalates(db_session):
     st = (await backoff.load_state())[str(ids[0])]
     assert st["failures"] == 1
     assert st["next_at"] == (NOW + timedelta(hours=24)).isoformat(timespec="seconds")
+
+
+# ---------------------------------------------------------------------------
+# W423：0 结果不是故障（不累计连续失败次数）
+# ---------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_record_zero_results_does_not_accumulate(db_session):
+    """`no_results` 只按短间隔重试：否则越没结果越不抓（24h → 6 天）。"""
+    ids = await _seed_sources(db_session, n=1)
+    statuses = {ids[0]: {
+        "ok": False, "kind": "no_results", "error": "SearXNG 全部查询无结果（上游还没收录这些词）",
+    }}
+
+    state = await backoff.record(statuses, now=NOW)
+    entry = state[str(ids[0])]
+    assert entry["kind"] == "no_results"
+    assert entry["failures"] == 0, "0 结果不累计连续失败次数"
+    assert entry["delay_seconds"] == backoff.ZERO_RESULT_RETRY_SECONDS
+    assert entry["next_at"] == (
+        NOW + timedelta(seconds=backoff.ZERO_RESULT_RETRY_SECONDS)
+    ).isoformat(timespec="seconds")
+
+    # 连续第二轮 0 结果：仍不累计
+    state2 = await backoff.record(statuses, now=NOW)
+    assert state2[str(ids[0])]["failures"] == 0
+    assert state2[str(ids[0])]["delay_seconds"] == backoff.ZERO_RESULT_RETRY_SECONDS
+
+    # 之后真故障（超时）才按普通失败累计 → 1 个周期
+    state3 = await backoff.record(
+        {ids[0]: {"ok": False, "kind": "timeout", "error": "ConnectTimeout: "}}, now=NOW,
+    )
+    assert state3[str(ids[0])]["failures"] == 1
+    assert state3[str(ids[0])]["delay_seconds"] == DAY_SECONDS
+
+
+@pytest.mark.asyncio
+async def test_record_zero_results_keeps_previous_failures(db_session):
+    """已有一条失败记录时，0 结果不叠加、也不清零（保留既有计数供排查）。"""
+    ids = await _seed_sources(db_session, n=1)
+    await backoff.record({ids[0]: {"ok": False, "kind": "http_403", "error": "HTTP 403"}}, now=NOW)
+    state = await backoff.record(
+        {ids[0]: {"ok": False, "kind": "no_results", "error": "无结果"}}, now=NOW,
+    )
+    assert state[str(ids[0])]["failures"] == 1
+    assert state[str(ids[0])]["delay_seconds"] == backoff.ZERO_RESULT_RETRY_SECONDS

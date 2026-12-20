@@ -46,6 +46,13 @@ PROVIDER_RETRY_SECONDS = 1800
 #: 判为「网关侧」的失败类型：来源本身没坏（magpie 搜索后端没执行/配额耗尽），
 #: 不累计连续失败次数，否则一次上游故障会把来源推到 6 天退避（W139）
 GATEWAY_SIDE_KINDS = ("no_tool_call", "no_sources", "provider_quota")
+#: W423：判为「0 结果」的失败类型。`collect._searx_rows` 在所有查询都落空时抛
+#: `kind="no_results"`，旧代码把它当普通失败累计次数 → 一次引擎抖动（或当天查询词
+#: 恰好都无结果）就把来源推到 24h/48h/…/6 天退避，越没结果越不抓。0 结果既不证明
+#: 引擎坏、也不证明反爬，只说明「这一批查询词今天没捞到」，故不累计失败次数。
+ZERO_RESULT_KINDS = ("no_results",)
+#: 0 结果后的短重试间隔（秒）：与网关侧同档，次日调度自然恢复，不需要长退避。
+ZERO_RESULT_RETRY_SECONDS = 1800
 
 _STATUS_RE = re.compile(r"HTTP\s+(\d{3})", re.IGNORECASE)
 
@@ -275,11 +282,17 @@ async def record(
         retry_after = st.get("retry_after")
         retry_after = int(retry_after) if isinstance(retry_after, int) else None
         provider_side = kind in GATEWAY_SIDE_KINDS
+        zero_result = kind in ZERO_RESULT_KINDS
         if provider_side:
             # 网关/上游工具侧问题：来源地址本身没坏，不累计失败次数，
             # 只做一次短间隔重试，等上游恢复后自动回到正常节奏
             failures = int(prev.get("failures") or 0)
             delay = PROVIDER_RETRY_SECONDS
+        elif zero_result:
+            # 0 结果既不是引擎错误也不是反爬命中：不累计连续失败次数（否则越没
+            # 结果越不抓），只按短间隔等下一轮；下一轮命中则自动恢复。
+            failures = int(prev.get("failures") or 0)
+            delay = ZERO_RESULT_RETRY_SECONDS
         else:
             failures = int(prev.get("failures") or 0) + 1
             delay = delay_seconds(failures, retry_after)
@@ -298,6 +311,12 @@ async def record(
             logger.warning(
                 "[inspiration] 来源 %s 网关侧失败（%s）：不累计连续失败次数"
                 "（当前 %d 次），%s 后可再试",
+                key, kind, failures, wait,
+            )
+        elif zero_result:
+            logger.warning(
+                "[inspiration] 来源 %s 本轮 0 结果（%s）：0 结果 ≠ 引擎/源站故障，"
+                "不累计连续失败次数（仍 %d 次），%s 后可再试",
                 key, kind, failures, wait,
             )
         else:

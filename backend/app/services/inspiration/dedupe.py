@@ -10,6 +10,7 @@ import hashlib
 import re
 from urllib.parse import urlparse
 
+from .hanzi_fold import fold_traditional_cached
 from .types import Signal
 
 _WS_RE = re.compile(r"\s+")
@@ -50,12 +51,15 @@ def _norm_title(title: str) -> str:
 
     W398：`{{P1}}…` 这类占位符文本在不同新条目里完全相同，不归一会让跨天去重
     把结构相似的新条目全部误判为重复。
+    W423：繁简折叠——台/港站点与起点常同时出现繁体与简体标题（「重生之將門毒後」
+    对「重生之将门毒后」SequenceMatcher 只 0.571，低于 0.85/0.88 阈值），折成简体
+    后再比，避免同一作品被算成两条。只影响比较键，不写回存储文本。
     """
     from ..naming.placeholders import normalize_for_comparison
 
     text = re.sub(
         r"[\s\-—_|:：,，.。!！?？\"'“”‘’()（）\[\]【】]+", "",
-        normalize_for_comparison(title or ""),
+        fold_traditional_cached(normalize_for_comparison(title or "")),
     )
     return text.lower()
 
@@ -87,19 +91,20 @@ def dedupe_signals(signals: list[Signal]) -> list[Signal]:
 def topic_dedupe_key(genre_major: str, theme: str) -> str:
     """主题去重 key：sha256(genre_major + ":" + 核心主题词)。
 
-    核心主题词取 theme 的规整形式（去空白/标点，截断）。
+    核心主题词取 theme 的规整形式（去空白/标点，繁简折叠，截断）。
     """
     from ..naming.placeholders import normalize_for_comparison
 
     core = re.sub(
         r"[\s\-—_|:：,，.。!！?？\"'“”‘’()（）\[\]【】]+", "",
-        normalize_for_comparison(theme or ""),
+        fold_traditional_cached(normalize_for_comparison(theme or "")),
     )
     if not core:
         # 全占位符主题：退回原始规整（仍去掉花括号），避免所有条目都退化成同一空 key
         core = re.sub(
             r"[\s\-—_|:：,，.。!！?？\"'“”‘’()（）\[\]【】{}]+", "", theme or "",
         )
+        core = fold_traditional_cached(core)
     raw = f"{genre_major}:{core}"
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:64]
 

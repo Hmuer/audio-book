@@ -163,6 +163,32 @@ def test_cross_day_no_match_returns_none():
 
 
 # ---------------------------------------------------------------------------
+# W423：繁简折叠（「同作品两种写法」不能算两条）
+# ---------------------------------------------------------------------------
+
+def test_dedupe_same_title_traditional_and_simplified_collapses():
+    """无折叠时 0.571（低于 0.88），折叠后视为同一作品。"""
+    signals = [
+        _sig("s0_a1b2c3d4", "重生之將門毒後", "https://a.example/1", 1),
+        _sig("s1_a1b2c3d4", "重生之将门毒后", "https://b.example/2", 2),
+    ]
+    kept = dedupe_signals(signals)
+    assert len(kept) == 1
+
+
+def test_topic_dedupe_key_folds_traditional():
+    assert topic_dedupe_key("古代言情", "後宮甄嬛傳") == topic_dedupe_key("古代言情", "后宫甄嬛传")
+    assert topic_dedupe_key("古代言情", "慶餘年") == topic_dedupe_key("古代言情", "庆余年")
+    # 不同题材仍不同
+    assert topic_dedupe_key("玄幻", "後宮甄嬛傳") != topic_dedupe_key("古代言情", "后宫甄嬛传")
+
+
+def test_cross_day_matches_traditional_prev_title():
+    old = _row(1, "重生之將門毒後")
+    assert find_cross_day_duplicate(_row(None, "重生之将门毒后"), [old]) is old
+
+
+# ---------------------------------------------------------------------------
 # 提炼校验
 # ---------------------------------------------------------------------------
 

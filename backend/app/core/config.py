@@ -503,6 +503,10 @@ class Settings(BaseSettings):
     SEARXNG_BASE_URL: str = "http://127.0.0.1:8080"
     SEARXNG_TIMEOUT_SECONDS: int = 15
     SEARXNG_LANGUAGE: str = "zh-CN"
+    # W423：检索结果垃圾域名黑名单（逗号/空白分隔，非空则**替换**代码内默认名单；
+    # `none` 关闭拉黑）。默认名单见 services/inspiration/searxng.py
+    # `DEFAULT_BLOCKED_DOMAINS`，取证过程见 verify/w423/report.md。
+    SEARXNG_BLOCKED_DOMAINS: str = ""
     # 搜索通道回滚开关（只走 .env / 环境变量，不进设置页）：
     # `searxng`（默认）| `magpie`（旧路，仅排障时显式指定）。
     INSPIRATION_SEARCH_PROVIDER: str = "searxng"

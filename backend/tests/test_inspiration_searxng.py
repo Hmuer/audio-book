@@ -15,8 +15,12 @@ from backend.app.core import config as cfgmod
 from backend.app.services.inspiration import collect
 from backend.app.services.inspiration import originality as orig
 from backend.app.services.inspiration.searxng import (
+    DEFAULT_BLOCKED_DOMAINS,
     SearchHit,
+    blocked_domains,
     clean_result_url,
+    is_blocked_host,
+    language_for_query,
     provider_name,
     searx_search,
     url_key,
@@ -397,3 +401,102 @@ async def test_fetch_api_searx_unexpected_error_all_queries_raises(monkeypatch):
             timeout=120.0,
         )
     assert ei.value.kind == "other"
+
+
+# ---------------------------------------------------------------------------
+# W423：查询语言（英文专名不要按中文语料排序）
+# ---------------------------------------------------------------------------
+
+def test_language_for_query_cjk_vs_english(monkeypatch):
+    monkeypatch.setattr(cfgmod.settings, "SEARXNG_LANGUAGE", "zh-CN")
+    assert language_for_query("起点 军事 月票榜 近7天") == "zh-CN"
+    assert language_for_query("Re:Zero 第二季 动画化") == "zh-CN"
+    assert language_for_query("Squid Game season 3") == "en"
+    assert language_for_query("Genshin Impact revenue 2026") == "en"
+    assert language_for_query("") == "en"
+
+
+def test_language_for_query_honours_configured_language(monkeypatch):
+    monkeypatch.setattr(cfgmod.settings, "SEARXNG_LANGUAGE", "zh-Hant")
+    assert language_for_query("斗罗大陆 动画") == "zh-Hant"
+
+
+async def test_searx_search_sends_language_by_query_content():
+    seen: list[dict] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(dict(request.url.params))
+        return _ok([_row("https://a.com/1")])
+
+    await searx_search(_client(handler), "Squid Game season 3")
+    await searx_search(_client(handler), "起点 军事 月票榜")
+    await searx_search(_client(handler), "Squid Game", language="all")
+    assert [p["language"] for p in seen] == ["en", "zh-CN", "all"]
+
+
+# ---------------------------------------------------------------------------
+# W423：垃圾域名拉黑（默认名单 / 配置覆盖 / 关闭 / 子域 / 先剔除再截断）
+# ---------------------------------------------------------------------------
+
+def test_blocked_domains_default_and_settings_override(monkeypatch):
+    monkeypatch.setattr(cfgmod.settings, "SEARXNG_BLOCKED_DOMAINS", "")
+    assert blocked_domains() is DEFAULT_BLOCKED_DOMAINS or blocked_domains() == DEFAULT_BLOCKED_DOMAINS
+    assert "thisav02.com" in blocked_domains()
+    assert "bing.com" in blocked_domains()
+    # 真实内容源绝不能在默认名单里
+    for keep in ("qidian.com", "qimao.com", "fanqienovel.com", "jjwxc.net",
+                 "douyin.com", "toutiao.com", "youtube.com", "daosearch.io"):
+        assert keep not in blocked_domains()
+
+    monkeypatch.setattr(
+        cfgmod.settings, "SEARXNG_BLOCKED_DOMAINS",
+        " Foo.Example:8443/path , bar.example ;https://baz.example/x",
+    )
+    assert blocked_domains() == ("foo.example", "bar.example", "baz.example")
+
+    monkeypatch.setattr(cfgmod.settings, "SEARXNG_BLOCKED_DOMAINS", "none")
+    assert blocked_domains() == ()
+
+
+def test_is_blocked_host_subdomain_case_and_lookalike():
+    assert is_blocked_host("dyhs8.fit", ("dyhs8.fit",))
+    assert is_blocked_host("x.dyhs8.fit", ("dyhs8.fit",)), "子域要命中"
+    assert is_blocked_host("DYHS8.FIT", ("dyhs8.fit",)), "大小写不敏感"
+    assert not is_blocked_host("dyhs8.fit.evil.com", ("dyhs8.fit",)), "后缀拼接不能误伤"
+    assert not is_blocked_host("qidian.com", ("dyhs8.fit",))
+    assert not is_blocked_host(None, ("dyhs8.fit",))
+    assert not is_blocked_host("", ("dyhs8.fit",))
+
+
+async def test_searx_search_drops_blocked_domains_before_cap(monkeypatch):
+    """垃圾站在截断前剔除：被拉黑的高分结果不能白占 limit 名额。"""
+    monkeypatch.setattr(cfgmod.settings, "SEARXNG_BLOCKED_DOMAINS", "")
+    rows = [
+        _row("https://www.thisav02.com/a", title="垃圾", score=9.0),
+        _row("https://d1gzkfbv62hj5e.cloudfront.net/b", title="壳", score=8.5),
+        _row("https://www.bing.com/search?q=x", title="Search - Microsoft Bing", score=8.0),
+        _row("https://www.qidian.com/book/1", title="起点书", score=7.0),
+        _row("https://www.qimao.com/x", title="七猫书", score=6.0),
+    ]
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        return _ok(rows)
+
+    hits = await searx_search(_client(handler), "起点 军事 月票榜", limit=2)
+    assert [h.url for h in hits] == [
+        "https://www.qidian.com/book/1", "https://www.qimao.com/x",
+    ]
+
+
+async def test_searx_search_blocklist_can_be_disabled(monkeypatch):
+    monkeypatch.setattr(cfgmod.settings, "SEARXNG_BLOCKED_DOMAINS", "none")
+    rows = [_row("https://www.thisav02.com/a", score=3.0),
+            _row("https://www.qidian.com/book/1", score=2.0)]
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        return _ok(rows)
+
+    hits = await searx_search(_client(handler), "起点", limit=2)
+    assert [h.url for h in hits] == [
+        "https://www.thisav02.com/a", "https://www.qidian.com/book/1",
+    ]
