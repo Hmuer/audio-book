@@ -181,6 +181,7 @@ audio-book/
 │   │   ├── api/daily_routes.py     # /api/daily/*（科技前沿日报：列表/详情/发布/音频/RSS）
 │   │   ├── api/novel_routes.py     # /api/novel/*（AI 小说创作）
 │   │   ├── api/inspiration_routes.py # /api/inspirations/*（灵感：列表/生成/一键创建/来源/运行记录）
+│   │   ├── api/naming_routes.py    # /api/naming/*（起名：kinds/generate/ledger/ledger-names）
 │   │   ├── api/drama_routes.py     # /api/drama/*（AI 漫剧：项目/集/阶段/分镜/产物）
 │   │   ├── ai/
 │   │   │   ├── base.py             # BaseLLMProvider / BaseTTSProvider 抽象
@@ -193,6 +194,7 @@ audio-book/
 │   │   │   ├── ownership.py        # Project/Build 资源归属守卫
 │   │   │   ├── drama/            # AI 漫剧：prompts/script/assets/shots/tts/video/compose/pipeline/queue
 │   │   │   ├── inspiration/        # 灵感流水线：collect → dedupe → score → distill → pipeline → scheduler
+│   │   │   ├── naming/             # 起名内核（零 LLM/零网络）：kinds/banks/filters/core/ledger
 │   │   │   ├── project.py          # 项目 CRUD + 章节/对白/角色识别（status checkpoint 可中断恢复）
 │   │   │   ├── build.py            # 构建任务（Build + BuildArtifact 三级结构）
 │   │   │   ├── job_tasks.py        # 后台任务心跳、孤儿检测与恢复
@@ -215,10 +217,12 @@ audio-book/
 │   │   │   │   ├── store.py        # 每期产物目录 / 审核状态 / 运行状态
 │   │   │   │   └── pipeline.py     # 编排 + 单实例运行锁
 │   │   ├── db/
-│   │   │   ├── models.py           # users / projects / builds / build_artifacts / project_characters / project_dialogues / project_pronunciation_rules / creation_jobs / agent_runs
+│   │   │   ├── models.py           # users / projects / builds / build_artifacts / project_characters / project_dialogues / project_pronunciation_rules / creation_jobs / agent_runs / name_ledger
 │   │   │   └── session.py          # aiosqlite + SQLAlchemy 2.0 async
 │   │   ├── resources/ximalaya_tags.json # 喜马拉雅标签原始配置
+│   │   ├── resources/naming/       # 起名词库（weights.json 约 61 KB + 10 个 bank json + 谐音表）
 │   │   └── core/config.py          # pydantic-settings
+│   ├── scripts/build_naming_weights.py # 语料 → weights.json 离线聚合（原文不入库）
 │   ├── tests/                      # pytest（鉴权 + 归属 + 上传 + 任务恢复）
 │   │   ├── conftest.py             # 隔离 data 目录 + Mock LLM/TTS
 │   │   ├── mock_providers.py       # 离线 mock，不依赖真实 API
@@ -248,6 +252,8 @@ audio-book/
 │   │   ├── lib/api.ts              # fetch 封装（含 token 注入）
 │   │   └── components/             # ProviderModelsEditor / ToggleSwitch / DailyPage（日报）/ ...
 │   └── out/                        # 构建产物，被 FastAPI StaticFiles 挂载
+├── third_party/naming/             # 上游 LICENSE 原文 + SOURCE.md（Chinese-Names-Corpus / random_chinese_fantasy_names）
+├── NOTICE                          # 第三方来源汇总与未取用声明
 ├── deploy.sh                       # 快进拉取 main、重建前端、重启并检查健康状态
 ├── start.sh                        # 一键启动（带 --stop / --restart / --paths 子命令）
 ├── .env.example
@@ -2227,6 +2233,118 @@ until 07:32 UTC+0, not asked`——搜索后端是 gateway 侧的共享额度池
   结果 URL 做一次轻量抓取（只取 `<title>` + meta description，单条 10s、并发 5、全程 60s
   预算），失败或超预算时回退为「URL 当标题、摘录为空」。两条路的共同结果是：摘录可能为空、
   标题可能是链接，打分时这类信号会因「无摘录」降权。
+
+---
+
+## 起名（naming，P0）
+
+确定性起名内核：**零 LLM、零网络**，只跑本地词库 + `random.Random(sha256 seed)`。
+接口契约见下文「API」，前端组件是 `frontend/src/components/NamingTab.tsx`
+（W396，只调用 `kinds` / `generate` 两个端点，不读台账接口）。
+
+### 10 类 kind
+
+| kind | 含义 | 质量档 | 可用候选（快照） | `valid_filters` |
+|---|---|---|---|---|
+| `P` | 人名 | core | 20000（组合上界，cap 值） | `gender, era, tone, surname, length` |
+| `SECT` | 宗门/门派 | core | 637 | `era, tone, length` |
+| `ORG` | 组织/公司 | core | 576 | `era, tone, length` |
+| `PET` | 宠物 | core | 227 | `tone, length` |
+| `BEAST` | 妖兽/怪兽 | core | 480 | `tone, length` |
+| `PLACE` | 地名 | core | 812 | `era, tone, length` |
+| `SKILL` | 功法/技能 | trial | 9147 | `tone, length` |
+| `ITEM` | 法宝/道具 | trial | 1044 | `tone, length` |
+| `TITLE` | 称号 | trial | 1005 | `tone, length` |
+| `WORK` | 书名/剧名 | trial | 3480 | `tone, length` |
+
+core = 每类过滤后可用候选 ≥200（`GET /api/naming/kinds` 实时算，改了词库就变）；
+trial = 先可用后扩。`available_count`：`P` 给组合上界（封顶 20000），模板类给过滤后真实条数。
+
+### 确定性
+
+- **禁用 Python `hash()`**：seed = `sha256` 派生。显式传 `seed`（数字/字符串都收，对外回显
+  32 位以内 int）时用该值；不传则 `sha256(owner|slot|batch|naming_version|stage_version)`。
+- 全部候选排序显式（不靠 dict 序/随机顺序），`random.Random(seed)` 单流。
+- `naming_version` = 全部词库文件（`weights.json` + 10 个 bank json + `homophones.json`）
+  按 `name\x00sha256` 排序后再 sha256；随 `kinds`/`generate` 返回并写入台账。
+  P0 **不存历史词库快照**，所以跨版本只能保证「同版本可复现」；台账里的 `naming_version`
+  是 P1 复现的锚点。
+
+### 六级过滤
+
+| 级 | 规则 |
+|---|---|
+| ① 常用字 | 只作用 `P` 的用字池（语料自动派生是唯一带进生僻字的入口）。官方 3500 字表离线拿不到，**改用 120 万语料派生的 2437 字常用集**（偏离已在 report 写明）；其余 9 类词根 100% 人工词库，不做字表闸 |
+| ② 多音字 | `pypinyin(heteronym=True)`，命中标 `polyphone:true` 并降权（`-8`），**不删** |
+| ③ 谐音/歧义 | 84 条手写黑名单，整名无声调音节 2–3 音节滑窗匹配，命中即弃 |
+| ④ 禁词 | 复用 W388 `inspiration/cliche_names.py`，生成侧**整名相等**（不误杀 `陆沉舟`/`林晚晴`/`楚风吟`）；自由文本才子串。另把 青/玄/天/云/霄/辰/轩/凡/婉/雪 从 `P` 主用字池剔除 |
+| ⑤ 已用名 | 跨项目只软降权（`-25` + `used_name_avoided`），不阻断；`exclude`/`used_names` 才是硬排除 |
+| ⑥ 去重 | 同批归一化去重；同项目重名由台账硬拦（`name_conflict`） |
+
+`era`/`tone` 是**软筛选但有硬收窄**：用字池收窄后不足 12 字就放弃收窄（候选打
+`era_mismatch`/`tone_mismatch`），宁可给近似结果也不报错；数量凑不够 `count` 则抛
+`insufficient_candidates`（**不静默少给**）。`PET`/`ITEM` 等模板类按过滤后真实条目数判断。
+
+### 名称台账 `name_ledger`
+
+- 表：`backend/app/db/models.py` 的 `NameLedger`（`create_all` 建表 + 启动时幂等建索引，**零迁移**）。
+- 唯一性：`(owner_type, owner_id, slot)`（`ux_name_ledger_slot`）+ 部分唯一
+  `(owner_type, owner_id, normalized_name) WHERE superseded = 0 AND name IS NOT NULL`
+  （`ux_name_ledger_active_name`）。DB 侧兜底，service 侧先判再写。
+- 写入幂等：同槽同名只同步 `locked`/展示字段，不产生新行；换名把旧行标 `superseded=1` 留痕；
+  锁定槽位换名 → `slot_locked`（错误文案带当前名字）；`clear` 把槽位回成未定名（`name=NULL`，历史留痕）。
+- 手填名只拒 `{{` / `}}` / 控制字符（`invalid_name`）——**台账不再查禁词**
+  （整词子串会误杀正常名字）。台账不提供「某名是否被全局用过」的查询：`owner_user_id` + 项目过滤，
+  跨用户/跨项目不阻断。
+- `normalized_name` 只在库里比对，**不对外返回**。
+- `inspiration_items.name_slots_json TEXT NULL`（槽位规格预留，UI 不可写）；加进
+  `db/session.py` 的补列清单，旧库启动自动补列、存量 NULL，`init_db()` 连跑两次幂等。
+- 旧 31 条灵感（`name_slots_json` NULL）与新表无关，行为不变。
+
+### API（`backend/app/api/naming_routes.py`，前缀 `/api/naming`）
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/api/naming/kinds` | `{items:[{kind,label,valid_filters,quality_tier,available_count}], naming_version}` |
+| POST | `/api/naming/generate` | body `{kind,count,gender?,era?,tone?,surname?,length?,exclude?,seed?}` → `{candidates,seed,naming_version,quality_tier}`，**不写库** |
+| GET | `/api/naming/ledger?owner_type=&owner_id=` | 读台账（可 `include_superseded=true`） |
+| PUT | `/api/naming/ledger/{owner_type}/{owner_id}` | body `{slot,kind,name?,tone?,tags?,locked?,source?,seed?,naming_version?,stage_version?,action?}`，`action` = `write`(默认)/`lock`/`unlock`/`clear` |
+| GET | `/api/naming/ledger-names?owner_type=&owner_id=` | 本项目活跃名字列表（给「优先避开」用） |
+
+- `count` 1–50（前端固定 10/20/30）；`length` 按 kind 校验（`P` 2–10，模板类各异）。
+- 性别/年代英文别名归一：`male/female` → 男/女；`modern/ancient/xianxia` → 现代/古风（`xianxia` 走古风）。
+- 错误码 → HTTP：`invalid_kind`/`invalid_filter`/`invalid_filter_value`/`invalid_name`/`invalid_surname`/`invalid_count` = 400；
+  `insufficient_candidates`/`name_conflict`/`slot_locked` = 409；`banks_unavailable` = 503。
+  body 形状 `{"detail":{"code":...,"detail":...}}`。
+- 归属：`inspiration` 校验条目 `owner_user_id`（admin 放行，404 不存在 / 403 越权）；
+  `novel`/`drama` 复用 `get_project_for_user`。
+
+### 词库与许可
+
+- `backend/app/resources/naming/weights.json` 约 61 KB，只存 **聚合统计**
+  （姓氏频率、单字权重、气质/年代标注），**120 万条语料原文不进仓库、不进 SQLite**；
+  生成脚本 `backend/scripts/build_naming_weights.py` 记录源 URL/commit/取用文件。
+- 来源：`Chinese-Names-Corpus`（Apache-2.0）+ `random_chinese_fantasy_names`（MIT）词根作种子 + 手补。
+  `gushi_namer` / `funNLP` 无 LICENSE，只借抽象规则（取字位/声调），条目与代码一律未取用。
+- 许可载体：`third_party/naming/<repo>/LICENSE` 原文 + `SOURCE.md`（URL、commit、取用日期、取用文件）；
+  根 `NOTICE` 汇总。`weights.json` 伴随说明标 "Derived from Chinese-Names-Corpus (Apache-2.0)"，不挂自有产权。
+- **fail closed**：`weights.json` 的 sha256 硬编码在 `services/naming/banks.py`，不符即加载失败（503）。
+- 诗词出处字段 P0 未做（需逐字核验，前端 `source` 仅诗词类展示）。
+
+### P0 明确不做
+
+- 三才五格、纯随机拼字、LLM 起名、诗词整句硬截两字、语料原文入库；
+- 跨版本词库快照复现（P1）、`force` 覆盖锁定、全局「这名字被用过吗」查询；
+- 灵感占位符与小说/漫剧的自动接入（后续单）。
+
+### 测试
+
+`backend/tests/test_naming_core_w393.py`（19）、`test_naming_ledger_w393.py`（15）、
+`test_naming_api_w393.py`（11）：跨 `PYTHONHASHSEED` 逐字节一致、10 类各能出候选、
+core 类 `available_count ≥200`、禁词不误杀三字名、多音字标注、谐音拦截、`insufficient`、
+台账冲突/幂等/锁定/归属隔离、旧库迁移连跑两次、weights sha 篡改即失败、许可文件存在。
+已知粗糙点：`TITLE` 的 `{mod}{role}` 组合会出「九真人/魔真人」这类偏生硬的称号（trial 可接受）；
+`PET` 叠字偶尔撞姓氏用字（如 `李李`）；`P` 偶有叠字名（`芬芬`）。
 
 ---
 

@@ -1,0 +1,37 @@
+# NOTICE — 第三方数据与许可
+
+本项目（audio-book）包含以下第三方开源项目的**衍生数据**。它们的许可与原文见
+`third_party/` 下各子目录的 `LICENSE` 与 `SOURCE.md`；本文件只做汇总，不改变任何上游许可条款。
+
+## 1. Chinese-Names-Corpus
+
+- 用途：人名用字/姓氏频次统计，派生为 `backend/app/resources/naming/weights.json`
+  （约 61 KB，只有统计结果，**语料原文未入库**）
+- 许可：Apache License 2.0
+- 来源：https://github.com/wainshine/Chinese-Names-Corpus
+- commit：`47d4af8d816f6212787ddfc49173cac3b994b58d`
+- 许可原文与取用说明：`third_party/naming/Chinese-Names-Corpus/{LICENSE,SOURCE.md}`
+- 生成脚本：`backend/scripts/build_naming_weights.py`
+
+## 2. random_chinese_fantasy_names
+
+- 用途：玄幻词根（人名/妖兽/地名/宗门/功法/法宝/称号/书名）作为 `backend/app/resources/naming/*.json`
+  的种子词库，经清洗、改写标签、人工增补
+- 许可：MIT License，`Copyright (c) 2021 Hetu (河图)`
+- 来源：https://github.com/hythl0day/random_chinese_fantasy_names
+- commit：`be593f939f58053ece6817d87c135ce5e6429965`
+- 许可原文与取用说明：`third_party/naming/random_chinese_fantasy_names/{LICENSE,SOURCE.md}`
+
+## 3. 明确未取用的项目
+
+以下项目只在架构调研时参考了抽象思路（取字位、声调、模板组合），**未拷贝任何代码或词条**：
+
+- `gushi_namer` —— 仓库无 LICENSE 文件，因此不取用任何内容（代码与诗词数据均未使用）
+- `funNLP` —— 仓库无统一 LICENSE（部分子目录许可不明），不取用任何内容
+- `PiPiName` —— 只在架构讨论中参考其"分类型取字位"的抽象思路，未取用代码或数据
+
+## 4. 自有部分
+
+`backend/app/services/naming/` 下的代码、`backend/scripts/build_naming_weights.py`、以及词库中
+人工撰写的条目与标签，版权归本项目所有；谐音黑名单、禁词表为人工原创。第三方衍生部分
+仍受上述上游许可约束。

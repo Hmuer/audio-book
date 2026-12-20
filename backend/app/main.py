@@ -23,6 +23,7 @@ from .api.drama_routes import router as drama_router, ticket_router as drama_tic
 from .api.drama_content_routes import router as drama_content_router
 from .api.drama_qa_routes import router as drama_qa_router
 from .api.demand_map_routes import router as demand_map_router
+from .api.naming_routes import router as naming_router
 from .services.auth import seed_admin_user
 
 # ---------------------------------------------------------------------------
@@ -403,6 +404,8 @@ app.include_router(novel_router)
 app.include_router(inspiration_router)
 # 需求地图统计（只读；浏览器 JWT）
 app.include_router(demand_map_router)
+# 起名内核（浏览器 JWT；确定性、零网络、零 LLM）
+app.include_router(naming_router)
 # 漫剧草稿（浏览器 JWT）
 app.include_router(drama_router)
 # 下载票据路由：浏览器 <a href> 无法带 Authorization，入口自行校验 ticket/Bearer

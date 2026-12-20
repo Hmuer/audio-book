@@ -189,6 +189,8 @@ _INSPIRATION_ITEM_NEW_COLUMNS = {
     "duplicate_of_id": "INTEGER",
     # W250 D：原创闸门状态；旧行默认 unchecked（未检查 ≠ 通过）
     "originality_status": "VARCHAR(16) NOT NULL DEFAULT 'unchecked'",
+    # W393：起名槽位规格（只存规格，不存候选）；旧行 NULL，无默认值
+    "name_slots_json": "TEXT",
 }
 _INSPIRATION_RUN_NEW_COLUMNS = {
     # W248 C3：query 矩阵落库，指标脚本算周覆盖
@@ -296,6 +298,20 @@ _NEW_INDEXES: tuple[tuple[str, str, str], ...] = (
         "ON inspiration_item_sources (item_id)",
     ),
     # W250：原创证据表（新表由 create_all 建；这里幂等兜底中间部署状态）
+    # W393：起名台账（新表由 create_all 建；这两条幂等兜底部分唯一索引）
+    (
+        "ux_name_ledger_slot",
+        "name_ledger",
+        "CREATE UNIQUE INDEX IF NOT EXISTS ux_name_ledger_slot "
+        "ON name_ledger (owner_type, owner_id, slot) WHERE superseded = 0",
+    ),
+    (
+        "ux_name_ledger_active_name",
+        "name_ledger",
+        "CREATE UNIQUE INDEX IF NOT EXISTS ux_name_ledger_active_name "
+        "ON name_ledger (owner_type, owner_id, normalized_name) "
+        "WHERE superseded = 0 AND name IS NOT NULL",
+    ),
     (
         "ix_orig_check_item",
         "inspiration_originality_check",

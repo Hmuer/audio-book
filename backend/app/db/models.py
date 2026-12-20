@@ -932,6 +932,8 @@ class InspirationItem(Base):
     originality_status: Mapped[str] = mapped_column(
         String(16), default="unchecked", server_default="unchecked"
     )
+    # W393：槽位规格（slot/kind/role/gender/era/tone/count），UI 不可写；旧行保持 NULL
+    name_slots_json: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow, onupdate=_utcnow)
 
@@ -1624,3 +1626,63 @@ class DramaProperCheck(Base):
     prompt_version: Mapped[str | None] = mapped_column(String(16), nullable=True)
     latency_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
     error: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+
+# =====================================================================
+# 起名台账（W393）
+# =====================================================================
+
+class NameLedger(Base):
+    """项目内的「名称槽位 → 已定名」台账。
+
+    一个 (owner_type, owner_id, slot) 只允许一行活跃记录（`superseded = 0`）；
+    同一个项目里归一化后同名的活跃记录也只允许一行（部分唯一索引）。
+    **跨项目不阻断**：生成时只做「优先避开」，写入时不查别的项目。
+    历史行不删（`superseded = 1` 保留换名轨迹），因此没有 DELETE。
+    """
+
+    __tablename__ = "name_ledger"
+    __table_args__ = (
+        Index("ix_name_ledger_owner", "owner_type", "owner_id"),
+        Index("ix_name_ledger_name", "owner_type", "owner_id", "normalized_name"),
+        # 一个槽位只留一行活跃记录
+        Index(
+            "ux_name_ledger_slot",
+            "owner_type",
+            "owner_id",
+            "slot",
+            unique=True,
+            sqlite_where=text("superseded = 0"),
+        ),
+        # 同项目不重名（空名槽位不参与）
+        Index(
+            "ux_name_ledger_active_name",
+            "owner_type",
+            "owner_id",
+            "normalized_name",
+            unique=True,
+            sqlite_where=text("superseded = 0 AND name IS NOT NULL"),
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    owner_user_id: Mapped[int | None] = mapped_column(
+        Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    owner_type: Mapped[str] = mapped_column(String(16))  # inspiration | novel | drama
+    owner_id: Mapped[str] = mapped_column(String(64))
+    slot: Mapped[str] = mapped_column(String(32))
+    kind: Mapped[str] = mapped_column(String(16))
+    name: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    normalized_name: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    name_pinyin: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    tone_json: Mapped[str] = mapped_column(Text, default="[]")
+    tags_json: Mapped[str] = mapped_column(Text, default="[]")
+    source: Mapped[str] = mapped_column(String(16), default="auto", server_default="auto")
+    locked: Mapped[bool] = mapped_column(Boolean, default=False, server_default="0")
+    superseded: Mapped[bool] = mapped_column(Boolean, default=False, server_default="0")
+    seed: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    naming_version: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    stage_version: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow, onupdate=_utcnow)
