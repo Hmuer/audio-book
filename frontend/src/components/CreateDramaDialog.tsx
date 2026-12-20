@@ -5,6 +5,7 @@ import { createPortal } from 'react-dom';
 import { api, type DramaProject, type DramaVoiceOption, type InspirationListItem } from '@/lib/api';
 import { genresForAudience, subsOf, NOVEL_GENRES, type Audience } from '@/lib/novelGenres';
 import { creationDurationFromPayload, dramaErrInfo, durationRisk, stashCreationResult } from '@/lib/drama';
+import { mergeLedgerEntries, normalizeNameSlots, prefillSafeText, type LedgerMap } from '@/lib/placeholder';
 
 /* ============================================================
    新建漫剧项目弹窗（PS §5.2）
@@ -122,23 +123,39 @@ export default function CreateDramaDialog({ open, onClose, onCreated, push }: Pr
     try {
       const d = await api.inspirationGet(id);
       if (d) {
-        setTitle(String(d.title || ''));
-        setLogline(String(d.logline || ''));
+        // W400：占位符预填走同一渲染器（已解析→实名；未解析→语义标签，绝不留 {{...}}）
+        // 旧条目 name_slots=null 不读台账、不改写；台账失败按全部未解析回退。
+        const slots = normalizeNameSlots(d.name_slots);
+        let ledger: LedgerMap = {};
+        let ledgerFailed = false;
+        if (slots) {
+          try {
+            const lr = await api.namingLedger('inspiration', id);
+            ledger = mergeLedgerEntries(lr?.items);
+          } catch {
+            ledger = {};
+            ledgerFailed = true;
+          }
+        }
+        const safe = (v: unknown) => prefillSafeText(v, slots, ledger);
+        setTitle(String(safe(d.title) || ''));
+        setLogline(String(safe(d.logline) || ''));
         const aud: Audience = d.audience === 'female' ? 'female' : 'male';
         setAudience(aud);
         const g = NOVEL_GENRES.find(x => x.name === d.genre_major);
         if (g) { setGenre(g.name); setSubgenre(g.subs.includes(d.genre_minor) ? d.genre_minor : g.subs[0]); }
-        setTheme(String(d.theme || ''));
+        setTheme(String(safe(d.theme) || ''));
         const dp = typeof d.drama_payload_json === 'string'
           ? (() => { try { return JSON.parse(d.drama_payload_json); } catch { return {}; } })()
           : (d.drama_payload_json || {});
-        if (dp.style) setStyle(String(dp.style));
+        if (dp.style) setStyle(String(safe(dp.style)));
         if (Number(dp.episodes_target) > 0) setEpisodesTarget(Number(dp.episodes_target));
         // 画幅不采用推断值：产品形态固定竖屏 9:16（否则表单显示 16:9、成片却是竖屏）
         setAspectRatio('9:16');
         // 时长按创建规则预填（默认 120、封顶 120、下限 30），用户仍可手动改大
         setDurationSec(creationDurationFromPayload(dp.duration_target_sec));
-        push('info', `已带入灵感 #${id}`, '画幅固定 9:16、单集默认 120 秒，可继续修改后创建');
+        push('info', `已带入灵感 #${id}`,
+          `画幅固定 9:16、单集默认 120 秒，可继续修改后创建${ledgerFailed ? '；名字台账读取失败，未命名处已显示语义标签' : ''}`);
       }
     } catch (e) {
       setError(`灵感 #${id} 读取失败：${dramaErrInfo(e).detail}`);

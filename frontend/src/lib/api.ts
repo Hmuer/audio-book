@@ -2,6 +2,7 @@
 
 import type { DemandMapResp } from './demandMap';
 import type { NamingGenerateReq, NamingGenerateResp, NamingKindsResp } from './naming';
+import type { NamingLedgerPutResp, NamingLedgerResp } from './placeholder';
 
 const BASE = '';
 const TOKEN_KEY = 'novel_tts_token';
@@ -1264,6 +1265,18 @@ export const api = {
   namingKinds: () => _fetch<NamingKindsResp>('/api/naming/kinds'),
   namingGenerate: (body: NamingGenerateReq) =>
     _fetch<NamingGenerateResp>('/api/naming/generate', { method: 'POST', body: JSON.stringify(body) }),
+  // W400：名称台账（灵感详情 chip / 选名 / 手填 / 锁定）
+  // GET  → {owner_type, owner_id, items:[{slot,kind,name,locked,superseded,...}]}
+  // PUT  → {entry, created, changed}；body 必须带 slot/kind/action（见 naming_routes.py）
+  namingLedger: (ownerType: string, ownerId: string | number) =>
+    _fetch<NamingLedgerResp>(
+      `/api/naming/ledger?owner_type=${encodeURIComponent(ownerType)}&owner_id=${encodeURIComponent(String(ownerId))}`,
+    ),
+  namingLedgerPut: (ownerType: string, ownerId: string | number, body: Record<string, unknown>) =>
+    _fetch<NamingLedgerPutResp>(
+      `/api/naming/ledger/${encodeURIComponent(ownerType)}/${encodeURIComponent(String(ownerId))}`,
+      { method: 'PUT', body: JSON.stringify(body) },
+    ),
 
   // ---------- AI 漫剧（drama，PS docs/ai-manga-ps.md §7） ----------
   // 阶段/任务接口返回 202 + task_id；409 表示乐观锁冲突 / 未配置视频模型 / 该阶段已在运行；

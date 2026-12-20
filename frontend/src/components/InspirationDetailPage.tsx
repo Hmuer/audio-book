@@ -1,9 +1,15 @@
 'use client';
 
-import { useCallback, useEffect, useRef, useState, type ReactNode, type RefObject } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from 'react';
 import { createPortal } from 'react-dom';
 import { api, errToLog, InspirationCreateValidationError } from '@/lib/api';
 import { formatDateTime } from '@/lib/time';
+import { copyToClipboard } from '@/lib/naming';
+import {
+  buildInspirationCopyText, mergeLedgerEntries, normalizeNameSlots, prefillSafeText,
+  unresolvedSlotsInItem, upsertLedgerEntry,
+  type LedgerMap, type NameLedgerEntry, type NameSlotSpec,
+} from '@/lib/placeholder';
 import {
   INSPIRATION_STATUS, audienceLabel, blueOcean, credibilityMeta, stageLabel,
   toneChipStyle, triggerLabel,
@@ -24,6 +30,8 @@ import {
   originalityChipStyle, stashCreationResult,
 } from '@/lib/drama';
 import CreateNovelDialog from '@/components/CreateNovelDialog';
+import InspirationRichText, { type PlaceholderRenderContext } from '@/components/InspirationRichText';
+import NameSlotPopover, { type SlotAnchor } from '@/components/NameSlotPopover';
 
 /* ============================================================
    灵感 · 详情页（选题卡 / 双 payload / 评分 / 来源 / 生成信息）
@@ -146,14 +154,18 @@ function Row({ label, children }: { label: string; children: ReactNode }) {
 }
 
 /** payload 中已知字段以外的附加键（对标作品/差异化卖点等）原样展示 */
-function ExtraRows({ obj, knownKeys }: { obj: Record<string, any>; knownKeys: string[] }) {
+function ExtraRows({ obj, knownKeys, ctx }: {
+  obj: Record<string, any>; knownKeys: string[]; ctx: PlaceholderRenderContext;
+}) {
   const extras = Object.entries(obj || {}).filter(([k, v]) =>
     !knownKeys.includes(k) && k !== 'source_ids' && v != null && v !== '');
   if (!extras.length) return null;
   return (
     <>
       {extras.map(([k, v]) => (
-        <Row key={k} label={k}>{typeof v === 'object' ? JSON.stringify(v, null, 2) : String(v)}</Row>
+        <Row key={k} label={k}>
+          <InspirationRichText text={typeof v === 'object' ? JSON.stringify(v, null, 2) : String(v)} ctx={ctx} />
+        </Row>
       ))}
     </>
   );
@@ -253,6 +265,43 @@ export default function InspirationDetailPage({ id }: { id: string }) {
   // 一键创建 422 + missing_fields → 「补全后创建」弹窗（复用 CreateNovelDialog）
   const [prefill, setPrefill] = useState<null | { missingFields: string[]; message: string }>(null);
   const [confirm, setConfirm] = useState<null | { title: string; desc: string; danger?: boolean; confirmText: string; onConfirm: () => void }>(null);
+
+  // W400：占位符槽位 / 名称台账 / 选名弹层
+  const [ledgerMap, setLedgerMap] = useState<LedgerMap>({});
+  const [ledgerLoading, setLedgerLoading] = useState(false);
+  const [ledgerError, setLedgerError] = useState('');
+  const [ledgerReload, setLedgerReload] = useState(0);
+  const [slotPopover, setSlotPopover] = useState<null | { spec: NameSlotSpec; anchor: SlotAnchor | null; narrow: boolean }>(null);
+  // 旧条目 name_slots=null → 不渲染 chip / 不读台账 / 不显示警告；新条目可能是 []（无专名）或槽位数组
+  const nameSlots = useMemo(() => normalizeNameSlots(d?.name_slots), [d?.name_slots]);
+  const slotsEnabled = nameSlots !== null;
+
+  useEffect(() => {
+    if (!d?.id || !slotsEnabled) {
+      setLedgerMap({});
+      setLedgerError('');
+      setLedgerLoading(false);
+      return;
+    }
+    let alive = true;
+    setLedgerLoading(true);
+    setLedgerError('');
+    api.namingLedger('inspiration', id)
+      .then(resp => {
+        if (!alive) return;
+        setLedgerMap(mergeLedgerEntries(resp?.items));
+      })
+      .catch(e => {
+        if (!alive) return;
+        // 台账失败：全部按未解析显示（不崩），给可读错误 + 重试
+        setLedgerMap({});
+        setLedgerError(errMsg(e) || '台账读取失败');
+      })
+      .finally(() => { if (alive) setLedgerLoading(false); });
+    return () => { alive = false; };
+  }, [id, d?.id, slotsEnabled, ledgerReload]);
+
+  useEffect(() => { setSlotPopover(null); }, [id]);
 
   const load = useCallback(async () => {
     setLoading(true); setError('');
@@ -535,6 +584,41 @@ export default function InspirationDetailPage({ id }: { id: string }) {
   if (scale.chapters || scale.words_per_chapter) scaleLines.push(`小说：${scale.chapters ?? '—'} 章 × 每章 ${scale.words_per_chapter ?? '—'} 字`);
   if (scale.episodes || scale.duration_sec) scaleLines.push(`漫剧：${scale.episodes ?? '—'} 集 × 单集 ${scale.duration_sec ?? '—'} 秒`);
 
+  // W400：占位符渲染上下文 / 未命名提示 / 复制 / 创建预填（旧条目 name_slots=null 原样不解析）
+  const nameWarnings: string[] = slotsEnabled && Array.isArray(d.name_warnings)
+    ? d.name_warnings.filter((x: any) => typeof x === 'string' && x.trim())
+    : [];
+  const unresolvedSlots = slotsEnabled ? unresolvedSlotsInItem(d, ledgerMap) : [];
+  const copyHint = unresolvedSlots.length ? `还有 ${unresolvedSlots.length} 个未命名` : '';
+  const richCtx: PlaceholderRenderContext = {
+    enabled: slotsEnabled,
+    slots: nameSlots,
+    ledgerMap,
+    onOpenSlot: (spec, anchor, narrow) => setSlotPopover({ spec, anchor, narrow }),
+  };
+  const copyAs = async (mode: 'resolved' | 'raw') => {
+    const text = buildInspirationCopyText(d, mode, ledgerMap);
+    if (!text.trim()) {
+      push('info', '没有可复制的文本');
+      return;
+    }
+    const ok = await copyToClipboard(text);
+    if (!ok) {
+      push('error', '复制失败', '浏览器未允许访问剪贴板，请手动选中复制');
+      return;
+    }
+    const n = unresolvedSlots.length;
+    if (mode === 'raw') {
+      push('success', '已复制为占位符', n ? `含 ${n} 个未命名占位符` : undefined);
+    } else if (n > 0) {
+      push('info', '已复制为成稿', `还有 ${n} 个未命名，占位符已原样保留`);
+    } else {
+      push('success', '已复制为成稿');
+    }
+  };
+  const prefillTheme = prefillSafeText(novelPayload.theme || d.theme || '', nameSlots, ledgerMap);
+  const prefillNotes = prefillSafeText(novelPayload.notes || '', nameSlots, ledgerMap);
+
   // 原创风险：徽标 / 抽屉数据 / 是否禁止建项目
   const originalityStatus = String((d as any)?.originality_status || 'unchecked');
   const oMeta = originalityMeta(originalityStatus);
@@ -730,6 +814,24 @@ export default function InspirationDetailPage({ id }: { id: string }) {
           role={recheckMsg.kind === 'error' ? 'alert' : undefined}>{recheckMsg.text}</div>
       )}
 
+      {/* W400：占位符软告警 / 台账读取失败（旧条目 name_slots=null 不显示） */}
+      {slotsEnabled && nameWarnings.length > 0 && (
+        <div className="text-[11px] text-ink-500 break-words" data-name-warning title={nameWarnings.join('\n')}>
+          {nameWarnings.length} 处疑似未占位专名，建议人工检查
+        </div>
+      )}
+      {slotsEnabled && ledgerLoading && (
+        <div className="text-[11px] text-ink-500" data-ledger-loading>正在读取已选名字…</div>
+      )}
+      {slotsEnabled && ledgerError && (
+        <div className="flex items-center gap-2 flex-wrap text-[11px]"
+          style={{ color: 'rgb(var(--status-error-fg))' }} data-ledger-error role="alert">
+          <span className="break-words">已选名字读取失败，暂按未命名显示：{ledgerError}</span>
+          <button type="button" className="btn-ghost !py-0.5 !px-2 text-[11px]"
+            onClick={() => setLedgerReload(n => n + 1)} data-ledger-retry>重试</button>
+        </div>
+      )}
+
       {riskOpen && (
         <div className="glass-panel p-4 space-y-2.5">
           <div className="text-[12.5px] font-semibold text-white">原创风险详情</div>
@@ -879,7 +981,9 @@ export default function InspirationDetailPage({ id }: { id: string }) {
       <div className="animate-fade-in">
         <button className="btn-ghost !py-1 !px-2.5 text-[12px]" onClick={() => goto('#/inspiration')}>← 返回列表</button>
         <div className="mt-3 flex items-center gap-2.5 flex-wrap min-w-0">
-          <h1 className="headline-lg text-[20px] sm:text-[22px] break-words">{d.title || '(未命名)'}</h1>
+          <h1 className="headline-lg text-[20px] sm:text-[22px] break-words">
+            <InspirationRichText text={d.title || '(未命名)'} ctx={richCtx} />
+          </h1>
           <StatusChip status={d.status} />
           <span className="chip" style={{ background: 'rgba(var(--brand-600),0.16)', color: 'rgb(var(--brand-300))', border: '1px solid rgba(var(--brand-400),0.35)' }}>
             <span className="badge-dot" style={{ background: 'rgb(var(--brand-400))' }} />
@@ -896,54 +1000,54 @@ export default function InspirationDetailPage({ id }: { id: string }) {
         {/* ---------- 左栏 ---------- */}
         <div className="lg:col-span-2 space-y-5 min-w-0">
           <SectionPanel title="选题卡">
-            <Row label="工作标题">{d.title}</Row>
-            <Row label="一句话卖点">{d.logline}</Row>
-            <Row label="受众">{audienceLabel(d.audience)}{d.audience_detail ? ` · ${d.audience_detail}` : ''}</Row>
-            <Row label="题材">{d.genre_major || '—'}{d.genre_minor ? ` · ${d.genre_minor}` : ''}</Row>
-            <Row label="主题">{d.theme}</Row>
-            <Row label="核心钩子">{d.hook}</Row>
+            <Row label="工作标题"><InspirationRichText text={d.title} ctx={richCtx} /></Row>
+            <Row label="一句话卖点"><InspirationRichText text={d.logline} ctx={richCtx} /></Row>
+            <Row label="受众"><InspirationRichText text={`${audienceLabel(d.audience)}${d.audience_detail ? ` · ${d.audience_detail}` : ''}`} ctx={richCtx} /></Row>
+            <Row label="题材"><InspirationRichText text={`${d.genre_major || '—'}${d.genre_minor ? ` · ${d.genre_minor}` : ''}`} ctx={richCtx} /></Row>
+            <Row label="主题"><InspirationRichText text={d.theme} ctx={richCtx} /></Row>
+            <Row label="核心钩子"><InspirationRichText text={d.hook} ctx={richCtx} /></Row>
             <Row label="主角设定">
               {protagonist && Object.keys(protagonist).length > 0 ? (
                 <span className="block space-y-0.5">
                   {PROTAGONIST_FIELDS.map(([k, label]) => protagonist[k] ? (
-                    <span key={k} className="block"><span className="text-ink-500">{label}：</span>{String(protagonist[k])}</span>
+                    <span key={k} className="block"><span className="text-ink-500">{label}：</span><InspirationRichText text={protagonist[k]} ctx={richCtx} /></span>
                   ) : null)}
                   {Object.entries(protagonist)
                     .filter(([k]) => !PROTAGONIST_FIELDS.some(([pk]) => pk === k))
                     .map(([k, v]) => (
-                      <span key={k} className="block"><span className="text-ink-500">{k}：</span>{String(v ?? '')}</span>
+                      <span key={k} className="block"><span className="text-ink-500">{k}：</span><InspirationRichText text={v ?? ''} ctx={richCtx} /></span>
                     ))}
                 </span>
               ) : '—'}
             </Row>
-            <Row label="节奏">{d.rhythm}</Row>
-            <Row label="平台建议">{d.platform_advice}</Row>
-            <Row label="变现建议">{d.monetization_advice}</Row>
-            <Row label="规模建议">{scaleLines.length ? scaleLines.join('\n') : '—'}</Row>
+            <Row label="节奏"><InspirationRichText text={d.rhythm} ctx={richCtx} /></Row>
+            <Row label="平台建议"><InspirationRichText text={d.platform_advice} ctx={richCtx} /></Row>
+            <Row label="变现建议"><InspirationRichText text={d.monetization_advice} ctx={richCtx} /></Row>
+            <Row label="规模建议"><InspirationRichText text={scaleLines.length ? scaleLines.join('\n') : '—'} ctx={richCtx} /></Row>
           </SectionPanel>
 
           <SectionPanel title="小说可执行信息">
-            <Row label="受众">{audienceLabel(novelPayload.audience ?? d.audience)}</Row>
-            <Row label="一级题材">{novelPayload.genre || d.genre_major || '—'}</Row>
-            <Row label="细分题材">{novelPayload.subgenre || d.genre_minor || '—'}</Row>
+            <Row label="受众"><InspirationRichText text={audienceLabel(novelPayload.audience ?? d.audience)} ctx={richCtx} /></Row>
+            <Row label="一级题材"><InspirationRichText text={novelPayload.genre || d.genre_major || '—'} ctx={richCtx} /></Row>
+            <Row label="细分题材"><InspirationRichText text={novelPayload.subgenre || d.genre_minor || '—'} ctx={richCtx} /></Row>
             <Row label="目标章数">{novelPayload.target_chapters != null ? `${novelPayload.target_chapters} 章` : '—'}</Row>
             <Row label="每章字数">{novelPayload.words_per_chapter != null ? `${Number(novelPayload.words_per_chapter).toLocaleString()} 字` : '—'}</Row>
-            <Row label="补充意见">{novelPayload.notes}</Row>
+            <Row label="补充意见"><InspirationRichText text={novelPayload.notes} ctx={richCtx} /></Row>
             <Row label="主题正文">
               {novelPayload.theme
                 ? <span className="block surface !p-3 text-[12.5px] leading-6" style={{ borderRadius: 'var(--radius-sm)' }}>
-                    {String(novelPayload.theme)}
+                    <InspirationRichText text={novelPayload.theme} ctx={richCtx} />
                     <span className="block mt-2 text-[10.5px] text-ink-500 tabular-nums">{String(novelPayload.theme).length.toLocaleString()} 字 · 创建时需 200–4000 字</span>
                   </span>
                 : '—'}
             </Row>
-            <ExtraRows obj={novelPayload} knownKeys={['audience', 'genre', 'subgenre', 'theme', 'notes', 'target_chapters', 'words_per_chapter']} />
+            <ExtraRows obj={novelPayload} knownKeys={['audience', 'genre', 'subgenre', 'theme', 'notes', 'target_chapters', 'words_per_chapter']} ctx={richCtx} />
           </SectionPanel>
 
           <SectionPanel title="漫剧可执行信息">
-            <Row label="受众">{audienceLabel(d.audience)}</Row>
-            <Row label="题材">{d.genre_major || '—'}{d.genre_minor ? ` · ${d.genre_minor}` : ''}</Row>
-            <Row label="视觉风格">{dramaPayload.style || '2D国漫厚涂'}</Row>
+            <Row label="受众"><InspirationRichText text={audienceLabel(d.audience)} ctx={richCtx} /></Row>
+            <Row label="题材"><InspirationRichText text={`${d.genre_major || '—'}${d.genre_minor ? ` · ${d.genre_minor}` : ''}`} ctx={richCtx} /></Row>
+            <Row label="视觉风格"><InspirationRichText text={dramaPayload.style || '2D国漫厚涂'} ctx={richCtx} /></Row>
             <Row label="目标集数">{dramaPayload.episodes_target != null ? `${dramaPayload.episodes_target} 集` : '—'}</Row>
             <Row label="推荐单集时长">
               {dramaPayload.duration_target_sec != null
@@ -959,8 +1063,8 @@ export default function InspirationDetailPage({ id }: { id: string }) {
                 推荐（实际按产品形态固定 9:16）
               </span>
             </Row>
-            <Row label="视觉参考">{dramaPayload.visual_refs}</Row>
-            <ExtraRows obj={dramaPayload} knownKeys={['style', 'episodes_target', 'duration_target_sec', 'aspect_ratio', 'visual_refs']} />
+            <Row label="视觉参考"><InspirationRichText text={dramaPayload.visual_refs} ctx={richCtx} /></Row>
+            <ExtraRows obj={dramaPayload} knownKeys={['style', 'episodes_target', 'duration_target_sec', 'aspect_ratio', 'visual_refs']} ctx={richCtx} />
           </SectionPanel>
 
           <SectionPanel title={`来源证据（${sources.length}）`}>
@@ -976,7 +1080,7 @@ export default function InspirationDetailPage({ id }: { id: string }) {
                       <div className="flex items-center gap-2 flex-wrap min-w-0">
                         <a href={s.url || '#'} target="_blank" rel="noreferrer"
                           className="text-[13px] font-medium underline underline-offset-2 break-words min-w-0"
-                          style={{ color: 'rgb(var(--brand-300))' }}>{s.title || '(无标题)'}</a>
+                          style={{ color: 'rgb(var(--brand-300))' }}><InspirationRichText text={s.title || '(无标题)'} ctx={richCtx} /></a>
                         <span className="chip-soft chip !py-0.5">{s.source_name ?? s.source ?? '来源'}</span>
                         <span className="chip !py-0.5" style={{ background: credStyle.background, color: credStyle.color }}>
                           <span className="badge-dot" style={{ backgroundColor: credStyle.color }} />{cred.label}
@@ -986,7 +1090,7 @@ export default function InspirationDetailPage({ id }: { id: string }) {
                         发布时间：{s.published_at ? formatDateTime(s.published_at) : '—'} · 抓取时间：{s.fetched_at ? formatDateTime(s.fetched_at) : '—'}
                       </div>
                       <div className="text-[12px] text-ink-600 leading-6 break-words">
-                        {s.excerpt ? String(s.excerpt) : '（无摘录）'}
+                        {s.excerpt ? <InspirationRichText text={s.excerpt} ctx={richCtx} /> : '（无摘录）'}
                       </div>
                     </div>
                   );
@@ -1002,6 +1106,16 @@ export default function InspirationDetailPage({ id }: { id: string }) {
           <div className="glass-panel p-4 sm:p-5 space-y-2.5 animate-fade-in">
             <div className="text-[12.5px] font-semibold text-white mb-1">操作</div>
             {createActions}
+            {/* W400：复制为成稿（已解析→实名，未解析保留原占位符）/ 复制为占位符（原样） */}
+            <div className="grid grid-cols-2 gap-2" data-copy-actions>
+              <button type="button" className="btn-ghost !py-1.5 !px-2 text-[12px]"
+                onClick={() => { void copyAs('resolved'); }} data-copy-final>复制为成稿</button>
+              <button type="button" className="btn-ghost !py-1.5 !px-2 text-[12px]"
+                onClick={() => { void copyAs('raw'); }} data-copy-placeholder>复制为占位符</button>
+            </div>
+            {copyHint && (
+              <div className="text-[11px] text-ink-500 text-right" data-copy-unresolved-hint>{copyHint}</div>
+            )}
             {/* R15：确认区展开时原地顶替三个次级操作——它们收起（不可见、不可点），取消 / 提交后恢复。
                 红条与确认区都放在面板末尾：面板只向下生长，任何按钮都不会被推动。 */}
             {!confirmOpen && (
@@ -1035,7 +1149,11 @@ export default function InspirationDetailPage({ id }: { id: string }) {
             </div>
             <Bar percent={scoreTotal} />
             <div className="text-[11px] text-ink-500 mt-2">{SCORE_MODEL_NOTE}</div>
-            {d.score_reason && <div className="text-[12.5px] text-ink-600 leading-6 mt-2.5">{d.score_reason}</div>}
+            {d.score_reason && (
+              <div className="text-[12.5px] text-ink-600 leading-6 mt-2.5">
+                <InspirationRichText text={d.score_reason} ctx={richCtx} />
+              </div>
+            )}
             <div className="mt-4 space-y-3">
               {([
                 ['热度', Number(d.score_heat ?? 0)],
@@ -1095,6 +1213,12 @@ export default function InspirationDetailPage({ id }: { id: string }) {
                   style={{ background: 'rgb(var(--ink-100))', border: '1px solid rgb(var(--ink-300))', borderRadius: 'var(--radius-md)' }}>
                   <button type="button" className="w-full text-left px-3 py-2 text-[13px] transition-colors hover:bg-ink-200 disabled:opacity-40"
                     style={{ borderRadius: 'var(--radius-xs)', color: 'rgb(var(--ink-800))' }}
+                    onClick={() => { setMobileMenuOpen(false); void copyAs('resolved'); }} data-mobile-copy-final>复制为成稿</button>
+                  <button type="button" className="w-full text-left px-3 py-2 text-[13px] transition-colors hover:bg-ink-200 disabled:opacity-40"
+                    style={{ borderRadius: 'var(--radius-xs)', color: 'rgb(var(--ink-800))' }}
+                    onClick={() => { setMobileMenuOpen(false); void copyAs('raw'); }} data-mobile-copy-placeholder>复制为占位符</button>
+                  <button type="button" className="w-full text-left px-3 py-2 text-[13px] transition-colors hover:bg-ink-200 disabled:opacity-40"
+                    style={{ borderRadius: 'var(--radius-xs)', color: 'rgb(var(--ink-800))' }}
                     disabled={!canRegenerate}
                     onClick={() => { setMobileMenuOpen(false); setConfirm({
                       title: '重新生成这条灵感？',
@@ -1138,8 +1262,9 @@ export default function InspirationDetailPage({ id }: { id: string }) {
           audience: (['male', 'female'].includes(novelPayload.audience) ? novelPayload.audience : d.audience) as 'male' | 'female' | undefined,
           genre: novelPayload.genre || d.genre_major,
           subgenre: novelPayload.subgenre || d.genre_minor,
-          theme: novelPayload.theme || d.theme || '',
-          notes: novelPayload.notes || '',
+          // W400：预填走同一渲染器（已解析→实名；未解析→语义标签，绝不留 {{...}}）
+          theme: prefillTheme,
+          notes: prefillNotes,
           target_chapters: Number(novelPayload.target_chapters ?? 20) || 20,
           words_per_chapter: Number(novelPayload.words_per_chapter ?? 2500) || 2500,
         }}
@@ -1172,6 +1297,23 @@ export default function InspirationDetailPage({ id }: { id: string }) {
           else load();
         }}
       />
+
+      {/* W400：占位符 chip 的选名弹层（portal 挂 body；窄屏底部抽屉） */}
+      {slotPopover && (
+        <NameSlotPopover
+          ownerId={id}
+          spec={slotPopover.spec}
+          entry={ledgerMap[slotPopover.spec.slot] || null}
+          anchor={slotPopover.anchor}
+          narrow={slotPopover.narrow}
+          onClose={() => setSlotPopover(null)}
+          onEntry={(entry: NameLedgerEntry) => {
+            setLedgerMap(prev => upsertLedgerEntry(prev, entry));
+            setLedgerError('');
+          }}
+          push={push}
+        />
+      )}
 
       {/* 确认弹窗（portal 挂 body：design-language §3.7 硬规则） */}
       {confirm && typeof document !== 'undefined' && createPortal(

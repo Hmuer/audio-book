@@ -30,6 +30,8 @@ const NAMING_COPIED_TEXT = '已复制';
 const NAMING_AVAILABLE_CAP = 20000;
 const NAMING_AVAILABLE_CAP_TEXT = '候选充足';
 const NAMING_INTERNAL_TAGS = ['polyphone', 'used_name_avoided'];
+const NAMING_INTERNAL_TAG_RE = /^(?:era|tone|gender|kind|length):/i;
+const NAMING_DEFAULT_LENGTH_RANGE = [2, 10];
 const NAMING_UNREADY_TITLE = '起名服务未就绪';
 const NAMING_UNREADY_DESC = '起名接口尚未上线或当前不可用；部署后刷新页面即可使用。';
 const NAMING_GENDER_OPTIONS = [
@@ -95,6 +97,24 @@ function namingAvailabilityText(count) {
   if (count >= NAMING_AVAILABLE_CAP) return NAMING_AVAILABLE_CAP_TEXT;
   return `可用 ${count} 个`;
 }
+function namingLengthRange(kind) {
+  const raw = kind?.length_range;
+  if (Array.isArray(raw) && raw.length === 2) {
+    const lo = Number(raw[0]);
+    const hi = Number(raw[1]);
+    if (Number.isInteger(lo) && Number.isInteger(hi) && lo >= 1 && hi >= lo) return [lo, hi];
+  }
+  return [NAMING_DEFAULT_LENGTH_RANGE[0], NAMING_DEFAULT_LENGTH_RANGE[1]];
+}
+function namingLengthRuleText(range) {
+  return range[0] === range[1] ? `字数只能是 ${range[0]} 字` : `字数需为 ${range[0]}–${range[1]} 的整数`;
+}
+function namingLengthInvalid(raw, range) {
+  const s = String(raw ?? '').trim();
+  if (!s) return false;
+  const n = Number(s);
+  return !(Number.isInteger(n) && n >= range[0] && n <= range[1]);
+}
 function namingFilterKeys(validFilters) {
   const arr = Array.isArray(validFilters) ? validFilters : [];
   const found = new Set();
@@ -158,7 +178,7 @@ function namingCandidateTags(c) {
   const internal = new Set(NAMING_INTERNAL_TAGS.map(x => x.toLowerCase()));
   for (const t of tags) {
     const s = String(t ?? '').trim();
-    if (!s || internal.has(s.toLowerCase())) continue;
+    if (!s || internal.has(s.toLowerCase()) || NAMING_INTERNAL_TAG_RE.test(s)) continue;
     add(s);
   }
   return out;
@@ -214,6 +234,7 @@ function isNamingUnavailable(e) {
 const KIND_P = {
   kind: 'P', label: '人名', valid_filters: ['gender', 'era', 'tone', 'surname', 'length'],
   quality_tier: 'core', available_count: 20000,
+  length_range: [2, 3],
   filter_options: {
     gender: ['男', '女', '中性'],
     era: ['古风', '现代', '民国'],
@@ -223,16 +244,19 @@ const KIND_P = {
 const KIND_SECT = {
   kind: 'SECT', label: '宗门/门派', valid_filters: ['era', 'tone', 'length'],
   quality_tier: 'core', available_count: 130,
+  length_range: [2, 4],
   filter_options: { era: ['古风', '现代', '民国'], tone: ['正道', '邪道', '中立', '隐世'] },
 };
 const KIND_BEAST = {
   kind: 'BEAST', label: '妖兽/怪兽', valid_filters: ['tone', 'length'],
   quality_tier: 'core', available_count: 20000,
+  length_range: [3, 4],
   filter_options: { tone: ['火', '冰', '雷', '风', '土', '毒', '光', '暗', '水', '金', '木'] },
 };
 const KIND_WORK = {
   kind: 'WORK', label: '书名/剧名', valid_filters: ['tone', 'length'],
   quality_tier: 'trial', available_count: 90,
+  length_range: [4, 4],
   filter_options: { tone: ['热血', '悬疑', '甜宠', '虐', '爽'] },
 };
 // 旧后端：没有 filter_options（W396 原合同）
@@ -550,6 +574,14 @@ test('W395-2：候选卡标签同时认中文规范值与英文别名（中文�
     'used_name_avoided 不进标签；普通 tag 保留',
   );
   deepStrictEqual(namingCandidateTags({ name: 'x', tags: ['POLYPHONE'] }), [], '大小写容错');
+  // W400 真实候选：tags 还带 era:/tone: 命名空间内部标签，字段已有性别/年代/气质，不重复当用户标签
+  deepStrictEqual(
+    namingCandidateTags({ name: '陈月娟', gender: '女', era: '古风', tone: ['清冷', '温润'], tags: ['era:古风', 'era:现代', 'tone:清冷'] }),
+    ['女', '古风', '清冷', '温润'],
+    'era:/tone: 内部标签不渲染',
+  );
+  ok(/NAMING_INTERNAL_TAG_RE/.test(read(LIB)), 'lib 导出过滤正则');
+  ok(/internal\.has\(s\.toLowerCase\(\)\) \|\| NAMING_INTERNAL_TAG_RE\.test\(s\)/.test(read(LIB)), '过滤条件生效');
 });
 
 // ================= 8. 试运行标 =================
@@ -590,6 +622,47 @@ test('W395-3：available_count >= 20000 显示「候选充足」，其余显示�
   ok(!/可用 \{available\} 个/.test(tab), '不再直接渲染「可用 20000 个」');
   ok(!/可用 20000 个/.test(libSrc) && !/可用 20000 个/.test(tab), '页面不出现「可用 20000 个」');
   ok(!/meta\.naming_version/.test(tab), '不把 64 位 naming_version hash 直接铺在摘要行');
+});
+
+// ================= 8c. W397：length_range 驱动字数输入 =================
+test('W397-1：length_range 设置 placeholder/min/max 并前端校验；缺失/非法回退 2–10', () => {
+  deepStrictEqual(NAMING_DEFAULT_LENGTH_RANGE, [2, 10]);
+  deepStrictEqual(namingLengthRange(KIND_P), [2, 3]);
+  deepStrictEqual(namingLengthRange(KIND_SECT), [2, 4]);
+  deepStrictEqual(namingLengthRange(KIND_BEAST), [3, 4]);
+  deepStrictEqual(namingLengthRange(KIND_WORK), [4, 4], '书名固定 4 字');
+  deepStrictEqual(namingLengthRange(KIND_OLD), [2, 10], '无 length_range 回退现范围');
+  deepStrictEqual(namingLengthRange(null), [2, 10]);
+  deepStrictEqual(namingLengthRange({ length_range: [5, 3] }), [2, 10], 'min>max 非法回退');
+  deepStrictEqual(namingLengthRange({ length_range: [2] }), [2, 10], '长度不对回退');
+  deepStrictEqual(namingLengthRange({ length_range: ['2', '3'] }), [2, 3], '数字字符串也认');
+  deepStrictEqual(namingLengthRange({ length_range: [2.5, 4] }), [2, 10], '非整数回退');
+  strictEqual(namingLengthRuleText([2, 3]), '字数需为 2–3 的整数');
+  strictEqual(namingLengthRuleText([4, 4]), '字数只能是 4 字');
+  strictEqual(namingLengthInvalid('', [4, 4]), false, '留空=不限');
+  strictEqual(namingLengthInvalid('   ', [4, 4]), false);
+  strictEqual(namingLengthInvalid('4', [4, 4]), false);
+  strictEqual(namingLengthInvalid('3', [4, 4]), true);
+  strictEqual(namingLengthInvalid('5', [4, 4]), true);
+  strictEqual(namingLengthInvalid('2', [2, 3]), false);
+  strictEqual(namingLengthInvalid('3', [2, 3]), false);
+  strictEqual(namingLengthInvalid('4', [2, 3]), true);
+  strictEqual(namingLengthInvalid('2.5', [2, 10]), true);
+  strictEqual(namingLengthInvalid('abc', [2, 10]), true);
+  // 源码：输入框 min/max/placeholder 与提交校验都读 length_range
+  const tab = read(TAB);
+  const libSrc = read(LIB);
+  ok(/length_range\?: unknown/.test(libSrc), 'NamingKind 类型含 length_range');
+  ok(/export const NAMING_DEFAULT_LENGTH_RANGE: \[number, number\] = \[2, 10\]/.test(libSrc));
+  ok(/export function namingLengthRange/.test(libSrc));
+  ok(/const lengthRange = namingLengthRange\(activeKind\);/.test(tab), '当前 kind 的字数范围');
+  ok(/min=\{key === 'length' \? lengthRange\[0\] : undefined\}/.test(tab), 'min 取 length_range[0]');
+  ok(/max=\{key === 'length' \? lengthRange\[1\] : undefined\}/.test(tab), 'max 取 length_range[1]');
+  ok(/const placeholder = key === 'tone' \? '如：清冷' : key === 'surname' \? '如：林' : lengthRangeText;/.test(tab), 'placeholder 显示范围（如 2–3 / 4）');
+  ok(/const range = namingLengthRange\(activeKind\);/.test(tab), '提交校验读当前 kind 范围');
+  ok(/if \(namingLengthInvalid\(raw, range\)\)/.test(tab), '前端校验');
+  ok(/push\('info', namingLengthRuleText\(range\), '留空表示不限'\)/.test(tab), '超范围提示当前 kind 范围');
+  ok(!/字数需为 2–10 的整数/.test(tab), '组件里不再写死 2–10 提示');
 });
 
 // ================= 9. 空 / 加载 / 错误态 =================
@@ -649,13 +722,15 @@ test('W396-11：lib/naming.ts 导出与镜像一一对应（防镜像偏离）',
     'namingGenderLabel', 'namingEraLabel', 'namingTrial', 'namingFilterChoices', 'namingFilterOptions', 'namingFilterKeys',
     'buildNamingGenerateBody', 'namingCandidatesOf', 'namingCandidateTags', 'namingSourceLine',
     'sortLockedFirst', 'mergeLockedCandidates', 'isNamingUnavailable', 'namingAvailabilityText',
+    'namingLengthRange', 'namingLengthRuleText', 'namingLengthInvalid',
   ]) {
     ok(libSrc.includes(`export function ${fn}`), `lib 导出 ${fn}`);
   }
   for (const c of [
     'NAMING_FILTER_ORDER', 'NAMING_FILTER_LABEL', 'NAMING_COUNT_OPTIONS', 'NAMING_TRIAL_TEXT',
     'NAMING_COPIED_TEXT', 'NAMING_UNREADY_TITLE', 'NAMING_UNREADY_DESC', 'NAMING_KIND_LABEL_FALLBACK',
-    'NAMING_AVAILABLE_CAP', 'NAMING_AVAILABLE_CAP_TEXT', 'NAMING_INTERNAL_TAGS',
+    'NAMING_AVAILABLE_CAP', 'NAMING_AVAILABLE_CAP_TEXT', 'NAMING_INTERNAL_TAGS', 'NAMING_INTERNAL_TAG_RE',
+    'NAMING_DEFAULT_LENGTH_RANGE',
   ]) {
     ok(libSrc.includes(`export const ${c}`), `lib 导出 ${c}`);
   }

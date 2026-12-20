@@ -20,6 +20,9 @@ import {
   namingCandidateTags,
   namingFilterKeys,
   namingFilterOptions,
+  namingLengthInvalid,
+  namingLengthRange,
+  namingLengthRuleText,
   namingSourceLine,
   namingTrial,
   sortLockedFirst,
@@ -236,8 +239,9 @@ export default function NamingTab({ push, reloadSignal = 0 }: { push: ToastFn; r
     let value = raw;
     if (key === 'length' && raw) {
       const n = Number(raw);
-      if (!Number.isInteger(n) || n < 2 || n > 10) {
-        push('info', '字数需为 2–10 的整数', '留空表示不限');
+      const range = namingLengthRange(activeKind);
+      if (namingLengthInvalid(raw, range)) {
+        push('info', namingLengthRuleText(range), '留空表示不限');
         setDraft(d => ({ ...d, length: String(filters.length ?? '') }));
         return;
       }
@@ -336,6 +340,8 @@ export default function NamingTab({ push, reloadSignal = 0 }: { push: ToastFn; r
     : '';
   const trialNow = namingTrial(activeKind?.quality_tier) || namingTrial(meta.quality_tier);
   const availabilityText = namingAvailabilityText(activeKind?.available_count);
+  const lengthRange = namingLengthRange(activeKind);
+  const lengthRangeText = lengthRange[0] === lengthRange[1] ? String(lengthRange[0]) : `${lengthRange[0]}–${lengthRange[1]}`;
   const shuffleDisabled = genLoading || !!replacing || !kind || (lockedCount > 0 && lockedCount >= count);
 
   const clearFiltersAndShuffle = () => {
@@ -432,15 +438,15 @@ export default function NamingTab({ push, reloadSignal = 0 }: { push: ToastFn; r
                     );
                   }
                   const dk = key as 'tone' | 'surname' | 'length';
-                  const placeholder = key === 'tone' ? '如：清冷' : key === 'surname' ? '如：林' : '不限';
+                  const placeholder = key === 'tone' ? '如：清冷' : key === 'surname' ? '如：林' : lengthRangeText;
                   const width = key === 'tone' ? 'w-[110px]' : key === 'surname' ? 'w-[92px]' : 'w-[76px]';
                   return (
                     <label key={key} className="inline-flex items-center gap-1.5 text-[11.5px] text-ink-500">
                       <span>{label}</span>
                       <input
                         type={key === 'length' ? 'number' : 'text'}
-                        min={key === 'length' ? 2 : undefined}
-                        max={key === 'length' ? 10 : undefined}
+                        min={key === 'length' ? lengthRange[0] : undefined}
+                        max={key === 'length' ? lengthRange[1] : undefined}
                         inputMode={key === 'length' ? 'numeric' : undefined}
                         className={`input-base !py-1.5 !px-2.5 text-[12px] ${width}`}
                         value={draft[dk]}
@@ -448,7 +454,9 @@ export default function NamingTab({ push, reloadSignal = 0 }: { push: ToastFn; r
                         onChange={e => setDraft(d => ({ ...d, [dk]: e.target.value }))}
                         onBlur={() => commitDraft(dk)}
                         onKeyDown={e => { if (e.key === 'Enter') { e.preventDefault(); commitDraft(dk); } }}
-                        title="输入后按回车或离开输入框生效；留空表示不限"
+                        title={key === 'length'
+                          ? `留空表示不限；当前类型字数范围 ${lengthRange[0]}–${lengthRange[1]}（按回车或离开输入框生效）`
+                          : '输入后按回车或离开输入框生效；留空表示不限'}
                         aria-label={`${label}筛选`}
                         data-naming-filter={key}
                       />

@@ -18,6 +18,8 @@ export interface NamingKind {
   available_count?: number;
   /** W395：后端下发的筛选取值（仅含该 kind valid_filters 对应的项；规范值是中文） */
   filter_options?: Record<string, unknown> | null;
+  /** W397：该 kind 允许的字数范围 [min, max]；缺失/非法时前端回退 2–10 */
+  length_range?: unknown;
 }
 
 export interface NamingSource {
@@ -207,6 +209,33 @@ export function namingAvailabilityText(count?: unknown): string {
   return `可用 ${count} 个`;
 }
 
+/** W397：未给 length_range 时的兜底字数范围（旧后端 / 字段缺失） */
+export const NAMING_DEFAULT_LENGTH_RANGE: [number, number] = [2, 10];
+
+/** W397：取 kind.length_range（两个整数且 min<=max 才认），否则回退 2–10 */
+export function namingLengthRange(kind: NamingKind | null | undefined): [number, number] {
+  const raw = kind?.length_range;
+  if (Array.isArray(raw) && raw.length === 2) {
+    const lo = Number(raw[0]);
+    const hi = Number(raw[1]);
+    if (Number.isInteger(lo) && Number.isInteger(hi) && lo >= 1 && hi >= lo) return [lo, hi];
+  }
+  return [NAMING_DEFAULT_LENGTH_RANGE[0], NAMING_DEFAULT_LENGTH_RANGE[1]];
+}
+
+/** 字数校验提示文案（范围单值时不说「3–3」） */
+export function namingLengthRuleText(range: [number, number]): string {
+  return range[0] === range[1] ? `字数只能是 ${range[0]} 字` : `字数需为 ${range[0]}–${range[1]} 的整数`;
+}
+
+/** 空值=不限，不算非法；非空必须是范围内整数 */
+export function namingLengthInvalid(raw: unknown, range: [number, number]): boolean {
+  const s = String(raw ?? '').trim();
+  if (!s) return false;
+  const n = Number(s);
+  return !(Number.isInteger(n) && n >= range[0] && n <= range[1]);
+}
+
 /**
  * 把 kind.valid_filters 归一成固定顺序的已知筛选项。
  * 合同里是字符串数组（'gender' 等）；同时容忍对象元素 {key|name}，未知项忽略，
@@ -283,8 +312,10 @@ export function namingCandidatesOf(resp: unknown): NamingCandidate[] {
   return out;
 }
 
-/** W395 真实数据核对：后端 tags 会带内部备注，这些不是用户标签，不渲染（多音字已有独立小标） */
+/** W395/W400 真实数据核对：后端 tags 会带内部备注/命名空间标签，这些不是用户标签，不渲染 */
 export const NAMING_INTERNAL_TAGS = ['polyphone', 'used_name_avoided'];
+/** W400：候选 tags 里还有 `era:<值>` / `tone:<值>` 等带命名空间的内部标签（字段本身已有性别/年代/气质） */
+export const NAMING_INTERNAL_TAG_RE = /^(?:era|tone|gender|kind|length):/i;
 
 /**
  * 卡片标签：性别 → 年代 → 气质 → tags，去重、去空。
@@ -304,7 +335,7 @@ export function namingCandidateTags(c: NamingCandidate | null | undefined): stri
   const internal = new Set(NAMING_INTERNAL_TAGS.map(x => x.toLowerCase()));
   for (const t of tags) {
     const s = String(t ?? '').trim();
-    if (!s || internal.has(s.toLowerCase())) continue;
+    if (!s || internal.has(s.toLowerCase()) || NAMING_INTERNAL_TAG_RE.test(s)) continue;
     add(s);
   }
   return out;
