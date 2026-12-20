@@ -6,10 +6,11 @@ import { api, errToLog, type InspirationListItem, type InspirationListResp, type
 import { fmtElapsed, formatDateTime, parseTime, relativeTime } from '@/lib/time';
 import {
   INSPIRATION_STATUS, RUN_STATUS, STAGE_LABEL,
-  sourceTypeLabel, stageLabel, toneChipStyle, triggerLabel,
+  sourceEffectiveHint, sourceEffectiveUrl, sourceTypeLabel, stageLabel, toneChipStyle, triggerLabel,
 } from '@/lib/inspiration';
 import { PASSED_TOOLTIP, originalityChipClass, originalityChipStyle, originalityMeta } from '@/lib/drama';
 import { NOVEL_GENRES } from '@/lib/novelGenres';
+import DemandMapPage from '@/components/DemandMapPage';
 
 /* ============================================================
    灵感 · 列表页（灵感库 / 来源管理 / 运行记录）
@@ -171,16 +172,19 @@ function defaultDateRange(): { from: string; to: string } {
 }
 
 /* ============================ 主页面 ============================ */
-type TabKey = 'library' | 'sources' | 'runs';
+type TabKey = 'library' | 'demand-map' | 'sources' | 'runs';
+// W387：需求地图并入灵感页作为标签（灵感库之后，保持「先看哪里缺，再生成选题」的决策链）
 const TABS: { key: TabKey; label: string }[] = [
   { key: 'library', label: '灵感库' },
+  { key: 'demand-map', label: '需求地图' },
   { key: 'sources', label: '来源管理' },
   { key: 'runs', label: '运行记录' },
 ];
 
-export default function InspirationPage() {
+export default function InspirationPage({ initialTab }: { initialTab?: 'demand-map' } = {}) {
   const { push, view } = useToasts();
-  const [tab, setTab] = useState<TabKey>('library');
+  // #/demand-map 旧地址默认选中「需求地图」；直接打开 #/inspiration 默认「灵感库」
+  const [tab, setTab] = useState<TabKey>(initialTab === 'demand-map' ? 'demand-map' : 'library');
   const [status, setStatus] = useState<InspirationStatusResp | null>(null);
   const [generating, setGenerating] = useState(false);
   const [resetting, setResetting] = useState(false);
@@ -189,6 +193,10 @@ export default function InspirationPage() {
   const prevRunning = useRef(false);
   // 来源编辑弹窗（新增按钮在标题区，弹窗状态上提）
   const [sourceDlg, setSourceDlg] = useState<null | { mode: 'create' } | { mode: 'edit'; source: Record<string, any> }>(null);
+  // W386：新增 api 源时没有本条记录，用列表里现有 api 源的「系统搜索通道」信息给提示
+  const [apiSourceHint, setApiSourceHint] = useState<{ effective_url: string; provider: string }>(
+    { effective_url: '', provider: '' },
+  );
 
   const loadStatus = useCallback(async () => {
     try {
@@ -238,6 +246,33 @@ export default function InspirationPage() {
     setReloadSignal(n => n + 1);
   }, []);
 
+  // W387：selectTab 主动离开需求地图时置位，避免下面的同步 effect 把用户刚选的标签改回灵感库
+  const leavingDemandRef = useRef(false);
+
+  // W387：主内容实例在 #/inspiration ↔ #/demand-map 间共用（不重挂载），
+  // 从外部/后退进入 #/demand-map 时同步到需求地图标签（从需求地图切走时不回跳）
+  useEffect(() => {
+    if (initialTab === 'demand-map') { setTab('demand-map'); return; }
+    if (leavingDemandRef.current) { leavingDemandRef.current = false; return; }
+    // 到达 #/inspiration 而当前仍停在需求地图（如浏览器后退）→ 回到默认「灵感库」
+    setTab(prev => (prev === 'demand-map' ? 'library' : prev));
+  }, [initialTab]);
+
+  // W387：标签与地址同步——选需求地图 → #/demand-map；从需求地图切到其它标签 → 回到 #/inspiration
+  const selectTab = useCallback((key: TabKey) => {
+    if (typeof window !== 'undefined') {
+      const cur = window.location.hash.replace(/^#/, '');
+      const inDemand = cur === '/demand-map' || cur === '/demand-map/';
+      if (key === 'demand-map') {
+        if (!inDemand) window.location.hash = '/demand-map';
+      } else if (inDemand) {
+        leavingDemandRef.current = true;
+        window.location.hash = '/inspiration';
+      }
+    }
+    setTab(key);
+  }, []);
+
   const running = !!status?.running;
 
   return (
@@ -251,7 +286,7 @@ export default function InspirationPage() {
           <p className="text-sm text-ink-500 mt-1">每天一条可执行选题，一键开启小说或漫剧创作。</p>
         </div>
         <div className="flex items-center gap-2 shrink-0">
-          <button className="btn-ghost" onClick={refreshCurrent}>刷新</button>
+          {tab !== 'demand-map' && <button className="btn-ghost" onClick={refreshCurrent}>刷新</button>}
           {tab === 'library' && (
             <button className="btn-primary" onClick={generate}
               disabled={generating || running || !status?.enabled}
@@ -272,7 +307,7 @@ export default function InspirationPage() {
       <div className="glass-panel !p-1.5 overflow-x-auto">
         <div className="flex items-center gap-1 py-0.5">
           {TABS.map(t => (
-            <button key={t.key} onClick={() => setTab(t.key)}
+            <button key={t.key} onClick={() => selectTab(t.key)}
               className={`tab-indicator ${tab === t.key ? 'text-white' : 'text-ink-500 hover:text-ink-800'}`}
               style={tab === t.key ? { background: 'rgb(var(--brand-600))' } : undefined}>{t.label}</button>
           ))}
@@ -280,7 +315,10 @@ export default function InspirationPage() {
       </div>
 
       {tab === 'library' && <LibraryTab reloadSignal={reloadSignal} push={push} onGenerate={generate} canGenerate={!!status?.enabled && !running} />}
-      {tab === 'sources' && <SourcesTab reloadSignal={reloadSignal} push={push} onEdit={s => setSourceDlg({ mode: 'edit', source: s })} />}
+      {/* W387：内嵌需求地图（embedded 隐藏它自带的大标题，避免双重页头；其余内容不变） */}
+      {tab === 'demand-map' && <DemandMapPage embedded />}
+      {tab === 'sources' && <SourcesTab reloadSignal={reloadSignal} push={push}
+        onEdit={s => setSourceDlg({ mode: 'edit', source: s })} onApiHint={setApiSourceHint} />}
       {tab === 'runs' && <RunsTab reloadSignal={reloadSignal} push={push} />}
 
       {/* 来源 新增/编辑 弹窗 */}
@@ -288,6 +326,7 @@ export default function InspirationPage() {
         <SourceDialog
           mode={sourceDlg.mode}
           source={'source' in sourceDlg ? sourceDlg.source : null}
+          apiHint={apiSourceHint}
           onClose={() => setSourceDlg(null)}
           push={push}
           onSaved={() => { setSourceDlg(null); setReloadSignal(n => n + 1); }}
@@ -500,8 +539,10 @@ function LibraryTab({ reloadSignal, push, onGenerate, canGenerate }: {
 }
 
 /* ============================ Tab 2：来源管理 ============================ */
-function SourcesTab({ reloadSignal, push, onEdit }: {
+function SourcesTab({ reloadSignal, push, onEdit, onApiHint }: {
   reloadSignal: number; push: (t: Toast['type'], title: string, desc?: string) => void; onEdit: (s: Record<string, any>) => void;
+  /** W386：把列表里 api 源的「系统搜索通道」信息交给新增弹窗做提示 */
+  onApiHint?: (h: { effective_url: string; provider: string }) => void;
 }) {
   const [items, setItems] = useState<Record<string, any>[]>([]);
   const [loading, setLoading] = useState(true);
@@ -519,6 +560,15 @@ function SourcesTab({ reloadSignal, push, onEdit }: {
   }, []);
 
   useEffect(() => { load(); }, [load, reloadSignal]);
+  // W386：新增 api 源时没有本条记录，用现有 api 源的 effective_url / search_provider 做提示
+  useEffect(() => {
+    if (!onApiHint) return;
+    const api = items.find(s => s.source_type === 'api');
+    onApiHint({
+      effective_url: String(api?.effective_url || ''),
+      provider: String(api?.search_provider || ''),
+    });
+  }, [items, onApiHint]);
 
   return (
     <div className="glass-panel !p-0 overflow-hidden">
@@ -557,8 +607,10 @@ function SourcesTab({ reloadSignal, push, onEdit }: {
                     onKeyDown={e => { if (e.key === 'Enter') onEdit(s); }}
                     className="border-b border-ink-300/40 hover:bg-ink-200/40 transition-colors cursor-pointer">
                     <td className="px-4 py-3 text-white truncate max-w-[180px]">{s.name || '(未命名)'}</td>
-                    <td className="px-4 py-3 text-ink-600 whitespace-nowrap">{sourceTypeLabel(s.source_type)}</td>
-                    <td className="px-4 py-3 text-ink-500 truncate max-w-[260px] hidden md:table-cell" title={String(s.url || '')}>{s.url || '—'}</td>
+                    <td className="px-4 py-3 text-ink-600 whitespace-nowrap">{sourceTypeLabel(s.source_type, s.search_provider)}</td>
+                    {/* W386：地址列显示实际检索地址（api 源 = effective_url；字段缺失回退 url） */}
+                    <td className="px-4 py-3 text-ink-500 truncate max-w-[260px] hidden md:table-cell"
+                      title={sourceEffectiveUrl(s)}>{sourceEffectiveUrl(s) || '—'}</td>
                     <td className="px-4 py-3">
                       <span className="inline-flex items-center gap-1.5 text-[12px]" style={{ color: enabled ? 'rgb(var(--status-success-fg))' : 'rgb(var(--ink-500))' }}>
                         <span className="badge-dot" style={{ background: enabled ? 'rgb(var(--status-success-dot))' : 'rgb(var(--status-muted-dot))' }} />
@@ -596,9 +648,11 @@ function safeParseJson(text: string): { ok: true; value: any } | { ok: false; er
   catch (e: any) { return { ok: false, error: String(e?.message || 'JSON 格式错误') }; }
 }
 
-function SourceDialog({ mode, source, onClose, push, onSaved, onDeleted }: {
+function SourceDialog({ mode, source, apiHint, onClose, push, onSaved, onDeleted }: {
   mode: 'create' | 'edit';
   source: Record<string, any> | null;
+  /** W386：新增 api 源时当前系统搜索通道（来自来源列表；后端未就绪时可能为空） */
+  apiHint?: { effective_url?: string; provider?: string };
   onClose: () => void;
   push: (t: Toast['type'], title: string, desc?: string) => void;
   onSaved: () => void;
@@ -736,6 +790,16 @@ function SourceDialog({ mode, source, onClose, push, onSaved, onDeleted }: {
             <div>
               <label className="block text-[12px] font-medium text-white mb-1.5">地址 <span className="text-ink-500 font-normal">http/https</span></label>
               <input className="input" value={url} onChange={e => setUrl(e.target.value)} placeholder="https://example.com/list" maxLength={1024} />
+              {/* W386：api 源的实际检索地址由系统搜索通道决定，改这里只改记录，避免误解 */}
+              {sourceType === 'api' && (
+                <div className="mt-1.5 text-[11px] leading-5 text-ink-500" data-source-effective-hint>
+                  {sourceEffectiveHint(
+                    // 只有原本就是 api 的来源才用本条通道信息；从 rss/html 改成 api 时看系统当前通道
+                    String((source?.source_type === 'api' ? source?.effective_url : '') || apiHint?.effective_url || ''),
+                    String((source?.source_type === 'api' ? source?.search_provider : '') || apiHint?.provider || ''),
+                  )}
+                </div>
+              )}
             </div>
             <div className="grid grid-cols-2 gap-3">
               <div>

@@ -62,11 +62,59 @@ export function blueOcean(competition: number | null | undefined): number {
   return Math.max(0, Math.min(100, Math.round(100 - c)));
 }
 
-/** 来源类型 → 中文 */
-export function sourceTypeLabel(t?: string | null): string {
+/**
+ * W386：搜索通道展示名。后端 `search_provider`：api 源为 searxng / magpie，其它为空串。
+ * 未知非空值原样展示（不吞掉），空值返回空串。
+ */
+export function searchProviderLabel(provider?: string | null): string {
+  const v = String(provider ?? '').trim();
+  if (!v) return '';
+  const low = v.toLowerCase();
+  if (low === 'searxng') return 'SearXNG';
+  if (low === 'magpie') return 'magpie';
+  return v;
+}
+
+/**
+ * W386：来源实际地址。api 源优先 `effective_url`（系统搜索通道实际检索地址），
+ * 字段缺失（后端未部署 / 老数据）回退 `url`；两者都没有返回空串。
+ */
+export function sourceEffectiveUrl(s?: { effective_url?: unknown; url?: unknown } | null): string {
+  const eff = typeof s?.effective_url === 'string' ? s.effective_url.trim() : '';
+  if (eff) return eff;
+  return typeof s?.url === 'string' ? s.url.trim() : '';
+}
+
+/**
+ * W386：api 源 URL 输入框下方的提示。编辑用本条来源的 effective_url / provider；
+ * 新增用列表里现有 api 源的通道信息；字段缺失时只给通用句，不编造地址。
+ */
+export function sourceEffectiveHint(
+  effectiveUrl?: string | null,
+  provider?: string | null,
+): string {
+  const url = String(effectiveUrl ?? '').trim();
+  const prov = searchProviderLabel(provider);
+  const head = '实际检索地址由系统搜索通道决定';
+  const tail = '；此地址仅作记录';
+  if (url && prov) return `${head}：${url}（当前 ${prov}）${tail}`;
+  if (url) return `${head}：${url}${tail}`;
+  if (prov) return `${head}（当前 ${prov}）${tail}`;
+  return `${head}${tail}`;
+}
+
+/**
+ * 来源类型 → 中文。
+ * W386：api 源在类型后标出当前搜索通道（searxng → `搜索 API · SearXNG`，
+ * magpie → `搜索 API · magpie`）；provider 缺失退回原 `搜索 API`。
+ */
+export function sourceTypeLabel(t?: string | null, provider?: string | null): string {
   if (t === 'rss') return 'RSS';
   if (t === 'html') return 'HTML 榜单';
-  if (t === 'api') return '搜索 API';
+  if (t === 'api') {
+    const prov = searchProviderLabel(provider);
+    return prov ? `搜索 API · ${prov}` : '搜索 API';
+  }
   return t || '—';
 }
 

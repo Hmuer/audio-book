@@ -11,7 +11,6 @@ import DailyPage from '@/components/DailyPage';
 import NovelPage from '@/components/NovelPage';
 import InspirationPage from '@/components/InspirationPage';
 import InspirationDetailPage from '@/components/InspirationDetailPage';
-import DemandMapPage from '@/components/DemandMapPage';
 import DramaPage from '@/components/DramaPage';
 import DramaWorkbenchPage from '@/components/DramaWorkbenchPage';
 import LoginPage from '@/components/LoginPage';
@@ -397,7 +396,7 @@ export default function HomePage() {
         {/* 主内容 —— 统一右侧、底部边距：画布画布 */}
         <main
           className="flex-1 min-w-0 p-5 lg:p-7 pb-14 lg:pb-20 animate-fade-in"
-          key={routeInfo.path}
+          key={R.name === 'demand-map' ? '/inspiration' : routeInfo.path}
         >
           {R.name === 'ab-list' && <ProjectListPage />}
           {R.name === 'ab-detail' && <ProjectDetailPage projectId={R.id} voices={voices} />}
@@ -407,9 +406,11 @@ export default function HomePage() {
           {R.name === 'settings' && <SettingsPage />}
           {R.name === 'novel-list' && <NovelPage />}
           {R.name === 'novel-detail' && <NovelPage jobId={R.id} />}
-          {R.name === 'inspiration-list' && <InspirationPage />}
+          {/* W387：#/demand-map 旧地址落到灵感页并选中「需求地图」标签。
+              两个路由必须渲染在同一个 JSX 槽位（同一元素类型），否则切换时 React 会重挂载、丢失已选标签。 */}
+          {(R.name === 'inspiration-list' || R.name === 'demand-map')
+            && <InspirationPage initialTab={R.name === 'demand-map' ? 'demand-map' : undefined} />}
           {R.name === 'inspiration-detail' && <InspirationDetailPage id={R.id} />}
-          {R.name === 'demand-map' && <DemandMapPage />}
           {R.name === 'drama-list' && <DramaPage />}
           {R.name === 'drama-workbench' && (
             <DramaWorkbenchPage id={R.id} vol={R.vol} ep={R.ep} stage={R.stage} globalTab={R.globalTab} />

@@ -570,23 +570,46 @@ test('R8b：来源枚举转中文名；未知来源原样显示（不猜、不�
   ok(/export const SOURCE_LABEL: Record<string, string> = \{/.test(lib), 'lib 里要有同源映射');
 });
 
-// ================= 9. 与其他页面隔离 =================
-test('R9：新页面不动灵感 / 漫剧现有页面；导航只加一项，路由独立', () => {
+// ================= 9. 与其他页面隔离（W387：并入灵感页标签） =================
+test('R9 / W387：需求地图并入灵感页标签——侧栏无一级项、旧 hash 仍可用', () => {
   const sidebar = read(new URL('../src/components/AppSidebar.tsx', import.meta.url));
-  ok(/key: 'demand-map',\s+label: '需求地图'/.test(sidebar), '导航加「需求地图」');
-  ok(/'#\/demand-map'/.test(sidebar), '激活判定要认识这个路径');
-  strictEqual((sidebar.match(/key: 'demand-map'/g) || []).length, 1, '只加一项');
-  // 既有一级项数量没变（除了新增这一项）
+  ok(!/key: 'demand-map'/.test(sidebar), '侧栏不再有「需求地图」一级项');
+  ok(!/href: '#\/demand-map'/.test(sidebar), '侧栏不再链到独立页');
+  ok(/'#\/inspiration'/.test(sidebar), '「灵感」仍是一级菜单');
+  ok(/path === '\/inspiration' && currentPath === '\/demand-map'/.test(sidebar), '旧地址 #/demand-map 侧栏仍高亮「灵感」');
   ok(/'#\/inspiration'/.test(sidebar) && /'#\/drama'/.test(sidebar), '原有导航保留');
-  // 路由：独立分支 + 独立渲染，不动 inspiration 分支
+
+  // 路由：旧 hash 仍解析，落到灵感页并选中需求地图标签
   const page = read(new URL('../src/app/page.tsx', import.meta.url));
-  ok(/if \(h === '\/demand-map' \|\| h === '\/demand-map\/'\)/.test(page), '独立路由分支');
-  ok(/\{R\.name === 'demand-map' && <DemandMapPage \/>\}/.test(page), '独立渲染');
+  ok(/if \(h === '\/demand-map' \|\| h === '\/demand-map\/'\)/.test(page), '旧路由分支保留');
+  ok(/\(R\.name === 'inspiration-list' \|\| R\.name === 'demand-map'\)[\s\S]{0,120}<InspirationPage initialTab=\{R\.name === 'demand-map' \? 'demand-map' : undefined\} \/>/.test(page), '两个路由同一 JSX 槽位渲染灵感页（不重挂载）+ 需求地图标签');
+  ok(!/R\.name === 'demand-map' && <DemandMapPage/.test(page), '不再独立渲染 <DemandMapPage />');
+  ok(/R\.name === 'demand-map' && '灵感 · 需求地图'/.test(page), '面包屑「灵感 · 需求地图」保留');
+  ok(/key=\{R\.name === 'demand-map' \? '\/inspiration' : routeInfo\.path\}/.test(page), '灵感页与旧地址共用实例（切标签不丢状态）');
+  ok(!/import DemandMapPage from/.test(page), 'page.tsx 不再直接引用 DemandMapPage');
   ok(/\{R\.name === 'inspiration-detail' && <InspirationDetailPage id=\{R\.id\} \/>\}/.test(page), '灵感详情分支未被改动');
   ok(/\{R\.name === 'drama-list' && <DramaPage \/>\}/.test(page), '漫剧列表分支未被改动');
-  // 页面组件不引用灵感 / 漫剧的组件与 lib
+
+  // 灵感页标签
+  const insp = read(new URL('../src/components/InspirationPage.tsx', import.meta.url));
+  ok(/type TabKey = 'library' \| 'demand-map' \| 'sources' \| 'runs'/.test(insp), 'TabKey 含 demand-map');
+  ok(/'library', label: '灵感库'[\s\S]*?'demand-map', label: '需求地图'[\s\S]*?'sources', label: '来源管理'[\s\S]*?'runs', label: '运行记录'/.test(insp), '标签顺序 灵感库|需求地图|来源管理|运行记录');
+  ok(/initialTab === 'demand-map' \? 'demand-map' : 'library'/.test(insp), '#/demand-map 默认需求地图；#/inspiration 默认灵感库');
+  ok(/useState<TabKey>\(initialTab === 'demand-map'/.test(insp), '初始标签由路由决定');
+  ok(/window\.location\.hash = '\/demand-map'/.test(insp) && /window\.location\.hash = '\/inspiration'/.test(insp), '标签 ↔ 地址同步（切走回 #/inspiration）');
+  ok(/<DemandMapPage embedded \/>/.test(insp), '内嵌渲染 DemandMapPage embedded');
+  ok(/tab !== 'demand-map' && <button className="btn-ghost" onClick=\{refreshCurrent\}>刷新<\/button>/.test(insp), '内嵌时隐藏外层重复刷新（地图自带）');
+
+  // DemandMapPage：embedded 隐藏自带大标题，其余保留
   const cmp = read(PAGE);
+  ok(/\{!embedded && <h1 className="headline-lg[^>]*>需求地图 · 候选空槽<\/h1>\}/.test(cmp), 'embedded 隐藏自带 h1');
+  ok(/export default function DemandMapPage\(\{ embedded = false \}/.test(cmp), 'embedded 默认 false 保持独立页原样');
+  ok(/回答一个问题：在我们能免费看到的榜单里/.test(cmp), '说明文字保留');
+  ok(/近 \{d\} 天/.test(cmp), '1/7/30 天保留');
+  ok(/\{loading \? '加载中…' : '刷新'\}/.test(cmp), '地图自身刷新保留');
+  // 页面组件不引用灵感 / 漫剧的组件与 lib
   ok(!/InspirationPage|InspirationDetailPage|DramaPage|DramaWorkbenchPage/.test(cmp), '新页面不依赖现有页面组件');
+
   // API 只加一个只读 GET
   const apiSrc = read(API);
   ok(/demandMap: \(days = 7\) =>/.test(apiSrc), 'api 增加 demandMap');

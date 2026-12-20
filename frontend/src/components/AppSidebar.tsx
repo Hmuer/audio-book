@@ -30,8 +30,7 @@ type Module = {
 // 「灵感」是创作起点（选题 → 小说/漫剧），放在 AI小说创作 之前。
 const MODULES: Module[] = [
   { key: 'inspiration', label: '灵感',       icon: 'sparkles', href: '#/inspiration' },
-  // W303：需求地图挂在灵感之后（同一决策链：先看哪里缺，再生成选题）
-  { key: 'demand-map',  label: '需求地图',   icon: 'map',      href: '#/demand-map' },
+  // W387：需求地图已并入灵感页的「需求地图」标签，不再是独立一级菜单
   { key: 'novel',      label: 'AI小说创作', icon: 'pen',     href: '#/novel' },
   { key: 'audiobooks', label: 'AI有声书',   icon: 'speaker', href: '#/audiobooks' },
   { key: 'comic',      label: 'AI漫剧',     icon: 'palette', href: '#/drama' },
@@ -50,7 +49,7 @@ const SETTINGS_ITEM: MenuItem = {
 // 所有拥有独立菜单项的路径（去掉 # 前缀）。
 // 用于消歧：currentPath 精确命中其中某项时，仅有那一项激活。
 const EXACT_NAV_PATHS: Set<string> = new Set<string>(
-  [SETTINGS_ITEM.href, VOICES_ITEM.href, '#/daily', '#/audiobooks', '#/novel', '#/inspiration', '#/drama', '#/demand-map']
+  [SETTINGS_ITEM.href, VOICES_ITEM.href, '#/daily', '#/audiobooks', '#/novel', '#/inspiration', '#/drama']
     .map(h => h.replace(/^#/, ''))
 );
 
@@ -98,6 +97,8 @@ export default function AppSidebar({ currentPath }: Props) {
   const isPathActive = (href: string) => {
     const path = href.replace(/^#/, '');
     if (path === currentPath) return true;
+    // W387：旧地址 #/demand-map 已并入灵感页的「需求地图」标签，侧栏仍高亮「灵感」
+    if (path === '/inspiration' && currentPath === '/demand-map') return true;
     // 前缀匹配仅用于详情页等更深路径（如 /audiobooks/:id → 我的有声书）。
     // 若 currentPath 精确命中了另一个菜单项（如 /audiobooks/voices → 音色库），
     // 则短前缀项（我的有声书）不得激活，避免两项同时高亮。

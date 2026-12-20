@@ -368,7 +368,12 @@ function Row({ label, children }: { label: string; children: ReactNode }) {
 }
 
 /* ---------------- 页面主体 ---------------- */
-export default function DemandMapPage() {
+/**
+ * W387：`embedded` 为 true 时作为灵感页的「需求地图」标签内嵌——隐藏自带的大标题
+ * （避免与灵感页页头形成双重标题），说明文字 / 1·7·30 天 / 刷新 / 数据充分性 /
+ * 口径条 / 热力格 / 不可得 / 证据抽屉全部保留；默认 false 保持独立页原样。
+ */
+export default function DemandMapPage({ embedded = false }: { embedded?: boolean } = {}) {
   const [days, setDays] = useState<number>(7);
   const [resp, setResp] = useState<DemandMapResp | null>(null);
   const [loading, setLoading] = useState(true);
@@ -419,7 +424,7 @@ export default function DemandMapPage() {
       {/* ---------- 页头 ---------- */}
       <div className="flex items-end justify-between gap-4 flex-wrap animate-fade-in">
         <div className="min-w-0">
-          <h1 className="headline-lg text-[22px] sm:text-[24px]">需求地图 · 候选空槽</h1>
+          {!embedded && <h1 className="headline-lg text-[22px] sm:text-[24px]">需求地图 · 候选空槽</h1>}
           <p className="text-sm text-ink-500 mt-1">
             回答一个问题：在我们能免费看到的榜单里，哪些「形式 × 题材」格子有人看、但新货少——值得先做一部试水。
           </p>
