@@ -2345,6 +2345,12 @@ until 07:32 UTC+0, not asked`——搜索后端是 gateway 侧的共享额度池
 接口契约见下文「API」，前端组件是 `frontend/src/components/NamingTab.tsx`
 （W396，只调用 `kinds` / `generate` 两个端点，不读台账接口）。
 
+### 技术文档
+
+起名内核、占位符契约、`name_ledger`、小说 / 漫剧接入与前端落地的权威说明见
+[`docs/naming-module.md`](docs/naming-module.md)（含 10 类词库与许可、确定性 seed、
+L0/L2 校验、台账唯一性口径、导出/合成闸门、验收命令）。本 README 只保留面向使用者的摘要。
+
 ### 10 类 kind
 
 | kind | 含义 | 质量档 | 可用候选（快照） | `valid_filters` |
