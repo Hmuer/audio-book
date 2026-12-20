@@ -11,6 +11,7 @@ from pathlib import Path
 
 import pytest
 from httpx import ASGITransport, AsyncClient
+from sqlalchemy import select
 
 from backend.app.core.config import settings
 from backend.app.db.models import (
@@ -568,6 +569,7 @@ async def test_names_api_endpoints(db_session, admin_token):
         assert r.status_code == 200
         sel = r.json()
         assert sel["name"] == "沈砚舟" and sel["renamed"] is False
+        assert sel["applied"] is True, "首次起名无需确认"
         assert sel["names_version"] == 0
 
         # 同任务内另一个槽位用同名 → 台账冲突
@@ -589,11 +591,23 @@ async def test_names_api_endpoints(db_session, admin_token):
         assert r.status_code == 200
         assert r.json()["locked"] is False
 
+        # W409：改名两段式——不传 confirm 只预览，不写库
         r = await c.post("/api/novel/jobs/n_api/names/P1/select",
                          json={"name": "林葭"})
         assert r.status_code == 200
+        preview = r.json()
+        assert preview["applied"] is False
+        assert preview["requires_confirm"] is True
+        assert preview["old_name"] == "沈砚舟" and preview["name"] == "林葭"
+        assert preview["names_version"] == 0
+        fresh = await _read_job(db_session, "n_api")
+        assert fresh.names_version == 0, "未确认不得 bump names_version"
+
+        r = await c.post("/api/novel/jobs/n_api/names/P1/select",
+                         json={"name": "林葭", "confirm": True})
+        assert r.status_code == 200
         renamed = r.json()
-        assert renamed["renamed"] is True
+        assert renamed["renamed"] is True and renamed["applied"] is True
         assert renamed["names_version"] == 1
         assert renamed["old_name"] == "沈砚舟"
         assert renamed["affected_chapter_idxs"] == []
@@ -654,3 +668,176 @@ async def test_names_api_errors(db_session, admin_token):
             r = await c.post(path, json=body)
             assert r.status_code == 409, path
             assert r.json()["detail"]["code"] == "NO_NAME_SLOTS", path
+
+
+# ------------------------------------------------------- W409 改名两段式确认
+@pytest.mark.asyncio
+async def test_rename_preview_does_not_write(db_session, tmp_path):
+    """`confirm=False` 的改名只预览：台账 / names_version / NovelCharacter / payload 全不变。"""
+    await _seed_job(db_session, jid="n_preview")
+    job = await _read_job(db_session, "n_preview")
+    ctx = await names_mod.ensure_names(db_session, job)
+    old = {e["slot"]: e["name"] for e in ctx["available_names"]}["P1"]
+    new = "林葭"
+    assert old != new
+
+    body = tmp_path / "data" / "ch1.md"
+    body.write_text(f"{old}站在城头，风很冷。", encoding="utf-8")
+    db_session.add(NovelCharacter(
+        job_id="n_preview", name=old, role="protagonist",
+        first_appear_idx=1, updated_at=_now(),
+    ))
+    db_session.add(NovelChapterDraft(
+        job_id="n_preview", chapter_idx=1, version=1,
+        title=f"{old}初战", body_path=str(body), status="draft",
+        created_at=_now(), updated_at=_now(),
+    ))
+    payload = json.loads(job.payload_json or "{}")
+    payload["characters"] = [{"name": old, "role": "protagonist"}]
+    payload["outline"] = {
+        "main_line": f"{old}的成长线",
+        "volumes": [{"idx": 1, "title": "第一卷", "summary": f"{old}入门"}],
+        "chapters": [{"idx": 1, "title": f"{old}初战", "goal": "确立目标"}],
+    }
+    job.payload_json = json.dumps(payload, ensure_ascii=False)
+    await db_session.commit()
+
+    ledger_before = [r["name"] for r in await _ledger_rows(db_session, "n_preview")]
+    preview = await names_mod.select_name(db_session, job, "P1", new, confirm=False)
+    assert preview["applied"] is False
+    assert preview["requires_confirm"] is True
+    assert preview["renamed"] is True
+    assert preview["name"] == new and preview["old_name"] == old
+    assert preview["names_version"] == 0
+    assert preview["affected_chapter_idxs"] == [1]
+    assert "outline.main_line" in preview["affected_outline_paths"]
+    assert preview["updated_characters"] == []
+    assert preview["invalidations"] == []
+
+    # 不落库
+    assert [r["name"] for r in await _ledger_rows(db_session, "n_preview")] == ledger_before
+    fresh = await _read_job(db_session, "n_preview")
+    assert fresh.names_version == 0
+    p2 = json.loads(fresh.payload_json or "{}")
+    assert "names_invalidations" not in p2
+    assert p2["characters"] == [{"name": old, "role": "protagonist"}]
+    rows = (await db_session.execute(
+        select(NovelCharacter).where(NovelCharacter.job_id == "n_preview")
+    )).scalars().all()
+    assert [c.name for c in rows] == [old]
+
+    # 确认后才生效，且受影响集与预览一致
+    applied = await names_mod.select_name(db_session, job, "P1", new, confirm=True)
+    assert applied["applied"] is True and applied["renamed"] is True
+    assert applied["affected_chapter_idxs"] == preview["affected_chapter_idxs"]
+    assert applied["affected_outline_paths"] == preview["affected_outline_paths"]
+    assert applied["names_version"] == 1
+    assert applied["updated_characters"][0]["name"] == new
+    assert old in body.read_text(encoding="utf-8"), "不自动替换已生成正文"
+
+
+@pytest.mark.asyncio
+async def test_select_api_rename_needs_confirm(db_session, admin_token, tmp_path):
+    """接口层：改名不带 confirm → 200 但 applied=false 且不落库；带 confirm 才生效。"""
+    await _seed_job(db_session, jid="n_api2")
+    job = await _read_job(db_session, "n_api2")
+    ctx = await names_mod.ensure_names(db_session, job)
+    old = {e["slot"]: e["name"] for e in ctx["available_names"]}["P1"]
+    new = "林葭"
+
+    body = tmp_path / "data" / "ch1.md"
+    body.write_text(f"{old}站在城头。", encoding="utf-8")
+    db_session.add(NovelCharacter(
+        job_id="n_api2", name=old, role="protagonist",
+        first_appear_idx=1, updated_at=_now(),
+    ))
+    db_session.add(NovelChapterDraft(
+        job_id="n_api2", chapter_idx=1, version=1,
+        title=f"{old}初战", body_path=str(body), status="draft",
+        created_at=_now(), updated_at=_now(),
+    ))
+    await db_session.commit()
+
+    async with _client(admin_token) as c:
+        r = await c.post("/api/novel/jobs/n_api2/names/P1/select", json={"name": new})
+        assert r.status_code == 200
+        preview = r.json()
+        assert preview["applied"] is False and preview["requires_confirm"] is True
+        assert preview["old_name"] == old and preview["name"] == new
+        assert preview["affected_chapter_idxs"] == [1]
+        assert preview["names_version"] == 0
+
+        # 不落库：names_version / 台账 / 角色名
+        fresh = await _read_job(db_session, "n_api2")
+        assert fresh.names_version == 0
+        assert {r["slot"]: r["name"] for r in await _ledger_rows(db_session, "n_api2")}["P1"] == old
+        char = (await db_session.execute(
+            select(NovelCharacter).where(NovelCharacter.job_id == "n_api2")
+        )).scalar_one()
+        assert char.name == old
+
+        r = await c.post("/api/novel/jobs/n_api2/names/P1/select",
+                         json={"name": new, "confirm": True})
+        assert r.status_code == 200
+        applied = r.json()
+        assert applied["applied"] is True and applied["renamed"] is True
+        assert applied["names_version"] == 1
+        assert applied["affected_chapter_idxs"] == preview["affected_chapter_idxs"]
+        assert applied["affected_outline_paths"] == preview["affected_outline_paths"]
+        fresh = await _read_job(db_session, "n_api2")
+        char = (await db_session.execute(
+            select(NovelCharacter).where(NovelCharacter.job_id == "n_api2")
+        )).scalar_one()
+        await db_session.refresh(char)
+        assert char.name == new
+
+
+@pytest.mark.asyncio
+async def test_select_api_first_name_and_same_name_no_confirm(db_session, admin_token):
+    """首次起名 / 同名重选：非改名，不传 confirm 也直接生效。"""
+    await _seed_job(db_session, jid="n_api3")
+    async with _client(admin_token) as c:
+        r = await c.post("/api/novel/jobs/n_api3/names/P1/select",
+                         json={"name": "沈砚舟"})
+        assert r.status_code == 200
+        first = r.json()
+        assert first["applied"] is True
+        assert first["renamed"] is False
+        assert first["requires_confirm"] is False
+        assert first["names_version"] == 0
+
+        r = await c.post("/api/novel/jobs/n_api3/names/P1/select",
+                         json={"name": "沈砚舟"})
+        assert r.status_code == 200
+        same = r.json()
+        assert same["applied"] is True
+        assert same["renamed"] is False
+        assert same["requires_confirm"] is False
+        fresh = await _read_job(db_session, "n_api3")
+        assert fresh.names_version == 0
+
+
+@pytest.mark.asyncio
+async def test_select_api_errors_precede_confirm(db_session, admin_token):
+    """锁定 / 台账重名先抛错误（409），不退化成 requires_confirm。"""
+    await _seed_job(db_session, jid="n_api4")
+    job = await _read_job(db_session, "n_api4")
+    ctx = await names_mod.ensure_names(db_session, job)
+    p1_name = {e["slot"]: e["name"] for e in ctx["available_names"]}["P1"]
+    async with _client(admin_token) as c:
+        r = await c.post("/api/novel/jobs/n_api4/names/P1/lock", json={"locked": True})
+        assert r.status_code == 200
+        for payload_body in ({"name": "林葭"}, {"name": "林葭", "confirm": True}):
+            r = await c.post("/api/novel/jobs/n_api4/names/P1/select", json=payload_body)
+            assert r.status_code == 409
+            assert r.json()["detail"]["code"] == "slot_locked"
+            assert "requires_confirm" not in r.json()
+
+        # 重名：P2 想叫 P1 已有的名字，未确认也直接 409
+        r = await c.post("/api/novel/jobs/n_api4/names/P2/select",
+                         json={"name": p1_name})
+        assert r.status_code == 409
+        assert r.json()["detail"]["code"] == "name_conflict"
+
+        fresh = await _read_job(db_session, "n_api4")
+        assert fresh.names_version == 0

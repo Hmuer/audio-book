@@ -5,13 +5,19 @@
 |------|------|------|
 | GET  | `/api/novel/jobs/{job_id}/names` | 槽位 + 当前名 + 候选（默认每个槽位 3 个）+ 跳过/锁定状态 |
 | GET  | `/api/novel/jobs/{job_id}/names/candidates` | 候选生成（换一个/换一批；`batch` 递增；不写库） |
-| POST | `/api/novel/jobs/{job_id}/names/{slot}/select` | 选名/改名（写台账；改名 bump names_version + 返回受影响集） |
+| POST | `/api/novel/jobs/{job_id}/names/{slot}/select` | 选名/改名（W409 两段式：改名需 `confirm=true` 才生效） |
 | POST | `/api/novel/jobs/{job_id}/names/{slot}/lock` | 锁定/解锁槽位 |
 | POST | `/api/novel/jobs/{job_id}/names/skip` | 跳过/取消跳过起名 |
 
 候选生成复用 `services/naming`（与 `/api/naming/generate` 同一内核），不另写生成逻辑；
 归属校验与 `api/novel_routes.py` 一致（owner 或 admin）。旧任务无 `name_slots_json`
 时所有读写接口都走「无槽位」分支（读接口返回 `has_slots=false`，写接口 409）。
+
+W409 两段式确认（`select`）：body `confirm` 默认 `false`。槽位已有不同的当前名
+（即改名）而 `confirm != true` 时**不写库**，返回 200 + `applied=false,
+requires_confirm=true` + 受影响集供前端确认；`confirm=true`（或非改名）才生效并返回
+`applied=true`。非法名/锁定/重名/角色重名等错误仍在写入前抛出（错误优先，不返回
+`requires_confirm`）。旧客户端不传 `confirm` 时改名不会生效，这是有意的行为变化。
 """
 from __future__ import annotations
 
@@ -80,6 +86,8 @@ def _no_slots(detail: str = "该任务没有起名槽位（旧任务走旧行为
 class NameSelectReq(BaseModel):
     name: str = Field(..., min_length=1, max_length=64)
     locked: bool | None = None
+    #: W409 两段式：改名时默认只预览受影响集，显式 confirm=true 才写库生效
+    confirm: bool = False
 
 
 class NameLockReq(BaseModel):
@@ -158,7 +166,7 @@ async def select_slot_name(
         try:
             result = await names_mod.select_name(
                 s, job, slot, req.name, locked=req.locked,
-                actor_user_id=user.id,
+                actor_user_id=user.id, confirm=bool(req.confirm),
             )
         except names_mod.NameSlotNotFound:
             await s.rollback()

@@ -13,6 +13,7 @@ from httpx import ASGITransport, AsyncClient
 
 from backend.app.core.config import settings
 from backend.app.db.models import (
+    DramaAuthorization,
     DramaAsset,
     DramaEpisode,
     DramaProject,
@@ -764,3 +765,261 @@ async def test_compose_service_blocks_placeholder(_isolate_data_dir, db_session)
     with pytest.raises(names_mod.PlaceholderResidue) as exc:
         await compose_mod.compose_storyboard_mp4("d_comp_svc", "ep_comp_svc", "9:16", "storyboard")
     assert "{{P1}}" in str(exc.value) or "占位符" in str(exc.value)
+
+
+# ---------------------------------------------- W410：项目源字段编辑占位符校验
+@pytest.mark.asyncio
+async def test_patch_project_accepts_valid_placeholder_and_keeps_slots(
+    _isolate_data_dir, db_session, admin_token,
+):
+    """有槽位项目：合法占位符 logline + 常规 title 保存通过；未引用 slot 不裁剪。"""
+    project = await _seed_project(
+        db_session, pid="d_w410_ok", title="逆袭归来",
+        logline="{{P1}}从零开始", theme="主题",
+        hook="钩子", protagonist_json="{}",
+    )
+    slots_before = project.name_slots_json
+    assert slots_before is not None
+    async with _client(admin_token) as c:
+        # SECT1 / PLACE1 在当前整体文本视图里都未被引用，校验仍应通过且槽位保留
+        r = await c.patch(
+            "/api/drama/projects/d_w410_ok",
+            json={"title": "我的逆袭人生", "logline": "{{P1}}在古地重新开始"},
+        )
+        assert r.status_code == 200, r.text
+        body = r.json()
+        assert body["title"] == "我的逆袭人生"
+        assert body["logline"] == "{{P1}}在古地重新开始"
+        assert body["name_slots"] == json.loads(slots_before)
+    async with get_session_factory()() as s:
+        row = await s.get(DramaProject, "d_w410_ok")
+        assert row.title == "我的逆袭人生"
+        assert row.logline == "{{P1}}在古地重新开始"
+        assert row.name_slots_json == slots_before, "未引用的槽位不得自动裁掉"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bad_logline, fragment", [
+    ("{{p1}}登场", "{{p1}}"),
+    ("{{P0}}登场", "{{P0}}"),
+    ("{{ P1 }}登场", "{{ P1 }}"),
+    ("{{P1登场", "孤立"),
+    ("简介结尾}}", "孤立"),
+])
+async def test_patch_project_rejects_bad_placeholder_syntax_without_commit(
+    _isolate_data_dir, db_session, admin_token, bad_logline, fragment,
+):
+    await _seed_project(
+        db_session, pid="d_w410_bad", title="逆袭归来",
+        logline="{{P1}}旧简介", theme="主题", hook="钩子", protagonist_json="{}",
+    )
+    async with _client(admin_token) as c:
+        # 同时改 title + 坏 logline：整体拒绝，title 也不能被部分写入
+        r = await c.patch(
+            "/api/drama/projects/d_w410_bad",
+            json={"title": "新标题", "logline": bad_logline},
+        )
+        assert r.status_code == 422, r.text
+        detail = r.json()["detail"]
+        assert detail["code"] == "PLACEHOLDER_INVALID"
+        assert "请修正后再保存" in detail["detail"]
+        assert isinstance(detail["errors"], list) and detail["errors"]
+        assert any("logline" in e and fragment in e for e in detail["errors"])
+        assert any(token in detail["detail"] for token in (fragment, "logline"))
+    async with get_session_factory()() as s:
+        row = await s.get(DramaProject, "d_w410_bad")
+        assert row.title == "逆袭归来"
+        assert row.logline == "{{P1}}旧简介"
+
+
+@pytest.mark.asyncio
+async def test_patch_project_rejects_undeclared_slot(_isolate_data_dir, db_session, admin_token):
+    await _seed_project(
+        db_session, pid="d_w410_unknown", title="逆袭归来",
+        logline="{{P1}}旧简介", theme="主题", hook="钩子", protagonist_json="{}",
+    )
+    async with _client(admin_token) as c:
+        r = await c.patch(
+            "/api/drama/projects/d_w410_unknown",
+            json={"logline": "{{P9}}登场"},
+        )
+        assert r.status_code == 422, r.text
+        detail = r.json()["detail"]
+        assert detail["code"] == "PLACEHOLDER_INVALID"
+        assert any(
+            "logline" in e and "{{P9}}" in e and "未在项目槽位中声明" in e
+            for e in detail["errors"]
+        )
+        assert "未在项目槽位中声明" in detail["detail"]
+    async with get_session_factory()() as s:
+        row = await s.get(DramaProject, "d_w410_unknown")
+        assert row.logline == "{{P1}}旧简介"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bad_title, fragment", [
+    ("{{P1}}的逆袭", "{{P1}}"),
+    ("《逆袭归来》", "《"),
+])
+async def test_patch_project_rejects_invalid_title(
+    _isolate_data_dir, db_session, admin_token, bad_title, fragment,
+):
+    await _seed_project(
+        db_session, pid="d_w410_title", title="逆袭归来",
+        logline="{{P1}}旧简介", theme="主题", hook="钩子", protagonist_json="{}",
+    )
+    async with _client(admin_token) as c:
+        r = await c.patch(
+            "/api/drama/projects/d_w410_title",
+            json={"title": bad_title},
+        )
+        assert r.status_code == 422, r.text
+        detail = r.json()["detail"]
+        assert detail["code"] == "PLACEHOLDER_INVALID"
+        assert any("title" in e and fragment in e for e in detail["errors"])
+        assert "title" in detail["detail"]
+    async with get_session_factory()() as s:
+        row = await s.get(DramaProject, "d_w410_title")
+        assert row.title == "逆袭归来"
+
+
+@pytest.mark.asyncio
+async def test_patch_project_rejects_slot_kind_prefix_mismatch(
+    _isolate_data_dir, db_session, admin_token,
+):
+    bad_slots = [{"slot": "P1", "kind": "SECT", "role": "antagonist_faction"}]
+    await _seed_project(
+        db_session, pid="d_w410_mismatch", slots=bad_slots, title="逆袭归来",
+        logline="{{P1}}旧简介", theme="主题", hook="钩子", protagonist_json="{}",
+    )
+    async with _client(admin_token) as c:
+        r = await c.patch(
+            "/api/drama/projects/d_w410_mismatch",
+            json={"logline": "{{P1}}新简介"},
+        )
+        assert r.status_code == 422, r.text
+        detail = r.json()["detail"]
+        assert detail["code"] == "PLACEHOLDER_INVALID"
+        assert any("不一致" in e for e in detail["errors"])
+    async with get_session_factory()() as s:
+        row = await s.get(DramaProject, "d_w410_mismatch")
+        assert row.logline == "{{P1}}旧简介"
+
+
+@pytest.mark.asyncio
+async def test_patch_project_minimal_slot_spec_only_checks_text_rules(
+    _isolate_data_dir, db_session, admin_token,
+):
+    """槽位元数据（role/tone 等）不由本入口校验：最小规格只声明 slot 也能保存合法文本。"""
+    slots = [{"slot": "P1"}]
+    await _seed_project(
+        db_session, pid="d_w410_min", slots=slots, title="逆袭归来",
+        logline="{{P1}}旧简介", theme="主题", hook="钩子", protagonist_json="{}",
+    )
+    async with _client(admin_token) as c:
+        r = await c.patch(
+            "/api/drama/projects/d_w410_min",
+            json={"logline": "{{P1}}新简介"},
+        )
+        assert r.status_code == 200, r.text
+    async with get_session_factory()() as s:
+        row = await s.get(DramaProject, "d_w410_min")
+        assert row.logline == "{{P1}}新简介"
+        assert row.name_slots_json == _slots_json(slots)
+
+
+@pytest.mark.asyncio
+async def test_patch_project_validates_whole_text_view_on_unchanged_fields(
+    _isolate_data_dir, db_session, admin_token,
+):
+    """整体视图：即使本次只改 theme，未改动的 logline 里有未声明槽位也会被拦。"""
+    await _seed_project(
+        db_session, pid="d_w410_view", title="逆袭归来",
+        logline="{{P9}}旧简介", theme="旧主题", hook="钩子", protagonist_json="{}",
+    )
+    async with _client(admin_token) as c:
+        r = await c.patch(
+            "/api/drama/projects/d_w410_view",
+            json={"theme": "新主题"},
+        )
+        assert r.status_code == 422, r.text
+        detail = r.json()["detail"]
+        assert detail["code"] == "PLACEHOLDER_INVALID"
+        assert any("logline" in e and "{{P9}}" in e for e in detail["errors"])
+    async with get_session_factory()() as s:
+        row = await s.get(DramaProject, "d_w410_view")
+        assert row.theme == "旧主题"
+
+
+@pytest.mark.asyncio
+async def test_patch_project_legacy_without_slots_keeps_old_behavior(
+    _isolate_data_dir, db_session, admin_token,
+):
+    await _seed_project(
+        db_session, pid="d_w410_legacy", slots=None,
+        title="旧标题", logline="旧简介",
+    )
+    new_title = "《任意标题》{{p1}}"
+    new_logline = "{{P9}}/{{ P1 }} 随便写"
+    async with _client(admin_token) as c:
+        r = await c.patch(
+            "/api/drama/projects/d_w410_legacy",
+            json={"title": new_title, "logline": new_logline},
+        )
+        assert r.status_code == 200, r.text
+        assert r.json()["title"] == new_title
+        assert r.json()["logline"] == new_logline
+    async with get_session_factory()() as s:
+        row = await s.get(DramaProject, "d_w410_legacy")
+        assert row.title == new_title and row.logline == new_logline
+
+
+@pytest.mark.asyncio
+async def test_patch_project_slots_budget_and_episodes_unaffected(
+    _isolate_data_dir, db_session, admin_token,
+):
+    from sqlalchemy import select
+
+    await _seed_project(
+        db_session, pid="d_w410_ops", title="逆袭归来",
+        logline="{{P1}}旧简介", theme="主题", hook="钩子", protagonist_json="{}",
+    )
+    async with _client(admin_token) as c:
+        # 只改非文本字段：不触发占位符校验，集数逻辑照旧
+        r = await c.patch(
+            "/api/drama/projects/d_w410_ops", json={"episodes_target": 12},
+        )
+        assert r.status_code == 200, r.text
+        # 合法文本 + 预算调高带理由：200 且写入 budget_raise 授权留痕
+        r = await c.patch(
+            "/api/drama/projects/d_w410_ops",
+            json={
+                "logline": "{{P1}}在古地重新开始",
+                "budget_cny": 20.0,
+                "reason_code": "cost_budget_adjusted",
+                "reason": "本集还需再出一版，预算不足",
+            },
+        )
+        assert r.status_code == 200, r.text
+        assert isinstance(r.json().get("authorization_id"), int)
+        # 坏文本 + 预算调高：422 且不得留下授权行/改预算
+        r = await c.patch(
+            "/api/drama/projects/d_w410_ops",
+            json={
+                "logline": "{{p1}}坏简介",
+                "budget_cny": 30.0,
+                "reason_code": "cost_budget_adjusted",
+                "reason": "本集还需再出一版，预算不足",
+            },
+        )
+        assert r.status_code == 422, r.text
+        assert r.json()["detail"]["code"] == "PLACEHOLDER_INVALID"
+    async with get_session_factory()() as s:
+        project = await s.get(DramaProject, "d_w410_ops")
+        assert int(project.episodes_target) == 12
+        assert float(project.budget_cny) == 20.0
+        assert project.logline == "{{P1}}在古地重新开始"
+        rows = list((await s.execute(
+            select(DramaAuthorization).where(DramaAuthorization.action == "budget_raise")
+        )).scalars().all())
+        assert len(rows) == 1, "被占位符校验拦下的请求不得写入预算授权留痕"

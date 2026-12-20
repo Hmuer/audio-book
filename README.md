@@ -470,6 +470,12 @@ P1 待做：建项目 / 导入书库 / 启动构建 / 保存文案 / 质检 / �
   改名（非首次选名）bump `names_version`、改 `novel_characters.name`、在 payload 记
   `names_invalidations`/`stale_after_rename` 并返回受影响章节/大纲路径供确认，**不自动替换已生成正文**
   （小说侧没有 `content_invalidation` 表，未伪造该机制）。
+  W409 起 `POST .../names/{slot}/select` 是**两段式**：body `confirm` 默认 `false`；改名的槽位
+  （已有不同的当前名）未确认时**不写库**（不改台账/`names_version`/`novel_characters.name`），
+  返回 200 + `applied=false, requires_confirm=true` 与 `affected_chapter_idxs`/`affected_outline_paths`；
+  `confirm=true` 或非改名（首次起名/同名）才生效并返回 `applied=true`。非法名/锁定/重名/角色重名
+  始终先抛（锁定 409 `slot_locked` 不返回 `requires_confirm`）。旧客户端不传 `confirm` 时改名不生效，
+  需与前端 W409 同步上线。
   服务端在导出（`GET /jobs/{id}/export`）、上架包、有声书合成入口扫描残留 `{{...}}`，
   409 `PLACEHOLDER_RESIDUE`（`detail.placeholders` 带字段路径与 token），`NAMING_ENABLED=false` 同样阻断。
   前端任务级接口（新文件 `api/novel_names_routes.py`，不动 `/api/naming/*`）：
@@ -1328,7 +1334,13 @@ NOVEL_TTS_HOME="${NOVEL_TTS_HOME:-$HOME/.novel-tts}" \
   服务端在分集剧本内容提交/回滚（`PATCH /api/drama/content/episode_script/...`）、分镜提交
   （`PATCH /episodes/{ep}/shots`）、合成提交（`stage/compose` 与 compose 服务入口）、成片下载
   （`download-ticket`/`download`）扫描残留 `{{...}}` 并返回 `PLACEHOLDER_RESIDUE` 阻断
-  （`NAMING_ENABLED=false` 同样阻断）。契约与未决项见 `verify/drama-names/report.md`。
+  （`NAMING_ENABLED=false` 同样阻断）。
+  项目源字段编辑（`PATCH /api/drama/projects/{id}`，W410）在 `name_slots_json` 非 NULL 时对
+  改动后的整体项目文本视图做 L0 占位符校验：非法语法、引用未声明槽位、title 含占位符/书名号等
+  返回 422 `PLACEHOLDER_INVALID`（`detail.errors` 逐条含字段+占位符+修正建议），坏数据不落库、
+  未引用槽位不裁剪（项目槽位仍与台账绑定）；旧项目（`name_slots_json` 为 NULL）不校验、保持旧行为；
+  `protagonist_json`/`script_source_text` 当前不经该接口编辑，但纳入整体校验视图。
+  契约与未决项见 `verify/drama-names/report.md`。
 - **lint 码改名（W369）**：原「时长不符」码改为 **`dialogue_dense`**（语义已变成「太密」，
   旧名误导），**不做双码并存**：后端、测试、README 一次性改名，全仓 grep 旧名 **0 处**；
   前端当前没有按 lint code 聚合的地方（已 grep 确认）。历史 `risk_warn_json.text_lint`

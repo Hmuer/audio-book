@@ -69,6 +69,18 @@ SHOT_SCAN_FIELDS: tuple[str, ...] = (
 ASSET_SCAN_FIELDS: tuple[str, ...] = (
     "name", "drama_function", "desc_json", "profile_json",
 )
+#: W410：`PATCH /api/drama/projects/{id}` 实际可写入的文本字段。
+#: 请求里任一字段非 None 即视为「会改文本字段」，触发源字段整体视图的占位符 L0 校验。
+PROJECT_PATCH_TEXT_FIELDS: tuple[str, ...] = (
+    "title", "logline", "audience", "genre_major", "genre_minor",
+    "theme", "hook", "style",
+)
+#: W410：校验用的「改动后整体项目文本视图」：项目模板字段（含本入口不可直接编辑的
+#: protagonist_json / script_source_text，仍按整体聚合校验）+ 可编辑文本字段。
+PROJECT_VALIDATION_FIELDS: tuple[str, ...] = (
+    "title", "logline", "theme", "hook", "protagonist_json", "script_source_text",
+    "audience", "genre_major", "genre_minor", "style",
+)
 
 _KIND_LABELS: dict[str, str] = dict(getattr(_naming_kinds, "LABELS", {}) or {})
 _GENDER_LABELS = {"male": "男", "female": "女", "unknown": "中性"}
@@ -292,6 +304,160 @@ def project_slots(project: DramaProject | None) -> list[dict]:
     if project is None:
         return []
     return parse_slots(getattr(project, "name_slots_json", None))
+
+
+def _json_or_text(value: Any) -> Any:
+    """JSON 字符串解析成对象（供占位符校验递归扫描）；不是合法 JSON 时原样返回。"""
+    if not isinstance(value, str):
+        return value
+    text = value.strip()
+    if not text:
+        return value
+    try:
+        return json.loads(text)
+    except (TypeError, ValueError):
+        return value
+
+
+def _project_validation_view(
+    project: DramaProject, updates: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """改动后的项目文本整体视图（只读，不写库）。"""
+    overrides = updates or {}
+    view: dict[str, Any] = {}
+    for field in PROJECT_VALIDATION_FIELDS:
+        if field in overrides and overrides[field] is not None:
+            value = overrides[field]
+        else:
+            value = getattr(project, field, None)
+        if field == "protagonist_json":
+            # JSON 文本里的嵌套对象结尾天然是 `}}`，不解析会被误判成残破占位符
+            value = _json_or_text(value)
+        view[field] = value
+    return view
+
+
+def project_placeholder_invalid_message(errors: Iterable[str]) -> str:
+    """422 PLACEHOLDER_INVALID 的可读摘要（字段 + 占位符 + 怎么改）。"""
+    items = [str(e).strip() for e in (errors or []) if str(e).strip()]
+    shown = "；".join(items[:8])
+    if len(items) > 8:
+        shown += f"；…另有 {len(items) - 8} 条"
+    return (
+        f"项目文本占位符校验未通过：{shown}。请修正后再保存："
+        "合法占位符格式为 {{KINDn}}（大写类目 + 序号，如 {{P1}}、{{SECT1}}）"
+        "且须在项目槽位中声明；title 只能写主题短语，不得含占位符或书名号《》。"
+    )
+
+
+def validate_project_source_patch(
+    project: DramaProject, updates: Mapping[str, Any] | None = None,
+) -> list[str]:
+    """W410：有槽位项目的源字段编辑前 L0 校验（不写库、不裁剪槽位）。
+
+    - 旧项目（`name_slots_json IS NULL`）由调用方跳过、旧行为；这里也再兜底放行；
+    - 校验「改动后的整体项目文本视图」：非法占位符语法、引用未声明槽位、
+      引用槽位前缀/kind 不一致、title 规则；
+    - 槽位规格里的 role/gender/era/tone/count 等元数据不由本入口校验（项目槽位
+      是创建时已 L0 校验的快照），本入口只关心文本引用到的 slot 声明与前缀/kind；
+    - 未引用的槽位**不自动裁掉**（项目槽位与台账绑定，可能只被别的字段引用）；
+    - 返回可读错误列表（每条含字段 + 占位符 + 修正建议）；空列表 = 通过。
+    """
+    if getattr(project, "name_slots_json", None) is None:
+        return []
+    if _ph is None:
+        return ["占位符校验模块不可用，暂时无法校验项目文本"]
+    try:
+        raw_slots = _ph.parse_name_slots(project.name_slots_json) or []
+    except Exception as e:  # noqa: BLE001 - 槽位数据损坏时不放行文本修改
+        return [f"项目 name_slots_json 数据损坏：{e}"]
+    if not isinstance(raw_slots, list):
+        return ["项目 name_slots_json 数据损坏：槽位规格必须是数组"]
+    slot_re = getattr(_ph, "SLOT_NAME_RE", None) or _SLOT_RE
+    roles_by_kind = getattr(_ph, "ROLES_BY_KIND", {}) or {}
+    declared_kind: dict[str, str] = {}
+    declared_names: set[str] = set()
+    # 给 placeholders.validate_payload 用的最小合法槽位（只保留 slot/kind/role，
+    # 避免槽位其它元数据问题被误判成文本编辑错误）；前缀/kind 一致性下面单独查。
+    canonical_slots: list[dict] = []
+    for spec in raw_slots:
+        if not isinstance(spec, Mapping):
+            continue
+        slot = str(spec.get("slot") or "").strip()
+        if not slot:
+            continue
+        declared_names.add(slot)
+        declared_kind[slot] = str(spec.get("kind") or "").strip().upper()
+        match = slot_re.match(slot)
+        if not match:
+            continue  # 非法槽位名不可能被合法占位符引用
+        prefix = match.group(1)
+        roles = roles_by_kind.get(prefix) or ()
+        if not roles:
+            continue
+        canonical_slots.append({"slot": slot, "kind": prefix, "role": roles[0]})
+    view = _project_validation_view(project, updates)
+    try:
+        result = _ph.validate_payload(view, canonical_slots)
+    except Exception as e:  # noqa: BLE001
+        return [f"占位符校验失败：{type(e).__name__}: {e}"]
+    errors: list[str] = []
+    seen: set[str] = set()
+
+    def add(msg: str) -> None:
+        text = str(msg or "").strip()
+        if text and text not in seen:
+            seen.add(text)
+            errors.append(text)
+
+    for path, text in _ph.iter_text_values(view):
+        field = path or "项目文本"
+        for bad in _ph.find_bad_placeholders(text):
+            shown = "孤立的 {{ 或 }}" if str(bad) == "halves:{{/}}" else str(bad)
+            add(
+                f"{field} 含非法占位符「{shown}」：占位符须写成 {{{{KINDn}}}}"
+                "（大写类目+序号，如 {{P1}}、{{SECT1}}），请改正或删除"
+            )
+        refs = list(dict.fromkeys(_ph.find_placeholders(text)))
+        unknown = [t for t in refs if t not in declared_names]
+        if unknown:
+            tokens = "、".join("{{" + t + "}}" for t in dict.fromkeys(unknown))
+            add(
+                f"{field} 引用了未在项目槽位中声明的占位符 {tokens}："
+                "请改用 name_slots 已声明的槽位（如 {{P1}}），或删除该占位符"
+            )
+        for token in refs:
+            if token in unknown:
+                continue
+            match = slot_re.match(token)
+            expected = match.group(1) if match else ""
+            declared = declared_kind.get(token) or ""
+            if expected and declared and declared != expected:
+                add(
+                    f"{field} 引用的占位符 {{{{{token}}}}} 前缀 {expected} 与项目槽位声明的 "
+                    f"kind={declared} 不一致：请核对槽位声明或改用类型匹配的占位符"
+                )
+    title_value = view.get("title")
+    if title_value is not None:
+        title_text = str(title_value or "")
+        for raw_msg in _ph.validate_title(title_text):
+            msg = str(raw_msg)
+            if "不得包含占位符" in msg:
+                tokens = [f"{{{{{t}}}}}" for t in _ph.find_placeholders(title_text)]
+                tokens += [
+                    str(b) for b in _ph.find_bad_placeholders(title_text)
+                    if str(b) != "halves:{{/}}"
+                ]
+                if tokens:
+                    msg = (
+                        f"title 含占位符 {'、'.join(dict.fromkeys(tokens))}："
+                        "title 是工作标题，不得包含占位符；需要书名请把 {{WORKn}} "
+                        "放到正文/槽位里，标题改成主题短语"
+                    )
+            add(msg)
+    if not errors and not result.ok:
+        errors = [str(e) for e in result.errors] or ["项目文本未通过占位符校验"]
+    return errors
 
 
 def resolve_name_ctx(project: Any, name_ctx: Any = None) -> Any:

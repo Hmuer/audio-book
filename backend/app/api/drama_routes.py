@@ -442,6 +442,25 @@ async def patch_project(drama_id: str, req: PatchDramaReq, user: User = Depends(
     factory = get_session_factory()
     async with factory() as s:
         project = await _get_checked(s, drama_id, user)
+        # W410：有槽位项目的源字段编辑先做占位符 L0 校验（坏数据不落库；
+        # 旧项目 name_slots_json IS NULL 完全不校验、保持旧行为）。只改非文本字段
+        # （预算/集数等）时不触发，既有行为不变。
+        if getattr(project, "name_slots_json", None) is not None:
+            from ..services.drama import names as names_mod
+
+            updates = {
+                field: getattr(req, field)
+                for field in names_mod.PROJECT_PATCH_TEXT_FIELDS
+                if getattr(req, field) is not None
+            }
+            if updates:
+                errors = names_mod.validate_project_source_patch(project, updates)
+                if errors:
+                    raise HTTPException(422, detail={
+                        "code": "PLACEHOLDER_INVALID",
+                        "detail": names_mod.project_placeholder_invalid_message(errors),
+                        "errors": errors,
+                    })
         auth_id = None
         # W320：调高预算必须留痕（action=budget_raise）——不记预算就能「先涨再解冻」绕过留痕。
         # 只在值**真的变化**时要求理由；传同值不算调预算，编辑标题等其它字段完全不要求。

@@ -43,12 +43,18 @@ try:  # W398（后端·通用）；文件存在但导入失败时回退本文件
 except Exception:  # noqa: BLE001
     _ph = None
 
+from ..naming import NamingError
 from ..naming import banks as _naming_banks
 from ..naming import core as _naming_core
 from ..naming import kinds as _naming_kinds
 from ..naming import ledger as _naming_ledger
+from ..naming.filters import normalize_name as _normalize_name
+from ..naming.filters import sanitize_user_name as _sanitize_name
 
 OWNER_TYPE = "novel"
+#: 台账错误码（W409 两段式确认需要在不写库的前提下复现同样的错误）
+_ERR_SLOT_LOCKED = str(getattr(_naming_kinds, "ERROR_SLOT_LOCKED", "slot_locked"))
+_ERR_NAME_CONFLICT = str(getattr(_naming_kinds, "ERROR_NAME_CONFLICT", "name_conflict"))
 #: 派生 seed 的 stage_version（`owner|slot|batch|naming_version|stage_version`）
 NAMES_STAGE_VERSION = "1"
 
@@ -1120,37 +1126,161 @@ async def _chapter_rows(session: AsyncSession, job_id: str) -> list[NovelChapter
     return list(rows)
 
 
+async def _rename_impact(
+    session: AsyncSession, job_id: str, payload: Mapping[str, Any], old_name: str,
+) -> tuple[list[int], list[str]]:
+    """扫描已生成大纲/章节里出现旧名的地方（只读，不改任何内容）。
+
+    返回 `(affected_chapter_idxs, affected_outline_paths)`。
+    W409 两段式确认要求「预览受影响集」与「确认后实际生效」用同一口径，
+    因此抽成独立函数，预览与生效都调它。
+    """
+    affected_chapters: list[int] = []
+    affected_outline: list[str] = []
+    outline = payload.get("outline")
+    if isinstance(outline, Mapping):
+        volumes = outline.get("volumes")
+        if isinstance(volumes, list):
+            for vol in volumes:
+                if not isinstance(vol, Mapping):
+                    continue
+                for field in OUTLINE_VOLUME_FIELDS:
+                    if _scan_contains(None, vol.get(field), old_name):
+                        affected_outline.append(f"volume[{vol.get('idx', '?')}].{field}")
+                        break
+        chapters = outline.get("chapters")
+        if isinstance(chapters, list):
+            for row in chapters:
+                if not isinstance(row, Mapping):
+                    continue
+                hit = False
+                for field in OUTLINE_CHAPTER_FIELDS:
+                    value = row.get(field)
+                    if isinstance(value, (list, tuple)):
+                        hit = any(old_name in str(x) for x in value)
+                    else:
+                        hit = _scan_contains(None, value, old_name)
+                    if hit:
+                        affected_outline.append(f"chapter[{row.get('idx', '?')}].{field}")
+                        break
+        if _scan_contains(None, outline.get("main_line"), old_name):
+            affected_outline.append("outline.main_line")
+    for draft in await _chapter_rows(session, job_id):
+        title_hit = _scan_contains(None, draft.title, old_name)
+        body_hit = False
+        if not title_hit and draft.body_path:
+            try:
+                body_hit = old_name in Path(draft.body_path).read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError):
+                body_hit = False
+        if title_hit or body_hit:
+            idx = int(draft.chapter_idx)
+            if idx not in affected_chapters:
+                affected_chapters.append(idx)
+    return affected_chapters, affected_outline
+
+
 async def select_name(
     session: AsyncSession, job: CreationJob, slot: str, name: str, *,
     locked: bool | None = None, actor_user_id: int | None = None,
     owner_user_id: int | None = None, commit: bool = True,
+    confirm: bool = True,
 ) -> dict:
-    """选名/改名（小说侧）。
+    """选名/改名（小说侧，W409 起两段式）。
 
-    - 首次起名 → 只写台账；
-    - 改名 → bump `job.names_version`；把 `NovelCharacter.name` 与
-      `payload["characters"][i]["name"]` 同步为新名；扫描已生成大纲/章节标题与正文，
-      返回 `affected_chapter_idxs` / `affected_outline_idxs` 供前端确认。
+    契约（HTTP 层默认 `confirm=false`，与前端 W409 对齐）：
+
+    - **错误优先**：非法名 / 槽位锁定 / 台账重名 / 角色重名，无论是否 `confirm`
+      都先抛同样的错误（路由映射不变；锁定仍是 409，不返回 `requires_confirm`）。
+    - **改名前置确认**：该槽位已有不同的当前名（改名）且 `confirm != True` →
+      **不写库**（不改台账、不 bump `names_version`、不改 `NovelCharacter.name`），
+      返回 `applied=False, requires_confirm=True` 与受影响集。
+    - **生效**：`confirm=True`，或该槽位没有当前名/同名（非改名）→ 按旧逻辑写库，
+      返回里多 `applied=True`。
+    - 首次起名 → 只写台账；改名 → bump `job.names_version`，把
+      `NovelCharacter.name` 与 `payload["characters"][i]["name"]` 同步为新名，扫描
+      已生成大纲/章节标题与正文，返回受影响集供前端确认。
     - **不自动替换已生成正文**（小说没有 content_versions/invalidation 机制，
       不伪造传播），只在 payload 记 `names_invalidations` / `stale_after_rename`。
+
+    `confirm` 默认 `True` 只为内部调用方（orchestrator / 既有测试）保持旧语义，
+    HTTP 层默认走两段式。
     """
     spec = _spec_for_slot(job, slot)
     _ensure_supported_slot(spec)
     uid = _owner_uid(job, owner_user_id)
     slot = str(slot)
     kind = spec["kind"]
+    clean_name = _sanitize_name(name)  # 非法名 → NamingError(ERROR_INVALID_NAME)
+    normalized = _normalize_name(clean_name)
     entries = await _naming_ledger.list_entries(
         session, owner_user_id=uid, owner_type=OWNER_TYPE, owner_id=str(job.job_id),
     )
     old_entry = next((e for e in entries if e.get("slot") == slot), None)
-    old_name = old_entry.get("name") if old_entry else None
+    old_name = str(old_entry["name"]) if (old_entry and old_entry.get("name")) else None
+    old_norm = _normalize_name(old_name) if old_name else None
+    will_rename = bool(old_name) and old_norm != normalized
+    payload = _payload(job)
+
+    # ---- 错误优先：不写库也要复现同一套错误码/文案 ----
+    if will_rename and old_entry is not None and bool(old_entry.get("locked")):
+        raise NamingError(
+            _ERR_SLOT_LOCKED,
+            f"槽位「{slot}」已锁定（当前「{old_name or '未定名'}」），先解锁再换名",
+        )
+    for other in entries:
+        if other.get("slot") == slot or not other.get("name"):
+            continue
+        if _normalize_name(str(other["name"])) == normalized:
+            raise NamingError(
+                _ERR_NAME_CONFLICT,
+                f"本项目槽位「{other.get('slot')}」已经用了「{other.get('name')}」，"
+                "同一项目不许重名",
+            )
+    chars: list[NovelCharacter] = []
+    if will_rename:
+        chars = list((await session.execute(
+            select(NovelCharacter).where(NovelCharacter.job_id == job.job_id)
+            .order_by(NovelCharacter.id)
+        )).scalars().all())
+        for other in chars:
+            if str(other.name or "") == clean_name and str(other.name or "") != old_name:
+                raise NameAssetConflict(
+                    f"角色名称冲突：本书已有「{clean_name}」，请先处理同名角色再改名"
+                )
+
+    # ---- 两段式：改名的预览（不写库、不 bump、不改角色）----
+    if will_rename and not confirm:
+        affected_chapters, affected_outline = await _rename_impact(
+            session, str(job.job_id), payload, str(old_name),
+        )
+        return {
+            "slot": slot,
+            "kind": kind,
+            "name": clean_name,
+            "old_name": old_name,
+            "renamed": True,
+            "applied": False,
+            "requires_confirm": True,
+            "names_version": int(getattr(job, "names_version", 0) or 0),
+            "locked": bool(old_entry.get("locked")) if old_entry else False,
+            "entry": old_entry,
+            "updated_characters": [],
+            "affected_chapter_idxs": sorted(affected_chapters),
+            "affected_outline_paths": affected_outline[:50],
+            "invalidations": [],
+            "stale_after_rename": bool(payload.get("stale_after_rename")),
+        }
+
+    # ---- 生效路径（首次起名 / 同名 / 已确认的改名）----
     result = await _naming_ledger.write_entry(
         session, owner_user_id=uid, owner_type=OWNER_TYPE, owner_id=str(job.job_id),
-        slot=slot, kind=kind, name=name, source="manual", locked=locked, commit=False,
+        slot=slot, kind=kind, name=clean_name, source="manual", locked=locked,
+        commit=False,
     )
     entry = result["entry"]
     new_name = entry.get("name")
-    renamed = bool(old_name) and old_name != new_name
+    renamed = will_rename
     job_changed = False
     if bool(getattr(job, "names_skipped", False)):
         job.names_skipped = False
@@ -1158,20 +1288,10 @@ async def select_name(
     affected_chapters: list[int] = []
     affected_outline: list[str] = []
     updated_characters: list[dict] = []
-    payload = _payload(job)
     if renamed:
         job.names_version = int(getattr(job, "names_version", 0) or 0) + 1
         job_changed = True
-        # 1) NovelCharacter 改名（含冲突检查）
-        chars = list((await session.execute(
-            select(NovelCharacter).where(NovelCharacter.job_id == job.job_id)
-            .order_by(NovelCharacter.id)
-        )).scalars().all())
-        for other in chars:
-            if str(other.name or "") == str(new_name) and str(other.name or "") != old_name:
-                raise NameAssetConflict(
-                    f"角色名称冲突：本书已有「{new_name}」，请先处理同名角色再改名"
-                )
+        # 1) NovelCharacter 改名（冲突已在上面先检查过）
         for char in chars:
             if str(char.name or "") != old_name:
                 continue
@@ -1185,52 +1305,9 @@ async def select_name(
                 if isinstance(item, dict) and str(item.get("name") or "") == old_name:
                     item["name"] = str(new_name)
         # 3) 扫描下游已生成内容（只标记，不替换）
-        outline = payload.get("outline")
-        if isinstance(outline, Mapping):
-            volumes = outline.get("volumes")
-            if isinstance(volumes, list):
-                for vol in volumes:
-                    if not isinstance(vol, Mapping):
-                        continue
-                    for field in OUTLINE_VOLUME_FIELDS:
-                        if _scan_contains(None, vol.get(field), old_name):
-                            affected_outline.append(
-                                f"volume[{vol.get('idx', '?')}].{field}"
-                            )
-                            break
-            chapters = outline.get("chapters")
-            if isinstance(chapters, list):
-                for row in chapters:
-                    if not isinstance(row, Mapping):
-                        continue
-                    hit = False
-                    for field in OUTLINE_CHAPTER_FIELDS:
-                        value = row.get(field)
-                        if isinstance(value, (list, tuple)):
-                            hit = any(old_name in str(x) for x in value)
-                        else:
-                            hit = _scan_contains(None, value, old_name)
-                        if hit:
-                            affected_outline.append(
-                                f"chapter[{row.get('idx', '?')}].{field}"
-                            )
-                            break
-            if _scan_contains(None, outline.get("main_line"), old_name):
-                affected_outline.append("outline.main_line")
-        for draft in await _chapter_rows(session, str(job.job_id)):
-            if draft.status in ("final",):
-                pass  # 不改状态；只报受影响
-            title_hit = _scan_contains(None, draft.title, old_name)
-            body_hit = False
-            if not title_hit and draft.body_path:
-                try:
-                    body_hit = old_name in Path(draft.body_path).read_text(encoding="utf-8")
-                except (OSError, UnicodeDecodeError):
-                    body_hit = False
-            if title_hit or body_hit:
-                idx = int(draft.chapter_idx)
-                if idx not in affected_chapters:
-                    affected_chapters.append(idx)
+        affected_chapters, affected_outline = await _rename_impact(
+            session, str(job.job_id), payload, str(old_name),
+        )
         invalidations = payload.get("names_invalidations")
         if not isinstance(invalidations, list):
             invalidations = []
@@ -1261,6 +1338,7 @@ async def select_name(
         "name": new_name,
         "old_name": old_name,
         "renamed": renamed,
+        "applied": True,
         "names_version": int(getattr(job, "names_version", 0) or 0),
         "locked": bool(entry.get("locked")),
         "entry": entry,
