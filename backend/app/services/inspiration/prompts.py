@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import json
 
+from .cliche_names import render_cliche_block
 from .constants import NOVEL_GENRES
 
 
@@ -127,8 +128,17 @@ DISTILL_PROMPT = """你是资深网文/漫剧主编。请根据下面一个「�
    - visual_refs：写具体可执行的画面元素（场景、光源、服化道、色彩、镜头质感），不写套话；
    - platform_advice / monetization_advice 与上述推断自洽（不要一边说横屏一边按竖屏写）；
 8. inference_notes **必填**：逐行写 episodes_target、duration_target_sec、style 的推断依据（以及 novel 的章数/单章字数），必须引用画像里的具体线索（题材、爽点、受众、渠道、热度分位、上新比例、来源数），不要写"综合判断"这类空话；画幅固定 9:16 无需推断；
-9. scores 含 heat/competition/gap/feasibility 四个 0–100 分与 total（total = round(0.35*heat + 0.30*gap + 0.20*(100-competition) + 0.15*feasibility)）；
+ 9. scores 含 heat/competition/gap/feasibility 四个 0–100 分与 total（total = round(0.35*heat + 0.30*gap + 0.20*(100-competition) + 0.15*feasibility)）；
 10. protagonist_json 含 identity/desire/obstacle/golden_finger 四要素。
+11. **所有自造专名必须原创、具体、贴合本次题材**（人名 / 宗门组织 / 地名 / 功法宝物 /
+   公司产品名都算）。**禁止**使用下列「AI 惯用名」，也禁止换前缀继续套同一个模板：
+{cliche_block}
+   - 取字方法：从**职业、地域、器物、方言、行业黑话**里取字——人物名从工种/籍贯/器物/方言词
+     取字，组织名从当地旧称/行业行话取字，功法宝物名从具体器物与动作里拆字；
+     不要凑「青/玄/天/云/霄/辰/轩/凡/婉/雪」这类万能字；主角名要像一个真人名字（有姓有名、
+     不堆复姓）；名字要贴合题材年代与地域，不要用与设定时代错位的词；
+   - 同一张卡里的人名/组织名必须前后一致，同一角色不要出现两个名字；
+   - 输出前逐字自检：清单与模板里出现任何一项都必须换掉，换成贴合本格题材的自造名。
 
 {genre_pref}
 {target_block}
@@ -197,15 +207,20 @@ def render_distill_prompt(
     genre_pref: str = "",
     genre_map: str = "",
     target_block: str = "",
+    cliche_block: str = "",
 ) -> str:
     """渲染提炼 prompt。cell 为 `DemandCell.to_view()`（无标题/摘录/链接）。
 
     W327：`target_block` 是「目标需求格」段落（`cells_target.render_target_block`），
     只含形态/题材/三信号/反证条件，同样不含任何作品信息；空串 = 原画像路径。
+
+    W388：`cliche_block` 是禁词清单（`cliche_names.render_cliche_block`）。默认空串
+    时自动渲染，保证既有调用点（在线校验、测试、基线 prompt）口径一致。
     """
     return DISTILL_PROMPT.format(
         genre_map=genre_map or render_genre_map(),
         genre_pref=genre_pref,
         target_block=target_block,
+        cliche_block=cliche_block or render_cliche_block(),
         cell_json=json.dumps(cell, ensure_ascii=False),
     )

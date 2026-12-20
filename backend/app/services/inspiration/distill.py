@@ -6,6 +6,7 @@ import difflib
 import logging
 
 from ...ai.base import BaseLLMProvider
+from .cliche_names import ClicheNameError, check_cliche_names
 from .constants import AUDIENCES, NOVEL_GENRES, RECOMMENDED_TYPES
 from .profile import DemandCell, assert_no_title_leak, normalize_text
 from .prompts import DISTILL_SYSTEM, render_distill_prompt, render_genre_map
@@ -15,6 +16,8 @@ logger = logging.getLogger(__name__)
 
 DISTILL_RETRIES = 2
 DISTILL_BACKOFF = (2.0, 8.0)
+#: 重试时追加在基准 prompt 之后的纠正段标题（基准 prompt 本身不变）
+CORRECTION_HEADER = "\n\n【上一次输出未通过校验，必须修正】\n"
 
 
 def _normalize_genre(d: DistilledInspiration) -> None:
@@ -51,6 +54,8 @@ def validate_distilled(d: DistilledInspiration, *, cell: DemandCell) -> None:
 
     W248：题材/受众由需求格强制（保证同轮题材唯一），模型只负责创意内容；
     证据（source_ids）由代码从格子内信号回填，模型写什么都不会落库。
+    W388：专名（人名/宗门/功法/地名）不得命中 AI 惯用名表，命中即抛
+    `ClicheNameError`（重试会带上命中清单做针对性纠正）。
     """
     audience = (d.audience or "").strip()
     if audience not in AUDIENCES:
@@ -77,6 +82,10 @@ def validate_distilled(d: DistilledInspiration, *, cell: DemandCell) -> None:
     for sig in cell.signals:
         if norm_title and norm_title == normalize_text(sig.title):
             raise InspirationError("title 与采集信号标题完全相同，疑似复述，非原创")
+
+    # W388：AI 惯用专名的确定性闸门（不依赖模型自评）。放在 source_ids 回填之前，
+    # 保证命中时不落库、只走重试。
+    check_cliche_names(d)
 
     # 证据由代码回填：只引用格子内真实信号，上限 20 条
     valid_sids = [s.sid for s in cell.signals]
@@ -352,7 +361,25 @@ def _empty_cell_view() -> dict:
     }
 
 
+def build_correction(error: Exception) -> str:
+    """把上一次的失败原因压成给模型的纠正说明（重试时追加在基准 prompt 之后）。
+
+    只写原因与命中词，绝不带采集信号的标题/摘录——那些本来就不过提示词，
+    反喂回模型等于把输入泄漏进输出侧。
+    """
+    if isinstance(error, ClicheNameError):
+        return (
+            f"上一次输出里出现了 AI 惯用名：{'、'.join(error.terms)}"
+            f"（涉及字段：{'、'.join(error.fields)}）。"
+            "这些人名/组织名/功法名/地名必须全部替换成本次题材下的原创专名，"
+            "不得再用同类模板（如「X宗」「X门」「X阁」），也不得只改一个字凑数；"
+            "其余已经合格的内容保持不变，替换后全文保持一致。"
+        )
+    return f"上一次输出未通过硬性校验：{error}。请针对这一条修正后重新输出完整 JSON。"
+
+
 async def distill(
+
     cell: DemandCell,
     llm: BaseLLMProvider,
     *,
@@ -370,12 +397,12 @@ async def distill(
     `inference_missing`（不把占位符落库，也不因一个数字废掉整次付费运行）。
     """
     genre_map = render_genre_map()
-    prompt = render_distill_prompt(
+    base_prompt = render_distill_prompt(
         cell.to_view(), genre_map=genre_map, genre_pref=genre_pref,
         target_block=target_block,
     )
     assert_no_title_leak(
-        prompt,
+        base_prompt,
         [s.title for s in cell.signals],
         baseline_prompt=render_distill_prompt(
             _empty_cell_view(), genre_map=genre_map, genre_pref=genre_pref,
@@ -384,6 +411,8 @@ async def distill(
     )
     extra = {"model": model} if model else {}
     last: Exception | None = None
+    # W388：每次重试都从基准 prompt 重建 + 本次失败原因，不叠加前几轮的纠正段
+    prompt = base_prompt
     for attempt in range(DISTILL_RETRIES + 1):
         try:
             parsed = await llm.chat_structured(
@@ -412,6 +441,8 @@ async def distill(
                 "[inspiration] 提炼校验失败（第 %d 次重试）: %s: %s",
                 attempt + 1, type(e).__name__, e,
             )
+            # 下一次带纠正：命中词清单 / 具体失败原因，比原样重发更能提高通过率
+            prompt = base_prompt + CORRECTION_HEADER + build_correction(e)
             await asyncio.sleep(delay)
     assert last is not None
     raise InspirationError(f"提炼失败：{type(last).__name__}: {last}")
