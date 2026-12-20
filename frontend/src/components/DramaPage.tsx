@@ -8,6 +8,9 @@ import {
 } from '@/lib/drama';
 import { NOVEL_GENRES } from '@/lib/novelGenres';
 import CreateDramaDialog from '@/components/CreateDramaDialog';
+import { DramaProjectNameText } from '@/components/DramaNameText';
+import { dramaTextHasToken } from '@/lib/dramaNames';
+import { normalizeNameSlots } from '@/lib/placeholder';
 
 /* ============================================================
    AI 漫剧 · 作品库（#/drama）
@@ -87,7 +90,9 @@ function Bar({ percent }: { percent: number }) {
 
 /** 无封面字段：用首字色块占位，避免空白列表 */
 function CoverTile({ title }: { title: string }) {
-  const ch = (title || '漫').trim().slice(0, 1);
+  // W405：旧数据标题里若残留 {{...}} 占位符，首字不能显示成花括号
+  const plain = String(title || '').replace(/\{\{[^{}]*\}\}/g, '').replace(/\{\{|\}\}/g, '').trim();
+  const ch = (plain || '漫').slice(0, 1);
   return (
     <span className="shrink-0 grid place-items-center w-8 h-10 text-[13px] font-semibold text-white"
       style={{
@@ -221,8 +226,18 @@ export default function DramaPage() {
                           <div className="flex items-center gap-2.5 min-w-0">
                             <CoverTile title={p.title} />
                             <div className="min-w-0">
-                              <div className="text-white truncate max-w-[260px]">{p.title || '(未命名)'}</div>
-                              <div className="text-[11px] text-ink-500 truncate max-w-[260px]">{p.logline || '—'}</div>
+                              <div className="text-white truncate max-w-[260px]">
+                                {dramaTextHasToken(p.title)
+                                  ? <DramaProjectNameText dramaId={p.id} text={p.title || '(未命名)'} fallbackSlots={normalizeNameSlots(p.name_slots)} />
+                                  : (p.title || '(未命名)')}
+                              </div>
+                              <div className="text-[11px] text-ink-500 truncate max-w-[260px]">
+                                {p.logline
+                                  ? (dramaTextHasToken(p.logline)
+                                    ? <DramaProjectNameText dramaId={p.id} text={p.logline} fallbackSlots={normalizeNameSlots(p.name_slots)} />
+                                    : p.logline)
+                                  : '—'}
+                              </div>
                             </div>
                           </div>
                         </td>

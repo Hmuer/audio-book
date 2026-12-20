@@ -12,6 +12,9 @@ import DramaInlineContent, { DramaAssetInlineBlocks, hasInlineDirty } from '@/co
 import DramaShotCandidates from '@/components/DramaShotCandidates';
 import DramaShotQaPanel from '@/components/DramaShotQaPanel';
 import DramaAuthorizationDialog from '@/components/DramaAuthorizationDialog';
+import DramaNamesTab from '@/components/DramaNamesTab';
+import { DramaProjectNameText } from '@/components/DramaNameText';
+import { normalizeNameSlots } from '@/lib/placeholder';
 import {
   api, errToLog, getToken,
   type DramaAsset, type DramaEpisode, type DramaScene, type DramaVoiceOption, type DramaEpisodeDetail, type DramaProjectDetail,
@@ -579,6 +582,7 @@ export default function DramaWorkbenchPage({ id, vol, ep, stage, globalTab }: {
   );
 
   const outline = project?.outline_json || null;
+  const projectNameSlots = normalizeNameSlots((project as any)?.name_slots);
   const outlineRunning = useMemo(
     () => (project?.queue || []).some(x => x.stage === 'outline'),
     [project],
@@ -1127,6 +1131,7 @@ export default function DramaWorkbenchPage({ id, vol, ep, stage, globalTab }: {
     <OutlineTab
       view="outline"
       dramaId={id} push={push} onContentSaved={() => { void loadAll(); }}
+      nameSlots={projectNameSlots}
       outline={outline}
       assets={project.assets || []}
       running={outlineRunning}
@@ -1163,6 +1168,7 @@ export default function DramaWorkbenchPage({ id, vol, ep, stage, globalTab }: {
     <OutlineTab
       view="assets"
       dramaId={id} push={push} onContentSaved={() => { void loadAll(); }}
+      nameSlots={projectNameSlots}
       outline={outline}
       assets={project.assets || []}
       running={outlineRunning}
@@ -1238,10 +1244,15 @@ export default function DramaWorkbenchPage({ id, vol, ep, stage, globalTab }: {
             {episodeDisplayTitle(epDetail?.title || currentEp.title, currentEp.idx)}
           </div>
         )}
-        {epDetail?.synopsis && <div className="text-[12.5px] text-ink-600 leading-6 whitespace-pre-wrap">{epDetail.synopsis}</div>}
+        {epDetail?.synopsis && (
+          <div className="text-[12.5px] text-ink-600 leading-6 whitespace-pre-wrap">
+            <DramaProjectNameText dramaId={id} text={epDetail.synopsis} fallbackSlots={projectNameSlots} />
+          </div>
+        )}
         {epDetail?.prev_summary && (
           <div className="text-[11.5px] text-ink-500 leading-6">
-            <span className="text-ink-600">前情摘要：</span>{epDetail.prev_summary}
+            <span className="text-ink-600">前情摘要：</span>
+            <DramaProjectNameText dramaId={id} text={epDetail.prev_summary} fallbackSlots={projectNameSlots} />
           </div>
         )}
         {epFailure && <EpisodeFailureNotice view={epFailure} />}
@@ -1825,7 +1836,9 @@ export default function DramaWorkbenchPage({ id, vol, ep, stage, globalTab }: {
       <div className="animate-fade-in">
         <button className="btn-ghost !py-1 !px-2.5 text-[12px]" onClick={() => goto('#/drama')}>← 返回作品库</button>
         <div className="mt-3 flex items-center gap-2.5 flex-wrap min-w-0">
-          <h1 className="headline-lg text-[20px] sm:text-[22px] break-words">{project.title || '(未命名)'}</h1>
+          <h1 className="headline-lg text-[20px] sm:text-[22px] break-words" data-project-title>
+            <DramaProjectNameText dramaId={id} text={project.title || '(未命名)'} fallbackSlots={projectNameSlots} />
+          </h1>
           <Chip {...projectStatusMeta(project.status)} />
           <span className="chip-soft chip !py-0.5">{project.genre_major || '—'}{project.genre_minor ? ` · ${project.genre_minor}` : ''}</span>
           <span className="chip-soft chip !py-0.5">{project.aspect_ratio} · {project.duration_target_sec}s/集</span>
@@ -2029,6 +2042,7 @@ export default function DramaWorkbenchPage({ id, vol, ep, stage, globalTab }: {
               : gtab === 'volumes' ? <DramaVolumesPanel dramaId={id} push={push} onContentSaved={() => { void loadAll(); }} />
                 : gtab === 'overview' ? <DramaSeasonOverview episodes={project.episodes || []} />
                   : gtab === 'settings' ? tabSettings
+                    : gtab === 'names' ? <DramaNamesTab dramaId={id} push={push} />
                       : tabAssets
           ) : (
             <div className="grid grid-cols-1 lg:grid-cols-[240px_minmax(0,1fr)] gap-4 items-start" data-episode-split>
@@ -2083,7 +2097,11 @@ export default function DramaWorkbenchPage({ id, vol, ep, stage, globalTab }: {
         <div className="space-y-4 min-w-0">
           <div className="glass-panel p-4 sm:p-5 space-y-1.5">
             <div className="text-[12.5px] font-semibold text-white mb-1.5">项目信息</div>
-            <Kv label="一句话卖点" value={project.logline || '—'} />
+            <Kv label="一句话卖点" value={
+              project.logline
+                ? <DramaProjectNameText dramaId={id} text={project.logline} fallbackSlots={projectNameSlots} />
+                : '—'
+            } />
             <Kv label="受众" value={project.audience === 'female' ? '女频' : project.audience === 'male' ? '男频' : '—'} />
             <Kv label="题材" value={`${project.genre_major || '—'}${project.genre_minor ? ` · ${project.genre_minor}` : ''}`} />
             <Kv label="视觉风格" value={project.style || '—'} />
@@ -3103,7 +3121,7 @@ async function fetchAudioAsBlobUrl(url: string): Promise<string> {
 }
 
 /* ============================ 小构件 ============================ */
-function Kv({ label, value }: { label: string; value: string }) {
+function Kv({ label, value }: { label: string; value: ReactNode }) {
   return (
     <div className="flex gap-2 text-[11.5px] leading-6">
       <span className="text-ink-500 shrink-0 w-[72px]">{label}</span>

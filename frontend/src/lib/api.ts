@@ -3,6 +3,7 @@
 import type { DemandMapResp } from './demandMap';
 import type { NamingGenerateReq, NamingGenerateResp, NamingKindsResp } from './naming';
 import type { NamingLedgerPutResp, NamingLedgerResp } from './placeholder';
+import type { DramaNameCandidatesResp, DramaNamesResp } from './dramaNames';
 
 const BASE = '';
 const TOKEN_KEY = 'novel_tts_token';
@@ -1533,6 +1534,31 @@ export const api = {
   },
   // 兼容旧调用（灵感一键创建后跳转的占位页已下线，保留别名避免其他模块引用失效）
   dramaGet: (id: string) => _fetch<any>(`/api/drama/projects/${encodeURIComponent(id)}`),
+
+  // ---------- 漫剧起名（W399 后端 / W405 前端） ----------
+  dramaNames: (dramaId: string, candidates = 3) =>
+    _fetch<DramaNamesResp>(
+      `/api/drama/projects/${encodeURIComponent(dramaId)}/names?candidates=${encodeURIComponent(String(candidates))}`,
+    ),
+  dramaNameCandidates: (dramaId: string, slot: string, batch = 0, count = 5) =>
+    _fetch<DramaNameCandidatesResp>(
+      `/api/drama/projects/${encodeURIComponent(dramaId)}/names/candidates?slot=${encodeURIComponent(slot)}&batch=${encodeURIComponent(String(batch))}&count=${encodeURIComponent(String(count))}`,
+    ),
+  dramaNameSelect: (dramaId: string, slot: string, name: string, locked?: boolean) =>
+    _fetch<Record<string, any>>(
+      `/api/drama/projects/${encodeURIComponent(dramaId)}/names/${encodeURIComponent(slot)}/select`,
+      { method: 'POST', body: JSON.stringify(locked == null ? { name } : { name, locked }) },
+    ),
+  dramaNameLock: (dramaId: string, slot: string, locked: boolean) =>
+    _fetch<Record<string, any>>(
+      `/api/drama/projects/${encodeURIComponent(dramaId)}/names/${encodeURIComponent(slot)}/lock`,
+      { method: 'POST', body: JSON.stringify({ locked }) },
+    ),
+  dramaNameSkip: (dramaId: string, skipped: boolean) =>
+    _fetch<Record<string, any>>(
+      `/api/drama/projects/${encodeURIComponent(dramaId)}/names/skip`,
+      { method: 'POST', body: JSON.stringify({ skipped }) },
+    ),
 };
 
 // ---------- 公共书库（从书库导入） ----------
@@ -2367,6 +2393,10 @@ export interface DramaProject {
   created_at: string | null;
   updated_at: string | null;
   episodes_done?: number;
+  /** W399/W405：项目起名槽位快照（旧项目为 null/缺省） */
+  name_slots?: unknown;
+  names_version?: number;
+  names_skipped?: boolean;
 }
 
 /** 分卷进度（GET /api/drama/projects/{id}/volumes） */

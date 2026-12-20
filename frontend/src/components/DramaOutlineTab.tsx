@@ -4,6 +4,7 @@ import { singleGenAction } from '@/lib/drama';
 import DramaInlineContent, { DramaAssetInlineBlocks } from '@/components/DramaInlineContent';
 import { useState, type ReactNode } from 'react';
 import type { DramaAsset } from '@/lib/api';
+import type { NameSlotSpec } from '@/lib/placeholder';
 import {
   assetKindLabel, isFieldLocked, roleTypeLabel, sourceLabel, toneChipStyle,
 } from '@/lib/drama';
@@ -151,7 +152,7 @@ function AssetProfileCard({ asset, push, onContentSaved }: {
 }
 
 /** 大纲设定主面板 */
-export default function OutlineTab({ outline, assets, running, enabled, busy, onGenerate, onSaveAsset, dramaId, push, onContentSaved, view = 'all' }: {
+export default function OutlineTab({ outline, assets, running, enabled, busy, onGenerate, onSaveAsset, dramaId, push, onContentSaved, view = 'all', nameSlots }: {
   outline: Record<string, any> | null;
   assets: DramaAsset[];
   running: boolean;
@@ -164,6 +165,8 @@ export default function OutlineTab({ outline, assets, running, enabled, busy, on
   view?: 'all' | 'outline' | 'assets';
   /** 全局大纲原位编辑用（内容编辑接口）；缺省则不渲染原位块 */
   dramaId?: string;
+  /** W405：项目起名槽位快照（names 读取失败时回退占位标签用） */
+  nameSlots?: NameSlotSpec[] | null;
   push?: (kind: 'success' | 'error' | 'info', title: string, detail?: string) => void;
   onContentSaved?: (resp: any) => void;
 }) {
@@ -243,7 +246,7 @@ export default function OutlineTab({ outline, assets, running, enabled, busy, on
           <div className="mb-3 pb-3" style={{ borderBottom: '1px solid rgb(var(--ink-300))' }}>
             <DramaInlineContent
               targetType="project_outline" targetId={dramaId} label="全局大纲"
-              push={push} onSaved={onContentSaved} />
+              push={push} onSaved={onContentSaved} fallbackNameSlots={nameSlots} />
           </div>
         )}
         <div className="space-y-2">

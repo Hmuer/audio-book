@@ -12,6 +12,10 @@ import {
   type InvalidationView, type InlineState,
 } from '@/lib/drama';
 import DramaContentVersionHistory from '@/components/DramaContentVersionHistory';
+import DramaNameText from '@/components/DramaNameText';
+import { useDramaNames } from '@/lib/useDramaNames';
+import { dramaTextHasToken } from '@/lib/dramaNames';
+import type { NameSlotSpec } from '@/lib/placeholder';
 
 /* ============================================================
    内容原位块：正文默认就是可编辑 textarea，保存/冲突/失效都在块内完成。
@@ -44,13 +48,22 @@ interface Props {
   className?: string;
   /** 已加载的资产（用于场景 / 人物引用下拉与显示名） */
   assets?: Record<string, any>[];
+  /** W405：项目起名槽位快照（names 读取失败时回退占位标签用） */
+  fallbackNameSlots?: NameSlotSpec[] | null;
 }
 
 export default function DramaInlineContent({
   targetType, targetId, label, extraPatch, onSaved, push, collapseLines = 12, className = '', assets,
+  fallbackNameSlots,
 }: Props) {
   const def: ContentTypeDef | null = useMemo(() => contentTypeDef(targetType), [targetType]);
   const registryKey = `${targetType}:${targetId}`;
+  // W405：项目源字段（title/logline/theme/hook/protagonist 等）里的 {{KINDn}} 按已选名渲染；
+  // 同一项目只请求一次（useDramaNames 共享缓存），读取失败回退占位标签，不显示原始花括号。
+  const namesState = useDramaNames(
+    targetType === 'project_outline' ? String(targetId) : null,
+    { candidates: 0 },
+  );
 
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState('');
@@ -81,6 +94,7 @@ export default function DramaInlineContent({
   const [showHistory, setShowHistory] = useState(false);
   const [historyKey, setHistoryKey] = useState(0);
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
+  const [rawEdit, setRawEdit] = useState<Record<string, boolean>>({});
   const savingRef = useRef(false);
 
   const load = useCallback(async () => {
@@ -245,6 +259,12 @@ export default function DramaInlineContent({
   const badgeStyle = toneChipStyle(badgeTone as any);
   const bar = conflictBar(conflict);
   const panel = invalidationPanel(invalidation);
+  // W405：本块是否有含占位符的项目源字段（有 token 的字段默认按已选名渲染，不直接展示原始 {{...}}）
+  const projectNamePreview = targetType === 'project_outline' && !!def && def.fields.some(f =>
+    f.kind === 'lines'
+      ? (lineRows[f.key] || []).some(r => dramaTextHasToken(r))
+      : dramaTextHasToken(values[f.key] ?? ''),
+  );
 
   return (
     <div className={`space-y-2 ${className}`}>
@@ -288,6 +308,22 @@ export default function DramaInlineContent({
         </div>
       )}
 
+      {!loading && !loadError && projectNamePreview && (
+        <div className="flex items-center gap-2 flex-wrap text-[10.5px] text-ink-500" data-name-preview-note>
+          <span>
+            {namesState.loading && !namesState.data
+              ? '正在读取已选名…'
+              : namesState.error && !namesState.data
+                ? '已选名读取失败，暂按占位标签显示'
+                : '含占位符的字段默认按已选名渲染展示；原文保留占位符模板，可点「编辑原文」修改'}
+          </span>
+          {namesState.error && !namesState.data && (
+            <button type="button" className="btn-ghost !py-0.5 !px-2 text-[10.5px]"
+              onClick={() => { void namesState.refresh(); }}>重试读取已选名</button>
+          )}
+        </div>
+      )}
+
       {/* 字段：正文默认就是 textarea */}
       {!loading && !loadError && def.fields.filter(f => f.kind !== 'objectList' && f.kind !== 'lines').map(f => {
         const val = values[f.key] ?? '';
@@ -295,7 +331,10 @@ export default function DramaInlineContent({
         const isExpanded = !!expanded[f.key];
         // 自适应：按内容行数，min 1–2 行、max 约 10 行，超出滚动
         const rows = autoRows(val, f.kind === 'longtext' ? 2 : 1, 10);
-        const collapsed = long && !isExpanded;
+        const hasToken = targetType === 'project_outline' && dramaTextHasToken(val);
+        const editingRaw = hasToken && !!rawEdit[f.key];
+        const showRendered = hasToken && !editingRaw;
+        const collapsed = long && !isExpanded && !editingRaw;
         return (
           <div key={f.key} className="space-y-1">
             <div className="flex items-center gap-1.5 text-[11px] text-ink-500">
@@ -307,7 +346,15 @@ export default function DramaInlineContent({
                 <span className="text-[10.5px]" style={{ color: 'rgb(var(--status-warn-fg))' }}>已改动</span>
               )}
             </div>
-            {collapsed ? (
+            {showRendered ? (
+              <div className="space-y-1" data-name-rendered={f.key}>
+                <div className="input-base text-[12.5px] w-full whitespace-pre-wrap text-ink-600">
+                  <DramaNameText text={val} names={namesState.data} fallbackSlots={fallbackNameSlots} />
+                </div>
+                <button type="button" className="btn-ghost !py-0.5 !px-2 text-[10.5px]"
+                  onClick={() => setRawEdit(e => ({ ...e, [f.key]: true }))}>编辑原文</button>
+              </div>
+            ) : collapsed ? (
               <div className="space-y-1">
                 <div className="input text-[12.5px] w-full whitespace-pre-wrap text-ink-600"
                   style={{ maxHeight: `${collapseLines * 18}px`, overflow: 'hidden' }}>
@@ -339,6 +386,10 @@ export default function DramaInlineContent({
               <button type="button" className="btn-ghost !py-0.5 !px-2 text-[10.5px]"
                 onClick={() => setExpanded(e => ({ ...e, [f.key]: false }))}>收起</button>
             )}
+            {editingRaw && (
+              <button type="button" className="btn-ghost !py-0.5 !px-2 text-[10.5px]"
+                onClick={() => setRawEdit(e => ({ ...e, [f.key]: false }))}>返回渲染展示</button>
+            )}
           </div>
         );
       })}
@@ -348,6 +399,9 @@ export default function DramaInlineContent({
         const rows = lineRows[f.key] || [];
         const changed = dirtyLines.includes(f.key);
         const dup = normalizeLines(rows).duplicates;
+        const hasToken = targetType === 'project_outline' && rows.some(r => dramaTextHasToken(r));
+        const editingRaw = hasToken && !!rawEdit[f.key];
+        const showRendered = hasToken && !editingRaw;
         return (
           <div key={f.key} className="space-y-1.5">
             <div className="flex items-center gap-1.5 text-[11px] text-ink-500">
@@ -357,7 +411,17 @@ export default function DramaInlineContent({
               <span className="flex-1" />
               {changed && <span className="text-[10.5px]" style={{ color: 'rgb(var(--status-warn-fg))' }}>已改动</span>}
             </div>
-            {rows.map((row, i) => (
+            {showRendered ? (
+              <div className="space-y-1" data-name-rendered-lines={f.key}>
+                {rows.map((row, i) => (
+                  <div key={i} className="input-base text-[12px] w-full whitespace-pre-wrap text-ink-600">
+                    <DramaNameText text={row} names={namesState.data} fallbackSlots={fallbackNameSlots} />
+                  </div>
+                ))}
+                <button type="button" className="btn-ghost !py-0.5 !px-2 text-[10.5px]"
+                  onClick={() => setRawEdit(e => ({ ...e, [f.key]: true }))}>编辑原文</button>
+              </div>
+            ) : rows.map((row, i) => (
               <div key={i} className="flex items-start gap-1.5">
                 <textarea className="input text-[12px] flex-1" rows={autoRows(row, 1, 6)}
                   style={{ maxHeight: 6 * 18, overflowY: 'auto' }}
@@ -371,17 +435,23 @@ export default function DramaInlineContent({
                   }))}>删除</button>
               </div>
             ))}
-            <div className="flex items-center gap-2">
+            {!showRendered && (
+              <div className="flex items-center gap-2">
+                <button type="button" className="btn-ghost !py-0.5 !px-2 text-[10.5px]"
+                  onClick={() => setLineRows(prev => ({ ...prev, [f.key]: [...(prev[f.key] || []), ''] }))}>
+                  新增一条
+                </button>
+                {dup > 0 && (
+                  <span className="text-[10.5px]" style={{ color: 'rgb(var(--status-warn-fg))' }}>
+                    有 {dup} 条重复，保存时会自动去重
+                  </span>
+                )}
+              </div>
+            )}
+            {editingRaw && (
               <button type="button" className="btn-ghost !py-0.5 !px-2 text-[10.5px]"
-                onClick={() => setLineRows(prev => ({ ...prev, [f.key]: [...(prev[f.key] || []), ''] }))}>
-                新增一条
-              </button>
-              {dup > 0 && (
-                <span className="text-[10.5px]" style={{ color: 'rgb(var(--status-warn-fg))' }}>
-                  有 {dup} 条重复，保存时会自动去重
-                </span>
-              )}
-            </div>
+                onClick={() => setRawEdit(e => ({ ...e, [f.key]: false }))}>返回渲染展示</button>
+            )}
           </div>
         );
       })}

@@ -456,6 +456,7 @@ export const GLOBAL_TABS = [
   { key: 'overview', label: '全季总览' },
   { key: 'settings', label: '设定' },
   { key: 'assets', label: '资产' },
+  { key: 'names', label: '起名' },
 ] as const;
 export type GlobalTabKey = typeof GLOBAL_TABS[number]['key'];
 
