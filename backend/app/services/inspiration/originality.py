@@ -823,23 +823,56 @@ def _key_terms(fields: list[tuple[str, int]], cap: int = _QUERY_KEYWORD_CAP) -> 
     return " ".join(parts)
 
 
+#: `{{KINDn}}` 及其它任何双花括号体（含半角/大小写/编号不合法的语法错误形态）。
+#: 与 `naming.placeholders.ANY_BRACE_RE` 同形，这里不 import 那个模块是为了让
+#: 查询构造保持零依赖（纯函数、可单测）。
+_QUERY_PLACEHOLDER_RE = re.compile(r"\{\{[^{}\n]{0,40}\}\}")
+
+
+def _strip_placeholders(text: Any) -> str:
+    """W430：检索词词源里剔除未解析占位符（整个 `{{...}}` 连内部文本一起删）。
+
+    为什么必须删「整段」而不是只删花括号：`{{ORG2}}` 去掉括号后还剩 `ORG2`，
+    仍会被 `_query_terms` 当成一个 8 字的「关键词」送进搜索（生产 id=39 的第一条
+    查询就是 `{{ORG2}} 无品抄档小吏 小说`）。占位符是待起名的空位，没有任何
+    检索价值；纯占位符的要素删完即为空串，调用方（`_key_terms` / `_q`）会自然跳过。
+    """
+    raw = str(text or "")
+    if not raw:
+        return ""
+    if "{{" not in raw and "}}" not in raw:  # 绝大多数要素不含占位符，快路径
+        return raw
+    # 整段删成空串（不是替换成空格）：占位符在中文里通常紧贴文字，改空格会在
+    # 「小吏 的旧档」这类位置凭空插入分隔。
+    cleaned = _QUERY_PLACEHOLDER_RE.sub("", raw)
+    # 半截花括号（`{{P1}`、`P1}}`）上一步匹配不到，兜底只删括号字符，别把括号
+    # 送进搜索（残留的 `P1` 属于语法错误数据，L0 校验本就会拦，这里不做二次解析）。
+    cleaned = cleaned.replace("{", "").replace("}", "")
+    return _WS_RE.sub(" ", cleaned).strip()
+
+
 def build_queries(elements: OriginalityElements, item: Any) -> list[dict[str, str]]:
     """6 条固定层关键词查询（三层各 2 条）。
 
     W289 重写：旧版是 `f"{genre} 小说 {ident[:24]} {conflict[:24]}"` 这类 40–60 字
     长句，实测模型不触发 web_search。新版用 `_key_terms` 切成 2–4 个真实词块，
     另加一条「原标题 + 小说」：同名照搬是最典型的洗稿形态，标题检索精度最高。
+
+    W430：新灵感文本里实名一律是 `{{KINDn}}` 占位符，起名阶段才会渲染；构造
+    检索词前先把占位符整段剔除（只影响检索词，原创判定口径/入库/提示词不变）。
     """
-    title = str(_item_get(item, "title", "") or "").strip()
-    ident = elements.protagonist_identity.strip()
-    conflict = elements.core_conflict.strip()
-    rule = elements.world_rule.strip()
-    prop = elements.key_prop.strip() or rule
-    unique = elements.unique_combination.strip() or prop
-    core = elements.title_core.strip()
-    genre = str(_item_get(item, "genre_major", "") or "").strip()
-    era = elements.era.strip()
-    proper = ", ".join(elements.proper_nouns or [])
+    title = _strip_placeholders(_item_get(item, "title", "")).strip()
+    ident = _strip_placeholders(elements.protagonist_identity).strip()
+    conflict = _strip_placeholders(elements.core_conflict).strip()
+    rule = _strip_placeholders(elements.world_rule).strip()
+    # 去占位符后再做 `or rule` / `or prop` 的兜底，否则只剩 `{{ITEM1}}` 的字段
+    # 会被当成「有值」，把唯一/道具层占满占位符残渣。
+    prop = _strip_placeholders(elements.key_prop).strip() or rule
+    unique = _strip_placeholders(elements.unique_combination).strip() or prop
+    core = _strip_placeholders(elements.title_core).strip()
+    genre = _strip_placeholders(_item_get(item, "genre_major", "")).strip()
+    era = _strip_placeholders(elements.era).strip()
+    proper = _strip_placeholders(", ".join(elements.proper_nouns or [])).strip()
 
     def _q(fields: list[tuple[str, int]], suffix: str, head: str = "") -> str:
         kw = _key_terms(fields)
