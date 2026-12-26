@@ -490,6 +490,8 @@ class Settings(BaseSettings):
     INSPIRATION_DAILY_TIME: str = "05:00"  # 每日运行时间 HH:MM（非法回退 05:00 并告警）
     INSPIRATION_TIMEZONE: str = "Asia/Shanghai"  # 调度时区（非法回退 Asia/Shanghai 并告警）
     INSPIRATION_ITEMS_PER_RUN: int = 3  # 每次生成条数（同轮每题材/每引擎最多 1 条）
+    # W441：落库前的母题语义闸门（一次轻量判定，fast 档）。关掉后只剩确定性指纹。
+    INSPIRATION_MOTIF_LLM_GATE: bool = True
     INSPIRATION_TARGET_SIGNALS: int = 60  # 单轮目标信号数；单源配额 = ceil(目标/启用源数)
     INSPIRATION_DEDUPE_DAYS: int = 30  # 主题去重窗口（天）
     INSPIRATION_SIGNAL_WINDOW_HOURS: int = 72  # 信号时间窗口（小时）

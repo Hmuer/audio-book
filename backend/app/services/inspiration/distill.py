@@ -29,6 +29,8 @@ DISTILL_RETRIES = 2
 DISTILL_BACKOFF = (2.0, 8.0)
 #: 重试时追加在基准 prompt 之后的纠正段标题（基准 prompt 本身不变）
 CORRECTION_HEADER = "\n\n【上一次输出未通过校验，必须修正】\n"
+#: W441：母题撞车后「重写一次」追加在基准 prompt 之后的纠正段标题
+REWRITE_HEADER = "\n\n【上一版与近 7 天已用过的母题撞车，必须整体换掉】\n"
 
 
 def _normalize_genre(d: DistilledInspiration) -> None:
@@ -440,12 +442,17 @@ async def distill(
     model: str | None = None,
     genre_pref: str = "",
     target_block: str = "",
+    avoid_block: str = "",
+    avoid_hint: str = "",
 ) -> DistilledInspiration:
     """LLM 提炼（硬校验失败重试 2 次，指数退避 2s/8s）。
 
     W248：输入是需求格画像（无标题/简介/链接）；渲染后先做标题零泄漏扫描。
     W327：`target_block` 是「目标需求格」段落（形态/题材/三信号/反证条件），
     基线 prompt 同样带上它，避免静态段落被当成泄漏。
+    W441：`avoid_block` 是「近 7 天已用过的母题」清单（两条生成路径都注入）；
+    `avoid_hint` 是母题撞车后的**重写指引**（由 pipeline 生成，只写维度名与标题，
+    不含正文），追加在基准 prompt 之后，且同样计入泄漏基线。
     W79 追加一道「尺度是否按内容推断」的自检：命中占位符/整组旧默认/越界/缺少
     inference_notes 时，**前几次**照常重试；最后一次仍不合格就放行但标记
     `inference_missing`（不把占位符落库，也不因一个数字废掉整次付费运行）。
@@ -453,15 +460,21 @@ async def distill(
     genre_map = render_genre_map()
     base_prompt = render_distill_prompt(
         cell.to_view(), genre_map=genre_map, genre_pref=genre_pref,
-        target_block=target_block,
+        target_block=target_block, avoid_block=avoid_block,
     )
+    baseline = render_distill_prompt(
+        _empty_cell_view(), genre_map=genre_map, genre_pref=genre_pref,
+        target_block=target_block, avoid_block=avoid_block,
+    )
+    rewrite = ""
+    if avoid_hint.strip():
+        rewrite = REWRITE_HEADER + avoid_hint.strip()
+        base_prompt += rewrite
+        baseline += rewrite
     assert_no_title_leak(
         base_prompt,
         [s.title for s in cell.signals],
-        baseline_prompt=render_distill_prompt(
-            _empty_cell_view(), genre_map=genre_map, genre_pref=genre_pref,
-            target_block=target_block,
-        ),
+        baseline_prompt=baseline,
     )
     extra = {"model": model} if model else {}
     last: Exception | None = None

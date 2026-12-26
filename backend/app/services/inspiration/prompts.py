@@ -169,7 +169,15 @@ DISTILL_PROMPT = """你是资深网文/漫剧主编。请根据下面一个「�
     - name_slots 里的每个 slot 必须至少被正文引用一次；正文引用的每个槽位也必须在
       name_slots 中声明。无具名实体时 name_slots 输出空数组 []；
     - role 允许值：{slot_roles}。
+13. **反重复（W441）**：下方「近 7 天已用过的母题」清单是最近已经产出的灵感
+    （标题 + 卖点 + 主角职业 + 能力来源 + 反派结构 + 收尾套路）。新卡必须在
+    「主角职业 / 能力来源 / 反派结构 / 核心冲突 / 结局走向」这 5 项里**至少 4 项
+    与清单每一条都不同**——同一套路换个说法（同一种"偏门感知"、同一类压迫方、
+    同一个收尾仪式）也算相同；标题、卖点、人物设定措辞都不得照抄清单，也不得只换
+    同义词或形容词。清单里已经有过的题材倾向，本轮优先换题材/换受众/换形态。
 
+## 近 7 天已用过的母题（已用过，禁止重复）
+{avoid_block}
 {genre_pref}
 {target_block}
 
@@ -240,6 +248,7 @@ def render_distill_prompt(
     target_block: str = "",
     cliche_block: str = "",
     slot_roles: str = "",
+    avoid_block: str = "",
 ) -> str:
     """渲染提炼 prompt。cell 为 `DemandCell.to_view()`（无标题/摘录/链接）。
 
@@ -248,6 +257,11 @@ def render_distill_prompt(
 
     W388：`cliche_block` 是禁词清单（`cliche_names.render_cliche_block`）。默认空串
     时自动渲染，保证既有调用点（在线校验、测试、基线 prompt）口径一致。
+
+    W441：`avoid_block` 是「近 7 天已用过的母题」清单
+    （`diversity.render_used_block`，只含我们自己已产出条目的字段，不含采集信号）。
+    空串（默认/基线 prompt）→ 渲染「（近 7 天暂无已用母题）」，保证反重复要求
+    始终出现在 prompt 里，同时不改变无历史时的既有行为。
     """
     return DISTILL_PROMPT.format(
         genre_map=genre_map or render_genre_map(),
@@ -255,5 +269,41 @@ def render_distill_prompt(
         target_block=target_block,
         cliche_block=cliche_block or render_cliche_block(),
         slot_roles=slot_roles or render_slot_roles(),
+        avoid_block=(avoid_block or "").strip() or "（近 7 天暂无已用母题。）",
         cell_json=json.dumps(cell, ensure_ascii=False),
+    )
+
+
+# ---------------------------------------------------------------------------
+# W441：语义去重闸门（一次轻量判定；与 DISTILL 主调用分开的最小 prompt）
+# ---------------------------------------------------------------------------
+
+MOTIF_JUDGE_SYSTEM = (
+    "你是选题去重的审核员：只判断两条选题卡是不是同一个母题（inner 套路），"
+    "不看文笔、不看题材名。输出必须是严格 JSON。"
+)
+
+MOTIF_JUDGE_PROMPT = """判断「新卡」与「近 7 天已用过」清单里是否存在**同一个母题**。
+
+判定口径只看 5 项实质所指：主角职业、能力来源、反派结构、核心冲突、结局走向。
+与清单里**任意一条**在这 5 项中有 ≥2 项实质相同（措辞不同、换了词但所指同一套路也算相同），
+就判 same_motif=true，给出 matched（清单序号，从 1 开始）与 dims（同类的维度中文名）。
+题材相同、受众相同本身**不算**同母题；只有同一套路才算。
+
+【新卡】
+{card_block}
+
+【近 7 天已用过】
+{recent_block}
+
+严格只输出 JSON：
+{{"same_motif": false, "matched": 0, "dims": [], "reason": "一句话理由"}}
+"""
+
+
+def render_motif_judge_prompt(*, card_block: str, recent_block: str) -> str:
+    """渲染语义去重闸门 prompt（输入只含条目自身的结构化摘要，无采集信号）。"""
+    return MOTIF_JUDGE_PROMPT.format(
+        card_block=card_block or "（无）",
+        recent_block=recent_block or "（无）",
     )

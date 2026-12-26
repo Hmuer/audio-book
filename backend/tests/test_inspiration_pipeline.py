@@ -292,6 +292,67 @@ async def test_regenerate_supersedes_old_item(_isolate_data_dir, db_session, mon
         assert new.regenerated_from_id == old_id
 
 
+@pytest.mark.asyncio
+async def test_regenerate_exempts_genre_quota_and_cell_cooling(
+    _isolate_data_dir, db_session, monkeypatch,
+):
+    """W442：重新生成豁免 7 天题材配额与目标格冷却，自动日更路径不变。"""
+    await _seed_sources(db_session)
+    _use_mock_llm(_isolate_data_dir, monkeypatch)
+    monkeypatch.setattr(
+        pipeline.collect_mod, "collect_sources", await _fake_collect(_signals()),
+    )
+
+    await _seed_run(db_session, "run_1")
+    old_id = await pipeline.run_pipeline("run_1", None)
+    async with get_session_factory()() as s:
+        old = await s.get(InspirationItem, old_id)
+        old_genre = old.genre_major or ""
+        old_cell = old.demand_cell_id or ""
+
+    # 近 7 天该题材已经 3 条（≥ 配额 2）：正常路径会把这类卡全部拒收
+    recent = [
+        {
+            "id": 900 + i, "title": f"都市旧条目{i}", "logline": "", "theme": "",
+            "protagonist_json": {}, "genre_major": "都市", "genre_minor": "都市异能",
+            "audience": "male", "demand_cell_id": "manju|L2 主题|都市",
+            "hook": "", "rhythm": "", "novel_payload_json": "",
+        }
+        for i in range(3)
+    ]
+
+    async def _recent():
+        return recent, {"都市": 3}, {}
+
+    monkeypatch.setattr(pipeline, "_recent_context", _recent)
+    monkeypatch.setattr(pipeline, "_topic_dedupe_keys", _no_keys)
+
+    captured: dict = {}
+    orig_select = pipeline.cells_target.select_target_cells
+
+    async def _spy(**kw):
+        captured.update(kw)
+        return await orig_select(**kw)
+
+    monkeypatch.setattr(pipeline.cells_target, "select_target_cells", _spy)
+
+    await _seed_run(
+        db_session, "run_2", regenerate_from=old_id, regenerate_reason="人工重做",
+    )
+    new_id = await pipeline.run_pipeline("run_2", None)
+
+    assert captured.get("exempt_cooling") is True, "选格侧豁免冷却"
+    assert captured.get("preferred_cell_id") == (old_cell or None), "沿用原条目目标格"
+
+    async with get_session_factory()() as s:
+        new = await s.get(InspirationItem, new_id)
+        run = await s.get(InspirationRun, "run_2")
+        plan = json.loads(run.query_plan_json or "{}")
+        assert new.regenerated_from_id == old_id
+        assert new.genre_major == old_genre, "同题材重抽：题材沿用原条目"
+        assert plan.get("regen_exempt") is True, "运行详情写明豁免"
+
+
 async def _no_keys():
     return set()
 

@@ -390,11 +390,12 @@ _CANDIDATE_2 = {
 
 
 def _selection(candidates):
-    async def _select(*, days=7, limit=3, session=None, builder=None):
+    async def _select(*, days=7, limit=3, session=None, builder=None, **kw):
         return {
             "generated_at": "2026-12-18T05:00:00", "days": days, "limit": limit,
             "window": {"days": days}, "ready": True, "days_available": 2,
             "candidates": list(candidates), "excluded": [], "forms_summary": [],
+            "cooled": [], "relax_level": 0, "relax_levels": [0],
             "fallback_reason": None if candidates else "三信号没有同时成立的格子",
         }
     return _select

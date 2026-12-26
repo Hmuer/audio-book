@@ -151,6 +151,17 @@ class DistilledInspiration(BaseModel):
     source_ids: list = Field(default_factory=list)
 
 
+class MotifVerdict(BaseModel):
+    """W441：语义去重闸门的判定结果（一次轻量 LLM 调用，字段刻意最小）。"""
+
+    same_motif: bool = False
+    #: 与近 7 天第几条实为同一母题（清单里的序号；0 = 未指明）
+    matched: int = Field(default=0, ge=0, le=99)
+    #: 被判同类的维度（中文维度名，可为空）
+    dims: list[str] = Field(default_factory=list)
+    reason: str = ""
+
+
 class ScoredSignal:
     """打分后的信号（含四维分 + 综合分 + 理由）。"""
 

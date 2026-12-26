@@ -16,6 +16,7 @@ import json
 import logging
 import time
 import uuid
+from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
@@ -39,6 +40,7 @@ from . import backoff as backoff_mod
 from . import cells_target
 from . import collect as collect_mod
 from . import dedupe as dedupe_mod
+from . import diversity
 from . import distill as distill_mod
 from . import matrix as matrix_mod
 from . import profile as profile_mod
@@ -53,7 +55,7 @@ logger = logging.getLogger(__name__)
 MAX_LOG_LINES = 200
 STALE_MINUTES = 30
 #: Prompt 版本：prompts.py 模板变更时递增，写入灵感详情「生成信息」
-PROMPT_VERSION = "inspire-v2"
+PROMPT_VERSION = "inspire-v3"
 CIRCUIT_RESET_KEY = "inspiration_circuit_reset_at"
 
 # 「同一时刻全局只允许一个运行」的模块级锁：调度器与手动触发共用。
@@ -519,6 +521,10 @@ async def _recent_context() -> tuple[list[dict[str, Any]], dict[str, int], dict[
                 InspirationItem.id, InspirationItem.title, InspirationItem.logline,
                 InspirationItem.theme, InspirationItem.protagonist_json,
                 InspirationItem.genre_major, InspirationItem.genre_minor,
+                # W441：母题指纹与清冷/配额要看受众、目标格与收尾线索
+                InspirationItem.audience, InspirationItem.demand_cell_id,
+                InspirationItem.hook, InspirationItem.rhythm,
+                InspirationItem.novel_payload_json,
             ).where(InspirationItem.created_at >= cutoff)
             .order_by(InspirationItem.created_at.asc(), InspirationItem.id.asc())
         )).all()
@@ -526,6 +532,8 @@ async def _recent_context() -> tuple[list[dict[str, Any]], dict[str, int], dict[
             {
                 "id": r[0], "title": r[1], "logline": r[2], "theme": r[3],
                 "protagonist_json": r[4], "genre_major": r[5], "genre_minor": r[6],
+                "audience": r[7], "demand_cell_id": r[8], "hook": r[9],
+                "rhythm": r[10], "novel_payload_json": r[11],
             }
             for r in rows
         ]
@@ -613,7 +621,302 @@ def _distill_to_row(distilled: Any) -> dict[str, Any]:
         "protagonist_json": distilled.protagonist_json,
         "genre_major": distilled.genre_major,
         "genre_minor": distilled.genre_minor,
+        # W441：母题指纹要用到钩子/节奏/小说主题正文（收尾走向在正文末段）
+        "hook": distilled.hook,
+        "rhythm": distilled.rhythm,
+        "novel_payload": distilled.novel_payload,
+        "audience": distilled.audience,
     }
+
+
+# ---------------------------------------------------------------------------
+# W441：反重复闸门（既有三通道 + 同轮多样性 + 母题指纹/语义闸门）
+# ---------------------------------------------------------------------------
+
+@dataclass(slots=True)
+class _CardVerdict:
+    """一条候选卡过闸结果。kind ∈ ok / duplicate / motif / genre / audience。"""
+
+    kind: str
+    note: str = ""
+    pointer: tuple[str, int] | None = None
+
+
+def _card_genre(distilled: Any, cell: Any) -> str:
+    """本条落库后的 genre_major（与 `_build_item` 口径一致，避免两处口径漂移）。"""
+    cell_genre = str(getattr(cell, "genre_major", "") or "")
+    return (cell_genre or str(getattr(distilled, "genre_major", "") or "")).strip()
+
+
+def _duplicate_pointer(match: Any) -> tuple[str, int] | None:
+    """跨天命中的指针：本轮可见条目用 local 下标，库内条目用 db id。"""
+    if not isinstance(match, dict):
+        return None
+    if "_local_index" in match:
+        return ("local", int(match["_local_index"]))
+    return ("db", int(match.get("id") or 0))
+
+
+def _rewrite_hint(verdict: _CardVerdict) -> str:
+    return (
+        f"上一版与近 7 天已用过的灵感撞同一母题：{verdict.note}。"
+        "请**整体换掉**撞车的维度：主角职业 / 能力来源 / 反派结构 / 核心冲突 / 结局走向"
+        "这 5 项里至少换掉 2 项，且换完必须与上方清单每一条都不同；"
+        "不要只改人名、题材词或形容词，故事骨架（谁在查什么、被谁压、怎么收场）必须换掉。"
+        "仍然满足目标格/画像的题材与受众要求，其余已合格的内容保持不变。"
+    )
+
+
+async def _check_card(
+    distilled: Any,
+    cell: Any,
+    *,
+    llm: BaseLLMProvider | None,
+    gate_llm: bool,
+    model: str | None,
+    recent_items: list[dict[str, Any]],
+    accepted: list[dict[str, Any]],
+    existing_keys: set[str],
+    profile: diversity.RecentProfile,
+    used_genres: set[str],
+    used_audiences: set[str],
+    items_per_run: int,
+    exempt_genre_quota: bool = False,
+) -> _CardVerdict:
+    """W441 落库前闸门：三通道 → 同轮题材/受众 → 母题指纹 → 语义闸门。
+
+    W442：`exempt_genre_quota=True`（只给「重新生成」用）跳过「近 7 天同题材 ≥2 条」这一条：
+    用户主动重抽就是要同类变体；三通道、母题指纹、语义闸门照旧生效，避免重抽出一模一样。
+    """
+    row = _distill_to_row(distilled)
+    genre = _card_genre(distilled, cell)
+
+    # 1) 既有三通道（跨天文本/主题去重）——行为不变
+    match = find_cross_day_duplicate(row, list(recent_items) + list(accepted))
+    dkey = dedupe_mod.topic_dedupe_key(row["genre_major"], row["theme"])
+    if match is not None:
+        return _CardVerdict(
+            "duplicate", "跨天重复（标题/主题近似）", _duplicate_pointer(match),
+        )
+    if dkey in existing_keys:
+        return _CardVerdict("duplicate", "与近 30 天主题去重键相同", None)
+
+    # 2) 同轮题材唯一 + 全路径 7 天题材配额（W441 第 1、4 条）
+    if items_per_run > 1 and genre and genre in used_genres:
+        return _CardVerdict("genre", f"同轮已有题材「{genre}」，本轮不重复")
+    cooled = profile.genre_reason(genre)
+    if cooled and not exempt_genre_quota:
+        return _CardVerdict("genre", cooled)
+    if cooled:
+        logger.info(
+            "[inspiration] 重新生成：豁免近 7 天题材配额（%s）：%s",
+            cooled, getattr(distilled, "title", ""),
+        )
+
+    # 3) 母题指纹（确定性、零成本）
+    hits = diversity.find_motif_collisions(row, list(profile.items) + list(accepted))
+    if hits:
+        return _CardVerdict("motif", diversity.describe_collision(hits))
+
+    # 4) 语义闸门（一次轻量判定；失败即放行）
+    if gate_llm and llm is not None:
+        recent_for_judge = (list(recent_items) + list(accepted))[-diversity.LLM_JUDGE_MAX_RECENT:]
+        same, note = await diversity.llm_same_motif(row, recent_for_judge, llm, model=model)
+        if same:
+            return _CardVerdict("motif", f"语义判定同一母题：{note or '未给出维度'}")
+
+    # 5) 一轮内受众优先唯一（硬卡会让候选池只剩 1 条，故由调用方决定兜底）
+    audience = str(getattr(distilled, "audience", "") or "").strip()
+    if items_per_run > 1 and audience and audience in used_audiences:
+        return _CardVerdict("audience", f"同轮已有受众「{audience}」，先降为备选")
+    return _CardVerdict("ok")
+
+
+async def _process_candidate(
+    cell: Any,
+    *,
+    llm: BaseLLMProvider,
+    genre_pref: str,
+    target_block: str,
+    avoid_block: str,
+    gate_llm: bool,
+    model: str | None,
+    recent_items: list[dict[str, Any]],
+    accepted: list[dict[str, Any]],
+    existing_keys: set[str],
+    profile: diversity.RecentProfile,
+    used_genres: set[str],
+    used_audiences: set[str],
+    items_per_run: int,
+    exempt_genre_quota: bool = False,
+) -> dict[str, Any]:
+    """单个候选格：提炼 → 过闸；母题撞车**重写一次**，仍撞则拒收（不落库）。"""
+    distilled = await distill_mod.distill(
+        cell, llm, genre_pref=genre_pref, target_block=target_block,
+        avoid_block=avoid_block, **_llm_kwargs(),
+    )
+    verdict = _CardVerdict("ok")
+    for round_no in (1, 2):
+        verdict = await _check_card(
+            distilled, cell, llm=llm, gate_llm=gate_llm, model=model,
+            recent_items=recent_items, accepted=accepted, existing_keys=existing_keys,
+            profile=profile, used_genres=used_genres,
+            used_audiences=used_audiences, items_per_run=items_per_run,
+            exempt_genre_quota=exempt_genre_quota,
+        )
+        if verdict.kind == "ok":
+            return {"action": "accept", "distilled": distilled, "verdict": verdict}
+        if verdict.kind == "duplicate":
+            return {
+                "action": "duplicate", "distilled": distilled, "verdict": verdict,
+                "pointer": verdict.pointer,
+            }
+        if verdict.kind == "audience":
+            return {"action": "defer", "distilled": distilled, "verdict": verdict}
+        # genre：题材/配额问题重写也改不掉（目标格与题材是硬约束）→ 直接拒收
+        if verdict.kind == "genre" or round_no == 2:
+            return {"action": "reject", "distilled": distilled, "verdict": verdict}
+        logger.info(
+            "[inspiration] 母题撞车，重写一次：%s ← %s", verdict.note,
+            getattr(distilled, "title", ""),
+        )
+        distilled = await distill_mod.distill(
+            cell, llm, genre_pref=genre_pref, target_block=target_block,
+            avoid_block=avoid_block, avoid_hint=_rewrite_hint(verdict),
+            **_llm_kwargs(),
+        )
+    return {"action": "reject", "distilled": distilled, "verdict": verdict}
+
+
+async def _generate_cards(
+    cells: list[Any],
+    *,
+    llm: BaseLLMProvider,
+    genre_pref: str = "",
+    target_block_for: Any = None,
+    avoid_block: str,
+    gate_llm: bool,
+    model: str | None,
+    recent_items: list[dict[str, Any]],
+    profile: diversity.RecentProfile,
+    existing_keys: set[str],
+    items_per_run: int,
+    max_attempts: int = 6,
+    on_log: Any = None,
+    exempt_genre_quota: bool = False,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], Exception | None]:
+    """两条路径共用的逐格提炼循环，返回 (accepted, entries, rejected, last_error)。"""
+    accepted: list[dict[str, Any]] = []
+    entries: list[dict[str, Any]] = []
+    rejected: list[dict[str, Any]] = []
+    deferred: list[tuple[Any, Any]] = []
+    used_genres: set[str] = set()
+    used_audiences: set[str] = set()
+    last_error: Exception | None = None
+
+    async def _log(line: str) -> None:
+        if on_log is not None:
+            await on_log(line)
+
+    for cell in cells[:max_attempts]:
+        block = (
+            target_block_for(cell) if callable(target_block_for)
+            else (target_block_for or "")
+        )
+        try:
+            decision = await _process_candidate(
+                cell, llm=llm, genre_pref=genre_pref, target_block=block,
+                avoid_block=avoid_block, gate_llm=gate_llm, model=model,
+                recent_items=recent_items, accepted=accepted,
+                existing_keys=existing_keys, profile=profile,
+                used_genres=used_genres, used_audiences=used_audiences,
+                items_per_run=items_per_run,
+                exempt_genre_quota=exempt_genre_quota,
+            )
+        except InspirationError as e:
+            last_error = e
+            logger.warning("[inspiration] 目标格 %s 提炼失败：%s",
+                           getattr(cell, "cell_id", ""), e)
+            continue
+
+        action = decision["action"]
+        distilled = decision["distilled"]
+        if action == "accept":
+            row = _distill_to_row(distilled)
+            row["_local_index"] = len(accepted)
+            accepted.append(row)
+            entries.append({
+                "distilled": distilled, "cell": cell, "status": "new",
+                "duplicate_of": None,
+            })
+            genre = _card_genre(distilled, cell)
+            if genre:
+                used_genres.add(genre)
+            audience = str(getattr(distilled, "audience", "") or "").strip()
+            if audience:
+                used_audiences.add(audience)
+            existing_keys.add(dedupe_mod.topic_dedupe_key(
+                distilled.genre_major, distilled.theme,
+            ))
+            if len(accepted) >= items_per_run:
+                break
+            continue
+
+        if action == "duplicate":
+            entries.append({
+                "distilled": distilled, "cell": cell, "status": "new",
+                "duplicate_of": decision.get("pointer"),
+            })
+            logger.info("[inspiration] 跨天重复，落 duplicate_of（指向 %s）：%s",
+                        decision.get("pointer"), getattr(distilled, "title", ""))
+            if on_log is not None:
+                await _log(
+                    f"[distill] 跨天重复，落 duplicate_of：{getattr(distilled, 'title', '')}"
+                )
+            continue
+
+        if action == "defer":
+            genre = _card_genre(distilled, cell)
+            if genre:
+                used_genres.add(genre)  # 预留题材，避免兜底时同轮撞题材
+            deferred.append((cell, distilled))
+            logger.info("[inspiration] 受众多样性：先降备选（%s）：%s",
+                        decision["verdict"].note, getattr(distilled, "title", ""))
+            continue
+
+        # reject：母题同质/题材配额，**不落库**（与三通道 duplicate_of 的口径不同）
+        reason = decision["verdict"].note or "重复"
+        rejected.append({
+            "title": getattr(distilled, "title", ""),
+            "cell_id": getattr(cell, "cell_id", ""),
+            "reason": reason,
+        })
+        entries.append({
+            "distilled": distilled, "cell": cell, "status": "new",
+            "duplicate_of": None, "rejected": True,
+        })
+        logger.info("[inspiration] 拒收（%s）：%s", reason, getattr(distilled, "title", ""))
+        if on_log is not None:
+            await _log(f"[distill] 拒收：{getattr(distilled, 'title', '')}（{reason}）")
+
+    # 受众多样性无解：候选池里没有不同受众 → 用备选补齐（日志留痕，不静默）
+    for cell, distilled in deferred:
+        if len(accepted) >= items_per_run:
+            break
+        row = _distill_to_row(distilled)
+        row["_local_index"] = len(accepted)
+        accepted.append(row)
+        entries.append({
+            "distilled": distilled, "cell": cell, "status": "new", "duplicate_of": None,
+        })
+        existing_keys.add(dedupe_mod.topic_dedupe_key(
+            distilled.genre_major, distilled.theme,
+        ))
+        await _log(
+            f"[distill] 受众无法多样化，按题材优先补齐：{getattr(distilled, 'title', '')}"
+        )
+
+    return accepted, entries, rejected, last_error
 
 
 async def run_pipeline(
@@ -627,6 +930,7 @@ async def run_pipeline(
     `force=True` 绕过来源退避（手动触发），默认 False 遵循退避。
     """
     factory = get_session_factory()
+    regen_old: dict[str, Any] | None = None
     async with factory() as s:
         run = await s.get(InspirationRun, run_id)
         if run is None:
@@ -640,11 +944,23 @@ async def run_pipeline(
                 raise InspirationError(
                     "重新生成 adopted 条目必须显式 force=True 并填写原因"
                 )
+            if old is not None:
+                # W442：重新生成要沿用原条目的题材与目标格（豁免冷却后仍同题材重抽）
+                regen_old = {
+                    "id": old.id,
+                    "title": old.title or "",
+                    "genre_major": old.genre_major or "",
+                    "demand_cell_id": old.demand_cell_id or "",
+                    # 被重抽的那条自己占着主题去重键；它要被替换，不该挡住自己的替代品
+                    "dedupe_key": old.dedupe_key or "",
+                }
 
     llm: BaseLLMProvider = get_llm()
     progress = progress if progress is not None else _Progress(run_id)
+    # W442：重新生成 = 用户主动重抽同题材变体 → 豁免 7 天题材配额与目标格冷却
+    regen_exempt = regenerate_from_item_id is not None
     items_per_run = (
-        1 if regenerate_from_item_id is not None
+        1 if regen_exempt
         else max(1, min(3, int(settings.INSPIRATION_ITEMS_PER_RUN or 1)))
     )
     target_signals = max(1, int(settings.INSPIRATION_TARGET_SIGNALS or 60))
@@ -728,30 +1044,79 @@ async def run_pipeline(
         # 不设来源/条数门槛：单来源、少量信号都能继续；0 条才无法提炼
         raise InspirationError("本次没有采集到任何信号，请检查来源是否可用")
     existing_keys = await _topic_dedupe_keys()
+    if regen_old and regen_old.get("dedupe_key"):
+        # W442：重抽同一条时，旧条目自己的 30 天主题键不能挡住替代品
+        existing_keys.discard(regen_old["dedupe_key"])
+
+    # W441：近 7 天画像——题材/目标格冷却、反重复清单、母题闸门口径都从这里读
+    recent_profile = diversity.build_recent_profile(recent_items)
+    avoid_block = diversity.render_used_block(recent_profile)
+    gate_llm = bool(getattr(settings, "INSPIRATION_MOTIF_LLM_GATE", True))
+    gate_model = (settings.INSPIRATION_LLM_MODEL or "").strip() or None
+
+    async def _distill_log(line: str) -> None:
+        await progress.set("distill", log=line)
 
     # 2.5 选格（W327）：先看需求地图哪个格是空槽，再顺着空槽造选题。
     # 有候选 → 生成侧只接收格子信号（不调 tagging/score，完全不读榜单条目内容）；
     # 无候选 → 退回现有画像路径，并在 run 记录标 target_source="fallback"。
+    # W441：选格前传近 7 天条目 → 同一题材达配额 / 同一格已用过的格子直接冷却；
+    # 候选不足时逐级放宽「选格条件」（跨形态、放宽新货少/红海），冷却始终有效。
+    preferred_cell_id = str((regen_old or {}).get("demand_cell_id") or "") or None
     target_plan = await cells_target.select_target_cells(
         days=cells_target.TARGET_DAYS,
         limit=max(cells_target.DEFAULT_LIMIT, items_per_run * 2 + 2),
+        recent_items=recent_items,
+        exempt_cooling=regen_exempt,
+        preferred_cell_id=preferred_cell_id,
+        preferred_genre=str((regen_old or {}).get("genre_major") or "") or None,
     )
-    targets = [
-        cells_target.TargetCell.from_candidate(c) for c in target_plan["candidates"]
-    ]
+    targets: list[cells_target.TargetCell] = []
+    cooled_targets: list[str] = []
+    exempted_targets: list[str] = []
+    for cand in target_plan["candidates"]:
+        cell = cells_target.TargetCell.from_candidate(cand)
+        cool = (
+            recent_profile.genre_reason(cell.genre_major or cell.genre_name)
+            or recent_profile.cell_reason(cell.cell_id)
+        )
+        if cool:
+            if not regen_exempt:
+                cooled_targets.append(f"{cell.cell_id}：{cool}")
+                continue
+            # W442：重新生成豁免冷却，但仍记进 run 记录供核对
+            exempted_targets.append(f"{cell.cell_id}：{cool}")
+        targets.append(cell)
     plan_meta["target_source"] = "cells" if targets else "fallback"
     plan_meta["target_cells"] = [
         cells_target.TargetCell.from_candidate(c).to_json()
         for c in target_plan["candidates"]
     ]
+    plan_meta["relax_level"] = target_plan.get("relax_level")
+    plan_meta["cooled_cells"] = [t.split("：", 1)[0] for t in cooled_targets]
+    if regen_exempt:
+        plan_meta["regen_exempt"] = True
+        plan_meta["regen_preferred_cell"] = preferred_cell_id or ""
+        plan_meta["regen_exempt_cells"] = [
+            t.split("：", 1)[0] for t in exempted_targets
+        ]
     await progress.set(
         "tagging", progress=45, query_plan_json=json.dumps(plan_meta, ensure_ascii=False),
         log=(
             "[target] 选格命中 " + "、".join(t.cell_id for t in targets)
-            + f"（共 {len(targets)} 个空槽，target_source=cells）"
+            + f"（共 {len(targets)} 个空槽，放宽级别 {target_plan.get('relax_level')}，"
+            "target_source=cells）"
+            + (f"；冷却 {len(cooled_targets)} 个：{cooled_targets[0]}" if cooled_targets else "")
+            + (
+                f"；重新生成：豁免 {len(exempted_targets)} 个冷却格"
+                f"（沿用{'原目标格 ' + preferred_cell_id if preferred_cell_id else '同题材'}）"
+                if regen_exempt else ""
+            )
             if targets else
             f"[target] 选格无候选（{target_plan.get('fallback_reason')}），"
-            "退回榜单画像路径（target_source=fallback）"
+            + (f"冷却候选 {len(cooled_targets)} 个：" + "；".join(cooled_targets) + "；"
+               if cooled_targets else "")
+            + "退回榜单画像路径（target_source=fallback）"
         ),
     )
     if targets:
@@ -759,15 +1124,25 @@ async def run_pipeline(
             "score", progress=75,
             log="[score] 跳过：格子驱动路径不使用榜单画像打分（目标格来自需求地图）",
         )
-        accepted, entries, last_error = await _distill_targets(
-            targets, llm, items_per_run=items_per_run, genre_pref=genre_pref,
-            recent_items=recent_items, existing_keys=existing_keys,
+        accepted, entries, rejected, last_error = await _generate_cards(
+            list(targets), llm=llm, genre_pref=genre_pref,
+            target_block_for=cells_target.render_target_block,
+            avoid_block=avoid_block, gate_llm=gate_llm, model=gate_model,
+            recent_items=recent_items, profile=recent_profile,
+            existing_keys=existing_keys, items_per_run=items_per_run,
+            on_log=_distill_log, exempt_genre_quota=regen_exempt,
         )
         if not accepted:
+            detail = ""
+            if rejected:
+                detail = "；母题同质拒收：" + "、".join(
+                    f"{r['title'] or r['cell_id']}（{r['reason']}）" for r in rejected[:3]
+                )
             raise InspirationError(
-                f"本轮 {len(entries)} 个目标格全部提炼失败或与近 "
-                f"{dedupe_mod.CROSS_DAY_DAYS} 天重复"
+                f"本轮 {len(entries)} 个目标格全部提炼失败、与近 "
+                f"{dedupe_mod.CROSS_DAY_DAYS} 天重复或同一母题"
                 + (f"：{last_error}" if last_error else "")
+                + detail
             )
         return await _finish(
             run_id, owner_user_id, run_date, entries, accepted,
@@ -813,6 +1188,9 @@ async def run_pipeline(
     # 6. distill（75–90）
     await progress.set("distill", progress=75, log="[distill] 选题 + 提炼")
     exclude_genres = {g for g, n in genre_counts.items() if n >= 2 and g}
+    if regen_exempt:
+        # W442：重新生成 = 用户主动重抽同题材变体 → 不把原题材降备选
+        exclude_genres = set()
     candidates = score_mod.select_cells(
         scored, count=max(8, items_per_run * 3), exclude_genres=exclude_genres,
     )
@@ -821,65 +1199,46 @@ async def run_pipeline(
             f"所有需求格对应题材近 {dedupe_mod.CROSS_DAY_DAYS} 天已有 ≥2 条，"
             "本轮全部降为备选；请调整来源或稍后重试"
         )
+    if regen_exempt and regen_old is not None and regen_old.get("genre_major"):
+        # 原条目的题材放前面：同题材重抽不跑偏到别的题材
+        regen_genre = regen_old["genre_major"]
+        candidates.sort(key=lambda c: 0 if (
+            (getattr(c.cell, "genre_major", "") or getattr(c.cell, "genre_name", ""))
+            == regen_genre
+        ) else 1)
+        plan_meta["regen_exempt"] = True
+        plan_meta["regen_preferred_genre"] = regen_genre
     if exclude_genres:
         await progress.set(
             "distill", log=(
                 f"[distill] 近 7 天 ≥2 条的题材降备选：{'、'.join(sorted(exclude_genres))}"
             ),
         )
+    elif regen_exempt:
+        await progress.set(
+            "distill", query_plan_json=json.dumps(plan_meta, ensure_ascii=False),
+            log="[distill] 重新生成：豁免近 7 天题材配额（沿用原条目题材）",
+        )
 
-    recent_rows = list(recent_items)
-    accepted: list[dict[str, Any]] = []
-    entries: list[dict[str, Any]] = []
-    last_error: Exception | None = None
-    for candidate in candidates[:6]:
-        cell = candidate.cell
-        try:
-            distilled = await distill_mod.distill(
-                cell, llm, genre_pref=genre_pref, **_llm_kwargs(),
-            )
-        except InspirationError as e:
-            last_error = e
-            logger.warning("[inspiration] 需求格 %s 提炼失败：%s", cell.cell_id, e)
-            continue
-
-        row = _distill_to_row(distilled)
-        row["_local_index"] = len(accepted)
-        match = find_cross_day_duplicate(row, recent_rows + accepted)
-        dkey = dedupe_mod.topic_dedupe_key(distilled.genre_major, distilled.theme)
-        if match is not None or dkey in existing_keys:
-            pointer: tuple[str, int] | None = None
-            if match is not None:
-                if "_local_index" in match:
-                    pointer = ("local", int(match["_local_index"]))
-                else:
-                    pointer = ("db", int(match["id"]))
-            entries.append({
-                # W250 D：重复合并只用 duplicate_of_id，不再把 status 改成 superseded
-                # （superseded 只表示「被重新生成覆盖」）。
-                "distilled": distilled, "cell": cell, "status": "new",
-                "duplicate_of": pointer,
-            })
-            logger.info(
-                "[inspiration] 跨天重复，落 duplicate_of（指向 %s）：%s",
-                pointer, distilled.title,
-            )
-            continue
-
-        accepted.append(row)
-        entries.append({
-            "distilled": distilled, "cell": cell, "status": "new",
-            "duplicate_of": None,
-        })
-        existing_keys.add(dkey)
-        if len(accepted) >= items_per_run:
-            break
-
+    # W441：画像路径与格子路径共用同一套闸门（反重复清单 + 母题指纹 + 同轮多样性）
+    accepted, entries, rejected, last_error = await _generate_cards(
+        [c.cell for c in candidates[:6]], llm=llm, genre_pref=genre_pref,
+        target_block_for="", avoid_block=avoid_block, gate_llm=gate_llm,
+        model=gate_model, recent_items=recent_items, profile=recent_profile,
+        existing_keys=existing_keys, items_per_run=items_per_run,
+        on_log=_distill_log, exempt_genre_quota=regen_exempt,
+    )
     if not accepted:
+        detail = ""
+        if rejected:
+            detail = "；母题同质拒收：" + "、".join(
+                f"{r['title'] or r['cell_id']}（{r['reason']}）" for r in rejected[:3]
+            )
         raise InspirationError(
             f"本轮提炼的 {len(entries)} 条全部与近 "
-            f"{dedupe_mod.CROSS_DAY_DAYS} 天重复"
+            f"{dedupe_mod.CROSS_DAY_DAYS} 天重复或同一母题"
             + (f"：{last_error}" if last_error else "")
+            + detail
         )
 
     return await _finish(
@@ -888,60 +1247,6 @@ async def run_pipeline(
         regenerate_from_item_id=regenerate_from_item_id,
         progress=progress, run_id_label="signals",
     )
-
-
-async def _distill_targets(
-    targets: list[cells_target.TargetCell],
-    llm: BaseLLMProvider,
-    *,
-    items_per_run: int,
-    genre_pref: str,
-    recent_items: list[dict[str, Any]],
-    existing_keys: set[str],
-    max_attempts: int = 6,
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]], Exception | None]:
-    """格子驱动路径：逐目标空槽提炼（跨天去重口径与画像路径一致）。"""
-    accepted: list[dict[str, Any]] = []
-    entries: list[dict[str, Any]] = []
-    last_error: Exception | None = None
-    for target in targets[:max_attempts]:
-        try:
-            distilled = await distill_mod.distill(
-                target, llm, genre_pref=genre_pref,
-                target_block=cells_target.render_target_block(target),
-                **_llm_kwargs(),
-            )
-        except InspirationError as e:
-            last_error = e
-            logger.warning("[inspiration] 目标格 %s 提炼失败：%s", target.cell_id, e)
-            continue
-
-        row = _distill_to_row(distilled)
-        row["_local_index"] = len(accepted)
-        match = find_cross_day_duplicate(row, recent_items + accepted)
-        dkey = dedupe_mod.topic_dedupe_key(distilled.genre_major, distilled.theme)
-        if match is not None or dkey in existing_keys:
-            pointer: tuple[str, int] | None = None
-            if match is not None:
-                if "_local_index" in match:
-                    pointer = ("local", int(match["_local_index"]))
-                else:
-                    pointer = ("db", int(match["id"]))
-            entries.append({
-                "distilled": distilled, "cell": target, "status": "new",
-                "duplicate_of": pointer,
-            })
-            continue
-
-        accepted.append(row)
-        entries.append({
-            "distilled": distilled, "cell": target, "status": "new",
-            "duplicate_of": None,
-        })
-        existing_keys.add(dkey)
-        if len(accepted) >= items_per_run:
-            break
-    return accepted, entries, last_error
 
 
 async def _finish(
@@ -955,11 +1260,13 @@ async def _finish(
     run_id_label: str,
 ) -> int:
     """两条生成路径共用收尾：distill 收尾日志 → 单事务入库 → 完成 → 原创检查。"""
+    motif_rejected = len([e for e in entries if e.get("rejected")])
     await progress.set(
         "distill", progress=90,
         log=(
             f"[distill] 可见 {len(accepted)} 条（候选 {cells_count} 格，"
-            f"重复 {len(entries) - len(accepted)} 条，路径 {run_id_label}）"
+            f"重复 {len(entries) - len(accepted) - motif_rejected} 条，"
+            f"题材/母题拒收 {motif_rejected} 条，路径 {run_id_label}）"
         ),
     )
 
@@ -1093,7 +1400,9 @@ async def _persist_items(
     factory = get_session_factory()
     async with factory() as s:
         visible_ids: list[int] = []
-        for entry in [e for e in entries if not e.get("duplicate_of")]:
+        for entry in [
+            e for e in entries if not e.get("duplicate_of") and not e.get("rejected")
+        ]:
             d = entry["distilled"]
             cell = entry["cell"]
             sc = scored_map.get(getattr(cell, "cell_id", ""))
@@ -1116,7 +1425,9 @@ async def _persist_items(
                     excerpt=(sig.excerpt or "")[:300], credibility=sig.credibility,
                     sort_order=idx,
                 ))
-        for entry in [e for e in entries if e.get("duplicate_of")]:
+        for entry in [
+            e for e in entries if e.get("duplicate_of") and not e.get("rejected")
+        ]:
             d = entry["distilled"]
             cell = entry["cell"]
             pointer = entry.get("duplicate_of")

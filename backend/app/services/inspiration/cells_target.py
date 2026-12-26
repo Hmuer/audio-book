@@ -39,6 +39,8 @@ from ..demand_map import (
     UNCLASSIFIED_LABEL,
     build_demand_map,
 )
+from . import diversity
+from .diversity import MAX_SAME_GENRE_PER_WINDOW
 from .constants import NOVEL_GENRES
 
 logger = logging.getLogger(__name__)
@@ -54,6 +56,14 @@ MIN_SAMPLES_IN_MEDIAN = 3
 MIN_CELLS_FOR_MEDIAN = 3
 #: 形态顺序（与 demand_map.FORMS 一致）：漫剧 → 短剧 → 小说
 FORM_ORDER = ("manju", "short_drama", "novel")
+
+#: W441：候选不足时的放宽级别（0 严格实现三信号；数字越大越松，仍然先过冷却）
+RELAX_LEVELS: tuple[int, ...] = (0, 1, 2)
+RELAX_LABELS: dict[int, str] = {
+    0: "严格：三信号同时成立",
+    1: "放宽 1 级：新货不算少，但有人在看且不是红海",
+    2: "放宽 2 级：只要有人在看（数据可算），不再要求新货少/不是红海",
+}
 
 #: `demand_cell_id` 是 String(32)，稳定 id 截断到这里
 CELL_ID_MAX = 32
@@ -159,7 +169,7 @@ def evaluate_cell(
     # 0. 未归类：没对齐题材 taxonomy，围绕它造选题没有方向性
     if l1 == UNCLASSIFIED_LABEL or l2 == UNCLASSIFIED_LABEL:
         return {
-            "ok": False, "signals": signals, "checks": checks,
+            "ok": False, "signals": signals, "checks": checks, "gate": "unclassified",
             "reason": "未归类格子不入选（题材未对齐题库，无法判断该造什么）",
         }
 
@@ -172,7 +182,7 @@ def evaluate_cell(
     ]
     if missing:
         return {
-            "ok": False, "signals": signals, "checks": checks,
+            "ok": False, "signals": signals, "checks": checks, "gate": "missing",
             "reason": "样本不足：" + "、".join(missing) + " 不可算（数据天数不够或榜单样本为空）",
         }
 
@@ -181,7 +191,7 @@ def evaluate_cell(
     median_turn = medians.get("turnover_top_n")
     if median_new is None or median_turn is None:
         return {
-            "ok": False, "signals": signals, "checks": checks,
+            "ok": False, "signals": signals, "checks": checks, "gate": "median",
             "reason": (
                 f"同形态可比格子只有 {medians.get('participants') or 0} 个"
                 f"（需 ≥{MIN_CELLS_FOR_MEDIAN} 且样本 ≥{MIN_SAMPLES_IN_MEDIAN}），"
@@ -199,7 +209,7 @@ def evaluate_cell(
     checks["watching"] = watching
     if not watching:
         return {
-            "ok": False, "signals": signals, "checks": checks,
+            "ok": False, "signals": signals, "checks": checks, "gate": "watching",
             "reason": (
                 f"样本不足：在榜仅 {_fmt(samples)} 条（<{MIN_SAMPLES_FOR_OBSERVATION}）"
                 "且热度中位数缺失，判断不了「有人在看」"
@@ -211,7 +221,7 @@ def evaluate_cell(
     checks["new_supply_low"] = new_low
     if not new_low:
         return {
-            "ok": False, "signals": signals, "checks": checks,
+            "ok": False, "signals": signals, "checks": checks, "gate": "new_supply_low",
             "reason": (
                 f"新货不少：新面孔 {_fmt(new_faces)} 不低于同形态中位数 {_fmt(median_new)}"
             ),
@@ -222,7 +232,7 @@ def evaluate_cell(
     checks["not_red_ocean"] = not_red
     if not not_red:
         return {
-            "ok": False, "signals": signals, "checks": checks,
+            "ok": False, "signals": signals, "checks": checks, "gate": "not_red_ocean",
             "reason": (
                 f"红海：top20 换手率 {_fmt(turnover)} 高于同形态中位数 {_fmt(median_turn)}"
             ),
@@ -246,7 +256,7 @@ def evaluate_cell(
         f"{watch_txt}；新面孔 {_fmt(new_faces)} < 同形态中位 {_fmt(median_new)}（新货少）；"
         f"{red_txt}"
     )
-    return {"ok": True, "signals": signals, "checks": checks, "reason": reason}
+    return {"ok": True, "signals": signals, "checks": checks, "gate": "ok", "reason": reason}
 
 
 def refutation_lines(signals: dict[str, Any], medians: dict[str, Any]) -> list[str]:
@@ -272,18 +282,77 @@ def refutation_lines(signals: dict[str, Any], medians: dict[str, Any]) -> list[s
     ]
 
 
+def _tier_ok(verdict: dict[str, Any], relax: int) -> bool:
+    """该格在放宽级别 `relax` 下是否可选。
+
+    硬门槛（未归类 / 缺数据 / 同形态中位数不可得 / 没人在看）**永不放宽**：
+    这些情况要么方向不明，要么数据不可算，放宽等于凭空造需求。
+    """
+    if relax <= 0:
+        return bool(verdict.get("ok"))
+    gate = str(verdict.get("gate") or "")
+    if gate in ("unclassified", "missing", "median", "watching"):
+        return False
+    if relax >= 2:
+        return gate in ("new_supply_low", "not_red_ocean", "ok")
+    return gate in ("new_supply_low", "ok")
+
+
+def cooling_reasons(
+    cell_id: str, genre_key: str, *,
+    excluded_cells: Iterable[str] | None = None,
+    genre_counts: dict[str, int] | None = None,
+    max_same_genre: int = MAX_SAME_GENRE_PER_WINDOW,
+) -> list[str]:
+    """W441 冷却口径：同一题材窗口内已 ≥N 条 / 同一目标格窗口内已用过 → 不许再选。"""
+    reasons: list[str] = []
+    used = {str(c) for c in (excluded_cells or ()) if str(c)}
+    if cell_id and cell_id in used:
+        reasons.append(f"目标格「{cell_id}」近 7 天已用过（冷却中）")
+    count = int((genre_counts or {}).get(genre_key or "", 0) or 0)
+    if genre_key and count >= max_same_genre:
+        reasons.append(
+            f"题材「{genre_key}」近 7 天已有 {count} 条"
+            f"（上限 {max_same_genre} 条）→ 冷却"
+        )
+    return reasons
+
+
 def select_from_map(
     data: dict[str, Any], *, limit: int = DEFAULT_LIMIT,
+    relax_levels: Iterable[int] = (0,),
+    excluded_cells: Iterable[str] | None = None,
+    genre_counts: dict[str, int] | None = None,
+    max_same_genre: int = MAX_SAME_GENRE_PER_WINDOW,
+    exempt_cooling: bool = False,
+    preferred_cell_id: str | None = None,
+    preferred_genre: str | None = None,
 ) -> dict[str, Any]:
-    """纯选择：输入 `build_demand_map()` 结果，输出候选空槽（可单测，无 IO）。"""
+    """纯选择：输入 `build_demand_map()` 结果，输出候选空槽（可单测，无 IO）。
+
+    W441 新增三个可选入参（默认值 = 旧行为）：
+
+    - `relax_levels`：允许的放宽级别集合（(0,) = 只认三信号同时成立）；
+      候选不足时调用方传 `RELAX_LEVELS` 逐级放宽，但**冷却永远先过**；
+    - `excluded_cells`：近 7 天已用过的目标格 id（冷却）；
+    - `genre_counts`：近 7 天各题材条数（配额，`>= max_same_genre` 即冷却）。
+
+    W442（重新生成）：`exempt_cooling=True` 时**豁免**上述冷却（用户主动重抽同题材变体），
+    冷却原因仍记在 `cooled` 里供审计；`preferred_cell_id` 让原条目的目标格排在候选首位
+    （前提是该格仍算得出信号），`preferred_genre` 在同题材的其它格间再排一次，
+    使「同题材重抽」不跑偏到别的题材（画像路径来源的旧条目没有格子 id，只能按题材）。
+    """
     limit = max(1, min(MAX_LIMIT, int(limit or DEFAULT_LIMIT)))
+    tiers = sorted({int(r) for r in relax_levels if int(r) in RELAX_LEVELS}) or [0]
     window = data.get("window") or {}
     sufficiency = data.get("sufficiency") or {}
     forms = list(data.get("forms") or [])
 
     candidates: list[dict[str, Any]] = []
     excluded: list[dict[str, Any]] = []
+    cooled: list[dict[str, Any]] = []
     forms_summary: list[dict[str, Any]] = []
+    seen: set[str] = set()
 
     for spec in forms:
         form = str(spec.get("form") or "")
@@ -300,36 +369,67 @@ def select_from_map(
         })
         for cell in cells:
             verdict = evaluate_cell(cell, medians)
+            genre_l1 = str(cell.get("genre_l1") or "")
+            genre_l2 = str(cell.get("genre_l2") or "")
+            genre_name = genre_name_of(genre_l1, genre_l2)
+            genre_major = genre_major_of(genre_l1, genre_l2)
+            cell_id = cell_id_of(form, genre_l1, genre_l2)
             base = {
                 "form": form,
-                "genre_l1": cell.get("genre_l1") or "",
-                "genre_l2": cell.get("genre_l2") or "",
-                "genre_name": genre_name_of(
-                    str(cell.get("genre_l1") or ""), str(cell.get("genre_l2") or ""),
-                ),
+                "cell_id": cell_id,
+                "genre_l1": genre_l1,
+                "genre_l2": genre_l2,
+                "genre_name": genre_name,
+                "genre_major": genre_major,
                 "signals": verdict["signals"],
             }
-            if not verdict["ok"]:
+            cool = cooling_reasons(
+                cell_id, genre_major or genre_name,
+                excluded_cells=excluded_cells, genre_counts=genre_counts,
+                max_same_genre=max_same_genre,
+            )
+            cool_txt = "；".join(cool)
+            if cool_txt:
+                cooled.append({**base, "reason": cool_txt})
+                if not exempt_cooling:
+                    excluded.append({**base, "reason": cool_txt})
+                    continue
+            tier = next((t for t in tiers if _tier_ok(verdict, t)), None)
+            if tier is None:
                 excluded.append({**base, "reason": verdict["reason"]})
                 continue
+            if cell_id in seen:
+                continue
+            seen.add(cell_id)
+            reason = verdict["reason"]
+            if cool_txt and exempt_cooling:
+                reason = f"{reason}（重新生成：豁免近 7 天冷却，{cool_txt}）"
+            if tier > 0:
+                reason = f"{reason}（候选不足，按{RELAX_LABELS.get(tier, '放宽')}入选）"
             candidates.append({
                 **base,
-                "cell_id": cell_id_of(form, base["genre_l1"], base["genre_l2"]),
                 "form_label": spec.get("label") or "",
-                "genre_major": genre_major_of(base["genre_l1"], base["genre_l2"]),
                 "form_median": {
                     "samples": medians["samples"],
                     "new_faces": medians["new_faces"],
                     "turnover_top_n": medians["turnover_top_n"],
                     "participants": medians["participants"],
                 },
-                "reason": verdict["reason"],
+                "relax_level": tier,
+                "reason": reason,
+                "cooled_reason": cool_txt,
+                "preferred": bool(preferred_cell_id) and cell_id == preferred_cell_id,
+                "genre_preferred": bool(preferred_genre)
+                and (genre_major or genre_name) == preferred_genre,
                 "refutation": refutation_lines(verdict["signals"], medians),
                 "quality": cell.get("quality") or {},
             })
 
     form_rank = {form: i for i, form in enumerate(FORM_ORDER)}
     candidates.sort(key=lambda c: (
+        0 if c.get("preferred") else 1,
+        0 if c.get("genre_preferred") else 1,
+        int(c.get("relax_level") or 0),
         form_rank.get(c["form"], len(FORM_ORDER)),
         -(_num(c["signals"].get("samples")) or 0.0),
         float(_num(c["signals"].get("new_faces")) or 0.0),
@@ -337,10 +437,16 @@ def select_from_map(
         c["genre_l1"], c["genre_l2"],
     ))
     picked = candidates[:limit]
+    relax_used = max((int(c.get("relax_level") or 0) for c in picked), default=0)
 
     fallback_reason: str | None = None
     if not picked:
-        if not forms:
+        if cooled and not candidates:
+            fallback_reason = (
+                f"候选格全部被冷却挡住（{len(cooled)} 个）：同一题材近 7 天已 ≥"
+                f"{max_same_genre} 条，或该目标格已用过；宁少出也不靠同一格硬凑"
+            )
+        elif not forms:
             fallback_reason = "需求地图没有可用形态数据（采集窗口内没有榜单快照）"
         elif all(
             (s.get("cells") or 0) == 0 or (s.get("median_participants") or 0) < MIN_CELLS_FOR_MEDIAN
@@ -362,6 +468,9 @@ def select_from_map(
         "limit": limit,
         "candidates": picked,
         "excluded": excluded,
+        "cooled": cooled,
+        "relax_level": relax_used,
+        "relax_levels": list(tiers),
         "forms_summary": forms_summary,
         "fallback_reason": fallback_reason,
     }
@@ -370,8 +479,22 @@ def select_from_map(
 async def select_target_cells(
     *, days: int = TARGET_DAYS, limit: int = DEFAULT_LIMIT,
     session: Any = None, builder: Any = None,
+    recent_items: Iterable[Any] | None = None,
+    relax_levels: Iterable[int] = RELAX_LEVELS,
+    max_same_genre: int = MAX_SAME_GENRE_PER_WINDOW,
+    exempt_cooling: bool = False,
+    preferred_cell_id: str | None = None,
+    preferred_genre: str | None = None,
 ) -> dict[str, Any]:
-    """读需求地图 → 选候选空槽。返回结构**不含任何榜单条目**（无 title/url/items）。"""
+    """读需求地图 → 选候选空槽。返回结构**不含任何榜单条目**（无 title/url/items）。
+
+    W441：`recent_items`（近 7 天条目）用于两道硬过滤——同一题材条数达到配额、
+    同一目标格已用过 → 该格冷却，绝不靠同一格硬凑；候选不足时按 `relax_levels`
+    逐级放宽**选格条件**（跨形态、放宽「新货少/不是红海」），但冷却与配额始终有效。
+
+    W442：`exempt_cooling=True`（只给「重新生成」用）豁免冷却与配额，`preferred_cell_id`
+    把原条目目标格排在首位；冷却原因仍写进 `cooled` 供运行详情核对。
+    """
     days = max(1, min(MAX_DAYS, int(days or TARGET_DAYS)))
     build = builder or build_demand_map
     if session is not None:
@@ -381,10 +504,18 @@ async def select_target_cells(
 
         async with get_session_factory()() as s:
             data = await build(s, days=days)
-    result = select_from_map(data, limit=limit)
+    profile = diversity.build_recent_profile(recent_items or [])
+    result = select_from_map(
+        data, limit=limit, relax_levels=relax_levels,
+        excluded_cells=profile.cell_ids, genre_counts=profile.genre_counts,
+        max_same_genre=max_same_genre,
+        exempt_cooling=exempt_cooling, preferred_cell_id=preferred_cell_id,
+        preferred_genre=preferred_genre,
+    )
     logger.info(
-        "[inspiration] 选格 days=%s 候选 %d / 排除 %d（fallback=%s）",
+        "[inspiration] 选格 days=%s 候选 %d / 排除 %d / 冷却 %d（放宽级别 %s，fallback=%s）",
         days, len(result["candidates"]), len(result["excluded"]),
+        len(result.get("cooled") or []), result.get("relax_level"),
         result["fallback_reason"] or "-",
     )
     return result

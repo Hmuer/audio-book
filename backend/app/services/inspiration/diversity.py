@@ -1,0 +1,417 @@
+"""W441：灵感反同质化——题材/目标格冷却 + 母题指纹 + 语义去重闸门。
+
+背景（12-27 用户反馈「最近生成的灵感非常糟糕」）：12-20 起灵感改走格子驱动路径后，
+目标格连续多天都是 `manju|L2 主题|都市`/悬疑，而 cells 路径没有画像路径那套
+「近 7 天同题材 ≥2 条降备选」的配额；跨天去重（`dedupe.find_cross_day_duplicate`）
+只比 theme/logline 文本相似度与要素**字面**重合，换措辞就漏。结果最近 6 条
+（#39–#44）全是同一个母题：「小人物靠偏门感知（听金属/旧物/邮戳）查旧案、翻拆迁
+黑幕」，全是 male、全是竖屏漫剧。
+
+本模块提供三件确定性工具（零 LLM 成本，可单测、可审计）：
+
+1. **冷却**：`WINDOW_DAYS` 天内同一题材已有 `MAX_SAME_GENRE_PER_WINDOW` 条，
+   或同一目标格出现过 → 不再选（`genre_cooled` / `cell_cooled`）；
+2. **母题指纹**：把一条灵感拆成「主角职业 / 能力来源 / 反派结构 / 核心冲突 /
+   结局走向」5 维，每维按关键词归到有限类别；两条灵感在 ≥2 维上同类即判「同一母题」
+   （等价于「至少 4 项不同」）。用于落库前的硬闸门与「重写一次」触发；
+3. **反重复清单**：把近 7 天条目的「标题 + 卖点 + 职业与能力 + 反派 + 收尾」渲染成
+   一段「已用过、禁止重复」文本，注入提炼 prompt（两条生成路径都注入）。
+
+另外提供**可选**的轻量语义闸门 `llm_same_motif()`：一次小 prompt 判定（默认模型
+快速档），把「换措辞但所指相同」的漏网情况挡住；它**失败即放行**（fail-open）——
+判定服务异常绝不能拖垮每日生成（宁多一条同质化，也不要当天不出稿）。
+
+口径说明：母题指纹是「结构化归类」不是文本相似度，因此不读标题/摘录，不会把采集
+信号内容带进生成侧。
+"""
+from __future__ import annotations
+
+import json
+import logging
+import re
+from dataclasses import dataclass, field
+from typing import Any, Iterable, Mapping
+
+logger = logging.getLogger(__name__)
+
+#: 冷却窗口（天）：与 `dedupe.CROSS_DAY_DAYS` 主口径一致
+WINDOW_DAYS = 7
+#: 同一题材在窗口内最多几条（≥ 该值即冷却）
+MAX_SAME_GENRE_PER_WINDOW = 2
+#: 「同一母题」判定：5 维里同类的维度数达到该值即判重复（= 至少 4 维不同才放行）
+MOTIF_SAME_DIMENSIONS = 2
+#: 反重复清单最多渲染多少条（按时间升序取最近 N 条，控制 prompt 体积）
+MAX_USED_LINES = 12
+#: 清单里每段文本的截断长度（字符）
+USED_LINE_CLIP = 32
+#: 语义闸门对比的最近条目上限
+LLM_JUDGE_MAX_RECENT = 6
+
+DIM_LABELS: dict[str, str] = {
+    "role": "主角职业",
+    "ability": "能力来源",
+    "villain": "反派结构",
+    "conflict": "核心冲突",
+    "ending": "结局走向",
+}
+DIMENSION_ORDER: tuple[str, ...] = ("role", "ability", "villain", "conflict", "ending")
+
+_WS_RE = re.compile(r"\s+")
+
+
+# ---------------------------------------------------------------------------
+# 关键词归类表（确定性、封闭、可审）
+# ---------------------------------------------------------------------------
+#: 主角职业
+ROLE_CATEGORIES: dict[str, tuple[str, ...]] = {
+    "设备检修": ("检修", "抢修", "巡线", "管廊", "管网", "电工", "水暖", "电梯",
+                "机修", "值夜", "抄表", "锅炉", "线路工", "修管", "工地"),
+    "旧物整理与归置": ("遗物整理", "遗物", "整理师", "分拣", "档案", "库房", "旧货",
+                   "当铺", "收废", "回收", "旧物", "封箱"),
+    "匠人手艺": ("木匠", "铁匠", "补瓷", "修表", "錾", "铸", "裁缝", "绣娘", "织",
+               "裁", "雕刻", "补剑", "锻", "手艺"),
+    "小吏差役": ("小吏", "差役", "衙役", "抄档", "书吏", "驿卒", "押司", "主簿",
+               "典史", "刀笔", "吏"),
+    "学徒与草根": ("学徒", "杂役", "外门弟子", "小工", "实习生", "临时工", "跑腿",
+                "打杂", "伙计"),
+    "医者法医": ("医生", "法医", "药师", "郎中", "护士", "仵作", "解剖", "医术"),
+    "商贾账房": ("掌柜", "东家", "行商", "账房", "账本", "铺子", "跑堂", "货郎",
+               "经商"),
+    "媒体演艺": ("主播", "记者", "摄影", "编辑", "演员", "导演", "配音", "写手"),
+    "军警差遣": ("刑警", "捕快", "巡检", "探案", "镖", "哨"),
+    "农桑渔猎": ("农民", "猎户", "渔民", "药农", "佃户", "采药", "牧"),
+    "内宅女眷": ("庶女", "弃妃", "丫鬟", "主母", "侧妃", "女眷", "绣女", "贵女",
+               "嫡女", "妾", "闺"),
+    "世家子弟": ("公子", "世子", "少卿", "少爷", "嫡子", "长房"),
+    "技术研发": ("程序员", "工程师", "研发", "算法", "设计师", "分析师"),
+}
+
+#: 能力来源（金手指 / 靠什么破局）
+ABILITY_CATEGORIES: dict[str, tuple[str, ...]] = {
+    "感知残留": ("听见", "听到", "听声", "残响", "余响", "回声", "听觉",
+               "掌心", "贴上", "摸到", "触到", "嗅", "气味", "声音"),
+    "细节稽核": ("邮戳", "指纹", "油墨", "编号", "卷宗", "退件", "红章", "比对",
+               "反推", "字迹", "印记", "批注", "户籍"),
+    "账册算度": ("账本", "算账", "核算", "对账", "账目", "流水", "银钱", "算珠",
+               "记账"),
+    "系统面板": ("系统", "面板", "签到", "加点", "模拟", "副本", "任务栏"),
+    "功法传承": ("功法", "灵根", "剑意", "丹", "符", "修炼", "秘籍", "传承"),
+    "医毒之术": ("银针", "医术", "毒", "针", "药方", "诊"),
+    "人脉情报": ("人脉", "情报", "内线", "关系网", "耳线"),
+    "穿越重生": ("穿越", "重生", "回到", "前世", "回到十年前"),
+}
+
+#: 反派结构（压迫方是谁/什么结构）
+VILLAIN_CATEGORIES: dict[str, tuple[str, ...]] = {
+    "拆迁征收": ("拆迁", "腾退", "征收", "红线", "开发商", "地产", "收储", "清退"),
+    "机构组织": ("公司", "集团", "董事", "老板", "财阀", "资本", "平台", "部门",
+               "单位", "项目组", "运营", "总部"),
+    "宗门门派": ("宗门", "长老", "执法堂", "首座", "掌门", "门派", "道统", "师尊"),
+    "官府朝堂": ("官府", "衙门", "县令", "权臣", "朝堂", "相府", "御史", "府衙"),
+    "宗族内宅": ("宗族", "族老", "嫡母", "继母", "婆婆", "夫家", "宅斗", "嫡姐"),
+    "帮派江湖": ("帮派", "打手", "黑帮", "江湖", "堂口"),
+    "同业竞争": ("同行", "对手", "竞争", "抢单", "同业"),
+}
+
+#: 核心冲突
+CONFLICT_CATEGORIES: dict[str, tuple[str, ...]] = {
+    "旧案真相": ("旧案", "旧账", "冤案", "真相", "失踪", "尘封", "十年前", "翻案",
+               "秘密", "死信", "旧录音", "陈年"),
+    "整顿拆迁": ("拆迁", "腾退", "征收", "红线", "改造", "收储", "清退", "关停"),
+    "夺权夺产": ("夺嫡", "帝位", "家产", "继承", "夺权", "争产", "分家", "产业"),
+    "身份错位": ("替身", "假身份", "冒名", "认错", "抱错", "冒充"),
+    "婚约情仇": ("退婚", "悔婚", "婚约", "情仇", "婚变", "退亲", "背弃"),
+    "绝境求生": ("荒岛", "绝境", "末世", "逃生", "活下去", "被困"),
+    "复仇清算": ("复仇", "血债", "报仇", "反杀", "清算"),
+    "经营发家": ("种田", "经营", "铺子", "发家", "养家", "生意"),
+    "科考升阶": ("科考", "夺魁", "登顶", "升级", "宗门大比", "入仕"),
+}
+
+#: 结局走向（收尾套路）
+ENDING_CATEGORIES: dict[str, tuple[str, ...]] = {
+    "公开清算": ("听证", "公开", "当众", "发布会", "记者会", "举证", "曝光", "庭审",
+               "法庭", "直播", "热搜", "记者"),
+    "朝堂御前": ("御前", "朝堂", "殿上", "圣旨", "金殿", "上奏", "面圣"),
+    "夺回家产": ("拿回", "夺回", "收回", "继承", "归位", "股权", "家产"),
+    "归隐离别": ("归隐", "远走", "归乡", "离开", "退场"),
+    "身份揭晓": ("揭穿", "揭晓", "真相大白", "认祖", "恢复身份", "洗清", "还了清白"),
+    "登顶称尊": ("登顶", "夺魁", "封神", "称尊", "拜相", "封侯", "执掌"),
+    "伏法受惩": ("伏法", "落网", "送进监狱", "罪成", "被抓", "收网", "判"),
+}
+
+#: 占位符前缀 → 归类（有具名组织/宗门时用占位符判，比关键词更稳）
+_PLACEHOLDER_CATEGORIES: dict[str, dict[str, str]] = {
+    "villain": {"{{ORG": "机构组织", "{{SECT": "宗门门派"},
+    "conflict": {"{{ORG": "机构组织"},
+    "role": {"{{SECT": "宗门门派"},
+}
+
+
+def _clip(text: Any, limit: int = USED_LINE_CLIP) -> str:
+    text = _WS_RE.sub(" ", str(text or "")).strip()
+    return text if len(text) <= limit else text[:limit] + "…"
+
+
+def _get(obj: Any, key: str, default: Any = "") -> Any:
+    """鸭子类型取字段：dict（DB 行/dedupe row）与 pydantic 对象都支持。"""
+    if isinstance(obj, Mapping):
+        return obj.get(key, default)
+    return getattr(obj, key, default)
+
+
+def _as_mapping(value: Any) -> Mapping[str, Any]:
+    if isinstance(value, Mapping):
+        return value
+    if isinstance(value, str) and value.strip():
+        try:
+            parsed = json.loads(value)
+        except (TypeError, ValueError):
+            return {}
+        return parsed if isinstance(parsed, Mapping) else {}
+    if value is None:
+        return {}
+    model_dump = getattr(value, "model_dump", None)
+    if callable(model_dump):
+        try:
+            dumped = model_dump()
+        except Exception:  # noqa: BLE001 - 取不到就当没有
+            return {}
+        return dumped if isinstance(dumped, Mapping) else {}
+    return {}
+
+
+def _join(values: Iterable[Any]) -> str:
+    return " ".join(str(v) for v in values if v)
+
+
+def motif_texts(item: Any) -> dict[str, str]:
+    """把一条灵感拆成 5 维比较文本（只读条目自身的结构化字段）。"""
+    pj = _as_mapping(_get(item, "protagonist_json"))
+    novel = _as_mapping(_get(item, "novel_payload", None) or _get(item, "novel_payload_json", None))
+    novel_theme = str(novel.get("theme") or "")
+    title = _get(item, "title")
+    logline = _get(item, "logline")
+    theme = _get(item, "theme")
+    hook = _get(item, "hook")
+    rhythm = _get(item, "rhythm")
+    identity = pj.get("identity")
+    desire = pj.get("desire")
+    obstacle = pj.get("obstacle")
+    golden = pj.get("golden_finger")
+    return {
+        "role": _join([title, logline, identity]),
+        "ability": _join([golden, logline, theme, novel_theme]),
+        "villain": _join([obstacle, logline, theme, novel_theme]),
+        "conflict": _join([logline, theme, novel_theme, desire, hook]),
+        # 结局走向是主题正文的收尾段：取尾部，避免全篇「旧案」词干扰
+        "ending": _join([novel_theme[-900:], rhythm, _clip(logline, 80)]),
+    }
+
+
+def _classify(dim: str, text: str, categories: dict[str, tuple[str, ...]]) -> str:
+    """按关键词命中数归类（并列时按表内顺序取先者，保证确定性）。"""
+    if not text:
+        return ""
+    best, best_hits = "", 0
+    for label, words in categories.items():
+        hits = sum(text.count(w) for w in words)
+        if hits > best_hits:
+            best, best_hits = label, hits
+    for prefix, label in _PLACEHOLDER_CATEGORIES.get(dim, {}).items():
+        if text.count(prefix) >= 2 or (not best and prefix in text):
+            if best_hits < 2:
+                best = label
+    return best
+
+
+def motif_of(item: Any) -> dict[str, str]:
+    """5 维母题指纹（类别名；判不出来的维度为空串，不猜）。"""
+    texts = motif_texts(item)
+    return {
+        "role": _classify("role", texts["role"], ROLE_CATEGORIES),
+        "ability": _classify("ability", texts["ability"], ABILITY_CATEGORIES),
+        "villain": _classify("villain", texts["villain"], VILLAIN_CATEGORIES),
+        "conflict": _classify("conflict", texts["conflict"], CONFLICT_CATEGORIES),
+        "ending": _classify("ending", texts["ending"], ENDING_CATEGORIES),
+    }
+
+
+def shared_dimensions(a: Mapping[str, str], b: Mapping[str, str]) -> list[str]:
+    """两条母题指纹「同类」的维度（空类别不算同类，避免未归类互相匹配）。"""
+    return [
+        dim for dim in DIMENSION_ORDER
+        if a.get(dim) and b.get(dim) and a.get(dim) == b.get(dim)
+    ]
+
+
+def is_same_motif(a: Mapping[str, str], b: Mapping[str, str]) -> bool:
+    return len(shared_dimensions(a, b)) >= MOTIF_SAME_DIMENSIONS
+
+
+# ---------------------------------------------------------------------------
+# 近 7 天画像（冷却 + 清单）
+# ---------------------------------------------------------------------------
+
+@dataclass(slots=True)
+class RecentProfile:
+    """近 WINDOW_DAYS 天条目的汇总视图。"""
+
+    window_days: int = WINDOW_DAYS
+    genre_counts: dict[str, int] = field(default_factory=dict)
+    audiences: dict[str, int] = field(default_factory=dict)
+    cell_ids: set[str] = field(default_factory=set)
+    items: list[Any] = field(default_factory=list)
+    motifs: list[tuple[Any, dict[str, str]]] = field(default_factory=list)
+
+    def genre_reason(self, genre_major: str) -> str:
+        """返回冷却理由（未冷却返回空串）。"""
+        key = (genre_major or "").strip()
+        if not key:
+            return ""
+        count = int(self.genre_counts.get(key) or 0)
+        if count >= MAX_SAME_GENRE_PER_WINDOW:
+            return (
+                f"题材「{key}」近 {self.window_days} 天已有 {count} 条"
+                f"（上限 {MAX_SAME_GENRE_PER_WINDOW} 条），冷却中"
+            )
+        return ""
+
+    def cell_reason(self, cell_id: str) -> str:
+        """返回格子冷却理由（未冷却返回空串）。"""
+        key = (cell_id or "").strip()
+        if key and key in self.cell_ids:
+            return f"目标格「{key}」近 {self.window_days} 天已用过，冷却中"
+        return ""
+
+    def is_cooled(self, *, genre_major: str = "", cell_id: str = "") -> bool:
+        return bool(self.genre_reason(genre_major) or self.cell_reason(cell_id))
+
+
+def build_recent_profile(items: Iterable[Any], *, window_days: int = WINDOW_DAYS) -> RecentProfile:
+    """由近 7 天条目（时间升序）构建画像。"""
+    profile = RecentProfile(window_days=window_days)
+    for item in items:
+        genre = str(_get(item, "genre_major") or "").strip()
+        if genre:
+            profile.genre_counts[genre] = profile.genre_counts.get(genre, 0) + 1
+        audience = str(_get(item, "audience") or "").strip()
+        if audience:
+            profile.audiences[audience] = profile.audiences.get(audience, 0) + 1
+        cell_id = str(_get(item, "demand_cell_id") or "").strip()
+        if cell_id:
+            profile.cell_ids.add(cell_id)
+        profile.items.append(item)
+        profile.motifs.append((item, motif_of(item)))
+    return profile
+
+
+def find_motif_collisions(
+    card: Any, profile: RecentProfile | Iterable[Any], *, limit: int = 3,
+) -> list[tuple[Any, list[str]]]:
+    """新卡与近 7 天条目「同一母题」的碰撞清单（按同类维度数降序）。"""
+    if isinstance(profile, RecentProfile):
+        pairs = profile.motifs
+    else:
+        pairs = [(item, motif_of(item)) for item in profile]
+    fingerprint = motif_of(card)
+    hits: list[tuple[Any, list[str]]] = []
+    for item, mot in pairs:
+        shared = shared_dimensions(fingerprint, mot)
+        if len(shared) >= MOTIF_SAME_DIMENSIONS:
+            hits.append((item, shared))
+    hits.sort(key=lambda p: len(p[1]), reverse=True)
+    return hits[:limit]
+
+
+def describe_collision(hits: list[tuple[Any, list[str]]]) -> str:
+    """碰撞摘要（写日志/写纠正段；只写维度名与标题，不写正文）。"""
+    if not hits:
+        return ""
+    parts = []
+    for item, shared in hits:
+        labels = "、".join(DIM_LABELS[d] for d in shared)
+        parts.append(f"《{_clip(_get(item, 'title'), 24)}》（同类维度：{labels}）")
+    return "；".join(parts)
+
+
+def render_used_block(
+    profile: RecentProfile | Iterable[Any], *, max_lines: int = MAX_USED_LINES,
+) -> str:
+    """「近 7 天已用过、禁止重复」清单（注入提炼 prompt）。
+
+    只写条目自身字段（标题/卖点/职业与能力/反派/收尾），每一段都截断，
+    控制 prompt 体积；无条目 → 返回空串（渲染端显示「（暂无）」）。
+    """
+    items = list(profile.items if isinstance(profile, RecentProfile) else profile)
+    if not items:
+        return ""
+    lines: list[str] = []
+    for idx, item in enumerate(items[-max_lines:], start=1):
+        role = _as_mapping(_get(item, "protagonist_json"))
+        novel = _as_mapping(
+            _get(item, "novel_payload", None) or _get(item, "novel_payload_json", None)
+        )
+        novel_theme = str(novel.get("theme") or "")
+        ending_text = novel_theme[-260:] if novel_theme else str(_get(item, "rhythm") or "")
+        genre = str(_get(item, "genre_major") or "") or "未标题材"
+        lines.append(
+            f"{idx}. [{genre}] {_clip(_get(item, 'title'), 28)}"
+            f"｜卖点：{_clip(_get(item, 'logline'), USED_LINE_CLIP)}"
+            f"｜职业：{_clip(role.get('identity'), USED_LINE_CLIP)}"
+            f"｜能力：{_clip(role.get('golden_finger'), USED_LINE_CLIP)}"
+            f"｜反派：{_clip(role.get('obstacle'), USED_LINE_CLIP)}"
+            f"｜收尾：{_clip(ending_text, USED_LINE_CLIP)}"
+        )
+    return "\n".join(lines)
+
+
+def render_motif_block(card: Any) -> str:
+    """新卡的 5 维摘要（语义闸门 prompt 用；也用于日志）。"""
+    pj = _as_mapping(_get(card, "protagonist_json"))
+    novel = _as_mapping(_get(card, "novel_payload", None) or _get(card, "novel_payload_json", None))
+    novel_theme = str(novel.get("theme") or "")
+    return "\n".join((
+        f"- 主角职业：{_clip(pj.get('identity'), 60)}",
+        f"- 能力来源：{_clip(pj.get('golden_finger'), 60)}",
+        f"- 反派结构：{_clip(pj.get('obstacle'), 60)}",
+        f"- 核心冲突：{_clip(_get(card, 'logline') or _get(card, 'theme'), 60)}",
+        f"- 结局走向：{_clip(novel_theme[-180:], 60)}",
+    ))
+
+
+# ---------------------------------------------------------------------------
+# 语义去重闸门（可选，一次轻量 LLM 判定；失败即放行）
+# ---------------------------------------------------------------------------
+
+async def llm_same_motif(
+    card: Any, recent_items: list[Any], llm: Any, *, max_recent: int = LLM_JUDGE_MAX_RECENT,
+    model: str | None = None,
+) -> tuple[bool, str]:
+    """轻量语义判定：新卡与近 7 天任一条是否仍是同一母题。
+
+    返回 `(是否同母题, 说明)`。**任何异常都返回 (False, 原因)**：判定不可用时放行，
+    不把每日生成卡死在去重服务上（成本与可靠性取舍见交付报告）。
+    """
+    if not recent_items or llm is None:
+        return False, "无对比条目"
+    from . import prompts as prompts_mod
+    from .types import MotifVerdict
+
+    recent_block = render_used_block(recent_items, max_lines=max_recent)
+    prompt = prompts_mod.render_motif_judge_prompt(
+        card_block=render_motif_block(card), recent_block=recent_block,
+    )
+    try:
+        verdict = await llm.chat_structured(
+            prompt, MotifVerdict,
+            system_prompt=prompts_mod.MOTIF_JUDGE_SYSTEM,
+            temperature=0.0, max_tokens=300, use_fast_model=True,
+            **({"model": model} if model else {}),
+        )
+    except Exception as e:  # noqa: BLE001 - 闸门失败即放行
+        logger.warning("[inspiration] 母题语义判定不可用，放行：%s: %s", type(e).__name__, e)
+        return False, f"判定不可用（{type(e).__name__}）"
+    if not isinstance(verdict, MotifVerdict):
+        return False, "判定结果类型异常"
+    note = "；".join(str(x) for x in (verdict.dims or [])) or (verdict.reason or "")
+    return bool(verdict.same_motif), note
