@@ -437,18 +437,26 @@ async def test_distill_valid_payload_prunes_unreferenced_slot():
 
 
 @pytest.mark.asyncio
-async def test_distill_missing_slot_rejected_then_retry_with_correction():
-    bad = _payload(logline="{{P1}}被{{SECT1}}逐出，又被{{P9}}追杀。")
-    good = _payload()
-    llm = _ScriptedLLM([bad, good])
+async def test_distill_undeclared_slot_autofilled_in_one_call():
+    """W444：只是「引用了没声明的槽」不再整条丢弃，也不再多花一次 LLM 调用。
+
+    12-27 事故里 `PlaceholderRuleError: WORK1` 直接丢掉整条候选；现在补一个
+    契约合法的中性槽（kind 取前缀、P1→protagonist、P≥2→supporting、gender/era
+    留空），起名阶段可再调。真规格错（role 非法、kind 与前缀不符、语法错）
+    仍然抛错走纠正重试，见 test_validate_distilled_rejects_bad_slot_specs。
+    """
+    data = _payload(logline="{{P1}}被{{SECT1}}逐出，又被{{P9}}追杀。")
+    llm = _ScriptedLLM([data])
     out = await distill_mod.distill(_cell(), llm)
-    assert llm.calls == 2
-    assert "{{P1}}" in out.logline
-    # 第二次 prompt 带纠正段（指出 P9 未声明），无采集信号标题泄漏
-    second = llm.prompts[1]
-    assert distill_mod.CORRECTION_HEADER in second
-    assert "P9" in second and "name_slots" in second
-    assert "{{P1}}被{{SECT1}}逐出，又被{{P9}}追杀" not in second
+    assert llm.calls == 1, "可修复的校验错不该再烧一次 LLM 调用"
+    assert "{{P9}}" in out.logline
+    slots = {s["slot"]: s for s in out.name_slots}
+    assert "P9" in slots
+    assert slots["P9"]["kind"] == "P"
+    assert slots["P9"]["role"] == "supporting"
+    assert slots["P9"]["gender"] is None and slots["P9"]["era"] is None
+    assert slots["P1"]["role"] == "protagonist"
+    assert distill_mod.CORRECTION_HEADER not in llm.prompts[0]
 
 
 @pytest.mark.asyncio
@@ -464,12 +472,15 @@ async def test_distill_two_dirty_attempts_raises_and_never_returns():
 
 
 @pytest.mark.parametrize("override, needle", [
-    ({"logline": "{{P9}}被{{SECT1}}逐出。"}, "P9"),
     ({"hook": "{{p1}}在雨夜被除名。"}, "语法"),
     ({"title": "落霞宗外门少年"}, "专名"),
     ({"title": "《逐出宗门》"}, "书名号"),
 ])
 def test_validate_distilled_rejects_l0_violations(override, needle):
+    """L0 硬拒只留「不可自动补齐」的：语法错 / 未占位专名 / 书名号。
+
+    引用未声明槽（原先的 P9 参数）已改为自动补槽，不再是拒收项。
+    """
     d = DistilledInspiration.model_validate(_payload(**override))
     with pytest.raises(InspirationError) as ei:
         distill_mod.validate_distilled(d, cell=_cell())

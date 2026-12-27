@@ -48,7 +48,7 @@ from . import score as score_mod
 from . import tagging as tagging_mod
 from .constants import target_today
 from .dedupe import find_cross_day_duplicate
-from .types import InspirationError
+from .types import InspirationError, InspirationNoNewTopics
 
 logger = logging.getLogger(__name__)
 
@@ -122,6 +122,15 @@ def _llm_kwargs() -> dict[str, Any]:
 # 运行进度写入（阶段耗时在此累计）
 # ---------------------------------------------------------------------------
 
+#: W444：运行状态 → 收尾阶段名。`skipped`（今日无新增）单独一个阶段，
+#: 页面显示「无新增」而不是「失败」，避免把「今天没有值得出的选题」当故障。
+_STAGE_FOR_STATUS: dict[str, str] = {
+    "success": "done",
+    "failed": "failed",
+    "skipped": "skipped",
+}
+
+
 class _Progress:
     """一次运行的进度写入器：切换阶段时结算上一阶段耗时。"""
 
@@ -144,7 +153,7 @@ class _Progress:
         if stage is not None and stage != self.stage:
             self._close_stage()
             self.stage = stage
-            if stage not in ("done", "failed"):
+            if stage not in ("done", "failed", "skipped"):
                 self._stage_t0 = time.monotonic()
         payload: dict[str, Any] = dict(fields)
         if stage is not None:
@@ -169,7 +178,7 @@ class _Progress:
     async def finish(self, *, status: str, message: str, **fields: Any) -> None:
         self._close_stage()
         await self.set(
-            stage="done" if status == "success" else "failed",
+            stage=_STAGE_FOR_STATUS.get(status, "failed"),
             log=message, status=status, **fields,
         )
 
@@ -416,6 +425,9 @@ async def _run_guarded(
         await run_pipeline(
             run_id, owner_user_id, genre_pref=genre_pref, progress=progress, force=force,
         )
+    except InspirationNoNewTopics as e:
+        logger.info("[inspiration] 今日无新增选题 run_id=%s：%s", run_id, e)
+        await _mark_skipped(run_id, str(e), progress=progress)
     except InspirationError as e:
         logger.warning("[inspiration] 生成失败 run_id=%s：%s", run_id, e)
         await _mark_failed(run_id, str(e), progress=progress)
@@ -424,6 +436,24 @@ async def _run_guarded(
         await _mark_failed(run_id, f"{type(e).__name__}: {e}", progress=progress)
     finally:
         _current_run_id = None
+
+
+async def _mark_skipped(run_id: str, message: str, *, progress: _Progress) -> None:
+    """W444：当日无新增选题（不是故障）。
+
+    与 `_mark_failed` 的区别全在这三件事上：**不发告警、不计连续失败、不触发熔断**。
+    运行记成 `status=skipped` / `stage=skipped` / progress=100，页面显示「无新增」，
+    缘由写进 `error` 与日志尾部，接口与详情都能看出「今天没有值得出的新选题」。
+    """
+    text = (message or "").strip() or "今日候选全部被冷却/去重/母题拒收"
+    await progress.finish(
+        status="skipped",
+        message=f"[skipped] 今日无新增选题：{text}",
+        error=text[:2000],
+        progress=100,
+        finished_at=_utcnow(),
+    )
+    logger.info("[inspiration] 本轮无新增选题（不计失败、不告警）run_id=%s", run_id)
 
 
 async def _mark_failed(run_id: str, message: str, *, progress: _Progress) -> None:
@@ -788,6 +818,33 @@ async def _process_candidate(
     return {"action": "reject", "distilled": distilled, "verdict": verdict}
 
 
+def _no_new_or_failed(
+    *, cells: int, rejected: list[dict[str, Any]], last_error: Exception | None, unit: str,
+) -> InspirationError:
+    """W444：一轮 0 条通过时，把「今天没有新选题」与「机制坏了」分开定级。
+
+    - `last_error is None`（没有任何提炼失败，全是重复/母题/冷却拒收）→
+      `InspirationNoNewTopics`：记 `skipped`，不计连续失败、不熔断、不告警；
+    - 有提炼失败（LLM 输出被截断/校验失败/占位符错/接口错）→ `InspirationError`：
+      记 `failed`，照旧计数与告警（那是真的需要人看）。
+    """
+    days = dedupe_mod.CROSS_DAY_DAYS
+    detail = ""
+    if rejected:
+        detail = "；母题同质拒收：" + "、".join(
+            f"{r['title'] or r['cell_id']}（{r['reason']}）" for r in rejected[:3]
+        )
+    if last_error is None:
+        return InspirationNoNewTopics(
+            f"今日无新增：{cells} 个{unit}全部与近 {days} 天重复、冷却或同一母题"
+            + detail
+        )
+    return InspirationError(
+        f"本轮 {cells} 个{unit}全部提炼失败、与近 {days} 天重复或同一母题"
+        f"：{last_error}" + detail
+    )
+
+
 async def _generate_cards(
     cells: list[Any],
     *,
@@ -1124,6 +1181,13 @@ async def run_pipeline(
             "score", progress=75,
             log="[score] 跳过：格子驱动路径不使用榜单画像打分（目标格来自需求地图）",
         )
+        # W444：此前 distill 紧跟在 score 之后、中间不切阶段，导致首个目标格的
+        # 提炼（含 3 次重试与重写）全被算进 score 阶段（12-27 那次 score 记了
+        # 1267s / distill 只记 581s，实际是颠倒的）。这里显式切到 distill 再提炼。
+        await progress.set(
+            "distill", progress=75,
+            log="[distill] 选题 + 提炼（格子驱动路径，用时记入 distill 阶段）",
+        )
         accepted, entries, rejected, last_error = await _generate_cards(
             list(targets), llm=llm, genre_pref=genre_pref,
             target_block_for=cells_target.render_target_block,
@@ -1133,16 +1197,9 @@ async def run_pipeline(
             on_log=_distill_log, exempt_genre_quota=regen_exempt,
         )
         if not accepted:
-            detail = ""
-            if rejected:
-                detail = "；母题同质拒收：" + "、".join(
-                    f"{r['title'] or r['cell_id']}（{r['reason']}）" for r in rejected[:3]
-                )
-            raise InspirationError(
-                f"本轮 {len(entries)} 个目标格全部提炼失败、与近 "
-                f"{dedupe_mod.CROSS_DAY_DAYS} 天重复或同一母题"
-                + (f"：{last_error}" if last_error else "")
-                + detail
+            raise _no_new_or_failed(
+                cells=len(entries), rejected=rejected, last_error=last_error,
+                unit="目标格",
             )
         return await _finish(
             run_id, owner_user_id, run_date, entries, accepted,
@@ -1195,9 +1252,10 @@ async def run_pipeline(
         scored, count=max(8, items_per_run * 3), exclude_genres=exclude_genres,
     )
     if not candidates:
-        raise InspirationError(
-            f"所有需求格对应题材近 {dedupe_mod.CROSS_DAY_DAYS} 天已有 ≥2 条，"
-            "本轮全部降为备选；请调整来源或稍后重试"
+        # W444：全部题材被冷却/降备选 = 今天没有可出的新题材，不算故障。
+        raise InspirationNoNewTopics(
+            f"今日无新增：所有需求格对应题材近 {dedupe_mod.CROSS_DAY_DAYS} 天已有 ≥2 条，"
+            "本轮候选全部被题材配额冷却（不是抓取或模型故障；如需出稿可调整来源或等到窗口外）"
         )
     if regen_exempt and regen_old is not None and regen_old.get("genre_major"):
         # 原条目的题材放前面：同题材重抽不跑偏到别的题材
@@ -1229,16 +1287,8 @@ async def run_pipeline(
         on_log=_distill_log, exempt_genre_quota=regen_exempt,
     )
     if not accepted:
-        detail = ""
-        if rejected:
-            detail = "；母题同质拒收：" + "、".join(
-                f"{r['title'] or r['cell_id']}（{r['reason']}）" for r in rejected[:3]
-            )
-        raise InspirationError(
-            f"本轮提炼的 {len(entries)} 条全部与近 "
-            f"{dedupe_mod.CROSS_DAY_DAYS} 天重复或同一母题"
-            + (f"：{last_error}" if last_error else "")
-            + detail
+        raise _no_new_or_failed(
+            cells=len(entries), rejected=rejected, last_error=last_error, unit="候选",
         )
 
     return await _finish(

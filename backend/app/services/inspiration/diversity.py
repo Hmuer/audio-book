@@ -12,8 +12,10 @@
 1. **冷却**：`WINDOW_DAYS` 天内同一题材已有 `MAX_SAME_GENRE_PER_WINDOW` 条，
    或同一目标格出现过 → 不再选（`genre_cooled` / `cell_cooled`）；
 2. **母题指纹**：把一条灵感拆成「主角职业 / 能力来源 / 反派结构 / 核心冲突 /
-   结局走向」5 维，每维按关键词归到有限类别；两条灵感在 ≥2 维上同类即判「同一母题」
-   （等价于「至少 4 项不同」）。用于落库前的硬闸门与「重写一次」触发；
+   结局走向」5 维，每维按关键词归到有限类别。判「同一母题」的口径（W444 校准）：
+   同类维度 ≥ `MOTIF_SAME_DIMENSIONS`，**且**其中至少一维是「破局方式」
+   （`role` 主角职业 / `ability` 能力来源）。只撞「反派结构/核心冲突/结局走向」
+   这类粗粒度套路时**不硬拒**，交语义闸门判断（理由见下）。
 3. **反重复清单**：把近 7 天条目的「标题 + 卖点 + 职业与能力 + 反派 + 收尾」渲染成
    一段「已用过、禁止重复」文本，注入提炼 prompt（两条生成路径都注入）。
 
@@ -23,6 +25,14 @@
 
 口径说明：母题指纹是「结构化归类」不是文本相似度，因此不读标题/摘录，不会把采集
 信号内容带进生成侧。
+
+W444 校准说明（12-27 05:00 自动运行 0 条产出的事故复盘）：12-27 那次 3 张新卡
+（《休书破口处的反击》《陪跑三年，我自己上场》《婚宴配方被抢后我一口尝出伪劣》）
+是全被这条「≥2 维同类」规则拒收的，而它们与旧条目同类的维度**只有**反派结构/
+核心冲突/结局走向，从未撞主角职业或能力来源——因为这三个维度是粗粒度通用桶
+（机构组织 / 旧案真相 / 公开清算 在 44 条里各出现十几次），跨题材的两条不同故事
+几乎必然撞上。所以硬拒必须要求「破局方式」也同类：职业+能力（谁靠什么翻盘）才是
+区分母题的实质。跨题材、仅通用套路相同的情形由 `llm_same_motif()` 语义闸门判断。
 """
 from __future__ import annotations
 
@@ -32,20 +42,31 @@ import re
 from dataclasses import dataclass, field
 from typing import Any, Iterable, Mapping
 
+from ...ai.base import LLMTruncatedError
+
 logger = logging.getLogger(__name__)
 
 #: 冷却窗口（天）：与 `dedupe.CROSS_DAY_DAYS` 主口径一致
 WINDOW_DAYS = 7
 #: 同一题材在窗口内最多几条（≥ 该值即冷却）
 MAX_SAME_GENRE_PER_WINDOW = 2
-#: 「同一母题」判定：5 维里同类的维度数达到该值即判重复（= 至少 4 维不同才放行）
+#: 「同一母题」判定：5 维里同类的维度数达到该值，且其中至少一维是核心维度
 MOTIF_SAME_DIMENSIONS = 2
+#: 核心维度（「破局方式」）：主角职业 / 能力来源。硬拒必须至少同类其中一维，
+#: 否则只是通用套路（反派/冲突/收尾桶）撞车，交语义闸门判断（W444）。
+MOTIF_CORE_DIMENSIONS: tuple[str, ...] = ("role", "ability")
 #: 反重复清单最多渲染多少条（按时间升序取最近 N 条，控制 prompt 体积）
-MAX_USED_LINES = 12
+MAX_USED_LINES = 8
 #: 清单里每段文本的截断长度（字符）
-USED_LINE_CLIP = 32
+USED_LINE_CLIP = 24
 #: 语义闸门对比的最近条目上限
 LLM_JUDGE_MAX_RECENT = 6
+#: 语义闸门单次判定的输出预算（W444：原 300 token 在 group/book 上被 reasoning
+#: 吃满，实测 `finish_reason=length tok_c=300 resp_chars=0` → 每次判定都抛错，
+#: 而闸门「失败即放行」⇒ 语义这一层实际上一直没生效，正是 12-27 误杀无人拦到的原因）
+LLM_JUDGE_MAX_TOKENS = 2000
+#: 截断后升档到的一次性上限（同值重发只会再被截断一次）
+LLM_JUDGE_MAX_TOKENS_CEILING = 4000
 
 DIM_LABELS: dict[str, str] = {
     "role": "主角职业",
@@ -245,8 +266,16 @@ def shared_dimensions(a: Mapping[str, str], b: Mapping[str, str]) -> list[str]:
 
 
 def is_same_motif(a: Mapping[str, str], b: Mapping[str, str]) -> bool:
-    return len(shared_dimensions(a, b)) >= MOTIF_SAME_DIMENSIONS
+    """两条指纹是否同一母题（W444 口径：≥2 维同类，且含 role/ability 之一）。
 
+    `role`/`ability` 是「谁靠什么翻盘」，`villain`/`conflict`/`ending` 是粗粒度
+    通用桶（机构组织、旧案真相、公开清算在全部条目里高频出现）。只撞通用桶不算
+    同一母题——那正是 12-27 误杀 3 张新卡的根因。
+    """
+    shared = shared_dimensions(a, b)
+    if len(shared) < MOTIF_SAME_DIMENSIONS:
+        return False
+    return any(dim in MOTIF_CORE_DIMENSIONS for dim in shared)
 
 # ---------------------------------------------------------------------------
 # 近 7 天画像（冷却 + 清单）
@@ -317,7 +346,7 @@ def find_motif_collisions(
     hits: list[tuple[Any, list[str]]] = []
     for item, mot in pairs:
         shared = shared_dimensions(fingerprint, mot)
-        if len(shared) >= MOTIF_SAME_DIMENSIONS:
+        if is_same_motif(fingerprint, mot):
             hits.append((item, shared))
     hits.sort(key=lambda p: len(p[1]), reverse=True)
     return hits[:limit]
@@ -341,6 +370,11 @@ def render_used_block(
 
     只写条目自身字段（标题/卖点/职业与能力/反派/收尾），每一段都截断，
     控制 prompt 体积；无条目 → 返回空串（渲染端显示「（暂无）」）。
+
+    W444：行数与每段截断都收紧了（12→8 行、32→24 字、题材标题 28→20 字、
+    收尾取主题正文尾 160 字）。12-27 那次 distill 的 prompt 输入量实测约 7100
+    token，其中这份清单占约 2800 字；收紧后省下的体积直接减少了「输入 prompt
+    过大 + 输出预算被 reasoning 吃满」引发的截断重试。
     """
     items = list(profile.items if isinstance(profile, RecentProfile) else profile)
     if not items:
@@ -352,10 +386,10 @@ def render_used_block(
             _get(item, "novel_payload", None) or _get(item, "novel_payload_json", None)
         )
         novel_theme = str(novel.get("theme") or "")
-        ending_text = novel_theme[-260:] if novel_theme else str(_get(item, "rhythm") or "")
+        ending_text = novel_theme[-160:] if novel_theme else str(_get(item, "rhythm") or "")
         genre = str(_get(item, "genre_major") or "") or "未标题材"
         lines.append(
-            f"{idx}. [{genre}] {_clip(_get(item, 'title'), 28)}"
+            f"{idx}. [{genre}] {_clip(_get(item, 'title'), 20)}"
             f"｜卖点：{_clip(_get(item, 'logline'), USED_LINE_CLIP)}"
             f"｜职业：{_clip(role.get('identity'), USED_LINE_CLIP)}"
             f"｜能力：{_clip(role.get('golden_finger'), USED_LINE_CLIP)}"
@@ -391,6 +425,11 @@ async def llm_same_motif(
 
     返回 `(是否同母题, 说明)`。**任何异常都返回 (False, 原因)**：判定不可用时放行，
     不把每日生成卡死在去重服务上（成本与可靠性取舍见交付报告）。
+
+    W444：输出预算 300→2000，截断时先**升档**重试一次（4000）再放弃。12-27 用
+    group/book 实测：300 token 全被 reasoning 吃满（`tok_p≈1592 tok_c=300
+    resp_chars=0`），每次判定都抛 `LLMTruncatedError` → 闸门静默 fail-open，
+    语义去重这一层实际上从未生效。
     """
     if not recent_items or llm is None:
         return False, "无对比条目"
@@ -401,16 +440,32 @@ async def llm_same_motif(
     prompt = prompts_mod.render_motif_judge_prompt(
         card_block=render_motif_block(card), recent_block=recent_block,
     )
-    try:
-        verdict = await llm.chat_structured(
-            prompt, MotifVerdict,
-            system_prompt=prompts_mod.MOTIF_JUDGE_SYSTEM,
-            temperature=0.0, max_tokens=300, use_fast_model=True,
-            **({"model": model} if model else {}),
-        )
-    except Exception as e:  # noqa: BLE001 - 闸门失败即放行
-        logger.warning("[inspiration] 母题语义判定不可用，放行：%s: %s", type(e).__name__, e)
-        return False, f"判定不可用（{type(e).__name__}）"
+    verdict = None
+    budget = LLM_JUDGE_MAX_TOKENS
+    for attempt in range(2):
+        try:
+            verdict = await llm.chat_structured(
+                prompt, MotifVerdict,
+                system_prompt=prompts_mod.MOTIF_JUDGE_SYSTEM,
+                temperature=0.0, max_tokens=budget, use_fast_model=True,
+                **({"model": model} if model else {}),
+            )
+            break
+        except LLMTruncatedError as e:
+            if attempt == 0:
+                budget = LLM_JUDGE_MAX_TOKENS_CEILING
+                logger.warning(
+                    "[inspiration] 母题判定被截断，升档重试 max_tokens=%d（%s）",
+                    budget, e,
+                )
+                continue
+            logger.warning("[inspiration] 母题语义判定不可用，放行：截断 %s", e)
+            return False, f"判定不可用（截断，max_tokens={budget}）"
+        except Exception as e:  # noqa: BLE001 - 闸门失败即放行
+            logger.warning(
+                "[inspiration] 母题语义判定不可用，放行：%s: %s", type(e).__name__, e,
+            )
+            return False, f"判定不可用（{type(e).__name__}）"
     if not isinstance(verdict, MotifVerdict):
         return False, "判定结果类型异常"
     note = "；".join(str(x) for x in (verdict.dims or [])) or (verdict.reason or "")

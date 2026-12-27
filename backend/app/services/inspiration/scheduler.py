@@ -109,6 +109,12 @@ async def _try_auto(trigger: str, run_date) -> dict | None:
 
 
 async def _auto_exists(run_date) -> bool:
+    """当天是否已尝试过自动运行（只看占坑，不看 status）。
+
+    W444：`status="skipped"`（今日无新增）同样占坑——它代表「今天已经跑过、
+    确认没有可出的新题材」，再自动补跑只会撞上同一批被冷却/去重/母题拒收的
+    候选；要重出稿走手动触发或重新生成。
+    """
     factory = get_session_factory()
     async with factory() as s:
         row = (

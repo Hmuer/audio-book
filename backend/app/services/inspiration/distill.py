@@ -5,7 +5,7 @@ import asyncio
 import difflib
 import logging
 
-from ...ai.base import BaseLLMProvider
+from ...ai.base import BaseLLMProvider, LLMTruncatedError
 from .cliche_names import ClicheNameError, check_cliche_names
 from .constants import AUDIENCES, NOVEL_GENRES, RECOMMENDED_TYPES
 from .profile import DemandCell, assert_no_title_leak, normalize_text
@@ -27,6 +27,14 @@ class PlaceholderRuleError(PlaceholderValidationError, InspirationError):
 
 DISTILL_RETRIES = 2
 DISTILL_BACKOFF = (2.0, 8.0)
+#: W444：单次提炼的输出预算。原值 6000 会被模型的 reasoning 吃满 → 正文只吐出
+#: 一两千字就 `finish_reason=length`（12-27 那次日志里 20 次 `TRUNCATED max_tokens=6000`
+#: 全是这个原因，另有 1 次 502 也是 6000 上限被网关拒绝）。
+#: 实测生产条目合法输出约 2500–4000 token，给到 10000 才能让 reasoning + 正文都装下。
+DISTILL_MAX_TOKENS = 10000
+#: 仍被截断时的升档上限。**重试不再用同一个值**：同值重发只会同样被截断，
+#: 白白多烧一次付费调用与 2/8 秒退避（12-27 那次单格 3 连截断就是这么浪费的）。
+DISTILL_MAX_TOKENS_CEILING = 14000
 #: 重试时追加在基准 prompt 之后的纠正段标题（基准 prompt 本身不变）
 CORRECTION_HEADER = "\n\n【上一次输出未通过校验，必须修正】\n"
 #: W441：母题撞车后「重写一次」追加在基准 prompt 之后的纠正段标题
@@ -121,6 +129,62 @@ def validate_distilled(d: DistilledInspiration, *, cell: DemandCell) -> None:
         )
 
 
+#: `placeholders.validate_payload` 的「引用未声明槽位」错误前缀（用来判定可自动补槽）
+_UNDECLARED_REF_PREFIX = "文本引用了未在 name_slots 声明的占位符"
+
+
+def _default_slot_spec(slot_name: str) -> dict | None:
+    """为「正文引用了但没声明」的占位符造一条最小合法规格。
+
+    取值只做**契约补齐**，不做语义猜测：kind 来自占位符前缀，role 取该 kind 的首个
+    允许值（P 的第 1 个主角、第 2 个起配角；其余 kind 有 neutral 变体就用 neutral），
+    gender/era 留 null（= 起名阶段不限）。起名阶段仍可人工调整或整卡重生成。
+    """
+    match = placeholders.SLOT_NAME_RE.match(str(slot_name or "").strip())
+    if not match:
+        return None
+    kind, number = match.group(1), int(match.group(2))
+    roles = placeholders.ROLES_BY_KIND.get(kind)
+    if not roles:
+        return None
+    if kind == "P":
+        role = "protagonist" if number == 1 else "supporting"
+    else:
+        role = roles[0]
+        if number >= 2:
+            role = next((r for r in roles if "neutral" in r), roles[0])
+    return {
+        "slot": slot_name, "kind": kind, "role": role,
+        "gender": None, "era": None, "tone": [], "count": 1,
+    }
+
+
+def _autofill_slots(slots: list[dict], validation) -> list[dict]:
+    """W444：把「正文引用但未声明」的占位符自动补进 name_slots。
+
+    只在**唯一**错误就是这类引用缺失时才补（其它校验错误照常抛给纠正重试）。
+    这样一条占位符笔误不再让整格 3 次提炼全部作废、进而让整轮 0 条产出。
+    """
+    if (
+        len(validation.errors) != 1
+        or not str(validation.errors[0]).startswith(_UNDECLARED_REF_PREFIX)
+    ):
+        raise PlaceholderRuleError(validation.errors)
+    declared = {str(s.get("slot") or "").strip() for s in slots if isinstance(s, dict)}
+    unknown = sorted(validation.referenced - declared)
+    filled: list[dict] = []
+    for slot_name in unknown:
+        spec = _default_slot_spec(slot_name)
+        if spec is None:
+            raise PlaceholderRuleError(validation.errors)
+        filled.append(spec)
+    logger.warning(
+        "[inspiration] 正文引用了未声明的占位符，已自动补槽：%s（role 取中性默认，"
+        "起名阶段可再调整）", ",".join(s["slot"] for s in filled),
+    )
+    return [*slots, *filled]
+
+
 def _validate_placeholders(d: DistilledInspiration) -> None:
     """W398 L0 占位符校验 + 未引用 slot 裁剪 + L2 软告警（只记 warning）。
 
@@ -136,6 +200,12 @@ def _validate_placeholders(d: DistilledInspiration) -> None:
     if slots is None:
         slots = []
     validation = validate_payload(d, slots)
+    if not validation.ok:
+        # W444：只有「正文引用了未声明占位符」这一类**可自动修复**的错误才补槽；
+        # 规格错/语法错/重复定义/title 违规仍然抛错走纠正重试（那些是模型理解错，
+        # 猜出来的默认值只会掩盖问题）。12-27 那条 WORK1 就是这么整条丢掉的。
+        slots = _autofill_slots(slots, validation)
+        validation = validate_payload(d, slots)
     if not validation.ok:
         raise PlaceholderRuleError(validation.errors)
     if validation.dropped_slots:
@@ -480,6 +550,7 @@ async def distill(
     last: Exception | None = None
     # W388：每次重试都从基准 prompt 重建 + 本次失败原因，不叠加前几轮的纠正段
     prompt = base_prompt
+    max_tokens = DISTILL_MAX_TOKENS
     for attempt in range(DISTILL_RETRIES + 1):
         try:
             parsed = await llm.chat_structured(
@@ -487,7 +558,7 @@ async def distill(
                 DistilledInspiration,
                 system_prompt=DISTILL_SYSTEM,
                 temperature=0.6,
-                max_tokens=6000,
+                max_tokens=max_tokens,
                 **extra,
             )
             validate_distilled(parsed, cell=cell)
@@ -504,12 +575,24 @@ async def distill(
             if attempt >= DISTILL_RETRIES:
                 break
             delay = DISTILL_BACKOFF[attempt] if attempt < len(DISTILL_BACKOFF) else DISTILL_BACKOFF[-1]
-            logger.warning(
-                "[inspiration] 提炼校验失败（第 %d 次重试）: %s: %s",
-                attempt + 1, type(e).__name__, e,
-            )
-            # 下一次带纠正：命中词清单 / 具体失败原因，比原样重发更能提高通过率
-            prompt = base_prompt + CORRECTION_HEADER + build_correction(e)
+            if isinstance(e, LLMTruncatedError):
+                # W444：截断是**输出预算**问题，不是内容问题——原样重发同一个
+                # max_tokens 只会再被 reasoning 吃满一次（12-27 那次就是 3 连截断）。
+                # 直接升档，且不追加纠正段（模型没错，是预算不够）。
+                previous = max_tokens
+                max_tokens = max(max_tokens, DISTILL_MAX_TOKENS_CEILING)
+                logger.warning(
+                    "[inspiration] 提炼输出被截断（max_tokens=%d），升档到 %d 重试"
+                    "（第 %d 次重试）：%s",
+                    previous, max_tokens, attempt + 1, e,
+                )
+            else:
+                logger.warning(
+                    "[inspiration] 提炼校验失败（第 %d 次重试）: %s: %s",
+                    attempt + 1, type(e).__name__, e,
+                )
+                # 下一次带纠正：命中词清单 / 具体失败原因，比原样重发更能提高通过率
+                prompt = base_prompt + CORRECTION_HEADER + build_correction(e)
             await asyncio.sleep(delay)
     assert last is not None
     raise InspirationError(f"提炼失败：{type(last).__name__}: {last}")

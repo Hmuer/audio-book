@@ -177,7 +177,13 @@ def test_render_used_block_five_fields_and_clip():
     for field in ("卖点：", "职业：", "能力：", "反派：", "收尾："):
         assert field in lines[0], f"清单必须带 {field}"
     assert "听证会" in lines[0], "收尾取小说主题正文尾段"
-    assert all(diversity.USED_LINE_CLIP + 1 >= len(seg) for seg in lines[0].split("｜"))
+    # W444：USED_LINE_CLIP 32→24，正文段（去掉序号/标签前缀后）仍须按新上限裁切；
+    # `_clip` 超限时追加一个省略号，所以上限是 CLIP + 1。
+    assert len(lines[0].split("｜")[0].split("] ", 1)[-1]) <= diversity.USED_LINE_CLIP + 1
+    assert all(
+        len(seg.split("：", 1)[-1]) <= diversity.USED_LINE_CLIP + 1
+        for seg in lines[0].split("｜")[1:]
+    ), lines[0]
 
 
 def test_render_used_block_limits_lines():

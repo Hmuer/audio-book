@@ -12,6 +12,16 @@ class InspirationError(RuntimeError):
     """可预期的业务错误（API 层转 4xx / 运行层标记 failed）。"""
 
 
+class InspirationNoNewTopics(InspirationError):
+    """W444：当天没有可出的新选题——**不是故障**。
+
+    只在「候选全部被冷却/去重/母题拒收」时抛出；由 `pipeline._mark_skipped` 把运行
+    记成 `status=skipped`（页面显示「无新增」），**不计连续失败、不触发熔断、不发告警**。
+    LLM/系统异常仍然走 `InspirationError` → `failed`，两者必须分开：
+    前者是「今天没有值得出的选题」，后者是「机制坏了」。
+    """
+
+
 @dataclass(slots=True)
 class Signal:
     """一条采集到的原始信号。

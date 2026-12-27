@@ -995,6 +995,11 @@ function RunsTab({ reloadSignal, push }: {
                               style={{ color: 'rgb(var(--status-error-fg))' }} title={String(r.error || '')}>
                               {r.error || '运行失败'}
                             </span>
+                          ) : r.status === 'skipped' ? (
+                            <span className="text-[12px] truncate inline-block max-w-[220px] block text-ink-500"
+                              title={String(r.error || '')}>
+                              {r.error || '无新增'}
+                            </span>
                           ) : running ? (
                             <span className="text-[12px] text-ink-500 tabular-nums">{Math.max(0, Math.min(100, Number(r.progress ?? 0)))}%</span>
                           ) : '—'}
@@ -1047,12 +1052,13 @@ function RunDialog({ run, onClose, push, onRetried }: {
   const merged = { ...run, ...(detail || {}) };
   const failed = merged.status === 'failed';
   const success = merged.status === 'success';
+  const skipped = merged.status === 'skipped';
   const ms = runElapsedMs(merged);
   const progress = Math.max(0, Math.min(100, Number(merged.progress ?? 0)));
 
   // 阶段耗时：容忍 {collect:{elapsed_ms}} / {collect:123} 两种形态
   const timings: { stage: string; ms: number | null }[] = (Object.keys(STAGE_LABEL) as string[])
-    .filter(k => k !== 'done' && k !== 'failed')
+    .filter(k => k !== 'done' && k !== 'failed' && k !== 'skipped')
     .map(k => {
       const v = (merged.stage_timings || merged.timings || {})[k];
       const t = typeof v === 'number' ? v : Number(v?.elapsed_ms ?? v?.duration_ms);
@@ -1150,7 +1156,7 @@ function RunDialog({ run, onClose, push, onRetried }: {
                       <a className="underline underline-offset-2" style={{ color: 'rgb(var(--brand-300))' }}
                         href={`#/inspiration/${merged.item_id}`}
                         onClick={onClose}>灵感 #{merged.item_id}</a>
-                    ) : <span className="text-ink-600">{success ? '—' : '未生成'}</span>}
+                    ) : <span className="text-ink-600">{success ? '—' : (skipped ? '无新增' : '未生成')}</span>}
                   </div>
                 </div>
               </div>
@@ -1178,6 +1184,15 @@ function RunDialog({ run, onClose, push, onRetried }: {
               <div className="rounded-lg px-3.5 py-2.5 text-[12px]"
                 style={{ background: 'rgba(var(--status-error-bg),0.08)', border: '1px solid rgba(var(--status-error-bg),0.3)', color: 'rgb(var(--status-error-fg))' }}>
                 {String(merged.error)}
+              </div>
+            )}
+
+            {skipped && (
+              <div className="rounded-lg px-3.5 py-2.5 text-[12px] text-ink-600"
+                style={{ background: 'rgba(var(--status-muted-bg),0.10)', border: '1px solid rgba(var(--status-muted-bg),0.3)' }}>
+                <span className="text-ink-700 font-medium">今日无新增选题（不是故障）</span>
+                {merged.error ? <div className="mt-1 break-words">{String(merged.error)}</div> : null}
+                <div className="mt-1 text-ink-500">候选全部被冷却/去重/母题拒收；本次不计连续失败、不会触发熔断。</div>
               </div>
             )}
 

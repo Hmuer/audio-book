@@ -21,17 +21,19 @@ export function toneChipStyle(tone: Tone): { background: string; color: string }
   return { background: 'rgba(var(--status-muted-bg),0.12)', color: 'rgb(var(--status-muted-fg))' };
 }
 
-/** 运行状态 → 文案 + 语义色（running=synth、success=success、failed=error） */
+/** 运行状态 → 文案 + 语义色（running=synth、success=success、failed=error、
+ *  skipped=「无新增」中性色：候选全被冷却/去重/母题拒收，不是故障，W444） */
 export const RUN_STATUS: Record<string, { label: string; bg: string; color: string; pulse?: boolean }> = {
   running: { label: '生成中', bg: 'rgba(var(--status-synth-bg),0.14)', color: 'rgb(var(--status-synth-fg))', pulse: true },
   success: { label: '已完成', bg: 'rgba(var(--status-success-bg),0.12)', color: 'rgb(var(--status-success-fg))' },
   failed: { label: '失败', bg: 'rgba(var(--status-error-bg),0.12)', color: 'rgb(var(--status-error-fg))' },
+  skipped: { label: '无新增', bg: 'rgba(var(--status-muted-bg),0.14)', color: 'rgb(var(--status-muted-fg))' },
 };
 
 /** 运行阶段 → 中文（PS §5.3 阶段表） */
 export const STAGE_LABEL: Record<string, string> = {
   collect: '采集', dedupe: '去重', score: '打分', distill: '提炼',
-  persist: '入库', done: '完成', failed: '失败',
+  persist: '入库', done: '完成', failed: '失败', skipped: '无新增',
 };
 export function stageLabel(s?: string | null): string {
   return s ? (STAGE_LABEL[s] ?? s) : '—';
