@@ -18,6 +18,9 @@
 - temperature=0 连判两次，不一致降 `review`；
 - 检索失败 / 可用候选 <3 / 抽取失败 / 判定失败 -> `unknown`，**不放行**；
 - `unchecked` 与 `unknown` 文案可辨，绝不显示成「通过」。
+
+W447：抽取器/判定器的输出预算按 reasoning 模型给足，并统一走「截断 → 升档重试一次」
+（`_chat_structured_escalating`）；升档后仍截断才按上面的原口径回退。
 """
 from __future__ import annotations
 
@@ -37,6 +40,7 @@ import httpx
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 
+from ...ai.base import LLMTruncatedError
 from ...ai.factory import get_llm
 from .collect import (
     EXCERPT_LIMIT,
@@ -1193,6 +1197,51 @@ async def _search_candidates_magpie(
 # LLM：抽取 + 判定
 # ---------------------------------------------------------------------------
 
+#: W447：抽取器输出预算。实测本机 `group/book` 的 reasoning 会把 1200 吃满
+#: （12-31 05:03 `schema=OriginalityElements finish_reason=length max_tokens=1200
+#: tok_c=1200 resp_chars=298`），一次正常的六要素抽取直接失败 → 整条检查 unknown。
+#: 六要素 JSON 本身只有几百字符，给 4000 才装得下「思考 + 正文」，升档上限 8000。
+EXTRACT_MAX_TOKENS = 4000
+EXTRACT_MAX_TOKENS_CEILING = 8000
+#: 判定器预算：候选越多要引的 quote 越多，沿用 2000+200*n（实测未截断，不改平均成本），
+#: 真截断时升到 `max(JUDGE_MAX_TOKENS_CEILING, 2*本次预算)`，保证至少翻倍。
+JUDGE_MAX_TOKENS_BASE = 2000
+JUDGE_MAX_TOKENS_PER_CANDIDATE = 200
+JUDGE_MAX_TOKENS_CEILING = 6000
+
+
+async def _chat_structured_escalating(
+    llm: Any, prompt: str, schema: Any, *, system_prompt: str,
+    temperature: float, max_tokens: int, ceiling: int, label: str,
+    **kwargs: Any,
+):
+    """W447：结构化调用统一预算路径——**截断时升档重试一次**，仍截断才抛。
+
+    截断是「预算不够」不是「内容不合格」：同一个 prompt 再发一次还会再截断，
+    所以升档时 prompt 一个字不改、也不追加纠正段。升档后仍截断 → 抛
+    `LLMTruncatedError`，由调用方走原有回退（抽取 → 本地要素；判定 →
+    `judge_failed` → `unknown`），截断本身不再直接变成 unknown。
+    """
+    budget = int(max_tokens)
+    for attempt in (1, 2):
+        try:
+            return await llm.chat_structured(
+                prompt, schema, system_prompt=system_prompt,
+                temperature=temperature, max_tokens=budget, **kwargs,
+            )
+        except LLMTruncatedError as e:
+            if attempt == 2:
+                raise
+            logger.warning(
+                "[originality] %s 输出被截断（max_tokens=%d tok_c=%d resp_chars=%d），"
+                "升档到 %d 重试一次",
+                label, budget, int(getattr(e, "tokens_out", 0) or 0),
+                int(getattr(e, "resp_chars", 0) or 0), int(ceiling),
+            )
+            budget = int(ceiling)
+    raise AssertionError("unreachable")
+
+
 EXTRACT_SYSTEM = (
     "你是网文/短剧的剧情要素抽取器。只根据给定简介提取六要素，不改写、不扩写；"
     "每个字段用一句不超过 40 字的客观描述；没有依据就留空。"
@@ -1235,9 +1284,10 @@ async def extract_elements(item: Any, *, llm: Any | None = None,
     )
     extra = {"model": model} if model else {}
     try:
-        out = await llm.chat_structured(
-            prompt, OriginalityElements, system_prompt=EXTRACT_SYSTEM,
-            temperature=0, max_tokens=1200, **extra,
+        out = await _chat_structured_escalating(
+            llm, prompt, OriginalityElements, system_prompt=EXTRACT_SYSTEM,
+            temperature=0, max_tokens=EXTRACT_MAX_TOKENS,
+            ceiling=EXTRACT_MAX_TOKENS_CEILING, label="要素抽取器", **extra,
         )
     except Exception as e:  # noqa: BLE001
         logger.warning("[originality] 要素抽取失败 item=%s: %s", _item_get(item, "id"), e)
@@ -1476,10 +1526,13 @@ async def _judge_once(elements: OriginalityElements, candidates: list[Candidate]
                       evidence: dict[str, dict[str, str]] | None = None) -> JudgeResult:
     extra = {"model": model} if model else {}
     prompt = _judge_prompt(elements, candidates, evidence)
-    max_tokens = 2000 + 200 * len(candidates)
-    out = await llm.chat_structured(
-        prompt, JudgeResult,
-        system_prompt=JUDGE_SYSTEM, temperature=0, max_tokens=max_tokens, **extra,
+    max_tokens = JUDGE_MAX_TOKENS_BASE + JUDGE_MAX_TOKENS_PER_CANDIDATE * len(candidates)
+    # W447：真被截断才升档（至少翻倍），平均成本不涨
+    ceiling = max(JUDGE_MAX_TOKENS_CEILING, max_tokens * 2)
+    out = await _chat_structured_escalating(
+        llm, prompt, JudgeResult, system_prompt=JUDGE_SYSTEM,
+        temperature=0, max_tokens=max_tokens, ceiling=ceiling,
+        label="判定器", **extra,
     )
     return out if isinstance(out, JudgeResult) else JudgeResult(**dict(out))
 

@@ -610,6 +610,10 @@ MiniMax TTS 的 Token Plan 额度按 **5 小时滚动窗口**重置。日报不�
   LLM 偶尔不听话时由后处理再替换一遍（`_polish_spoken`）；
 - 单句 ≤35 字、每 2–4 句一段；全篇 3700–4300 字（约 12–14 分钟）；
 - LLM temperature 0.65，人设是"做了十年科技播客的主播"。
+- 输出预算 **16000 tokens**（`DAILY_SCRIPT_MAX_TOKENS`）：本机 `group/book` 的 reasoning
+  会把 8000 吃满（12-23/24/25/27/29 主稿连续被截断退回模板）。主稿/扩写**截断时自动升档
+  24000**（`DAILY_SCRIPT_MAX_TOKENS_CEILING`）重试一次，不追加纠正段；两次仍截断才回退
+  模板并照旧出片（W446）。
 
 ### 音频命名规范
 
