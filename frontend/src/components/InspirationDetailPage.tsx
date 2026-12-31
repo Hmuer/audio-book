@@ -13,8 +13,12 @@ import {
   type LedgerMap, type NameLedgerEntry, type NameSlotSpec,
 } from '@/lib/placeholder';
 import {
-  INSPIRATION_STATUS, audienceLabel, blueOcean, credibilityMeta, stageLabel,
+  DRAMA_PAYLOAD_PUBLIC_FIELDS, INSPIRATION_STATUS, NOVEL_PAYLOAD_PUBLIC_FIELDS,
+  audienceLabel, blueOcean, collectInferenceNotes, credibilityMeta, normalizeStoryArc,
+  parseInferenceNotes, payloadExtraRows, stageLabel, storyArcHasContent, storyArcRangeLabel,
   toneChipStyle, triggerLabel,
+  type InspirationPayloadField, type InspirationStoryArcField, type NormalizedStoryArc,
+  type NormalizedStoryArcStage,
 } from '@/lib/inspiration';
 import { NOVEL_GENRES, subsOf } from '@/lib/novelGenres';
 import {
@@ -155,21 +159,171 @@ function Row({ label, children }: { label: string; children: ReactNode }) {
   );
 }
 
-/** payload 中已知字段以外的附加键（对标作品/差异化卖点等）原样展示 */
-function ExtraRows({ obj, knownKeys, ctx }: {
-  obj: Record<string, any>; knownKeys: string[]; ctx: PlaceholderRenderContext;
+/**
+ * W454：payload 附加字段只展示白名单内的公开键（中文标签）。
+ * 白名单外（inference_notes / inference_missing / _qa / 未知键）一律不渲染到正文区；
+ * `knownKeys` 已由上方固定行展示，避免重复。
+ */
+function ExtraRows({ obj, fields, knownKeys, ctx }: {
+  obj: Record<string, any>;
+  fields: readonly InspirationPayloadField[];
+  knownKeys: string[];
+  ctx: PlaceholderRenderContext;
 }) {
-  const extras = Object.entries(obj || {}).filter(([k, v]) =>
-    !knownKeys.includes(k) && k !== 'source_ids' && v != null && v !== '');
+  const extras = payloadExtraRows(obj, fields, knownKeys);
   if (!extras.length) return null;
   return (
     <>
-      {extras.map(([k, v]) => (
-        <Row key={k} label={k}>
-          <InspirationRichText text={typeof v === 'object' ? JSON.stringify(v, null, 2) : String(v)} ctx={ctx} />
+      {extras.map(({ key, label, value }) => (
+        <Row key={key} label={label}>
+          <InspirationRichText text={typeof value === 'object' ? JSON.stringify(value, null, 2) : String(value)} ctx={ctx} />
         </Row>
       ))}
     </>
+  );
+}
+
+/** 长线目标：阶段表（宽屏）与阶段卡（窄屏）共用同一份协议字段 */
+function StoryArcStages({ stages, ctx }: {
+  stages: NormalizedStoryArcStage[];
+  ctx: PlaceholderRenderContext;
+}) {
+  return (
+    <div className="py-1.5" data-story-arc-stages>
+      <div className="text-[11px] text-ink-500 mb-2">阶段规划</div>
+
+      {/* 1440 左栏约 685px：六列可读；更窄的桌面/平板用下方卡片，避免硬挤压与横向溢出 */}
+      <div className="hidden min-[1400px]:block" data-story-arc-table-desktop>
+        <div className="overflow-x-auto border border-ink-300" style={{ borderRadius: 'var(--radius-sm)' }} data-story-arc-table-wrap>
+          <table className="w-full min-w-[620px] table-fixed text-[11.5px] leading-[1.6]" data-story-arc-table>
+            <thead>
+              <tr className="text-left text-[12px] text-ink-500" style={{ background: 'rgb(var(--ink-200))' }}>
+                <th className="w-[11%] px-2 py-2 font-medium whitespace-nowrap">阶段</th>
+                <th className="w-[11%] px-2 py-2 font-medium whitespace-nowrap">集数区间</th>
+                <th className="w-[19.5%] px-2 py-2 font-medium">目标</th>
+                <th className="w-[19.5%] px-2 py-2 font-medium">对手手段</th>
+                <th className="w-[19.5%] px-2 py-2 font-medium">代价</th>
+                <th className="w-[19.5%] px-2 py-2 font-medium">转折</th>
+              </tr>
+            </thead>
+            <tbody>
+              {stages.map((s, i) => (
+                <tr key={i} className="border-t border-ink-300/70 align-top" data-story-stage-row={i + 1}>
+                  <td className="px-2 py-2.5 text-ink-700 whitespace-nowrap">第 {i + 1} 阶段</td>
+                  <td className="px-2 py-2.5 text-ink-600 tabular-nums whitespace-nowrap">{storyArcRangeLabel(s.range)}</td>
+                  <td className="px-2 py-2.5 text-ink-700 break-words whitespace-pre-wrap">
+                    {s.goal ? <InspirationRichText text={s.goal} ctx={ctx} /> : '—'}
+                  </td>
+                  <td className="px-2 py-2.5 text-ink-700 break-words whitespace-pre-wrap">
+                    {s.opponent_move ? <InspirationRichText text={s.opponent_move} ctx={ctx} /> : '—'}
+                  </td>
+                  <td className="px-2 py-2.5 text-ink-700 break-words whitespace-pre-wrap">
+                    {s.cost ? <InspirationRichText text={s.cost} ctx={ctx} /> : '—'}
+                  </td>
+                  <td className="px-2 py-2.5 text-ink-700 break-words whitespace-pre-wrap">
+                    {s.turn ? <InspirationRichText text={s.turn} ctx={ctx} /> : '—'}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <div className="min-[1400px]:hidden space-y-2.5" data-story-arc-cards>
+        {stages.map((s, i) => (
+          <div key={i} className="surface !p-3" data-story-stage-card={i + 1}>
+            <div className="flex items-center justify-between gap-2 flex-wrap mb-1.5">
+              <span className="text-[12px] font-medium text-ink-800">第 {i + 1} 阶段</span>
+              <span className="text-[11px] text-ink-500 tabular-nums">{storyArcRangeLabel(s.range)}</span>
+            </div>
+            <div className="space-y-1">
+              {([
+                ['目标', s.goal],
+                ['对手手段', s.opponent_move],
+                ['代价', s.cost],
+                ['转折', s.turn],
+              ] as [string, string][]).map(([label, text]) => (
+                <div key={label} className="flex gap-2 py-0.5">
+                  <div className="text-[11px] text-ink-500 w-[56px] shrink-0 pt-0.5">{label}</div>
+                  <div className="text-[12px] text-ink-700 min-w-0 flex-1 break-words whitespace-pre-wrap leading-5">
+                    {text ? <InspirationRichText text={text} ctx={ctx} /> : '—'}
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+/** W454：长线目标（旧条目 story_arc 为空时整块不显示） */
+function StoryArcPanel({ arc, ctx }: {
+  arc: NormalizedStoryArc;
+  ctx: PlaceholderRenderContext;
+}) {
+  if (!storyArcHasContent(arc)) return null;
+  return (
+    <div data-story-arc>
+      <SectionPanel title="长线目标">
+        <Row label="终局目标">
+          {arc.endgame_goal ? <InspirationRichText text={arc.endgame_goal} ctx={ctx} /> : '—'}
+        </Row>
+        <Row label="失败代价">
+          {arc.stakes ? <InspirationRichText text={arc.stakes} ctx={ctx} /> : '—'}
+        </Row>
+        {arc.stages.length > 0 ? (
+          <StoryArcStages stages={arc.stages} ctx={ctx} />
+        ) : (
+          <Row label="阶段规划">—</Row>
+        )}
+        <Row label="升级链">
+          {arc.escalation ? <InspirationRichText text={arc.escalation} ctx={ctx} /> : '—'}
+        </Row>
+        <Row label="篇幅依据">
+          {arc.why_this_length ? <InspirationRichText text={arc.why_this_length} ctx={ctx} /> : '—'}
+        </Row>
+      </SectionPanel>
+    </div>
+  );
+}
+
+/**
+ * W454：生成信息里的「推断依据（内部）」折叠区。
+ * 默认收起；收起时不挂载内容（内部备注不出现在默认 DOM，展开才渲染）。
+ * 标签与正文中的英文键名转中文，不把 inference_notes 裸键展示给用户。
+ */
+function InferenceNotesDetails({ notes, ctx }: {
+  notes: string;
+  ctx: PlaceholderRenderContext;
+}) {
+  const [open, setOpen] = useState(false);
+  const rows = useMemo(() => parseInferenceNotes(notes), [notes]);
+  return (
+    <details
+      className="mt-4 border-t border-ink-300 pt-3"
+      data-inference-notes
+      onToggle={e => setOpen(e.currentTarget.open)}
+    >
+      <summary className="cursor-pointer select-none text-[11.5px] text-ink-500">推断依据（内部）</summary>
+      {open && (
+        <div className="mt-2.5 space-y-2.5" data-inference-notes-body>
+          <div className="text-[10.5px] text-ink-500">仅内部排查可见，不进入正文。</div>
+          {rows.length > 0 ? rows.map((row, i) => (
+            <div key={i} data-inference-note-row>
+              <div className="text-[10.5px] text-ink-500 mb-0.5">{row.label}</div>
+              <div className="text-[11.5px] text-ink-700 leading-relaxed break-words whitespace-pre-wrap">
+                <InspirationRichText text={row.text} ctx={ctx} />
+              </div>
+            </div>
+          )) : (
+            <div className="text-[11.5px] text-ink-500">暂无推断依据。</div>
+          )}
+        </div>
+      )}
+    </details>
   );
 }
 
@@ -569,6 +723,8 @@ export default function InspirationDetailPage({ id }: { id: string }) {
   /* -------- 解析展示数据 -------- */
   const novelPayload = asJson(d.novel_payload_json ?? d.novel_payload);
   const dramaPayload = asJson(d.drama_payload_json ?? d.drama_payload);
+  const storyArc = normalizeStoryArc((d as InspirationStoryArcField).story_arc);
+  const inferenceNotes = collectInferenceNotes([dramaPayload, novelPayload]);
   const protagonist = asJson(d.protagonist_json);
   const scale = asJson(d.scale_json);
   const sources = (Array.isArray(d.sources) ? d.sources : []).slice()
@@ -1028,6 +1184,8 @@ export default function InspirationDetailPage({ id }: { id: string }) {
             <Row label="规模建议"><InspirationRichText text={scaleLines.length ? scaleLines.join('\n') : '—'} ctx={richCtx} /></Row>
           </SectionPanel>
 
+          <StoryArcPanel arc={storyArc} ctx={richCtx} />
+
           <SectionPanel title="小说可执行信息">
             <Row label="受众"><InspirationRichText text={audienceLabel(novelPayload.audience ?? d.audience)} ctx={richCtx} /></Row>
             <Row label="一级题材"><InspirationRichText text={novelPayload.genre || d.genre_major || '—'} ctx={richCtx} /></Row>
@@ -1043,7 +1201,8 @@ export default function InspirationDetailPage({ id }: { id: string }) {
                   </span>
                 : '—'}
             </Row>
-            <ExtraRows obj={novelPayload} knownKeys={['audience', 'genre', 'subgenre', 'theme', 'notes', 'target_chapters', 'words_per_chapter']} ctx={richCtx} />
+            <ExtraRows obj={novelPayload} fields={NOVEL_PAYLOAD_PUBLIC_FIELDS}
+              knownKeys={['audience', 'genre', 'subgenre', 'theme', 'notes', 'target_chapters', 'words_per_chapter']} ctx={richCtx} />
           </SectionPanel>
 
           <SectionPanel title="漫剧可执行信息">
@@ -1066,7 +1225,8 @@ export default function InspirationDetailPage({ id }: { id: string }) {
               </span>
             </Row>
             <Row label="视觉参考"><InspirationRichText text={dramaPayload.visual_refs} ctx={richCtx} /></Row>
-            <ExtraRows obj={dramaPayload} knownKeys={['style', 'episodes_target', 'duration_target_sec', 'aspect_ratio', 'visual_refs']} ctx={richCtx} />
+            <ExtraRows obj={dramaPayload} fields={DRAMA_PAYLOAD_PUBLIC_FIELDS}
+              knownKeys={['style', 'episodes_target', 'duration_target_sec', 'aspect_ratio', 'visual_refs']} ctx={richCtx} />
           </SectionPanel>
 
           <SectionPanel title={`来源证据（${sources.length}）`}>
@@ -1191,6 +1351,7 @@ export default function InspirationDetailPage({ id }: { id: string }) {
                   href={`#/inspiration/${d.regenerated_from_id}`}>灵感 #{d.regenerated_from_id}</a>
               </Row>
             )}
+            <InferenceNotesDetails notes={inferenceNotes} ctx={richCtx} />
           </SectionPanel>
         </div>
       </div>

@@ -262,3 +262,312 @@ export function countsCapsules(
     title: `${labels[0]} ${counts.total} · ${labels[1]} ${counts.fresh} · ${labels[2]} ${counts.adopted}${tail}`,
   };
 }
+
+/* ============================================================
+   W452 / W454：内容质量规范的前端展示辅助
+   - story_arc（终局目标 + 阶段目标 + 升级链）类型与归一化
+   - payload 公开字段白名单（内部键不进正文）
+   - 推断依据（内部）的中文标签拆分
+   - 旧库 HTML 标签剥离（React 已转义，但旧文本仍会原样露出标签）
+   ============================================================ */
+
+export interface InspirationStoryArcStage {
+  range?: string | null;
+  goal?: string | null;
+  opponent_move?: string | null;
+  cost?: string | null;
+  turn?: string | null;
+}
+
+export interface InspirationStoryArc {
+  endgame_goal?: string | null;
+  stakes?: string | null;
+  stages?: InspirationStoryArcStage[] | null;
+  escalation?: string | null;
+  why_this_length?: string | null;
+}
+
+/** GET /api/inspirations/{id} 的响应新增字段；旧条目缺失或为 {} */
+export interface InspirationStoryArcField {
+  story_arc?: InspirationStoryArc | string | null;
+}
+
+export interface NormalizedStoryArcStage {
+  range: string;
+  goal: string;
+  opponent_move: string;
+  cost: string;
+  turn: string;
+}
+
+export interface NormalizedStoryArc {
+  endgame_goal: string;
+  stakes: string;
+  stages: NormalizedStoryArcStage[];
+  escalation: string;
+  why_this_length: string;
+}
+
+function trimmedText(v: unknown): string {
+  if (v == null) return '';
+  return typeof v === 'string' ? v.trim() : String(v).trim();
+}
+
+/**
+ * story_arc 归一化：接受对象或 JSON 字符串；旧条目/坏数据返回全空结构。
+ * 仅保留协议内字段，不把未知内部键带进展示层。
+ */
+export function normalizeStoryArc(raw: unknown): NormalizedStoryArc {
+  let parsed: unknown = raw;
+  if (typeof raw === 'string') {
+    const text = raw.trim();
+    if (!text) return normalizeStoryArc(null);
+    try { parsed = JSON.parse(text); } catch { return normalizeStoryArc(null); }
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return { endgame_goal: '', stakes: '', stages: [], escalation: '', why_this_length: '' };
+  }
+  const o = parsed as Record<string, unknown>;
+  const rawStages = Array.isArray(o.stages) ? o.stages : [];
+  const stages: NormalizedStoryArcStage[] = [];
+  for (const item of rawStages) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+    const s = item as Record<string, unknown>;
+    const stage: NormalizedStoryArcStage = {
+      range: trimmedText(s.range),
+      goal: trimmedText(s.goal),
+      opponent_move: trimmedText(s.opponent_move),
+      cost: trimmedText(s.cost),
+      turn: trimmedText(s.turn),
+    };
+    if (stage.range || stage.goal || stage.opponent_move || stage.cost || stage.turn) stages.push(stage);
+  }
+  return {
+    endgame_goal: trimmedText(o.endgame_goal),
+    stakes: trimmedText(o.stakes),
+    stages,
+    escalation: trimmedText(o.escalation),
+    why_this_length: trimmedText(o.why_this_length),
+  };
+}
+
+/** 任何协议内字段有内容才展示「长线目标」区块；旧条目 {} 不显示 */
+export function storyArcHasContent(arc: NormalizedStoryArc | null | undefined): boolean {
+  if (!arc) return false;
+  return !!(arc.endgame_goal || arc.stakes || arc.escalation || arc.why_this_length || arc.stages.length);
+}
+
+/** `1-8` → `1–8 集`；已是「集」或非区间就原样/补「集」 */
+export function storyArcRangeLabel(range: unknown): string {
+  const s = trimmedText(range);
+  if (!s) return '—';
+  if (/[集章]$/.test(s)) return s;
+  const m = s.match(/^(\d+)\s*[-–—~至]\s*(\d+)$/);
+  if (m) return `${m[1]}–${m[2]} 集`;
+  if (/^\d+$/.test(s)) return `${s} 集`;
+  return s;
+}
+
+/** 剥离旧数据中残留的 HTML 标签（展示兜底，不解析实体、不渲染 HTML） */
+export function stripHtmlTags(input: unknown): string {
+  const raw = String(input ?? '');
+  if (!raw) return '';
+  return raw
+    .replace(/<!--[\s\S]*?-->/g, '')
+    .replace(/<\/?[a-zA-Z][^>]*?>/g, '');
+}
+
+/* -------------------- payload 白名单（仅公开字段） -------------------- */
+
+export interface InspirationPayloadField {
+  key: string;
+  label: string;
+}
+
+/** 小说 payload 的公开字段白名单（W452 §3.2）；内部键（inference_notes/_qa/…）不在此列 */
+export const NOVEL_PAYLOAD_PUBLIC_FIELDS: readonly InspirationPayloadField[] = [
+  { key: 'audience', label: '受众' },
+  { key: 'genre', label: '一级题材' },
+  { key: 'subgenre', label: '细分题材' },
+  { key: 'theme', label: '主题正文' },
+  { key: 'notes', label: '补充意见' },
+  { key: 'target_chapters', label: '目标章数' },
+  { key: 'words_per_chapter', label: '每章字数' },
+];
+
+/** 漫剧 payload 的公开字段白名单（W452 §3.2） */
+export const DRAMA_PAYLOAD_PUBLIC_FIELDS: readonly InspirationPayloadField[] = [
+  { key: 'style', label: '视觉风格' },
+  { key: 'episodes_target', label: '目标集数' },
+  { key: 'duration_target_sec', label: '推荐单集时长' },
+  { key: 'aspect_ratio', label: '推荐画幅' },
+  { key: 'visual_refs', label: '视觉参考' },
+];
+
+export interface PayloadExtraRow {
+  key: string;
+  label: string;
+  value: unknown;
+}
+
+/**
+ * 只产出白名单内、且未在固定行展示的附加字段；未知键一律丢弃。
+ * `shownKeys` 为上方已经显式渲染的字段，避免重复。
+ */
+export function payloadExtraRows(
+  obj: Record<string, unknown> | null | undefined,
+  fields: readonly InspirationPayloadField[],
+  shownKeys: readonly string[] = [],
+): PayloadExtraRow[] {
+  if (!obj) return [];
+  const shown = new Set(shownKeys);
+  const rows: PayloadExtraRow[] = [];
+  for (const field of fields) {
+    if (shown.has(field.key)) continue;
+    const value = obj[field.key];
+    if (value == null || value === '') continue;
+    rows.push({ key: field.key, label: field.label, value });
+  }
+  return rows;
+}
+
+/* -------------------- 推断依据（内部） -------------------- */
+
+export interface InferenceNoteRow {
+  label: string;
+  text: string;
+}
+
+const INFERENCE_TEXT_REPLACEMENTS: Array<[RegExp, string]> = [
+  [/\bwords_per_chapter\b/gi, '每章字数'],
+  [/\btarget_chapters\b/gi, '目标章数'],
+  [/\bduration_target_sec\b/gi, '单集时长'],
+  [/\bepisodes_target\b/gi, '目标集数'],
+  [/\bwhy_this_length\b/gi, '篇幅依据'],
+  [/\bgenre_major\b/gi, '一级题材'],
+  [/\bgenre_minor\b/gi, '细分题材'],
+  [/\bgenre_l1\b/gi, '一级题材'],
+  [/\bgenre_l2\b/gi, '细分题材'],
+  [/\bstory_arc\b/gi, '长线目标'],
+  [/\binference_notes\b/gi, '推断依据'],
+  [/\bvisual_refs\b/gi, '视觉参考'],
+  [/\bscores\b/gi, '评分'],
+  [/\bheat\b/gi, '热度'],
+  [/\bcompetition\b/gi, '竞争度'],
+  [/\bgap\b/gi, '供给缺口'],
+  [/\bfeasibility\b/gi, '可执行性'],
+  [/\btotal\b/gi, '综合推荐分'],
+  [/\bround\(/gi, '四舍五入('],
+  [/\brhythm\b/gi, '节奏'],
+  [/\bstyle\b/gi, '视觉风格'],
+  [/\btop\s*20\b/gi, '前 20 名'],
+  [/\bnovel\b/gi, '小说'],
+  [/\bdrama\b/gi, '漫剧'],
+];
+
+/** 推断依据正文里的英文键名/术语转成中文；不改动数字与统计口径 */
+export function humanizeInferenceText(raw: unknown): string {
+  let s = trimmedText(raw);
+  for (const [re, label] of INFERENCE_TEXT_REPLACEMENTS) s = s.replace(re, label);
+  return s;
+}
+
+const INFERENCE_LABEL_MAP: Record<string, string> = {
+  episodes_target: '目标集数',
+  duration_target_sec: '单集时长',
+  style: '视觉风格',
+  aspect_ratio: '画幅',
+  target_chapters: '目标章数',
+  words_per_chapter: '每章字数',
+  'novel target_chapters/words_per_chapter': '小说章数与单章字数',
+  'novel 章数/单章': '小说章数与单章字数',
+  novel_payload: '小说章数与单章字数',
+  'genre_major/genre_minor': '题材对应',
+  genre_major: '一级题材',
+  genre_minor: '细分题材',
+  'scores 依据': '评分依据',
+  why_this_length: '篇幅依据',
+  story_arc: '长线目标',
+  inference_notes: '推断依据',
+  visual_refs: '视觉参考',
+  rhythm: '节奏',
+};
+
+function inferenceLabelFor(rawLabel: string): string {
+  const key = rawLabel.trim();
+  if (!key) return '推断说明';
+  const mapped = INFERENCE_LABEL_MAP[key] ?? INFERENCE_LABEL_MAP[key.toLowerCase()];
+  if (mapped) return mapped;
+  if (/target_chapters|words_per_chapter/i.test(key)) return '小说章数与单章字数';
+  if (/episodes_target/i.test(key)) return '目标集数';
+  if (/duration_target_sec/i.test(key)) return '单集时长';
+  if (/genre_major|genre_minor|题材/i.test(key)) return '题材对应';
+  if (/novel_payload/i.test(key)) return '小说章数与单章字数';
+  if (/scores/i.test(key)) return '评分依据';
+  if (/aspect_ratio/i.test(key)) return '画幅';
+  if (/inference_notes/i.test(key)) return '推断依据';
+  const humanized = humanizeInferenceText(key);
+  if (/[A-Za-z]/.test(humanized) && !/[\u4e00-\u9fff]/.test(humanized)) return '推断说明';
+  return humanized || '推断说明';
+}
+
+/** 从两处 payload 读取推断依据：优先漫剧，其次小说，去重 */
+export function collectInferenceNotes(
+  payloads: Array<Record<string, unknown> | null | undefined> | Record<string, unknown> | null | undefined,
+): string {
+  const list = Array.isArray(payloads) ? payloads : [payloads];
+  const out: string[] = [];
+  for (const p of list) {
+    const note = trimmedText(p && typeof p === 'object' ? (p as Record<string, unknown>).inference_notes : '');
+    if (note && !out.includes(note)) out.push(note);
+  }
+  return out.join('\n\n');
+}
+
+/**
+ * 把 inference_notes 拆成「中文标签 + 依据正文」行。
+ * 兼容「episodes_target：…」这类前缀，也保留原本就是中文的行标签；
+ * 内容里的英文键名同步转中文，避免把技术键裸露给运营。
+ */
+export function parseInferenceNotes(raw: unknown): InferenceNoteRow[] {
+  const text = trimmedText(raw);
+  if (!text) return [];
+  const rows: Array<{ label: string; parts: string[] }> = [];
+  let current: { label: string; parts: string[] } | null = null;
+  for (const line of text.split(/\r?\n/)) {
+    const t = line.trim();
+    if (!t) continue;
+    const m = /^([^：:]{1,48})[：:]\s*(.*)$/.exec(t);
+    if (m) {
+      if (current) rows.push(current);
+      // 真实数据既有「episodes_target：…」也有「episodes_target=48：…」，
+      // 后者要把 48 保留下来，不能把整个 key=value 当标签丢掉数值。
+      let rawLabel = m[1].trim();
+      let prefixValue = '';
+      const eq = /^([A-Za-z_][\w /]*?)\s*=\s*(.+)$/.exec(rawLabel);
+      if (eq) {
+        rawLabel = eq[1].trim();
+        prefixValue = eq[2].trim();
+      }
+      let label = inferenceLabelFor(rawLabel);
+      let body = humanizeInferenceText(m[2] ?? '');
+      if (prefixValue) {
+        const value = humanizeInferenceText(prefixValue);
+        if (value.length <= 20) label = `${label}（${value}）`;
+        else body = `${value}：${body}`;
+      }
+      current = {
+        label,
+        parts: [body],
+      };
+    } else if (current) {
+      current.parts.push(humanizeInferenceText(t));
+    } else {
+      current = { label: '推断说明', parts: [humanizeInferenceText(t)] };
+    }
+  }
+  if (current) rows.push(current);
+  return rows
+    .map(r => ({ label: r.label, text: r.parts.filter(Boolean).join('\n').trim() }))
+    .filter(r => r.label || r.text);
+}

@@ -4,6 +4,7 @@ import {
   slotChipLabel, slotRequirementText, splitPlaceholderText,
   type LedgerMap, type NameSlotSpec,
 } from '@/lib/placeholder';
+import { stripHtmlTags } from '@/lib/inspiration';
 import type { SlotAnchor } from '@/components/NameSlotPopover';
 
 /* W400：把详情文本里的 {{KINDn}} 渲染成 chip。
@@ -23,7 +24,9 @@ export default function InspirationRichText({ text, ctx }: {
   text: unknown;
   ctx: PlaceholderRenderContext;
 }) {
-  const raw = String(text ?? '');
+  // W454：旧库里有 <a>掌心</a> 之类的 HTML 残留，React 会原样显示标签，展示层先剥离。
+  // 在切占位符之前剥离，保证 {{P1}} 等 token 仍走 chip 逻辑。
+  const raw = stripHtmlTags(text);
   if (!raw) return null;
   if (!ctx.enabled || ctx.slots == null) return <>{raw}</>;
 
