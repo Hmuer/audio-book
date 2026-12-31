@@ -365,6 +365,8 @@ def _item_detail(
         # + L2 未占位专名软告警；旧 31 条 name_slots 为 None。
         "name_slots": name_slots,
         "name_warnings": name_warnings,
+        # W452：长线目标结构（旧行 story_arc_json 为 NULL → {}，前端按空对象兜底）
+        "story_arc": _json_obj(getattr(item, "story_arc_json", None) or "{}"),
         "created_project_type": item.created_project_type,
         "created_project_id": item.created_project_id,
         "regenerated_from_id": item.regenerated_from_id,

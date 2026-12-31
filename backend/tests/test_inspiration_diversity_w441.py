@@ -589,6 +589,8 @@ async def test_process_candidate_rewrites_once_then_accepts(monkeypatch):
         gate_llm=False, model=None, recent_items=[], accepted=[CARD_A],
         existing_keys=set(), profile=_profile([CARD_A]),
         used_genres=set(), used_audiences=set(), items_per_run=3,
+        # W452：本文件只测闸门口径，llm=None 没有审校能力 → 显式关掉 QA
+        qa_enabled=False,
     )
     assert decision["action"] == "accept"
     assert decision["distilled"].title == CARD_C["title"]
@@ -608,6 +610,8 @@ async def test_process_candidate_rejects_when_rewrite_still_same(monkeypatch):
         gate_llm=False, model=None, recent_items=[], accepted=[CARD_A],
         existing_keys=set(), profile=_profile([CARD_A]),
         used_genres=set(), used_audiences=set(), items_per_run=3,
+        # W452：本文件只测闸门口径，llm=None 没有审校能力 → 显式关掉 QA
+        qa_enabled=False,
     )
     assert decision["action"] == "reject"
     assert len(fake.calls) == 2
@@ -633,6 +637,7 @@ async def test_generate_cards_keeps_genre_unique_and_fills_audience(monkeypatch)
         cells, llm=None, avoid_block="", gate_llm=False, model=None,
         recent_items=[], profile=_profile([]), existing_keys=set(),
         items_per_run=3, on_log=_log,
+        qa_enabled=False,  # W452：测闸门，llm=None 无审校能力
     )
     assert err is None
     assert [a["genre_major"] for a in accepted] == ["都市", "仙侠"], \
@@ -652,6 +657,7 @@ async def test_generate_cards_duplicate_falls_back_to_duplicate_of(monkeypatch):
         llm=None, avoid_block="", gate_llm=False, model=None,
         recent_items=[dict(CARD_A, id=44)], profile=_profile([dict(CARD_A, id=44)]),
         existing_keys=set(), items_per_run=3,
+        qa_enabled=False,  # W452：测闸门，llm=None 无审校能力
     )
     assert accepted == []
     assert len(entries) == 1

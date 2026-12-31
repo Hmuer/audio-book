@@ -257,15 +257,15 @@ def test_normalize_for_comparison_removes_placeholders():
 
 
 def test_theme_length_uses_rendered_estimate():
-    # 40 个 {{P1}}：原长 240 + 正文 120 = 360，估算 360 − 3×40 = 240 ≥ 200
-    ok_theme = "{{P1}}" * 40 + "正文内容" * 30
-    assert len(ok_theme) > 200
+    # 40 个 {{P1}}：原长 240 + 正文 200 = 440，估算 440 − 3×40 = 320 ≥ 300
+    ok_theme = "{{P1}}" * 40 + "正文内容" * 50
+    assert len(ok_theme) > 300
     assert ph.estimate_rendered_length(ok_theme) == len(ok_theme) - 120
     payload = _payload()
     payload["novel_payload"]["theme"] = ok_theme
     distill_mod.validate_distilled(DistilledInspiration.model_validate(payload), cell=_cell())
 
-    # 原长 205 ≥ 200，但估算 205 − 3×30 = 115 < 200 → 拒绝
+    # 原长 205，但估算 205 − 3×30 = 115 < 300 → 拒绝
     short_theme = "{{P1}}" * 30 + "字" * 25
     assert len(short_theme) == 205 and ph.estimate_rendered_length(short_theme) == 115
     payload2 = _payload()
@@ -533,7 +533,7 @@ def test_build_item_persists_name_slots_and_old_rows_stay_null():
                        "duration_target_sec": 110, "aspect_ratio": "9:16",
                        "visual_refs": "雨夜"},
         novel_payload={"audience": "male", "genre": "玄幻", "subgenre": "东方玄幻",
-                       "theme": "少年被逐出宗门后，在雨夜带着残剑重新站起。" * 12,
+                       "theme": "少年被逐出宗门后，在雨夜带着残剑重新站起。" * 20,
                        "notes": "", "target_chapters": 80, "words_per_chapter": 2800},
         name_slots=[],
     ))

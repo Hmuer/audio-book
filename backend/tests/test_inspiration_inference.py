@@ -83,7 +83,7 @@ def _base_output(**overrides) -> dict:
         "scale_json": {"episodes": 48, "duration_sec": 110},
         "novel_payload": {
             "audience": "male", "genre": "玄幻", "subgenre": "东方玄幻",
-            "theme": "被逐出家门的少年靠着半本族谱一步步翻案。" * 12,
+            "theme": "被逐出家门的少年靠着半本族谱一步步翻案。" * 20,
             "notes": "", "target_chapters": 80, "words_per_chapter": 2800,
         },
         "drama_payload": {
@@ -254,7 +254,7 @@ async def test_legacy_defaults_retry_then_flag():
         scale_json={"episodes": 10, "duration_sec": 90},
         novel_payload={
             "audience": "male", "genre": "玄幻", "subgenre": "东方玄幻",
-            "theme": "被逐出家门的少年靠着半本族谱一步步翻案。" * 12,
+            "theme": "被逐出家门的少年靠着半本族谱一步步翻案。" * 20,
             "notes": "", "target_chapters": 20, "words_per_chapter": 2500,
         },
         drama_payload={
@@ -281,7 +281,7 @@ async def test_placeholder_values_are_dropped_not_stored():
     payload = _base_output(
         novel_payload={
             "audience": "male", "genre": "玄幻", "subgenre": "东方玄幻",
-            "theme": "被逐出家门的少年靠着半本族谱一步步翻案。" * 12,
+            "theme": "被逐出家门的少年靠着半本族谱一步步翻案。" * 20,
             "notes": "", "target_chapters": "<按题材篇幅推断>",
             "words_per_chapter": "<按叙事密度推断>",
         },
@@ -361,7 +361,7 @@ async def test_one_line_novel_theme_rejected_with_diagnostic():
     """真实 LLM 曾把 novel_payload.theme 写成 43/51 字，报错必须点明是「主题正文」。"""
     llm = _FixedLLM(_base_output(novel_payload={
         "audience": "male", "genre": "玄幻", "subgenre": "东方玄幻",
-        "theme": "被逐出家门的少年靠着半本族谱一步步翻案。",  # 一句话，远小于 200 字
+        "theme": "被逐出家门的少年靠着半本族谱一步步翻案。",  # 一句话，远小于 300 字要求的正文
         "notes": "", "target_chapters": 80, "words_per_chapter": 2800,
     }))
     with pytest.raises(InspirationError) as ei:

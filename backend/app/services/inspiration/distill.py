@@ -4,10 +4,12 @@ from __future__ import annotations
 import asyncio
 import difflib
 import logging
+from typing import Any
 
 from ...ai.base import BaseLLMProvider, LLMTruncatedError
 from .cliche_names import ClicheNameError, check_cliche_names
 from .constants import AUDIENCES, NOVEL_GENRES, RECOMMENDED_TYPES
+from . import quality as quality_mod
 from .profile import DemandCell, assert_no_title_leak, normalize_text
 from .prompts import DISTILL_SYSTEM, render_distill_prompt, render_genre_map
 from .types import DistilledInspiration, InspirationError
@@ -70,14 +72,31 @@ def _normalize_genre(d: DistilledInspiration) -> None:
         d.genre_minor = fixed_minor
 
 
-def validate_distilled(d: DistilledInspiration, *, cell: DemandCell) -> None:
+def validate_distilled(
+    d: DistilledInspiration,
+    *,
+    cell: DemandCell,
+    recent_items: list[Any] | None = None,
+    style_meta: dict | None = None,
+    strict: bool | None = None,
+) -> None:
     """校验提炼结果，非法则抛 InspirationError（触发重试）。
 
     W248：题材/受众由需求格强制（保证同轮题材唯一），模型只负责创意内容；
     证据（source_ids）由代码从格子内信号回填，模型写什么都不会落库。
     W388：专名（人名/宗门/功法/地名）不得命中 AI 惯用名表，命中即抛
     `ClicheNameError`（重试会带上命中清单做针对性纠正）。
+
+    W452：末尾追加内容质量层（`quality.sanitize_card` 剥 HTML +
+    `quality.check_deterministic` 跑 §4.2 全表），失败抛 `quality.QualityError`，
+    复用本函数已有的 2 次纠正重试（不增加 LLM 调用次数）。
+
+    `strict` 默认 = **是否由 pipeline 传入 style_meta**：只有实际生成路径
+    才会带上本轮风格元数据，离线复检/历史回放/在线校验接口不传 → 走旧口径，
+    避免新规把已经落库的旧卡判成不合规。
     """
+    if strict is None:
+        strict = style_meta is not None
     audience = (d.audience or "").strip()
     if audience not in AUDIENCES:
         raise InspirationError(f"audience 非法：{audience or '（空）'}")
@@ -115,18 +134,26 @@ def validate_distilled(d: DistilledInspiration, *, cell: DemandCell) -> None:
     valid_sids = [s.sid for s in cell.signals]
     d.source_ids = valid_sids[:20]
 
-    # novel_payload.theme 必须 200–4000 字（W398：按渲染后长度估算，
+    # novel_payload.theme 必须 300–800 字（W452 从 200–4000 收窄；按渲染后长度估算，
     # 占位符 {{P1}} 6 字符按约 3 字名字计 → 文本长度 − 3 × 占位符次数）
     # 注意：novel_payload.theme 是「小说主题正文」（完整段落），
     # 不是顶层那个一句话的 theme —— 两者同名，失败信息必须点明，便于诊断
     np_theme = (d.novel_payload or {}).get("theme") or ""
     np_len = estimate_rendered_length(np_theme.strip())
-    if np_len < 200 or np_len > 4000:
+    if np_len < 300 or np_len > 800:
         raise InspirationError(
             f"novel_payload.theme 是「小说主题正文」（300–800 字完整段落），"
             f"不是顶层一句话的 theme；当前按渲染后估算 {np_len} 字"
-            f"（占位符按 3 字/个折算），需 200–4000 字"
+            f"（占位符按 3 字/个折算），需 300–800 字"
         )
+
+    if not strict:
+        return
+    # W452：HTML 清洗（就地，记日志）+ 确定性质量校验
+    quality_mod.sanitize_card(d)
+    violations = quality_mod.check_deterministic(d, recent_items or [])
+    if violations:
+        raise quality_mod.QualityError(violations)
 
 
 #: `placeholders.validate_payload` 的「引用未声明槽位」错误前缀（用来判定可自动补槽）
@@ -501,6 +528,26 @@ def build_correction(error: Exception) -> str:
             "title 保持主题短语：零占位符、不含人名/宗门/书名号《》；"
             "其余已经合格的内容保持不变。"
         )
+    if isinstance(error, quality_mod.QualityError):
+        # W452：确定性质量校验失败 → 逐条列出命中规则与字段，附具体改法，
+        # 比「原样重发」更能提高第二次通过率（重试次数不变：仍是 2 次）。
+        lines = []
+        for v in error.violations[:10]:
+            text = f"- {v.field}：{v.detail}（{v.rule}）"
+            if v.fix:
+                text += f" → 改法：{v.fix}"
+            lines.append(text)
+        return (
+            "上一次输出的内容质量未通过（内容规范硬规则）：\n"
+            + "\n".join(lines)
+            + "\n请逐条修正后重新输出完整 JSON：已合格的字段不要动；"
+            "story_arc 的阶段区间必须从 1 开始、无缝覆盖到 episodes_target、"
+            "每段的 goal/opponent_move/cost/turn 互不重复，endgame_goal 要比首段目标高一级；"
+            "title 写具体处境/目标或可验证悬念，不用夸张词、感叹号与「被X的Y」；"
+            "theme 不以「被」起手、hook 不用「前3秒」起手；"
+            "novel_payload.theme 写 300–800 字开头正文（场景/动作/至少一组对白）；"
+            "不出现 HTML 标签、内部统计词与空泛口号；占位符总数不超过 24 个。"
+        )
     return f"上一次输出未通过硬性校验：{error}。请针对这一条修正后重新输出完整 JSON。"
 
 
@@ -514,6 +561,9 @@ async def distill(
     target_block: str = "",
     avoid_block: str = "",
     avoid_hint: str = "",
+    style_block: str = "",
+    recent_items: list[Any] | None = None,
+    style_meta: dict | None = None,
 ) -> DistilledInspiration:
     """LLM 提炼（硬校验失败重试 2 次，指数退避 2s/8s）。
 
@@ -526,15 +576,20 @@ async def distill(
     W79 追加一道「尺度是否按内容推断」的自检：命中占位符/整组旧默认/越界/缺少
     inference_notes 时，**前几次**照常重试；最后一次仍不合格就放行但标记
     `inference_missing`（不把占位符落库，也不因一个数字废掉整次付费运行）。
+
+    W452：`style_block` 是「本轮风格与轮换」清单（紧跟 avoid_block 注入，基线 prompt
+    同样带上，避免静态段落被当成泄漏）；`recent_items` 给确定性校验做「连续同开头」
+    比对；`style_meta` 非空即表示这是真实生成路径 → `validate_distilled` 开启
+    内容质量层（离线复检不传，保持旧口径）。
     """
     genre_map = render_genre_map()
     base_prompt = render_distill_prompt(
         cell.to_view(), genre_map=genre_map, genre_pref=genre_pref,
-        target_block=target_block, avoid_block=avoid_block,
+        target_block=target_block, avoid_block=avoid_block, style_block=style_block,
     )
     baseline = render_distill_prompt(
         _empty_cell_view(), genre_map=genre_map, genre_pref=genre_pref,
-        target_block=target_block, avoid_block=avoid_block,
+        target_block=target_block, avoid_block=avoid_block, style_block=style_block,
     )
     rewrite = ""
     if avoid_hint.strip():
@@ -561,7 +616,9 @@ async def distill(
                 max_tokens=max_tokens,
                 **extra,
             )
-            validate_distilled(parsed, cell=cell)
+            validate_distilled(
+                parsed, cell=cell, recent_items=recent_items, style_meta=style_meta,
+            )
             parsed.demand_cell_id = cell.cell_id
             reasons, fields = check_inference(parsed)
             if reasons and attempt < DISTILL_RETRIES:

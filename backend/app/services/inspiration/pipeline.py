@@ -44,6 +44,7 @@ from . import diversity
 from . import distill as distill_mod
 from . import matrix as matrix_mod
 from . import profile as profile_mod
+from . import quality as quality_mod
 from . import score as score_mod
 from . import tagging as tagging_mod
 from .constants import target_today
@@ -55,7 +56,7 @@ logger = logging.getLogger(__name__)
 MAX_LOG_LINES = 200
 STALE_MINUTES = 30
 #: Prompt 版本：prompts.py 模板变更时递增，写入灵感详情「生成信息」
-PROMPT_VERSION = "inspire-v3"
+PROMPT_VERSION = "inspire-v4"
 CIRCUIT_RESET_KEY = "inspiration_circuit_reset_at"
 
 # 「同一时刻全局只允许一个运行」的模块级锁：调度器与手动触发共用。
@@ -762,6 +763,100 @@ async def _check_card(
     return _CardVerdict("ok")
 
 
+class _QaReject(Exception):
+    """W452：QA/内容质量判定这条不可用。
+
+    `broken=True` 表示是调用本身出错（LLM 接口异常/截断），要计入 `qa_error`；
+    `broken=False` 表示内容不合格（重写后仍不合格/复检不过），计入 `qa_skipped`。
+    两种都**不设 last_error**、不算故障（见 §4.4：全部被 QA 拒 = 今日无新增）。
+    """
+
+    def __init__(self, reason: str, *, broken: bool = False) -> None:
+        super().__init__(reason)
+        self.reason = reason
+        self.broken = broken
+
+
+def _now_iso() -> str:
+    return _utcnow().replace(microsecond=0).isoformat() + "Z"
+
+
+async def _apply_qa(
+    distilled: Any,
+    cell: Any,
+    *,
+    llm: BaseLLMProvider,
+    qa_model: str | None,
+    style: diversity.StyleChoice,
+    recent_items: list[dict[str, Any]],
+) -> tuple[Any, dict[str, Any]]:
+    """W452：首审 →（需要时）重写 1 次 → 确定性/结构复检 → 复审 1 次。
+
+    返回 (最终卡, `_qa` 记录)。任一环节判定不可用则抛 `_QaReject`。
+    调用上限 3 次（`quality.MAX_QA_CALLS`）：audit + rewrite + reaudit。
+    """
+    style_block = style.block
+    try:
+        verdict = await quality_mod.audit_card(
+            distilled, style_block=style_block, llm=llm, model=qa_model,
+        )
+    except Exception as e:  # noqa: BLE001 - QA 是可选增强，失败不能杀掉整轮
+        raise _QaReject(
+            f"审校调用失败（{type(e).__name__}: {e}）", broken=True,
+        ) from e
+    if not quality_mod.verdict_needs_fix(verdict):
+        return distilled, quality_mod.qa_record(
+            verdict=verdict, rewritten=False, model=qa_model,
+            style_meta=style.meta, at=_now_iso(),
+        )
+
+    logger.info(
+        "[inspiration] QA 需重写一次（%s）：%s",
+        quality_mod.summarize_verdict(verdict), getattr(distilled, "title", ""),
+    )
+    try:
+        rewritten = await quality_mod.rewrite_card(
+            distilled, verdict, style_block=style_block, llm=llm, model=qa_model,
+        )
+    except Exception as e:  # noqa: BLE001
+        raise _QaReject(
+            f"重写调用失败（{type(e).__name__}: {e}）", broken=True,
+        ) from e
+
+    # 重写后必须复检：任何字段都可能是模型新写的（含数值/占位符/标题）
+    try:
+        distill_mod.validate_distilled(
+            rewritten, cell=cell, recent_items=recent_items,
+            style_meta=style.meta,
+        )
+    except quality_mod.QualityError as e:
+        raise _QaReject(f"重写后确定性质量复检未通过：{e}") from e
+    except InspirationError as e:
+        raise _QaReject(f"重写后结构复检未通过：{e}") from e
+
+    try:
+        reaudit = await quality_mod.reaudit_card(
+            rewritten, verdict, style_block=style_block, llm=llm, model=qa_model,
+        )
+    except Exception as e:  # noqa: BLE001
+        raise _QaReject(
+            f"复审调用失败（{type(e).__name__}: {e}）", broken=True,
+        ) from e
+    if quality_mod.verdict_needs_fix(reaudit):
+        raise _QaReject(
+            "重写后复审仍未达标：" + quality_mod.summarize_verdict(reaudit)
+        )
+    record = quality_mod.qa_record(
+        verdict=reaudit, rewritten=True, model=qa_model,
+        style_meta=style.meta, at=_now_iso(),
+    )
+    record["rewrite_for"] = [
+        f"[{r.category}]{r.field}"
+        for r in list(verdict.must_fix)[:8]
+    ]
+    return rewritten, record
+
+
 async def _process_candidate(
     cell: Any,
     *,
@@ -779,12 +874,46 @@ async def _process_candidate(
     used_audiences: set[str],
     items_per_run: int,
     exempt_genre_quota: bool = False,
+    item_date: date | None = None,
+    qa_enabled: bool = True,
+    qa_model: str | None = None,
+    qa_stats: dict[str, int] | None = None,
 ) -> dict[str, Any]:
-    """单个候选格：提炼 → 过闸；母题撞车**重写一次**，仍撞则拒收（不落库）。"""
-    distilled = await distill_mod.distill(
-        cell, llm, genre_pref=genre_pref, target_block=target_block,
-        avoid_block=avoid_block, **_llm_kwargs(),
+    """单个候选格：提炼 → 过闸 →（W452）质量审校 → 复检。
+
+    顺序按 §4.2：W441 闸门先判重复/题材/母题（省掉不必要的 QA 调用），
+    闸门通过后才花 QA budget；母题撞车**重写一次**，仍撞则拒收（不落库）。
+    """
+    stats = qa_stats if qa_stats is not None else {}
+    for key in ("qa_audited", "qa_rewritten", "qa_skipped", "qa_error"):
+        stats.setdefault(key, 0)
+
+    # W452 §3：每格按日期/格/受众/题材抽本轮口吻与标题形态（母题重写时 bump 换一套）
+    audience = str(getattr(cell, "audience", "") or "")
+    genre = str(
+        getattr(cell, "genre_major", "") or getattr(cell, "genre_name", "") or ""
     )
+    style = diversity.build_style_choice(
+        recent_items,
+        item_date=(item_date.isoformat() if item_date else ""),
+        cell_id=str(getattr(cell, "cell_id", "") or ""),
+        audience=audience, genre=genre,
+    )
+    try:
+        distilled = await distill_mod.distill(
+            cell, llm, genre_pref=genre_pref, target_block=target_block,
+            avoid_block=avoid_block, style_block=style.block,
+            recent_items=recent_items, style_meta=style.meta,
+            **_llm_kwargs(),
+        )
+    except quality_mod.QualityError as e:
+        # 确定性质量层两次纠正重试后仍不合格：内容问题，不是系统故障
+        logger.warning("[inspiration] 内容质量未通过（不计故障）：%s", e)
+        return {
+            "action": "quality", "distilled": None,
+            "verdict": _CardVerdict("quality", str(e)),
+        }
+
     verdict = _CardVerdict("ok")
     for round_no in (1, 2):
         verdict = await _check_card(
@@ -795,7 +924,7 @@ async def _process_candidate(
             exempt_genre_quota=exempt_genre_quota,
         )
         if verdict.kind == "ok":
-            return {"action": "accept", "distilled": distilled, "verdict": verdict}
+            break
         if verdict.kind == "duplicate":
             return {
                 "action": "duplicate", "distilled": distilled, "verdict": verdict,
@@ -810,12 +939,69 @@ async def _process_candidate(
             "[inspiration] 母题撞车，重写一次：%s ← %s", verdict.note,
             getattr(distilled, "title", ""),
         )
-        distilled = await distill_mod.distill(
-            cell, llm, genre_pref=genre_pref, target_block=target_block,
-            avoid_block=avoid_block, avoid_hint=_rewrite_hint(verdict),
-            **_llm_kwargs(),
+        # 母题重写换一套口吻/标题形态（同一格重抽，避免又撞回原句式）
+        style = diversity.build_style_choice(
+            recent_items,
+            item_date=(item_date.isoformat() if item_date else ""),
+            cell_id=str(getattr(cell, "cell_id", "") or ""),
+            audience=audience, genre=genre, bump=round_no,
         )
-    return {"action": "reject", "distilled": distilled, "verdict": verdict}
+        try:
+            distilled = await distill_mod.distill(
+                cell, llm, genre_pref=genre_pref, target_block=target_block,
+                avoid_block=avoid_block, avoid_hint=_rewrite_hint(verdict),
+                style_block=style.block, recent_items=recent_items,
+                style_meta=style.meta, **_llm_kwargs(),
+            )
+        except quality_mod.QualityError as e:
+            logger.warning("[inspiration] 母题重写后内容质量未通过（不计故障）：%s", e)
+            return {
+                "action": "quality", "distilled": None,
+                "verdict": _CardVerdict("quality", str(e)),
+            }
+    if verdict.kind != "ok":
+        return {"action": "reject", "distilled": distilled, "verdict": verdict}
+
+    # W452：闸门通过后才做质量审校（首审必做，重写最多 1 次，复审 1 次）
+    qa_record: dict[str, Any] | None = None
+    if qa_enabled:
+        try:
+            distilled, qa_record = await _apply_qa(
+                distilled, cell, llm=llm, qa_model=qa_model,
+                style=style, recent_items=recent_items,
+            )
+        except _QaReject as e:
+            stats["qa_error" if e.broken else "qa_skipped"] += 1
+            logger.warning("[inspiration] QA 拒收（不计故障）：%s（%s）",
+                           e.reason, getattr(distilled, "title", ""))
+            return {
+                "action": "reject",
+                "distilled": distilled,
+                "verdict": _CardVerdict("qa", e.reason),
+            }
+        stats["qa_audited"] += 1
+        if qa_record and qa_record.get("rewritten"):
+            stats["qa_rewritten"] += 1
+        # 重写后的卡必须重过闸门（母题/重复口径不能被重写绕开）
+        if qa_record and qa_record.get("rewritten"):
+            again = await _check_card(
+                distilled, cell, llm=llm, gate_llm=gate_llm, model=model,
+                recent_items=recent_items, accepted=accepted,
+                existing_keys=existing_keys, profile=profile,
+                used_genres=used_genres, used_audiences=used_audiences,
+                items_per_run=items_per_run, exempt_genre_quota=exempt_genre_quota,
+            )
+            if again.kind != "ok":
+                stats["qa_skipped"] += 1
+                logger.warning(
+                    "[inspiration] QA 重写后复检未通过（%s，不计故障）：%s",
+                    again.kind, getattr(distilled, "title", ""),
+                )
+                return {"action": "reject", "distilled": distilled, "verdict": again}
+    return {
+        "action": "accept", "distilled": distilled, "verdict": verdict,
+        "qa": qa_record,
+    }
 
 
 def _no_new_or_failed(
@@ -845,6 +1031,37 @@ def _no_new_or_failed(
     )
 
 
+def _qa_summary(qa_stats: dict[str, int] | None) -> str:
+    if not qa_stats:
+        return "QA 未启用"
+    return (
+        f"QA 首审 {qa_stats.get('qa_audited', 0)} 条、重写 {qa_stats.get('qa_rewritten', 0)} 条、"
+        f"跳过 {qa_stats.get('qa_skipped', 0)} 条、异常 {qa_stats.get('qa_error', 0)} 条"
+    )
+
+
+async def _qa_all_skipped(
+    progress: _Progress, qa_stats: dict[str, int] | None, cards: int,
+) -> None:
+    """W452 §4.4：一轮全部被 QA 跳过 → 发**一次**告警，但 run 状态仍是 skipped。
+
+    QA 是内容增强层，全部跳过只说明「今天的候选都不达标」，不是系统故障；
+    因此这里只留一条 warning + 运行日志，不改 run 状态、不计连续失败。
+    """
+    if not qa_stats:
+        return
+    skipped = qa_stats.get("qa_skipped", 0) + qa_stats.get("qa_error", 0)
+    if skipped <= 0:
+        return
+    line = (
+        f"[qa] 本轮 {cards} 个候选全部被质量审校跳过/异常（{_qa_summary(qa_stats)}）；"
+        "按「今日无新增」处理，不计连续失败、不触发熔断"
+    )
+    logger.warning("[inspiration] %s", line)
+    if progress is not None:
+        await progress.set("distill", log=line)
+
+
 async def _generate_cards(
     cells: list[Any],
     *,
@@ -861,8 +1078,16 @@ async def _generate_cards(
     max_attempts: int = 6,
     on_log: Any = None,
     exempt_genre_quota: bool = False,
+    item_date: date | None = None,
+    qa_enabled: bool = True,
+    qa_model: str | None = None,
+    qa_stats: dict[str, int] | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], Exception | None]:
-    """两条路径共用的逐格提炼循环，返回 (accepted, entries, rejected, last_error)。"""
+    """两条路径共用的逐格提炼循环，返回 (accepted, entries, rejected, last_error)。
+
+    W452：`qa_stats` 由调用方持有，累计本轮 QA 调用/重写/跳过/异常计数
+    （跨两次 `_generate_cards` 汇总到 run 日志，不进 last_error）。
+    """
     accepted: list[dict[str, Any]] = []
     entries: list[dict[str, Any]] = []
     rejected: list[dict[str, Any]] = []
@@ -870,6 +1095,9 @@ async def _generate_cards(
     used_genres: set[str] = set()
     used_audiences: set[str] = set()
     last_error: Exception | None = None
+    stats = qa_stats if qa_stats is not None else {}
+    for key in ("qa_audited", "qa_rewritten", "qa_skipped", "qa_error"):
+        stats.setdefault(key, 0)
 
     async def _log(line: str) -> None:
         if on_log is not None:
@@ -889,6 +1117,8 @@ async def _generate_cards(
                 used_genres=used_genres, used_audiences=used_audiences,
                 items_per_run=items_per_run,
                 exempt_genre_quota=exempt_genre_quota,
+                item_date=item_date, qa_enabled=qa_enabled,
+                qa_model=qa_model, qa_stats=stats,
             )
         except InspirationError as e:
             last_error = e
@@ -898,13 +1128,29 @@ async def _generate_cards(
 
         action = decision["action"]
         distilled = decision["distilled"]
+        if action == "quality":
+            # W452：确定性/结构质量两次纠正后仍不过 → 内容问题，不设 last_error
+            reason = decision["verdict"].note or "内容质量未通过"
+            rejected.append({
+                "title": getattr(distilled, "title", ""),
+                "cell_id": getattr(cell, "cell_id", ""),
+                "reason": reason,
+            })
+            if on_log is not None:
+                await _log(
+                    f"[qa] 内容质量未通过（不计故障）：{getattr(cell, 'cell_id', '')}"
+                    f"（{reason[:60]}）"
+                )
+            continue
         if action == "accept":
             row = _distill_to_row(distilled)
             row["_local_index"] = len(accepted)
+            row["_qa"] = decision.get("qa")
             accepted.append(row)
             entries.append({
                 "distilled": distilled, "cell": cell, "status": "new",
                 "duplicate_of": None,
+                "qa": decision.get("qa"),
             })
             genre = _card_genre(distilled, cell)
             if genre:
@@ -960,11 +1206,37 @@ async def _generate_cards(
     for cell, distilled in deferred:
         if len(accepted) >= items_per_run:
             break
+        # W452：备选被提上来时也要过质量审校（它此前只过了闸门，没花 QA 预算）
+        qa_record: dict[str, Any] | None = None
+        if qa_enabled:
+            style = diversity.build_style_choice(
+                recent_items,
+                item_date=(item_date.isoformat() if item_date else ""),
+                cell_id=str(getattr(cell, "cell_id", "") or ""),
+                audience=str(getattr(cell, "audience", "") or ""),
+                genre=str(getattr(cell, "genre_major", "")
+                          or getattr(cell, "genre_name", "") or ""),
+            )
+            try:
+                distilled, qa_record = await _apply_qa(
+                    distilled, cell, llm=llm, qa_model=qa_model,
+                    style=style, recent_items=recent_items,
+                )
+            except _QaReject as e:
+                stats["qa_error" if e.broken else "qa_skipped"] += 1
+                logger.warning("[inspiration] 备选 QA 拒收（不计故障）：%s（%s）",
+                               e.reason, getattr(distilled, "title", ""))
+                continue
+            stats["qa_audited"] += 1
+            if qa_record and qa_record.get("rewritten"):
+                stats["qa_rewritten"] += 1
         row = _distill_to_row(distilled)
         row["_local_index"] = len(accepted)
+        row["_qa"] = qa_record
         accepted.append(row)
         entries.append({
             "distilled": distilled, "cell": cell, "status": "new", "duplicate_of": None,
+            "qa": qa_record,
         })
         existing_keys.add(dedupe_mod.topic_dedupe_key(
             distilled.genre_major, distilled.theme,
@@ -1110,6 +1382,12 @@ async def run_pipeline(
     avoid_block = diversity.render_used_block(recent_profile)
     gate_llm = bool(getattr(settings, "INSPIRATION_MOTIF_LLM_GATE", True))
     gate_model = (settings.INSPIRATION_LLM_MODEL or "").strip() or None
+    # W452：质量审校（首审/重写/复审）默认开启；模型默认沿用灵动模型的激活配置
+    qa_enabled = bool(getattr(settings, "INSPIRATION_QA_ENABLED", True))
+    qa_model = (getattr(settings, "INSPIRATION_QA_MODEL", "") or "").strip() or None
+    qa_stats: dict[str, int] = {
+        "qa_audited": 0, "qa_rewritten": 0, "qa_skipped": 0, "qa_error": 0,
+    }
 
     async def _distill_log(line: str) -> None:
         await progress.set("distill", log=line)
@@ -1195,8 +1473,11 @@ async def run_pipeline(
             recent_items=recent_items, profile=recent_profile,
             existing_keys=existing_keys, items_per_run=items_per_run,
             on_log=_distill_log, exempt_genre_quota=regen_exempt,
+            item_date=run_date, qa_enabled=qa_enabled, qa_model=qa_model,
+            qa_stats=qa_stats,
         )
         if not accepted:
+            await _qa_all_skipped(progress, qa_stats, len(entries))
             raise _no_new_or_failed(
                 cells=len(entries), rejected=rejected, last_error=last_error,
                 unit="目标格",
@@ -1206,6 +1487,7 @@ async def run_pipeline(
             cells_count=len(targets), scored=None,
             regenerate_from_item_id=regenerate_from_item_id,
             progress=progress, run_id_label="cells",
+            qa_stats=qa_stats,
         )
 
     # 3. tagging（45–55）：唯一读标题/简介的 LLM 调用，输出必须落在封闭词表
@@ -1285,8 +1567,11 @@ async def run_pipeline(
         model=gate_model, recent_items=recent_items, profile=recent_profile,
         existing_keys=existing_keys, items_per_run=items_per_run,
         on_log=_distill_log, exempt_genre_quota=regen_exempt,
+        item_date=run_date, qa_enabled=qa_enabled, qa_model=qa_model,
+        qa_stats=qa_stats,
     )
     if not accepted:
+        await _qa_all_skipped(progress, qa_stats, len(entries))
         raise _no_new_or_failed(
             cells=len(entries), rejected=rejected, last_error=last_error, unit="候选",
         )
@@ -1296,6 +1581,7 @@ async def run_pipeline(
         cells_count=len(candidates), scored=scored,
         regenerate_from_item_id=regenerate_from_item_id,
         progress=progress, run_id_label="signals",
+        qa_stats=qa_stats,
     )
 
 
@@ -1308,6 +1594,7 @@ async def _finish(
     regenerate_from_item_id: int | None,
     progress: _Progress,
     run_id_label: str,
+    qa_stats: dict[str, int] | None = None,
 ) -> int:
     """两条生成路径共用收尾：distill 收尾日志 → 单事务入库 → 完成 → 原创检查。"""
     motif_rejected = len([e for e in entries if e.get("rejected")])
@@ -1316,7 +1603,8 @@ async def _finish(
         log=(
             f"[distill] 可见 {len(accepted)} 条（候选 {cells_count} 格，"
             f"重复 {len(entries) - len(accepted) - motif_rejected} 条，"
-            f"题材/母题拒收 {motif_rejected} 条，路径 {run_id_label}）"
+            f"题材/母题/质量拒收 {motif_rejected} 条，路径 {run_id_label}）；"
+            f"{_qa_summary(qa_stats)}"
         ),
     )
 
@@ -1328,7 +1616,10 @@ async def _finish(
     )
     await progress.finish(
         status="success",
-        message=f"[done] 完成 item_id={item_id}（可见 {len(accepted)} 条）",
+        message=(
+            f"[done] 完成 item_id={item_id}"
+            f"（可见 {len(accepted)} 条；{_qa_summary(qa_stats)}）"
+        ),
         item_id=item_id, finished_at=_utcnow(), error=None, progress=100,
     )
     # W283：finalize 之后把本轮新条目交给后台原创检查（只 create_task，不 await）。
@@ -1341,13 +1632,34 @@ async def _finish(
     return item_id
 
 
-def _drama_payload_json(distilled: Any) -> dict:
+def _trim_payload_keys(
+    payload: Any, allowed: tuple[str, ...], *, keep: tuple[str, ...] = (),
+    label: str = "payload",
+) -> dict:
+    """W452 §3：payload 键白名单（只留 `allowed` 与 `keep`），其余丢弃并留一条日志。
+
+    创建侧按固定键读取 payload，模型自造的键既不生效又会污染下游统计，这里统一剔除。
+    """
+    data = dict(payload) if isinstance(payload, dict) else {}
+    allow = set(allowed) | set(keep)
+    dropped = [k for k in data if k not in allow]
+    if dropped:
+        logger.warning("[inspiration] %s 含未知键，已剔除：%s", label, ",".join(dropped))
+    return {k: v for k, v in data.items() if k in allow}
+
+
+def _drama_payload_json(distilled: Any, qa: dict[str, Any] | None = None) -> dict:
     """漫剧 payload + W79 推断审计（附加键，创建侧只读固定键，不受影响）。
 
     正常条目只多 `inference_notes`（详情页能看到「为什么是这个集数/风格」）；
     尺度未推断时再多 `inference_missing` / `inference_missing_fields` 供前端提示。
+    W452：再带 `_qa`（本轮质量审校记录）并做 payload 键白名单裁剪。
     """
-    payload = dict(getattr(distilled, "drama_payload", None) or {})
+    payload = _trim_payload_keys(
+        getattr(distilled, "drama_payload", None),
+        quality_mod.DRAMA_PAYLOAD_KEYS,
+        keep=quality_mod.INTERNAL_PAYLOAD_KEYS, label="drama_payload",
+    )
     notes = str(getattr(distilled, "inference_notes", "") or "").strip()
     if notes:
         payload["inference_notes"] = notes
@@ -1356,6 +1668,8 @@ def _drama_payload_json(distilled: Any) -> dict:
         payload["inference_missing_fields"] = list(
             getattr(distilled, "inference_missing_fields", None) or []
         )
+    if qa:
+        payload["_qa"] = dict(qa)
     return payload
 
 
@@ -1368,6 +1682,7 @@ def _build_item(
     regenerate_from_item_id: int | None = None,
     score_reason: str = "",
     now: datetime,
+    qa: dict[str, Any] | None = None,
 ) -> InspirationItem:
     """一条灵感条目（未 flush，id 由调用方 flush 后取）。"""
     scores = distilled.scores or {}
@@ -1399,8 +1714,16 @@ def _build_item(
         platform_advice=(distilled.platform_advice or "")[:512] or None,
         monetization_advice=(distilled.monetization_advice or "")[:512] or None,
         scale_json=json.dumps(distilled.scale_json or {}, ensure_ascii=False),
-        novel_payload_json=json.dumps(distilled.novel_payload or {}, ensure_ascii=False),
-        drama_payload_json=json.dumps(_drama_payload_json(distilled), ensure_ascii=False),
+        novel_payload_json=json.dumps(
+            _trim_payload_keys(
+                getattr(distilled, "novel_payload", None),
+                quality_mod.NOVEL_PAYLOAD_KEYS, label="novel_payload",
+            ),
+            ensure_ascii=False,
+        ),
+        drama_payload_json=json.dumps(
+            _drama_payload_json(distilled, qa=qa), ensure_ascii=False,
+        ),
         payload_version=1,
         score_heat=heat,
         score_competition=competition,
@@ -1416,6 +1739,10 @@ def _build_item(
         # W398：新生成必须带 name_slots（无具名实体为 []，字段必须在；旧行为 NULL 不回填）
         name_slots_json=json.dumps(
             list(getattr(distilled, "name_slots", None) or []), ensure_ascii=False,
+        ),
+        # W452：长线目标结构（旧行 NULL → 读侧按 {} 兜底）
+        story_arc_json=json.dumps(
+            dict(getattr(distilled, "story_arc", None) or {}), ensure_ascii=False,
         ),
         created_at=now,
         updated_at=now,
@@ -1462,6 +1789,7 @@ async def _persist_items(
                 regenerate_from_item_id=regenerate_from_item_id,
                 score_reason=(sc.reason if sc is not None else ""),
                 now=now,
+                qa=entry.get("qa"),
             )
             s.add(item)
             await s.flush()

@@ -942,6 +942,9 @@ class InspirationItem(Base):
     )
     # W393：槽位规格（slot/kind/role/gender/era/tone/count），UI 不可写；旧行保持 NULL
     name_slots_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # W452：长线目标结构（endgame_goal/stakes/stages/escalation/why_this_length）；
+    # 旧行为 NULL（读侧按 {} 兜底），不回填
+    story_arc_json: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow, onupdate=_utcnow)
 

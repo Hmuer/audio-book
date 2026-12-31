@@ -36,6 +36,7 @@ W444 校准说明（12-27 05:00 自动运行 0 条产出的事故复盘）：12-
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import re
@@ -470,3 +471,215 @@ async def llm_same_motif(
         return False, "判定结果类型异常"
     note = "；".join(str(x) for x in (verdict.dims or [])) or (verdict.reason or "")
     return bool(verdict.same_motif), note
+
+
+# ---------------------------------------------------------------------------
+# W452：风格轮换（口吻 / 标题形态 / 开头类型）+ 已用标题与开头清单
+# ---------------------------------------------------------------------------
+#
+# 背景（12-31 用户反馈「灵感越来越像同一个模板」）：同一题材连续几天出稿时，
+# 模型会稳定地复用一个叙事口吻（白描+隐忍）、一种标题形态（「被…后的…」直觉式）
+# 和一种开头（先给结论再回叙）。`render_used_block` 只约束「母题」不约束「写法」，
+# 所以母题换了、读起来仍然像同一批。
+#
+# 本节的三个 pick 都是**确定性抽样**（`sha1(日期|格|受众|题材)` 取模），
+# 同一格同一天必然抽到同一组风格（可复现、可审计、零 LLM 成本）；重抽时
+# `bump=attempt+1` 换下一组，保证「换个开头」不会又抽回同一组。
+
+#: 6 种叙事口吻（标签, 写作要求）
+VOICES: tuple[tuple[str, str], ...] = (
+    ("市井白描", "用菜价、器具、口音、天气这类生活细节讲事；句子短，少形容词"),
+    ("冷硬职业视角", "以工序、规程、账目、器械为叙述骨架，把情绪压在动作后面"),
+    ("贴身限知第三人称", "只写主角看得见听得见的；读者与主角同时发现"),
+    ("说书人", "有讲述腔与适度评点，但不用总结金句与排比"),
+    ("文书体", "以单据、名册、供词、抄件等文本形态推进，信息靠文书本身露出来"),
+    ("反视角", "从对手/旁观者位置看他，主角的强由别人嘴里漏出来"),
+)
+
+#: 4 种开头类型（标签, 写作要求）
+HOOK_OPENERS: tuple[tuple[str, str], ...] = (
+    ("动作开场", "第一句就是一个正在发生的动作（手上有事、脚下有事）"),
+    ("声音细节开场", "第一句给一个异常的声音/气味/温度，先不给解释"),
+    ("对白开场", "第一句直接是人物对白，信息藏在语气里"),
+    ("结果倒置开场", "先给一个已经发生的结果/场面，再回一句交代怎么走到这里"),
+)
+
+#: 5 种标题形态（标签, 写作要求）
+TITLE_FORMS: tuple[tuple[str, str], ...] = (
+    ("目标期限式", "把要达成的目标和一个期限写进标题（多少天/哪个节前）"),
+    ("身份反差式", "把身份与反差并置（干这行的，偏要去做那一行的事）"),
+    ("物件悬念式", "把一个关键物件写进标题，让它成为悬念起点"),
+    ("对白式", "用一句会让人追问「谁说的、为什么」的话做标题"),
+    ("处境选择式", "把一个人被逼到二选一的处境写进标题"),
+)
+
+#: 标题形态启发式识别的关键词（只用于统计「近 7 天最常用形态」，不参与校验）
+_TITLE_FORM_HINTS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("对白式", ("「", "」", "？", "吗", "呢")),
+    ("处境选择式", ("还是", "要么", "宁可", "不如", "只能")),
+    ("目标期限式", ("之前", "当天", "三天", "七天", "十天", "期限", "倒计时", "年前", "月底")),
+    ("物件悬念式", ("账本", "册子", "符", "钥匙", "契", "图纸", "名册", "印章", "照片", "卷宗")),
+    ("身份反差式", ("却", "偏要", "反倒是", "其实", "原来", "做了", "干了")),
+)
+
+#: 风格清单里列多少条历史标题/开头
+MAX_STYLE_LINES = 8
+
+
+def _sha_index(seed: str, size: int, bump: int = 0) -> int:
+    digest = hashlib.sha1(seed.encode("utf-8")).hexdigest()
+    return (int(digest[:8], 16) + max(0, int(bump))) % max(1, size)
+
+
+def style_seed(*, item_date: str, cell_id: str, audience: str, genre: str) -> str:
+    """风格抽样种子（同一格同一天恒定；换一格/换一天才变）。"""
+    return f"{item_date}|{cell_id}|{audience}|{genre or ''}"
+
+
+def _pick(pool: tuple[tuple[str, str], ...], seed: str, bump: int) -> tuple[str, str]:
+    idx = _sha_index(seed, len(pool), bump)
+    return pool[idx]
+
+
+def pick_voice(*, item_date: str, cell_id: str, audience: str, genre: str,
+               bump: int = 0) -> tuple[str, str]:
+    """本轮叙事口吻（标签, 写作要求）。"""
+    return _pick(VOICES, style_seed(item_date=item_date, cell_id=cell_id,
+                                   audience=audience, genre=genre), bump)
+
+
+def pick_title_form(*, item_date: str, cell_id: str, audience: str, genre: str,
+                    bump: int = 0) -> tuple[str, str]:
+    """本轮标题形态（标签, 写作要求）。"""
+    return _pick(TITLE_FORMS, style_seed(item_date=item_date, cell_id=cell_id,
+                                        audience=audience, genre=genre), bump)
+
+
+def pick_hook_opener(*, item_date: str, cell_id: str, audience: str, genre: str,
+                     bump: int = 0) -> tuple[str, str]:
+    """本轮开头类型（标签, 写作要求）。"""
+    return _pick(HOOK_OPENERS, style_seed(item_date=item_date, cell_id=cell_id,
+                                          audience=audience, genre=genre), bump)
+
+
+def _opener(text: Any, size: int) -> str:
+    plain = re.sub(r"\{\{[A-Z]{2,6}\d+\}\}", "", str(text or ""))
+    han = "".join(re.findall(r"[\u4e00-\u9fff]", plain))
+    return han[:size]
+
+
+def openers_of(item: Any) -> dict[str, str]:
+    """条目的开头指纹：theme 前 6 字 / hook 前 8 字（与确定性校验同口径）。"""
+    return {
+        "theme": _opener(_get(item, "theme"), 6),
+        "hook": _opener(_get(item, "hook"), 8),
+        "title": str(_get(item, "title") or ""),
+    }
+
+
+def title_form_of(title: Any) -> str:
+    """标题形态的启发式归类（只用于统计「最常用形态」，判错不影响生成）。"""
+    text = str(title or "")
+    for label, hints in _TITLE_FORM_HINTS:
+        if any(h in text for h in hints):
+            return label
+    return "其他"
+
+
+def dominant_title_forms(items: Iterable[Any]) -> tuple[str, int]:
+    """近 7 天最常用的标题形态与出现次数（无历史 → ("", 0)）。"""
+    counts: dict[str, int] = {}
+    for item in items:
+        label = title_form_of(_get(item, "title"))
+        counts[label] = counts.get(label, 0) + 1
+    if not counts:
+        return "", 0
+    label = max(counts, key=lambda k: (counts[k], k))
+    return label, counts[label]
+
+
+def render_style_block(
+    recent_items: Iterable[Any], *, item_date: str, cell_id: str, audience: str,
+    genre: str, bump: int = 0, max_lines: int = MAX_STYLE_LINES,
+) -> str:
+    """「本轮风格与轮换」清单（注入 distill prompt，紧跟 avoid_block）。
+
+    内容：近 7 天已用标题 / 已用开头 / 已出现句式（固定提醒）/ 本轮禁用形态 /
+    本轮标题形态 / 本轮叙事口吻 / 本轮开头类型。均为我们自己的条目字段，
+    不含任何采集信号。
+    """
+    items = list(recent_items)
+    voice, voice_rule = pick_voice(item_date=item_date, cell_id=cell_id,
+                                   audience=audience, genre=genre, bump=bump)
+    form, form_rule = pick_title_form(item_date=item_date, cell_id=cell_id,
+                                      audience=audience, genre=genre, bump=bump)
+    opener, opener_rule = pick_hook_opener(item_date=item_date, cell_id=cell_id,
+                                           audience=audience, genre=genre, bump=bump)
+    banned, banned_count = dominant_title_forms(items)
+    lines: list[str] = []
+
+    if items:
+        recent = items[-max_lines:]
+        lines.append("近 7 天已用标题（不得复用同一标题形态，也不得照抄）")
+        for idx, item in enumerate(recent, start=1):
+            form_label = title_form_of(_get(item, "title"))
+            lines.append(f"{idx}. [{form_label}] {_clip(_get(item, 'title'), 20)}")
+        lines.append("近 7 天已用开头（theme 前 6 字 / hook 前 8 字，不得重复）")
+        for idx, item in enumerate(recent, start=1):
+            finger = openers_of(item)
+            lines.append(
+                f"{idx}. theme：{finger['theme'] or '（空）'}"
+                f"｜hook：{_clip(finger['hook'], 8) or '（空）'}"
+            )
+    else:
+        lines.append("近 7 天暂无已用标题与开头。")
+
+    lines.append(
+        "已出现句式（这些写法已用过，本轮一律换掉）：theme/logline/hook 不以「被…」"
+        "「被…后/那日」起手；hook 不以「前3秒/前三秒」起手；不写「每N集一次」；"
+        "不写「{{P1}}——」式身份句；同句不连点两个具名实体。"
+    )
+    if banned and banned_count >= 2 and banned != "其他":
+        lines.append(f"本轮禁用标题形态：{banned}（近 7 天已用 {banned_count} 次）")
+    else:
+        lines.append("本轮禁用标题形态：（近 7 天无明显惯用形态）")
+    lines.append(f"本轮标题形态：{form}——{form_rule}")
+    lines.append(f"本轮叙事口吻：{voice}——{voice_rule}")
+    lines.append(f"本轮开头类型：{opener}——{opener_rule}")
+    return "\n".join(lines)
+
+
+@dataclass(slots=True)
+class StyleChoice:
+    """本轮风格选择（block 注入 prompt，meta 落 `_qa` 与日志）。"""
+
+    block: str
+    meta: dict[str, Any] = field(default_factory=dict)
+
+
+def build_style_choice(
+    recent_items: Iterable[Any], *, item_date: str, cell_id: str, audience: str,
+    genre: str, bump: int = 0,
+) -> StyleChoice:
+    """一次性算出 block + meta（避免两处各抽一次导致 prompt 与记录不一致）。"""
+    items = list(recent_items)
+    block = render_style_block(
+        items, item_date=item_date, cell_id=cell_id, audience=audience,
+        genre=genre, bump=bump,
+    )
+    voice, _ = pick_voice(item_date=item_date, cell_id=cell_id, audience=audience,
+                          genre=genre, bump=bump)
+    form, _ = pick_title_form(item_date=item_date, cell_id=cell_id, audience=audience,
+                              genre=genre, bump=bump)
+    opener, _ = pick_hook_opener(item_date=item_date, cell_id=cell_id,
+                                 audience=audience, genre=genre, bump=bump)
+    banned, banned_count = dominant_title_forms(items)
+    return StyleChoice(block=block, meta={
+        "voice": voice,
+        "title_form": form,
+        "hook_opener": opener,
+        "banned_title_form": banned if banned_count >= 2 else "",
+        "seed": style_seed(item_date=item_date, cell_id=cell_id,
+                           audience=audience, genre=genre),
+        "bump": bump,
+    })

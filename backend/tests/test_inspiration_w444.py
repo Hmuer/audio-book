@@ -360,7 +360,10 @@ def _no_sleep(monkeypatch):
 @pytest.mark.asyncio
 async def test_truncation_retry_escalates_max_tokens(monkeypatch):
     """截断重试必须升档（同值重发只会再被截断一次）。"""
-    monkeypatch.setattr(distill_mod, "validate_distilled", lambda d, *, cell: None)
+    # W452：validate_distilled 新增 recent_items/style_meta 关键字参数
+    monkeypatch.setattr(
+        distill_mod, "validate_distilled", lambda d, *, cell, **kw: None,
+    )
     monkeypatch.setattr(distill_mod, "check_inference", lambda d: ([], []))
     monkeypatch.setattr(distill_mod, "normalize_inference", lambda d: ())
     llm = _TruncatingLLM(truncations=1)
@@ -377,7 +380,7 @@ async def test_validation_failure_keeps_budget_and_adds_correction(monkeypatch):
     """内容校验失败走纠正重试，max_tokens 不动、prompt 追加纠正段（口径不变）。"""
     state = {"n": 0}
 
-    def _validate(d, *, cell):  # noqa: ANN001
+    def _validate(d, *, cell, **kw):  # noqa: ANN001
         state["n"] += 1
         if state["n"] == 1:
             raise InspirationError("theme 为空")

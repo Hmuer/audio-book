@@ -492,6 +492,11 @@ class Settings(BaseSettings):
     INSPIRATION_ITEMS_PER_RUN: int = 3  # 每次生成条数（同轮每题材/每引擎最多 1 条）
     # W441：落库前的母题语义闸门（一次轻量判定，fast 档）。关掉后只剩确定性指纹。
     INSPIRATION_MOTIF_LLM_GATE: bool = True
+    # W452：质量审校（首审→最多重写 1 次→复审，见 services/inspiration/quality.py）。
+    # 关掉后退回纯确定性校验；QA 跳过不算失败（不影响熔断）。
+    INSPIRATION_QA_ENABLED: bool = True
+    # 质量审校用的模型（空 = 沿用 INSPIRATION_LLM_MODEL；再空 = 当前激活模型）
+    INSPIRATION_QA_MODEL: str = ""
     INSPIRATION_TARGET_SIGNALS: int = 60  # 单轮目标信号数；单源配额 = ceil(目标/启用源数)
     INSPIRATION_DEDUPE_DAYS: int = 30  # 主题去重窗口（天）
     INSPIRATION_SIGNAL_WINDOW_HOURS: int = 72  # 信号时间窗口（小时）

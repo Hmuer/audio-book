@@ -2424,6 +2424,8 @@ _EDITABLE_SETTINGS = {
     "INSPIRATION_FETCH_TIMEOUT_SECONDS": ("int", "灵感", "单来源抓取超时（秒，html/rss）"),
     "INSPIRATION_API_FETCH_TIMEOUT_SECONDS": ("int", "灵感", "API 搜索源抓取超时（秒）"),
     "INSPIRATION_LLM_MODEL": ("str", "灵感", "提炼/打分 LLM 模型（空=使用当前激活 LLM）"),
+    "INSPIRATION_QA_ENABLED": ("bool", "灵感", "质量审校开关（关=只跑确定性校验；跳过不算失败）"),
+    "INSPIRATION_QA_MODEL": ("str", "灵感", "质量审校模型（空=沿用提炼模型，再空=当前激活）"),
     "INSPIRATION_SEARCH_QUERIES_JSON": ("json", "灵感", "搜索查询词列表 JSON"),
     "INSPIRATION_CIRCUIT_FAILURES": ("int", "灵感", "连续失败熔断阈值"),
     "INSPIRATION_ALERT_WEBHOOK": ("str", "灵感", "告警 webhook（空则用日报告警 webhook）"),

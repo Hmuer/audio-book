@@ -1655,6 +1655,40 @@ W441/W442 上线的次日（12-27 05:00 自动运行 `run_20261227050011_783e3b`
   一样占当天 `run_date` 坑位（`ux_inspiration_runs_auto_date` 未改动，唯一键仍只按
   `run_date + trigger∈{auto,auto_catchup}`），所以当天不会为「无新增」再自动补跑。
 
+### 内容规范与质量审校（W452）
+
+12-27 用户反馈「灵感很糟糕」的根因不只是选格/重复，而是**生成侧没有内容规范**：模板句式
+（theme 以「被」开头、identity `{{P1}}——`、hook「前3秒」）、正文是梗概没场景对白、占位符
+25–44 个/卡、标题党、单点事件标 52 集、`<a>` 标签、八年/十年数值冲突。W452 起分两层把关：
+
+- **① 确定性层**（`services/inspiration/quality.py`，零 LLM 成本）：HTML 剥离/复检、
+  禁用句式（`被…` 起笔、`前3秒`、`每N集`、口号/梗概总结）、内部统计词与 snake_case 键名、
+  占位符密度（全卡 ≤24、任意两个之间 ≥3 汉字、同句 ≤2、每字段 `max(2, ⌈汉字/40⌉)`）、
+  字段长度（标题 6–20、logline 30–90、hook 20–60、`novel_payload.theme` **300–800**、
+  `visual_refs` ≥3 类画面元素）、数值一致性（identity/desire/golden_finger 的年月日单位必须
+  同一数字）、标题党词/感叹号/「被X的Y」/「被X那日」形态、近 7 天连续同开头（≥2 条才判）。
+  **story_arc** 是新增的硬结构：`endgame_goal/stakes/stages(3–5)/escalation/why_this_length`，
+  阶段区间必须无缝、合计=集数、每段目标/对手手段/代价/转折非空且不重复、endgame≠首段 goal、
+  `why_this_length` 必须写出集数与章数、`rhythm` 必须按阶段写「第N–M集」。
+  校验失败 → 复用 distill 已有 2 次纠正重试（**不增加调用**），仍失败则拒收该候选；
+- **② LLM 审校层**（`quality.audit_card/rewrite_card/reaudit_card`）：首审（budget
+  `4000`，截断升 `6000` 一次）→ **仅 must_fix 时**重写 1 次（`10000`/`14000`）→ 重写后
+  先跑确定性+结构复检、再复审 1 次（`3000`/`6000`）；每卡最多 3 次调用、最多重写 1 次
+  （`MAX_QA_CALLS`）。重写后复审仍不达标 → 内容不合格（`qa_skipped`）；QA 调用异常/截断
+  → `qa_error`。**两种都只拒收该候选、不写 `last_error`、不计连续失败、不熔断**；若一轮
+  全部候选都被 QA 跳过则记一次告警（`[qa] … 全部被质量审校跳过`），run 状态不变
+  （沿用 W444 的 `skipped` 语义，`ux_inspiration_runs_auto_date` 未改）；
+- **配置**：「系统设置 → 灵感」新增 `INSPIRATION_QA_ENABLED`（默认开；关掉只跑确定性层）、
+  `INSPIRATION_QA_MODEL`（空=沿用提炼模型，再空=当前激活模型）。运行详情日志出现
+  `QA 首审 N 条、重写 M 条、跳过 X 条、异常 Y 条`；
+- **轮换**（`diversity.build_style_choice`）：每轮从 6 种叙事口吻 / 5 种标题形态 / 4 种开场
+  里按 `(日期, 格, 受众, 题材)` 确定性抽取，`{style_block}` 注入 `DISTILL_PROMPT`；母题重写
+  （`bump=1`）强制换一套，避免「改词不改腔调」。`PROMPT_VERSION` 递增为 `inspire-v4`；
+- **`story_arc` 落库**：`inspiration_items.story_arc_json`（可空，启动时自动 ALTER，旧行
+  `NULL` → 详情接口按 `{}` 兜底，不回填）；详情响应新增 `story_arc` 对象，前端按空对象兜底；
+- **旧卡兼容**：新口径只在生成路径（pipeline 传 `style_meta`）启用，离线复检/历史回放/
+  `validate_distilled` 在线校验接口不传 → 走旧口径，不会把已落库的旧卡判成不合规。
+
 ### 占位符与起名解耦（W398）
 
 新生成的灵感**一律不写实名**：人名 / 宗门 / 组织 / 宠物 / 妖兽 / 地名 / 功法 / 法宝 /

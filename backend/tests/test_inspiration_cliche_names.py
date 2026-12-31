@@ -84,7 +84,8 @@ def _base_output(**overrides) -> dict:
         "scale_json": {"episodes": 48, "duration_sec": 110},
         "novel_payload": {
             "audience": "male", "genre": "玄幻", "subgenre": "东方玄幻",
-            "theme": "被逐出家门的少年靠着半本族谱一步步翻案。" * 12,
+            # W452：novel 正文口径 300–800 字（12 遍按渲染估算只有 240 字）
+            "theme": "被逐出家门的少年靠着半本族谱一步步翻案。" * 20,
             "notes": "", "target_chapters": 80, "words_per_chapter": 2800,
         },
         "drama_payload": {

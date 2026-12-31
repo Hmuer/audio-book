@@ -199,6 +199,8 @@ _INSPIRATION_ITEM_NEW_COLUMNS = {
     "originality_status": "VARCHAR(16) NOT NULL DEFAULT 'unchecked'",
     # W393：起名槽位规格（只存规格，不存候选）；旧行 NULL，无默认值
     "name_slots_json": "TEXT",
+    # W452：长线目标结构 JSON；旧行为 NULL，读侧按 {} 兜底
+    "story_arc_json": "TEXT",
 }
 _INSPIRATION_RUN_NEW_COLUMNS = {
     # W248 C3：query 矩阵落库，指标脚本算周覆盖

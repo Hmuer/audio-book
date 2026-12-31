@@ -157,6 +157,9 @@ class DistilledInspiration(BaseModel):
     # W398：占位符槽位规格（slot/kind/role/gender/era/tone/count），LLM 必须输出；
     # 旧行 name_slots_json 为 NULL，新生成始终落 [] 或规格数组。
     name_slots: list = Field(default_factory=list)
+    # W452：长线目标结构（endgame_goal/stakes/stages[{range,goal,opponent_move,cost,turn}]/
+    # escalation/why_this_length）。旧行没有 → 空 dict，兼容读侧按 `{}` 兜底。
+    story_arc: dict = Field(default_factory=dict)
     scores: dict = Field(default_factory=dict)
     source_ids: list = Field(default_factory=list)
 
