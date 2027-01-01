@@ -48,6 +48,28 @@ AUDIENCE_GENRES: dict[str, list[str]] = {
 # 用于信号聚类的一级题材关键词（title/excerpt 命中即归入该题材簇）
 GENRE_MAJORS: tuple[str, ...] = tuple(NOVEL_GENRES.keys())
 
+#: W456：需求格题材名 → 该格**可能落到的一级题材族**（族内任一题材都算「同族」）。
+#:
+#: 背景：选格冷却按「一级题材条数」算，而格子的题材名常常不对应唯一一级题材
+#: （`言情` 可能是现代言情/古代言情/幻想言情）。只看格名 → 冷却了「言情」这个名字
+#: （条数 0）却放过了真正要落的「现代言情」（已满 2 条），于是提炼白跑一次。
+#:
+#: 口径：**只收语义上确实同族、不会把题材搬去无关类目的映射**。能从格名里直接
+#: 撞到的一级题材由 `genre_family_majors()` 自动并入（`悬疑灵异` 撞到「悬疑」、
+#: `奇幻仙侠` 撞到「奇幻」「仙侠」等），这里只补撞不到的歧义名。
+#: 判断不清的（`家庭`/`青春成长`/`古代权谋` 等跨两三类）**不映射**，保持旧行为：
+#: 族冷却只按能确定的题材算，宁少也不乱搬。
+GENRE_FAMILY: dict[str, tuple[str, ...]] = {
+    "言情": ("现代言情", "古代言情", "幻想言情"),
+    "古言": ("古代言情",),
+    "现言": ("现代言情",),
+    "豪门总裁": ("现代言情",),
+    "青春甜宠": ("现代言情",),
+    "宫斗宅斗": ("古代言情",),
+    "古风世情": ("古代言情",),
+    "玄幻言情": ("幻想言情",),
+}
+
 # 推荐类型枚举
 RECOMMENDED_TYPES = ("drama", "novel")
 # 受众枚举
@@ -57,6 +79,32 @@ AUDIENCES = ("male", "female")
 def subs_of(genre_major: str) -> list[str]:
     """返回某一级题材的细分列表；未知题材返回空列表。"""
     return NOVEL_GENRES.get(genre_major, [])
+
+
+def genre_family_majors(genre_name: str, *, major: str = "") -> tuple[str, ...]:
+    """把需求格题材名（+已知一级题材）映射成「同族一级题材」有序元组。
+
+    - 已知 `major` 合法时先放它（格子已强制题材）；
+    - 再并入格名字符串里直接包含的一级题材（`悬疑灵异`→悬疑、`奇幻仙侠`→奇幻/仙侠）；
+    - 最后并入 `GENRE_FAMILY` 里为歧义名补的族。
+
+    返回空元组 = 该格题材无法确定族 → 调用方退回旧的单题材口径。
+    """
+    name = (genre_name or "").strip()
+    out: list[str] = []
+
+    def _add(item: str) -> None:
+        item = (item or "").strip()
+        if item in NOVEL_GENRES and item not in out:
+            out.append(item)
+
+    _add(major)
+    for known in GENRE_MAJORS:
+        if known and known in name:
+            _add(known)
+    for extra in GENRE_FAMILY.get(name, ()):  # 歧义名补齐
+        _add(extra)
+    return tuple(out)
 
 
 def validate_genre(genre_major: str, genre_minor: str | None = None) -> tuple[bool, str]:

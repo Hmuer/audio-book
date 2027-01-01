@@ -41,7 +41,7 @@ from ..demand_map import (
 )
 from . import diversity
 from .diversity import MAX_SAME_GENRE_PER_WINDOW
-from .constants import NOVEL_GENRES
+from .constants import NOVEL_GENRES, genre_family_majors
 
 logger = logging.getLogger(__name__)
 
@@ -72,6 +72,8 @@ CELL_ID_MAX = 32
 TARGET_VIEW_EXTRA_KEYS: frozenset[str] = frozenset({
     "form", "form_label", "genre_l1", "genre_l2", "genre_name",
     "demand_signals", "form_median", "quality_note", "refutation",
+    # W456：族冷却后交给生成侧的题材约束（可用/已满额）
+    "allowed_genres", "cooled_genres",
 })
 
 
@@ -298,23 +300,74 @@ def _tier_ok(verdict: dict[str, Any], relax: int) -> bool:
     return gate in ("new_supply_low", "ok")
 
 
+def genre_quota(
+    genre_name: str, genre_major: str, *,
+    genre_counts: dict[str, int] | None = None,
+    max_same_genre: int = MAX_SAME_GENRE_PER_WINDOW,
+) -> dict[str, Any]:
+    """W456：按**题材族**算该格的题材配额（`allowed` / `cooled` / 冷却理由）。
+
+    问题现场（2027-01-01 05:00）：选格时把格名「言情」当成一个题材（近 7 天 0 条）
+    放行，模型产出的 genre_major 是「现代言情」（近 7 天已 2 条）→ 提炼完整张卡后
+    才被题材配额拒收，整轮白跑一次。族口径下：族内还有空着的题材 → 该格仍可选，
+    但生成侧只能从 `allowed_genres` 里选；族内全部满额才算冷却。
+
+    无法确定族的格子（格名撞不到任何一级题材）退回旧的单题材口径。
+    """
+    name = (genre_name or "").strip()
+    major = (genre_major or "").strip()
+    counts = {str(k): int(v or 0) for k, v in (genre_counts or {}).items()}
+    family = genre_family_majors(name, major=major)
+    if not family:
+        key = major or name
+        hit = bool(key) and counts.get(key, 0) >= max_same_genre
+        return {
+            "family": (),
+            "allowed_genres": [] if hit else ([key] if key else []),
+            "cooled_genres": [key] if hit else [],
+            "reason": (
+                f"题材「{key}」近 7 天已有 {counts.get(key, 0)} 条"
+                f"（上限 {max_same_genre} 条）→ 冷却"
+            ) if hit else "",
+        }
+    cooled = [m for m in family if counts.get(m, 0) >= max_same_genre]
+    allowed = [m for m in family if m not in cooled]
+    reason = ""
+    if not allowed:
+        detail = "、".join(f"{m} {counts.get(m, 0)} 条" for m in cooled)
+        reason = (
+            f"题材族「{name or major}」内全部题材近 7 天已满额（{detail}，"
+            f"上限 {max_same_genre} 条）→ 冷却"
+        )
+    return {
+        "family": family,
+        "allowed_genres": allowed,
+        "cooled_genres": cooled,
+        "reason": reason,
+    }
+
+
 def cooling_reasons(
     cell_id: str, genre_key: str, *,
     excluded_cells: Iterable[str] | None = None,
     genre_counts: dict[str, int] | None = None,
     max_same_genre: int = MAX_SAME_GENRE_PER_WINDOW,
+    genre_name: str = "",
 ) -> list[str]:
-    """W441 冷却口径：同一题材窗口内已 ≥N 条 / 同一目标格窗口内已用过 → 不许再选。"""
+    """W441 冷却口径：同一题材窗口内已 ≥N 条 / 同一目标格窗口内已用过 → 不许再选。
+
+    W456：传 `genre_name` 时按题材族判定（见 `genre_quota()`）；不传 = 旧口径。
+    """
     reasons: list[str] = []
     used = {str(c) for c in (excluded_cells or ()) if str(c)}
     if cell_id and cell_id in used:
         reasons.append(f"目标格「{cell_id}」近 7 天已用过（冷却中）")
-    count = int((genre_counts or {}).get(genre_key or "", 0) or 0)
-    if genre_key and count >= max_same_genre:
-        reasons.append(
-            f"题材「{genre_key}」近 7 天已有 {count} 条"
-            f"（上限 {max_same_genre} 条）→ 冷却"
-        )
+    quota = genre_quota(
+        genre_name or genre_key, genre_key,
+        genre_counts=genre_counts, max_same_genre=max_same_genre,
+    )
+    if quota["reason"]:
+        reasons.append(quota["reason"])
     return reasons
 
 
@@ -383,10 +436,19 @@ def select_from_map(
                 "genre_major": genre_major,
                 "signals": verdict["signals"],
             }
+            # W456：族冷却——冷却覆盖该格可能落到的一级题材；族内还有空着的题材时
+            # 该格仍可选，把可用题材交给提炼 prompt 与闸门（不再提炼完才撞配额）
+            quota = genre_quota(
+                genre_name, genre_major,
+                genre_counts=genre_counts, max_same_genre=max_same_genre,
+            )
+            base["allowed_genres"] = list(quota["allowed_genres"])
+            base["cooled_genres"] = list(quota["cooled_genres"])
+            base["genre_family"] = list(quota["family"])
             cool = cooling_reasons(
                 cell_id, genre_major or genre_name,
                 excluded_cells=excluded_cells, genre_counts=genre_counts,
-                max_same_genre=max_same_genre,
+                max_same_genre=max_same_genre, genre_name=genre_name,
             )
             cool_txt = "；".join(cool)
             if cool_txt:
@@ -544,6 +606,9 @@ class TargetCell:
     reason: str = ""
     refutation: list[str] = field(default_factory=list)
     quality: dict[str, Any] = field(default_factory=dict)
+    #: W456：族冷却后该格允许/禁止的题材大类（空列表 = 该格题材无法确定族）
+    allowed_genres: list[str] = field(default_factory=list)
+    cooled_genres: list[str] = field(default_factory=list)
 
     @classmethod
     def from_candidate(cls, cand: dict[str, Any]) -> "TargetCell":
@@ -560,6 +625,8 @@ class TargetCell:
             reason=cand.get("reason") or "",
             refutation=list(cand.get("refutation") or []),
             quality=dict(cand.get("quality") or {}),
+            allowed_genres=list(cand.get("allowed_genres") or []),
+            cooled_genres=list(cand.get("cooled_genres") or []),
         )
 
     def to_view(self) -> dict[str, Any]:
@@ -589,6 +656,8 @@ class TargetCell:
             "form_median": self.form_median,
             "quality_note": (self.quality or {}).get("note") or "",
             "refutation": self.refutation,
+            "allowed_genres": list(self.allowed_genres),
+            "cooled_genres": list(self.cooled_genres),
         }
 
     def to_json(self) -> dict[str, Any]:
@@ -604,6 +673,9 @@ class TargetCell:
             "form_median": self.form_median,
             "reason": self.reason,
             "refutation": self.refutation,
+            "genre_major": self.genre_major,
+            "allowed_genres": list(self.allowed_genres),
+            "cooled_genres": list(self.cooled_genres),
         }
 
 
@@ -621,12 +693,32 @@ def render_target_block(cell: TargetCell) -> str:
     quality_note = (cell.quality or {}).get("note") or ""
     refute = "\n".join(f"   - {line}" for line in cell.refutation)
     rec = FORM_TYPE_HINT.get(cell.form) or ""
+    allowed = list(cell.allowed_genres)
+    cooled = list(cell.cooled_genres)
+    genre_rule = ""
+    if allowed:
+        pick = "、".join(allowed)
+        if len(allowed) == 1:
+            genre_rule = (
+                f"\n- 题材大类必须是「{pick}」（本格族口径：近 7 天题材配额已占满的"
+                + ("、".join(cooled) if cooled else "其余题材")
+                + " 不得选；写别的会被直接拒收）"
+            )
+        else:
+            genre_rule = (
+                f"\n- 题材大类只能从「{pick}」里选"
+                + (
+                    "（" + "、".join(cooled) + " 近 7 天已达配额，禁选）"
+                    if cooled else ""
+                )
+            )
     return (
         "## 本轮目标需求格（唯一选题依据）\n"
         f"- 形态：{cell.form_label}（{cell.form}）\n"
         f"- 题材：{cell.genre_name}"
         + (f"（一级分组：{cell.genre_l1}；二级主题：{cell.genre_l2}）"
            if cell.genre_l2 and cell.genre_l1 else "")
+        + genre_rule
         + "\n"
         f"- 三信号（近 7 天，同形态对比）：\n"
         f"  - 有人在看：在榜样本 {_fmt(_num(metrics.get('samples')))} 条"
@@ -650,7 +742,12 @@ def render_target_block(cell: TargetCell) -> str:
         "4. 三信号只是市场背景，不是内容素材：换手率/新面孔数/中位数这些词**不得**写进作品设定、"
         "剧情或台词；\n"
         + (f"5. recommended_type 必须与形态一致：{cell.form_label} → \"{rec}\"；\n" if rec else "")
-        + "6. genre_major / genre_minor 仍必须落在题材库内，选最贴近该格子语义的合法项，"
-        "并在 inference_notes 里说明与该格子的对应关系；\n"
-        "7. inference_notes 必须引用本节的形态、题材与三信号数值作为推断线索。"
+        + (
+            f"6. genre_major 必须取上一条指定的题材大类（{pick}）；genre_minor 必须落在"
+            "该大类的细分列表内；两者都要与格子语义解释清楚，写进 inference_notes；\n"
+            if allowed else
+            "6. genre_major / genre_minor 仍必须落在题材库内，选最贴近该格子语义的合法项，"
+            "并在 inference_notes 里说明与该格子的对应关系；\n"
+        )
+        + "7. inference_notes 必须引用本节的形态、题材与三信号数值作为推断线索。"
     )

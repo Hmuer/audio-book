@@ -54,6 +54,19 @@ MAX_QA_CALLS = 3
 MAX_PLACEHOLDERS_PER_CARD = 24
 #: 两个占位符之间至少要有几个汉字（§4.2 的检查口径取 3；prompt 里要求 6 作为写作目标）
 MIN_PLACEHOLDER_GAP = 3
+#: W456：两个占位符之间只隔一个**连接词/介词**也算合规（`{{P1}}在{{PLACE1}}里…`
+#: 是自然中文，不是「连着点名」）。只放行功能词，名词/动词短语仍要够字数。
+PLACEHOLDER_GAP_CONNECTORS: frozenset[str] = frozenset({
+    "在", "从", "到", "于", "把", "拿", "用", "对", "向", "跟", "和", "与", "给",
+    "替", "往", "朝", "冲", "至", "为", "被", "让", "叫", "将", "同", "去", "来",
+    "进", "出", "回", "住", "靠", "守", "连", "接", "送", "带", "领", "追", "拦",
+    "堵", "拽", "拖", "推", "抱", "扶", "按", "踩", "逼", "劝", "请", "等", "比",
+    # 双字及以上连接/趋向补语
+    "正在", "还在", "已在", "回到", "来到", "走向", "走近", "走进", "住进", "守在",
+    "靠在", "坐在", "站在", "藏在", "躺在", "住在", "离开", "进了", "出了", "到了",
+    "送往", "交给", "递给", "领进", "拖进", "带进", "推进", "拽进", "逼进", "堵在",
+    "拦在", "守在", "等在", "堵住", "拦住", "追着", "跟着", "对着", "找上", "送进",
+})
 #: 同一句最多几个占位符
 MAX_PLACEHOLDERS_PER_SENTENCE = 2
 
@@ -82,6 +95,29 @@ MIN_VISUAL_REF_CLASSES = 3
 
 PLACEHOLDER_RE = re.compile(r"\{\{[A-Z]{1,6}\d+\}\}")
 _HAN_RE = re.compile(r"[\u4e00-\u9fff]")
+#: 占位符之间的标点/空白不算正文（判断间隔时先剔掉）
+_GAP_NOISE_RE = re.compile(r"[\s，。、；：！？…—·,.!?;:\"'“”‘’()（）《》【】\[\]]")
+
+
+def _gap_text(between: str) -> str:
+    """两个占位符之间的「正文」（剔掉标点与空白）。"""
+    return _GAP_NOISE_RE.sub("", between or "").strip()
+
+
+def _placeholder_gap_ok(between: str) -> bool:
+    """W456 口径：占位符间隔是否合规。
+
+    - 中间有 ≥ `MIN_PLACEHOLDER_GAP` 个汉字 → 合规；
+    - 中间只有一个/两个**连接词或介词**（`在`/`从`/`到`/`给`/`正在`…）→ 合规
+      （`{{P1}}在{{PLACE1}}里…` 是自然中文，不该被当成「连着点名」误杀）；
+    - 直接相连，或只有一个名词/动词短语（如「老王」）→ 违规。
+    """
+    gap = _gap_text(between)
+    if not gap:
+        return False
+    if han_count(gap) >= MIN_PLACEHOLDER_GAP:
+        return True
+    return han_count(gap) >= 1 and gap in PLACEHOLDER_GAP_CONNECTORS
 _WS_RE = re.compile(r"[ \t\u3000]+")
 _HTML_TAG_RE = re.compile(r"</?[a-zA-Z][^>]*>")
 _HTML_RESIDUAL_RE = re.compile(r"<[a-zA-Z/][^>]*>")
@@ -492,7 +528,8 @@ def _check_internal_language(card: Any) -> list[Violation]:
         if hit:
             out.append(Violation(
                 "内部元语言", path, f"出现内部统计词/键名「{hit.group(0)[:24]}」",
-                "改成读者语言；统计依据只写进 inference_notes（内部字段）",
+                "改成读者语言（如「共 36 集、约 180 章」），不要写 snake_case 字段名；"
+                "统计依据只写进 inference_notes（内部字段）",
             ))
     return out
 
@@ -515,11 +552,18 @@ def _check_placeholder_density(card: Any) -> list[Violation]:
         # 两个占位符之间必须有足够的正文
         for prev, nxt in zip(slots, slots[1:]):
             between = text.split(prev, 1)[1].split(nxt, 1)[0] if prev in text else ""
-            if han_count(between) < MIN_PLACEHOLDER_GAP:
-                out.append(Violation(
-                    "占位符相邻", path, f"{prev} 与 {nxt} 之间汉字不足 {MIN_PLACEHOLDER_GAP}",
-                    "两个具名实体之间要写动作/细节，不要连着点名",
-                ))
+            if _placeholder_gap_ok(between):
+                continue
+            gap = _gap_text(between)
+            detail = (
+                f"{prev} 与 {nxt} 直接相连（中间没有正文）" if not gap
+                else f"{prev} 与 {nxt} 之间只有「{gap}」，汉字不足 {MIN_PLACEHOLDER_GAP}"
+            )
+            out.append(Violation(
+                "占位符相邻", path, detail,
+                "两个具名实体之间要写动作/细节（或至少一个连接词/介词，"
+                "如「在…里」），不要连着点名",
+            ))
         for sentence in split_sentences(text):
             if len(PLACEHOLDER_RE.findall(sentence)) > MAX_PLACEHOLDERS_PER_SENTENCE:
                 out.append(Violation(
@@ -816,7 +860,8 @@ def _check_story_arc(card: Any) -> list[Violation]:
         out.append(Violation(
             "节奏未分段", "rhythm",
             f"只出现 {len(ranges)} 个「第N…集」区间（要求 ≥3）",
-            "按 story_arc 的阶段逐段写「第1–8集：…；第9–20集：…」",
+            "rhythm 是必填字段，不能留空：按 story_arc 各阶段逐段写"
+            "「第1–8集：一句本段推进；第9–20集：…」，段数与 story_arc 阶段数一致",
         ))
     elif isinstance(stages[0], Mapping):
         span = _range_of(stages[0])

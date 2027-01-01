@@ -12,6 +12,7 @@ Run 状态机 + 熔断 + 模块级锁。同一时刻全局只允许一个运行�
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import time
@@ -698,6 +699,75 @@ def _rewrite_hint(verdict: _CardVerdict) -> str:
     )
 
 
+#: W456：同一目标格第 2+ 个前提的「起手角度」池（按哈希确定性轮转，可复现）。
+#: 不是放宽闸门，而是换一个完全不同的故事骨架重试，避免同一格第一版被拒后整轮空手。
+PREMISE_ANGLES: tuple[str, ...] = (
+    "把破局手段落在一件**可指认的实物**上（票据/钥匙/账页/残件），主角靠它翻盘",
+    "把压力落在一个**具体倒计时**上（限期/开庭/关门/烧窑前），超时即永久失效",
+    "把主角身份写成**反差**：当下处境里的身份与真正擅长的技能相反，靠专业破局",
+    "把对手写成**规则制定者**：真正要绕开的是制度/规矩/手续本身，不是某个坏人",
+    "把关键关系写成**反转**：唯一能帮主角的人是此前公开对立的一方",
+    "把代价写成**可量化的失去**：每推进一次就永久失去一样具体的东西（名额/资格/人）",
+    "把开场写成**结果倒置**：先给出已经发生的失败或翻车，再倒推主角怎么走到这里",
+    "把证据链写成**多方互证**：两个彼此不信任的人各自握一半真相，主角必须让双方对上",
+)
+
+
+def _premise_variant_block(
+    *, cell_id: str, attempt: int, item_date: str = "",
+    rejected: list[str] | None = None,
+) -> str:
+    """W456：同一目标格第 2+ 次提炼的追加段落（换故事骨架，不改质量标准）。
+
+    起手角度由 `(目标格, 第几次, 日期)` 的哈希取下标 → 同一轮重试可复现，不会每次
+    随机抽到同一个角度；`rejected` 是本格本轮已被拒的标题，明写进 prompt 让模型避开。
+    """
+    seed = f"{cell_id}|{int(attempt)}|{item_date}"
+    digest = hashlib.blake2b(seed.encode("utf-8"), digest_size=4).digest()
+    angle = PREMISE_ANGLES[int.from_bytes(digest, "big") % len(PREMISE_ANGLES)]
+    prior = "、".join(
+        f"《{t.split('（', 1)[0].strip()}》" for t in (rejected or []) if str(t).strip()
+    )
+    return (
+        f"## 本格第 {int(attempt)} 个前提（必须换一个故事，不是改措辞）\n"
+        + (f"本轮这个目标格的上一版已被拒：{prior}。\n" if prior else "")
+        + "硬性要求：\n"
+        "1. 主角处境、破局方式、反派结构、结局走向这 4 项里至少换掉 3 项；"
+        "不要复用上一版的人物关系、冲突结构与收场方式；\n"
+        "2. 只改人名、题材词、形容词不算换前提；\n"
+        f"3. 本次指定起手角度：{angle}。角度是骨架的一部分，不要只把它写进一句话；\n"
+        "4. 目标格、题材族约束、占位符契约、story_arc 与全部质量规范仍然照旧满足。"
+    )
+
+
+def _target_cool_reason(
+    cell: Any, profile: diversity.RecentProfile,
+) -> str:
+    """W456：目标格的冷却理由（族口径优先，族不可知时退回旧的单题材口径）。
+
+    选格阶段已按同一口径筛过一遍；这里是第二道守卫（尤其重新生成/候选被豁免时），
+    必须与 `cells_target.genre_quota()` 的判断一致，否则「选格放行、这里又判冷」会
+    变成新一轮白跑。
+    """
+    genre_major = str(getattr(cell, "genre_major", "") or "")
+    genre_name = str(getattr(cell, "genre_name", "") or "")
+    allowed, cooled = profile.genre_quota(
+        genre_major=genre_major, genre_name=genre_name,
+    )
+    if allowed:
+        return profile.cell_reason(str(getattr(cell, "cell_id", "") or ""))
+    reason = profile.genre_family_reason(
+        genre_major=genre_major, genre_name=genre_name,
+    )
+    if reason or cooled:
+        return reason or profile.cell_reason(str(getattr(cell, "cell_id", "") or ""))
+    # 族不可知（格名撞不到任何一级题材）→ 旧口径
+    return (
+        profile.genre_reason(genre_major or genre_name)
+        or profile.cell_reason(str(getattr(cell, "cell_id", "") or ""))
+    )
+
+
 async def _check_card(
     distilled: Any,
     cell: Any,
@@ -878,6 +948,7 @@ async def _process_candidate(
     qa_enabled: bool = True,
     qa_model: str | None = None,
     qa_stats: dict[str, int] | None = None,
+    attempt: int = 1,
 ) -> dict[str, Any]:
     """单个候选格：提炼 → 过闸 →（W452）质量审校 → 复检。
 
@@ -898,6 +969,8 @@ async def _process_candidate(
         item_date=(item_date.isoformat() if item_date else ""),
         cell_id=str(getattr(cell, "cell_id", "") or ""),
         audience=audience, genre=genre,
+        # W456：同一格第 2+ 个前提换一套口吻/标题形态/起手画面（bump 轮转）
+        bump=max(0, int(attempt) - 1),
     )
     try:
         distilled = await distill_mod.distill(
@@ -944,7 +1017,8 @@ async def _process_candidate(
             recent_items,
             item_date=(item_date.isoformat() if item_date else ""),
             cell_id=str(getattr(cell, "cell_id", "") or ""),
-            audience=audience, genre=genre, bump=round_no,
+            audience=audience, genre=genre,
+            bump=max(0, int(attempt) - 1) + round_no,
         )
         try:
             distilled = await distill_mod.distill(
@@ -1082,11 +1156,21 @@ async def _generate_cards(
     qa_enabled: bool = True,
     qa_model: str | None = None,
     qa_stats: dict[str, int] | None = None,
+    attempts_per_cell: int = 1,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], Exception | None]:
     """两条路径共用的逐格提炼循环，返回 (accepted, entries, rejected, last_error)。
 
     W452：`qa_stats` 由调用方持有，累计本轮 QA 调用/重写/跳过/异常计数
     （跨两次 `_generate_cards` 汇总到 run 日志，不进 last_error）。
+
+    W456：候选池扩容不靠放宽冷却/母题（Chief 明令禁止），而是**需求地图路径的同格
+    多前提尝试**：格子的第一张卡被「题材配额/母题撞车」拒收后，换一个起手角度再
+    提炼一次（该路径传 `attempts_per_cell=2`，总尝试上限 `max_attempts`）。起手角度
+    由 `(目标格, 第几次, 日期)` 哈希确定、可复现；第二次的 prompt 会列出本格本轮已
+    被拒的标题并要求换主角处境与破局方式。成本 = 每格最多多 1 次 distill 调用。
+
+    榜单画像路径（`attempts_per_cell=1`）是旧行为：那条路径一格一张卡、按顺序换格，
+    候选本来就多（最多 6 格），不需要同格补供。
     """
     accepted: list[dict[str, Any]] = []
     entries: list[dict[str, Any]] = []
@@ -1099,108 +1183,161 @@ async def _generate_cards(
     for key in ("qa_audited", "qa_rewritten", "qa_skipped", "qa_error"):
         stats.setdefault(key, 0)
 
+    # W456：本格本轮已被拒的标题/原因 → 下一次尝试必须避开
+    rejects_by_cell: dict[str, list[str]] = {}
+    attempts_total = 0
+    items_target = max(1, int(items_per_run or 1))
+    want_per_cell = max(1, int(attempts_per_cell or 1))
+    # W456：同格多前提只为**补供**——候选格本身够多（≥ 总尝试上限）时，一格一张卡、
+    # 按顺序换格就是原来的行为；只有池子比尝试上限还小（今天只剩 3 个目标格）时才
+    # 让同一格换起手角度再提炼一次，避免一撞配额/母题整轮 0 条。
+    per_cell = want_per_cell if len(cells) < max_attempts else 1
+
     async def _log(line: str) -> None:
         if on_log is not None:
             await on_log(line)
 
+    stop_all = False
     for cell in cells[:max_attempts]:
-        block = (
+        if stop_all:
+            break
+        base_block = (
             target_block_for(cell) if callable(target_block_for)
             else (target_block_for or "")
         )
-        try:
-            decision = await _process_candidate(
-                cell, llm=llm, genre_pref=genre_pref, target_block=block,
-                avoid_block=avoid_block, gate_llm=gate_llm, model=model,
-                recent_items=recent_items, accepted=accepted,
-                existing_keys=existing_keys, profile=profile,
-                used_genres=used_genres, used_audiences=used_audiences,
-                items_per_run=items_per_run,
-                exempt_genre_quota=exempt_genre_quota,
-                item_date=item_date, qa_enabled=qa_enabled,
-                qa_model=qa_model, qa_stats=stats,
-            )
-        except InspirationError as e:
-            last_error = e
-            logger.warning("[inspiration] 目标格 %s 提炼失败：%s",
-                           getattr(cell, "cell_id", ""), e)
-            continue
+        cell_id = str(getattr(cell, "cell_id", "") or "")
+        for attempt in range(1, per_cell + 1):
+            # W456：同一格多前提尝试——每次尝试都是一次完整提炼（成本翻倍的地方），
+            # 只有「题材配额/母题/内容质量」这类**换前提能救**的拒收才会重试；
+            # 跨天重复（duplicate）与受众多样性（defer）直接换下一个格。
+            if stop_all or len(accepted) >= items_target or attempts_total >= max_attempts:
+                stop_all = stop_all or len(accepted) >= items_target
+                break
+            block = base_block
+            if attempt > 1:
+                variant = _premise_variant_block(
+                    cell_id=cell_id, attempt=attempt,
+                    item_date=(item_date.isoformat() if item_date else ""),
+                    rejected=rejects_by_cell.get(cell_id) or [],
+                )
+                if variant:
+                    block = base_block + "\n\n" + variant
+                await _log(
+                    f"[distill] 第 {attempt} 个前提尝试（目标格 {cell_id}）：换起手角度，"
+                    f"已拒 {len(rejects_by_cell.get(cell_id) or [])} 个"
+                )
+            attempts_total += 1
+            try:
+                decision = await _process_candidate(
+                    cell, llm=llm, genre_pref=genre_pref, target_block=block,
+                    avoid_block=avoid_block, gate_llm=gate_llm, model=model,
+                    recent_items=recent_items, accepted=accepted,
+                    existing_keys=existing_keys, profile=profile,
+                    used_genres=used_genres, used_audiences=used_audiences,
+                    items_per_run=items_per_run,
+                    exempt_genre_quota=exempt_genre_quota,
+                    item_date=item_date, qa_enabled=qa_enabled,
+                    qa_model=qa_model, qa_stats=stats, attempt=attempt,
+                )
+            except InspirationError as e:
+                last_error = e
+                logger.warning("[inspiration] 目标格 %s 提炼失败：%s", cell_id, e)
+                rejects_by_cell.setdefault(cell_id, []).append(
+                    f"提炼失败（{str(e)[:60]}）"
+                )
+                # 提炼/校验异常（截断、网关错误等）不是前提问题，换前提只会再烧一次
+                # 调用 → 直接换下一个格（W456 口径：只有闸门拒收才值得换前提重试）
+                break
 
-        action = decision["action"]
-        distilled = decision["distilled"]
-        if action == "quality":
-            # W452：确定性/结构质量两次纠正后仍不过 → 内容问题，不设 last_error
-            reason = decision["verdict"].note or "内容质量未通过"
+            action = decision["action"]
+            distilled = decision["distilled"]
+            if action == "quality":
+                # W452：确定性/结构质量两次纠正后仍不过 → 内容问题，不设 last_error
+                reason = decision["verdict"].note or "内容质量未通过"
+                rejected.append({
+                    "title": getattr(distilled, "title", ""),
+                    "cell_id": cell_id,
+                    "reason": reason,
+                })
+                rejects_by_cell.setdefault(cell_id, []).append(
+                    str(getattr(distilled, "title", "") or "")
+                )
+                if on_log is not None:
+                    await _log(
+                        f"[qa] 内容质量未通过（不计故障）：{cell_id}"
+                        f"（{reason[:60]}）"
+                    )
+                # 内容质量已在 distill 内部做过 2 次纠正仍不过 → 换前提也救不回这一版
+                # 的骨架缺陷，且 QA/质量层每次重试都要花预算 → 不重试同格
+                break
+            if action == "accept":
+                row = _distill_to_row(distilled)
+                row["_local_index"] = len(accepted)
+                row["_qa"] = decision.get("qa")
+                accepted.append(row)
+                entries.append({
+                    "distilled": distilled, "cell": cell, "status": "new",
+                    "duplicate_of": None,
+                    "qa": decision.get("qa"),
+                })
+                genre = _card_genre(distilled, cell)
+                if genre:
+                    used_genres.add(genre)
+                audience = str(getattr(distilled, "audience", "") or "").strip()
+                if audience:
+                    used_audiences.add(audience)
+                existing_keys.add(dedupe_mod.topic_dedupe_key(
+                    distilled.genre_major, distilled.theme,
+                ))
+                if len(accepted) >= items_target:
+                    stop_all = True
+                    break
+                continue
+
+            if action == "duplicate":
+                entries.append({
+                    "distilled": distilled, "cell": cell, "status": "new",
+                    "duplicate_of": decision.get("pointer"),
+                })
+                logger.info("[inspiration] 跨天重复，落 duplicate_of（指向 %s）：%s",
+                            decision.get("pointer"), getattr(distilled, "title", ""))
+                if on_log is not None:
+                    await _log(
+                        f"[distill] 跨天重复，落 duplicate_of："
+                        f"{getattr(distilled, 'title', '')}"
+                    )
+                break
+
+            if action == "defer":
+                genre = _card_genre(distilled, cell)
+                if genre:
+                    used_genres.add(genre)  # 预留题材，避免兜底时同轮撞题材
+                deferred.append((cell, distilled))
+                logger.info("[inspiration] 受众多样性：先降备选（%s）：%s",
+                            decision["verdict"].note, getattr(distilled, "title", ""))
+                break
+
+            # reject：母题同质/题材配额，**不落库**（与三通道 duplicate_of 的口径不同）
+            reason = decision["verdict"].note or "重复"
             rejected.append({
                 "title": getattr(distilled, "title", ""),
-                "cell_id": getattr(cell, "cell_id", ""),
+                "cell_id": cell_id,
                 "reason": reason,
             })
-            if on_log is not None:
-                await _log(
-                    f"[qa] 内容质量未通过（不计故障）：{getattr(cell, 'cell_id', '')}"
-                    f"（{reason[:60]}）"
-                )
-            continue
-        if action == "accept":
-            row = _distill_to_row(distilled)
-            row["_local_index"] = len(accepted)
-            row["_qa"] = decision.get("qa")
-            accepted.append(row)
             entries.append({
                 "distilled": distilled, "cell": cell, "status": "new",
-                "duplicate_of": None,
-                "qa": decision.get("qa"),
+                "duplicate_of": None, "rejected": True,
             })
-            genre = _card_genre(distilled, cell)
-            if genre:
-                used_genres.add(genre)
-            audience = str(getattr(distilled, "audience", "") or "").strip()
-            if audience:
-                used_audiences.add(audience)
-            existing_keys.add(dedupe_mod.topic_dedupe_key(
-                distilled.genre_major, distilled.theme,
-            ))
-            if len(accepted) >= items_per_run:
-                break
-            continue
-
-        if action == "duplicate":
-            entries.append({
-                "distilled": distilled, "cell": cell, "status": "new",
-                "duplicate_of": decision.get("pointer"),
-            })
-            logger.info("[inspiration] 跨天重复，落 duplicate_of（指向 %s）：%s",
-                        decision.get("pointer"), getattr(distilled, "title", ""))
+            rejects_by_cell.setdefault(cell_id, []).append(
+                f"{getattr(distilled, 'title', '')}（{reason[:40]}）"
+            )
+            logger.info("[inspiration] 拒收（%s）：%s", reason,
+                        getattr(distilled, "title", ""))
             if on_log is not None:
                 await _log(
-                    f"[distill] 跨天重复，落 duplicate_of：{getattr(distilled, 'title', '')}"
+                    f"[distill] 拒收：{getattr(distilled, 'title', '')}（{reason}）"
                 )
             continue
-
-        if action == "defer":
-            genre = _card_genre(distilled, cell)
-            if genre:
-                used_genres.add(genre)  # 预留题材，避免兜底时同轮撞题材
-            deferred.append((cell, distilled))
-            logger.info("[inspiration] 受众多样性：先降备选（%s）：%s",
-                        decision["verdict"].note, getattr(distilled, "title", ""))
-            continue
-
-        # reject：母题同质/题材配额，**不落库**（与三通道 duplicate_of 的口径不同）
-        reason = decision["verdict"].note or "重复"
-        rejected.append({
-            "title": getattr(distilled, "title", ""),
-            "cell_id": getattr(cell, "cell_id", ""),
-            "reason": reason,
-        })
-        entries.append({
-            "distilled": distilled, "cell": cell, "status": "new",
-            "duplicate_of": None, "rejected": True,
-        })
-        logger.info("[inspiration] 拒收（%s）：%s", reason, getattr(distilled, "title", ""))
-        if on_log is not None:
-            await _log(f"[distill] 拒收：{getattr(distilled, 'title', '')}（{reason}）")
 
     # 受众多样性无解：候选池里没有不同受众 → 用备选补齐（日志留痕，不静默）
     for cell, distilled in deferred:
@@ -1400,7 +1537,9 @@ async def run_pipeline(
     preferred_cell_id = str((regen_old or {}).get("demand_cell_id") or "") or None
     target_plan = await cells_target.select_target_cells(
         days=cells_target.TARGET_DAYS,
-        limit=max(cells_target.DEFAULT_LIMIT, items_per_run * 2 + 2),
+        # W456：候选池要“多取几个备着”——真正提炼的尝试上限是 6 次（每格最多 2 个
+        # 前提），候选格至少取 6 个，冷却/放宽口径不变，只是不再要 2 个就到顶。
+        limit=min(cells_target.MAX_LIMIT, max(6, items_per_run * 2)),
         recent_items=recent_items,
         exempt_cooling=regen_exempt,
         preferred_cell_id=preferred_cell_id,
@@ -1411,10 +1550,7 @@ async def run_pipeline(
     exempted_targets: list[str] = []
     for cand in target_plan["candidates"]:
         cell = cells_target.TargetCell.from_candidate(cand)
-        cool = (
-            recent_profile.genre_reason(cell.genre_major or cell.genre_name)
-            or recent_profile.cell_reason(cell.cell_id)
-        )
+        cool = _target_cool_reason(cell, recent_profile)
         if cool:
             if not regen_exempt:
                 cooled_targets.append(f"{cell.cell_id}：{cool}")
@@ -1429,6 +1565,14 @@ async def run_pipeline(
     ]
     plan_meta["relax_level"] = target_plan.get("relax_level")
     plan_meta["cooled_cells"] = [t.split("：", 1)[0] for t in cooled_targets]
+    # W456：族冷却后每个目标格的题材约束（落 run 记录便于核对「为什么只能写这个题材」）
+    plan_meta["target_genre_constraints"] = {
+        t.cell_id: {
+            "allowed": list(t.allowed_genres),
+            "cooled": list(t.cooled_genres),
+        }
+        for t in targets if t.allowed_genres or t.cooled_genres
+    }
     if regen_exempt:
         plan_meta["regen_exempt"] = True
         plan_meta["regen_preferred_cell"] = preferred_cell_id or ""
@@ -1441,6 +1585,14 @@ async def run_pipeline(
             "[target] 选格命中 " + "、".join(t.cell_id for t in targets)
             + f"（共 {len(targets)} 个空槽，放宽级别 {target_plan.get('relax_level')}，"
             "target_source=cells）"
+            + (
+                "；题材族约束："
+                + "、".join(
+                    f"{t.cell_id}→{'/'.join(t.allowed_genres) or '无'}"
+                    for t in targets if t.cooled_genres
+                )
+                if any(t.cooled_genres for t in targets) else ""
+            )
             + (f"；冷却 {len(cooled_targets)} 个：{cooled_targets[0]}" if cooled_targets else "")
             + (
                 f"；重新生成：豁免 {len(exempted_targets)} 个冷却格"
@@ -1474,7 +1626,7 @@ async def run_pipeline(
             existing_keys=existing_keys, items_per_run=items_per_run,
             on_log=_distill_log, exempt_genre_quota=regen_exempt,
             item_date=run_date, qa_enabled=qa_enabled, qa_model=qa_model,
-            qa_stats=qa_stats,
+            qa_stats=qa_stats, attempts_per_cell=2,
         )
         if not accepted:
             await _qa_all_skipped(progress, qa_stats, len(entries))

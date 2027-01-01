@@ -281,12 +281,29 @@ def test_select_from_map_cell_cooling_blocks_reuse():
     assert r["candidates"][0]["cell_id"] == "manju|东方仙侠", "被冷却的格不许靠样本数挤回候选"
 
 
-def test_select_from_map_genre_quota_cools_whole_genre():
-    r = cells_target.select_from_map(_manju(), limit=3, genre_counts={"言情": 2})
+def test_select_from_map_genre_family_quota_cools_cell_when_all_majors_full():
+    """W456：格名与一级题材不同名时（言情 → 现代/古代/幻想言情），按题材族冷却。
+
+    族内全部满额才冷却该格；只剩一个可用题材时格仍留在候选里，并把 allowed/cooled
+    透给提炼侧，避免「选格放行、提炼完又撞配额」的白跑。
+    """
+    all_full = {"现代言情": 2, "古代言情": 2, "幻想言情": 2}
+    r = cells_target.select_from_map(_manju(), limit=3, genre_counts=all_full)
     assert "manju|言情" not in _ids(r)
+    assert "题材族" in r["cooled"][0]["reason"]
     assert "上限 2 条" in r["cooled"][0]["reason"]
-    r2 = cells_target.select_from_map(_manju(), limit=3, genre_counts={"言情": 1})
-    assert "manju|言情" in _ids(r2), "未达配额不冷却"
+
+    partial = {"现代言情": 2, "古代言情": 2}
+    r2 = cells_target.select_from_map(_manju(), limit=3, genre_counts=partial)
+    assert "manju|言情" in _ids(r2), "族内还有空闲题材 → 不冷却整格"
+    cand = next(c for c in r2["candidates"] if c["cell_id"] == "manju|言情")
+    assert cand["allowed_genres"] == ["幻想言情"]
+    assert set(cand["cooled_genres"]) == {"现代言情", "古代言情"}
+
+    r3 = cells_target.select_from_map(_manju(), limit=3, genre_counts={"现代言情": 1})
+    assert "manju|言情" in _ids(r3), "未达配额不冷却"
+    cand3 = next(c for c in r3["candidates"] if c["cell_id"] == "manju|言情")
+    assert set(cand3["allowed_genres"]) == {"现代言情", "古代言情", "幻想言情"}
 
 
 def test_select_from_map_all_cooled_reports_reason():

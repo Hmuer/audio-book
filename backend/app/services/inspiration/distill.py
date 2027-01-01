@@ -107,6 +107,28 @@ def validate_distilled(
 
     if cell.genre_major in NOVEL_GENRES:
         d.genre_major = cell.genre_major
+    else:
+        # W456：族冷却——格子题材名不唯一对应一级题材时（如「言情」可能是现代言情/
+        # 古代言情/幻想言情），选格只能保证「族内还有空着的题材」，具体落哪个由模型
+        # 决定。这里在落库前把它**确定性纠正**到当前还空着的题材上，避免提炼完一整张
+        # 卡才被 7 天题材配额拒收（2027-01-01 那次白跑就是这么来的）。
+        # 纠正不花 LLM 调用；族内可用题材多于一个、模型选的合法且在可用集合内 → 放行。
+        allowed = [
+            str(g) for g in (getattr(cell, "allowed_genres", None) or []) if g
+        ]
+        cooled = [
+            str(g) for g in (getattr(cell, "cooled_genres", None) or []) if g
+        ]
+        picked = (d.genre_major or "").strip()
+        if allowed and picked not in allowed:
+            fixed = allowed[0]
+            logger.warning(
+                "[inspiration] 目标格 %s：genre_major %r 不在可选题材 %s 内"
+                "（近 7 天已满额/非法%s），修正为 %r",
+                getattr(cell, "cell_id", ""), d.genre_major, allowed,
+                f"：{'、'.join(cooled)}" if cooled else "", fixed,
+            )
+            d.genre_major = fixed
     _normalize_genre(d)
     if cell.audience in AUDIENCES:
         d.audience = cell.audience

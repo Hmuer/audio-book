@@ -45,6 +45,8 @@ from typing import Any, Iterable, Mapping
 
 from ...ai.base import LLMTruncatedError
 
+from .constants import genre_family_majors
+
 logger = logging.getLogger(__name__)
 
 #: 冷却窗口（天）：与 `dedupe.CROSS_DAY_DAYS` 主口径一致
@@ -305,6 +307,42 @@ class RecentProfile:
                 f"（上限 {MAX_SAME_GENRE_PER_WINDOW} 条），冷却中"
             )
         return ""
+
+    def genre_quota(
+        self, *, genre_major: str = "", genre_name: str = "",
+    ) -> tuple[list[str], list[str]]:
+        """W456：按「题材族」算可用/已冷却的一级题材（`(allowed, cooled)`）。
+
+        格子题材名（`言情`/`悬疑灵异`…）常常不唯一对应一个一级题材，冷却必须覆盖
+        该格可能落到的一级题材。族内还有空着的题材 → 该格仍可选，把可用题材交给
+        提炼 prompt 与闸门；族内**全部满额**才算冷却（返回 `allowed == []`）。
+        """
+        family = genre_family_majors(genre_name, major=genre_major)
+        if not family:
+            return [], []
+        cooled = [
+            m for m in family
+            if int(self.genre_counts.get(m) or 0) >= MAX_SAME_GENRE_PER_WINDOW
+        ]
+        allowed = [m for m in family if m not in cooled]
+        return allowed, cooled
+
+    def genre_family_reason(
+        self, *, genre_major: str = "", genre_name: str = "",
+    ) -> str:
+        """族口径的冷却理由：族内全部满额才返回理由，否则空串（W456）。"""
+        allowed, cooled = self.genre_quota(
+            genre_major=genre_major, genre_name=genre_name,
+        )
+        if not cooled or allowed:
+            return ""
+        detail = "、".join(
+            f"{m} {int(self.genre_counts.get(m) or 0)} 条" for m in cooled
+        )
+        return (
+            f"题材族「{genre_name or genre_major}」内全部题材近 {self.window_days} 天"
+            f"已满额（{detail}，上限 {MAX_SAME_GENRE_PER_WINDOW} 条），冷却中"
+        )
 
     def cell_reason(self, cell_id: str) -> str:
         """返回格子冷却理由（未冷却返回空串）。"""

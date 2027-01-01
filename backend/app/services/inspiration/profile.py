@@ -77,6 +77,8 @@ LLM_CELL_KEYS: frozenset[str] = frozenset({
     # TargetCell.to_view()；tests/test_inspiration_isolation.py 断言两者同集）
     "form", "form_label", "genre_l1", "genre_l2", "genre_name",
     "demand_signals", "form_median", "quality_note", "refutation",
+    # W456：族冷却后的题材约束（与 cells_target.TARGET_VIEW_EXTRA_KEYS 同步）
+    "allowed_genres", "cooled_genres",
 })
 
 _PUNCT_RE = re.compile(
