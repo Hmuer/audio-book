@@ -14,8 +14,8 @@ A. **母题指纹误杀**（主因）。12-27 那轮 3 张新卡（《休书破�
 B. **截断 + 单条占位符错误**。12-27 日志有 21 次 `TRUNCATED max_tokens=6000`、
    1 次 502「输出被 reasoning 吃满」，以及 1 条 `PlaceholderRuleError:
    文本引用了未在 name_slots 声明的占位符 WORK1` 导致整条丢弃。
-   修复：`DISTILL_MAX_TOKENS` 6000→10000 且截断重试**升档**（不再同值重发）、
-   未声明占位符**自动补槽**（仍保留纠正重试路径）。
+   修复：`DISTILL_MAX_TOKENS` 6000→10000→**16000**（W459，W452 加 story_arc 后输出变大）
+   且截断重试**升档**（不再同值重发，上限 24000）、未声明占位符**自动补槽**（仍保留纠正重试路径）。
 
 C. **「今天没有新选题」不再算失败**。0 条通过且没有 LLM/系统错误时记
    `status=skipped`（页面「无新增」），不计连续失败、不熔断、不告警。
@@ -309,11 +309,13 @@ def _render_with_old_budget(items: list[dict]) -> str:
 
 
 # ---------------------------------------------------------------------------
-# B2. max_tokens 10000 + 截断升档（不再同值重试）
+# B2. max_tokens 16000 + 截断升档（不再同值重试；W459 再把 10000/14000 提到 16000/24000）
 # ---------------------------------------------------------------------------
 
 def test_distill_max_tokens_raised():
-    assert distill_mod.DISTILL_MAX_TOKENS == 10000
+    # W459：W452 新增 story_arc 后输出变大，10000 不够（2027-01-02 实测 14000 仍截断）
+    assert distill_mod.DISTILL_MAX_TOKENS == 16000
+    assert distill_mod.DISTILL_MAX_TOKENS_CEILING == 24000
     assert distill_mod.DISTILL_MAX_TOKENS_CEILING > distill_mod.DISTILL_MAX_TOKENS
 
 
@@ -369,7 +371,7 @@ async def test_truncation_retry_escalates_max_tokens(monkeypatch):
     llm = _TruncatingLLM(truncations=1)
     out = await distill_mod.distill(_cell("都市复仇短剧破亿"), llm)
     assert isinstance(out, DistilledInspiration)
-    assert llm.calls[0]["max_tokens"] == 10000, "首轮用新基准值"
+    assert llm.calls[0]["max_tokens"] == distill_mod.DISTILL_MAX_TOKENS, "首轮用新基准值"
     assert llm.calls[1]["max_tokens"] == distill_mod.DISTILL_MAX_TOKENS_CEILING
     assert "未通过校验" not in llm.calls[1]["prompt"], "截断是预算问题，不追加纠正段"
     assert llm.calls[1]["prompt"] == llm.calls[0]["prompt"], "prompt 不变，只升 max_tokens"
@@ -391,8 +393,8 @@ async def test_validation_failure_keeps_budget_and_adds_correction(monkeypatch):
     monkeypatch.setattr(distill_mod, "normalize_inference", lambda d: ())
     llm = _TruncatingLLM(truncations=0)
     await distill_mod.distill(_cell("都市复仇短剧破亿"), llm)
-    assert llm.calls[0]["max_tokens"] == 10000
-    assert llm.calls[1]["max_tokens"] == 10000, "内容错不该改预算"
+    assert llm.calls[0]["max_tokens"] == distill_mod.DISTILL_MAX_TOKENS
+    assert llm.calls[1]["max_tokens"] == distill_mod.DISTILL_MAX_TOKENS, "内容错不该改预算"
     assert distill_mod.CORRECTION_HEADER in llm.calls[1]["prompt"]
 
 

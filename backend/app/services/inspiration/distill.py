@@ -32,11 +32,14 @@ DISTILL_BACKOFF = (2.0, 8.0)
 #: W444：单次提炼的输出预算。原值 6000 会被模型的 reasoning 吃满 → 正文只吐出
 #: 一两千字就 `finish_reason=length`（12-27 那次日志里 20 次 `TRUNCATED max_tokens=6000`
 #: 全是这个原因，另有 1 次 502 也是 6000 上限被网关拒绝）。
-#: 实测生产条目合法输出约 2500–4000 token，给到 10000 才能让 reasoning + 正文都装下。
-DISTILL_MAX_TOKENS = 10000
+#: 实测生产条目合法输出约 2500–4000 token，给到 16000 才能让 reasoning + 正文都装下。
+#: W459：W452 加了 story_arc（3–5 阶段 × 5 字段）+ 更长的 novel_payload/visual_refs 后，
+#: 10000 已不够：2027-01-02 的 run 里同一格 10000 截断、升到 14000 仍截断
+#: （`max_tokens=14000 tok_c=14000 resp_chars=1725`，预算几乎全被 reasoning 吃掉）。
+DISTILL_MAX_TOKENS = 16000
 #: 仍被截断时的升档上限。**重试不再用同一个值**：同值重发只会同样被截断，
 #: 白白多烧一次付费调用与 2/8 秒退避（12-27 那次单格 3 连截断就是这么浪费的）。
-DISTILL_MAX_TOKENS_CEILING = 14000
+DISTILL_MAX_TOKENS_CEILING = 24000
 #: 重试时追加在基准 prompt 之后的纠正段标题（基准 prompt 本身不变）
 CORRECTION_HEADER = "\n\n【上一次输出未通过校验，必须修正】\n"
 #: W441：母题撞车后「重写一次」追加在基准 prompt 之后的纠正段标题
@@ -568,7 +571,7 @@ def build_correction(error: Exception) -> str:
             "title 写具体处境/目标或可验证悬念，不用夸张词、感叹号与「被X的Y」；"
             "theme 不以「被」起手、hook 不用「前3秒」起手；"
             "novel_payload.theme 写 300–800 字开头正文（场景/动作/至少一组对白）；"
-            "不出现 HTML 标签、内部统计词与空泛口号；占位符总数不超过 24 个。"
+            "不出现 HTML 标签、内部统计词与空泛口号；占位符总数不超过 32 个。"
         )
     return f"上一次输出未通过硬性校验：{error}。请针对这一条修正后重新输出完整 JSON。"
 
@@ -674,4 +677,7 @@ async def distill(
                 prompt = base_prompt + CORRECTION_HEADER + build_correction(e)
             await asyncio.sleep(delay)
     assert last is not None
-    raise InspirationError(f"提炼失败：{type(last).__name__}: {last}")
+    # W458：**保留最后一次的真实异常类型**（QualityError / PlaceholderValidationError /
+    # LLMTruncatedError …），不要统一包成 InspirationError——否则 pipeline 里
+    # `except QualityError` 收不到，内容质量拒收会被当成系统故障记 failed。
+    raise last

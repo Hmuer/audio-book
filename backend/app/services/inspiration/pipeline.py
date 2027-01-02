@@ -19,6 +19,7 @@ import time
 import uuid
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
+from pathlib import Path
 from typing import Any
 
 from sqlalchemy import func, select
@@ -985,6 +986,10 @@ async def _process_candidate(
         return {
             "action": "quality", "distilled": None,
             "verdict": _CardVerdict("quality", str(e)),
+            "violations": [
+                {"rule": v.rule, "field": v.field, "detail": v.detail}
+                for v in e.violations
+            ],
         }
 
     verdict = _CardVerdict("ok")
@@ -1052,6 +1057,7 @@ async def _process_candidate(
                 "action": "reject",
                 "distilled": distilled,
                 "verdict": _CardVerdict("qa", e.reason),
+                "qa_broken": e.broken,
             }
         stats["qa_audited"] += 1
         if qa_record and qa_record.get("rewritten"):
@@ -1079,16 +1085,22 @@ async def _process_candidate(
 
 
 def _no_new_or_failed(
-    *, cells: int, rejected: list[dict[str, Any]], last_error: Exception | None, unit: str,
+    *, cells: int, rejected: list[dict[str, Any]], last_error: Exception | None,
+    unit: str, attempted: int = 0,
 ) -> InspirationError:
     """W444：一轮 0 条通过时，把「今天没有新选题」与「机制坏了」分开定级。
 
     - `last_error is None`（没有任何提炼失败，全是重复/母题/冷却拒收）→
       `InspirationNoNewTopics`：记 `skipped`，不计连续失败、不熔断、不告警；
-    - 有提炼失败（LLM 输出被截断/校验失败/占位符错/接口错）→ `InspirationError`：
+    - 有提炼失败（LLM 输出被截断/接口错等**系统级**错误）→ `InspirationError`：
       记 `failed`，照旧计数与告警（那是真的需要人看）。
+
+    W458：内容质量拒收（QualityError）现在在 `_process_candidate` 内被归为内容问题，
+    不会进 `last_error`；`cells` 是**目标格数**（不是 entries 条数——今天 6 格只
+    剩 1 条 QA 拒收的记录，日志却写「1 个目标格」，误导了定位）。
     """
     days = dedupe_mod.CROSS_DAY_DAYS
+    tried = f"（实际尝试 {attempted} 个候选）" if attempted and attempted != cells else ""
     detail = ""
     if rejected:
         detail = "；母题同质拒收：" + "、".join(
@@ -1096,11 +1108,12 @@ def _no_new_or_failed(
         )
     if last_error is None:
         return InspirationNoNewTopics(
-            f"今日无新增：{cells} 个{unit}全部与近 {days} 天重复、冷却或同一母题"
+            f"今日无新增：{cells} 个{unit}{tried}全部被题材冷却、跨天重复、母题同质"
+            "、内容质量或 QA 审校拒收（不是系统故障，不计连续失败）"
             + detail
         )
     return InspirationError(
-        f"本轮 {cells} 个{unit}全部提炼失败、与近 {days} 天重复或同一母题"
+        f"本轮 {cells} 个{unit}{tried}全部提炼失败、与近 {days} 天重复或同一母题"
         f"：{last_error}" + detail
     )
 
@@ -1136,6 +1149,40 @@ async def _qa_all_skipped(
         await progress.set("distill", log=line)
 
 
+def reject_diagnostics_path(run_id: str) -> Path:
+    """W458：被拒候选的诊断 JSON 路径（日志目录下，不进 inspiration_items）。"""
+    base = Path(str(settings.LOG_FILE or "./data/logs/app.log"))
+    return base.parent / "inspiration_rejects" / f"{run_id}.json"
+
+
+def _write_reject_diagnostics(
+    run_id: str | None, diagnostics: list[dict[str, Any]], *,
+    accepted: int, cell_total: int | None, items_target: int,
+) -> str | None:
+    """把本轮被拒/失败候选写成临时 JSON，返回路径（失败只记 warning，不影响运行）。"""
+    if not run_id or not diagnostics:
+        return None
+    path = reject_diagnostics_path(run_id)
+    payload = {
+        "run_id": run_id,
+        "generated_at": datetime.now(UTC).replace(microsecond=0).isoformat() + "Z",
+        "cards_accepted": accepted,
+        "cells_target": cell_total,
+        "items_target": items_target,
+        "attempts": diagnostics,
+    }
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(
+            json.dumps(payload, ensure_ascii=False, indent=1), encoding="utf-8",
+        )
+    except Exception as e:  # noqa: BLE001 - 诊断写入失败绝不能杀掉运行
+        logger.warning("[inspiration] 拒收诊断写入失败（忽略）：%s: %s",
+                       type(e).__name__, e)
+        return None
+    return str(path)
+
+
 async def _generate_cards(
     cells: list[Any],
     *,
@@ -1157,6 +1204,8 @@ async def _generate_cards(
     qa_model: str | None = None,
     qa_stats: dict[str, int] | None = None,
     attempts_per_cell: int = 1,
+    run_id: str | None = None,
+    cell_total: int | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], Exception | None]:
     """两条路径共用的逐格提炼循环，返回 (accepted, entries, rejected, last_error)。
 
@@ -1175,6 +1224,9 @@ async def _generate_cards(
     accepted: list[dict[str, Any]] = []
     entries: list[dict[str, Any]] = []
     rejected: list[dict[str, Any]] = []
+    # W458：被拒候选的完整卡片与违规字段，写本轮临时 JSON（不落 inspiration_items），
+    # 便于事后回放校准；run 的日志尾部只写 title + 违规字段清单。
+    diagnostics: list[dict[str, Any]] = []
     deferred: list[tuple[Any, Any]] = []
     used_genres: set[str] = set()
     used_audiences: set[str] = set()
@@ -1185,6 +1237,7 @@ async def _generate_cards(
 
     # W456：本格本轮已被拒的标题/原因 → 下一次尝试必须避开
     rejects_by_cell: dict[str, list[str]] = {}
+    cells_tried: set[str] = set()
     attempts_total = 0
     items_target = max(1, int(items_per_run or 1))
     want_per_cell = max(1, int(attempts_per_cell or 1))
@@ -1227,6 +1280,7 @@ async def _generate_cards(
                     f"已拒 {len(rejects_by_cell.get(cell_id) or [])} 个"
                 )
             attempts_total += 1
+            cells_tried.add(cell_id)
             try:
                 decision = await _process_candidate(
                     cell, llm=llm, genre_pref=genre_pref, target_block=block,
@@ -1239,12 +1293,44 @@ async def _generate_cards(
                     item_date=item_date, qa_enabled=qa_enabled,
                     qa_model=qa_model, qa_stats=stats, attempt=attempt,
                 )
-            except InspirationError as e:
+            except quality_mod.QualityError as e:
+                # W458：内容质量两次纠正仍不过 = 内容拒收（不是故障）。
+                # 之前 distill 用 InspirationError 包装，把类型丢了 → 这里收不到，
+                # 结果被记成 failed；现在 distill 保留原异常类型。
+                reason = f"内容质量未通过（重试 {distill_mod.DISTILL_RETRIES + 1} 次）：{e}"
+                rejected.append({
+                    "title": "", "cell_id": cell_id, "reason": reason,
+                    "violations": [
+                        {"rule": v.rule, "field": v.field, "detail": v.detail}
+                        for v in e.violations
+                    ],
+                })
+                diagnostics.append({
+                    "cell_id": cell_id, "attempt": attempt, "action": "quality",
+                    "reason": str(e),
+                    "violations": [
+                        {"rule": v.rule, "field": v.field, "detail": v.detail}
+                        for v in e.violations
+                    ],
+                })
+                if on_log is not None:
+                    await _log(
+                        f"[diag] 内容质量拒收（不计故障）：{cell_id}，违规字段 "
+                        + "、".join(e.violation_fields[:8])
+                    )
+                rejects_by_cell.setdefault(cell_id, []).append(f"质量违规（{str(e)[:40]}）")
+                break
+            except Exception as e:  # noqa: BLE001 - LLM/系统级异常才是真故障
                 last_error = e
-                logger.warning("[inspiration] 目标格 %s 提炼失败：%s", cell_id, e)
+                logger.warning("[inspiration] 目标格 %s 提炼失败：%s: %s",
+                               cell_id, type(e).__name__, e)
                 rejects_by_cell.setdefault(cell_id, []).append(
                     f"提炼失败（{str(e)[:60]}）"
                 )
+                diagnostics.append({
+                    "cell_id": cell_id, "attempt": attempt, "action": "error",
+                    "error": f"{type(e).__name__}: {str(e)[:600]}",
+                })
                 # 提炼/校验异常（截断、网关错误等）不是前提问题，换前提只会再烧一次
                 # 调用 → 直接换下一个格（W456 口径：只有闸门拒收才值得换前提重试）
                 break
@@ -1258,14 +1344,26 @@ async def _generate_cards(
                     "title": getattr(distilled, "title", ""),
                     "cell_id": cell_id,
                     "reason": reason,
+                    "violations": decision.get("violations") or [],
+                })
+                diagnostics.append({
+                    "cell_id": cell_id, "attempt": attempt, "action": "quality",
+                    "title": getattr(distilled, "title", ""),
+                    "reason": reason,
+                    "violations": decision.get("violations") or [],
                 })
                 rejects_by_cell.setdefault(cell_id, []).append(
                     str(getattr(distilled, "title", "") or "")
                 )
                 if on_log is not None:
+                    fields = "、".join(
+                        str(v.get("field") or "")
+                        for v in (decision.get("violations") or [])[:8]
+                        if v.get("field")
+                    )
                     await _log(
                         f"[qa] 内容质量未通过（不计故障）：{cell_id}"
-                        f"（{reason[:60]}）"
+                        + (f"，违规字段 {fields}" if fields else "")
                     )
                 # 内容质量已在 distill 内部做过 2 次纠正仍不过 → 换前提也救不回这一版
                 # 的骨架缺陷，且 QA/质量层每次重试都要花预算 → 不重试同格
@@ -1324,6 +1422,14 @@ async def _generate_cards(
                 "cell_id": cell_id,
                 "reason": reason,
             })
+            diagnostics.append({
+                "cell_id": cell_id, "attempt": attempt,
+                "action": "qa" if decision["verdict"].kind == "qa" else "reject",
+                "title": getattr(distilled, "title", ""),
+                "reason": reason,
+                "qa_broken": bool(decision.get("qa_broken")),
+                "card": quality_mod.card_view(distilled),
+            })
             entries.append({
                 "distilled": distilled, "cell": cell, "status": "new",
                 "duplicate_of": None, "rejected": True,
@@ -1381,6 +1487,34 @@ async def _generate_cards(
         await _log(
             f"[distill] 受众无法多样化，按题材优先补齐：{getattr(distilled, 'title', '')}"
         )
+
+    # W458：已取满条数时，本轮没轮到的目标格也要留痕（评估「多个候选都可用」）
+    remaining_cells = [
+        str(getattr(c, "cell_id", "") or "")
+        for c in cells[:max_attempts]
+        if str(getattr(c, "cell_id", "") or "") not in cells_tried
+    ]
+    if remaining_cells:
+        diagnostics.append({
+            "action": "not_attempted", "cells": remaining_cells,
+            "reason": f"本轮已取满 {items_target} 条，剩余目标格未尝试",
+        })
+        if on_log is not None:
+            await _log(
+                f"[distill] 已取满 {items_target} 条，剩余 {len(remaining_cells)} 个目标格"
+                f"未尝试：{'、'.join(remaining_cells[:6])}"
+            )
+
+    diag_path = _write_reject_diagnostics(
+        run_id, diagnostics,
+        accepted=len(accepted), cell_total=cell_total, items_target=items_target,
+    )
+    if diag_path:
+        logger.info("[inspiration] 被拒/失败候选诊断已写入：%s", diag_path)
+        if on_log is not None:
+            await _log(
+                f"[diag] 本轮被拒/失败候选 {len(diagnostics)} 条已写入 {diag_path}"
+            )
 
     return accepted, entries, rejected, last_error
 
@@ -1627,12 +1761,13 @@ async def run_pipeline(
             on_log=_distill_log, exempt_genre_quota=regen_exempt,
             item_date=run_date, qa_enabled=qa_enabled, qa_model=qa_model,
             qa_stats=qa_stats, attempts_per_cell=2,
+            run_id=run_id, cell_total=len(targets),
         )
         if not accepted:
             await _qa_all_skipped(progress, qa_stats, len(entries))
             raise _no_new_or_failed(
-                cells=len(entries), rejected=rejected, last_error=last_error,
-                unit="目标格",
+                cells=len(targets), attempted=len(entries),
+                rejected=rejected, last_error=last_error, unit="目标格",
             )
         return await _finish(
             run_id, owner_user_id, run_date, entries, accepted,
@@ -1721,11 +1856,13 @@ async def run_pipeline(
         on_log=_distill_log, exempt_genre_quota=regen_exempt,
         item_date=run_date, qa_enabled=qa_enabled, qa_model=qa_model,
         qa_stats=qa_stats,
+        run_id=run_id, cell_total=len(candidates[:6]),
     )
     if not accepted:
         await _qa_all_skipped(progress, qa_stats, len(entries))
         raise _no_new_or_failed(
-            cells=len(entries), rejected=rejected, last_error=last_error, unit="候选",
+            cells=len(candidates[:6]), attempted=len(entries),
+            rejected=rejected, last_error=last_error, unit="候选",
         )
 
     return await _finish(

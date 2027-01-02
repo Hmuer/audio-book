@@ -38,20 +38,30 @@ logger = logging.getLogger(__name__)
 # 预算（§4.5，Chief 已拍板）
 # ---------------------------------------------------------------------------
 
-#: 首次审校输出预算（输入约 2.5–4k token，reasoning 模型需留足）
-QA_AUDIT_MAX_TOKENS = 4000
-QA_AUDIT_MAX_TOKENS_CEILING = 6000
+#: 首次审校输出预算（W458：当前激活模型是 reasoning 模型，4000/6000 会被思考
+#: 吃满并返回空回复「whole output spent on reasoning」；按实测给到 8000/12000）
+QA_AUDIT_MAX_TOKENS = 8000
+QA_AUDIT_MAX_TOKENS_CEILING = 12000
 #: 重写与 distill 同级预算（要吐整卡）
-QA_REWRITE_MAX_TOKENS = 10000
-QA_REWRITE_MAX_TOKENS_CEILING = 14000
-#: 复审只复核原 must_fix 项，预算可以更低
-QA_REAUDIT_MAX_TOKENS = 3000
-QA_REAUDIT_MAX_TOKENS_CEILING = 6000
+QA_REWRITE_MAX_TOKENS = 12000
+QA_REWRITE_MAX_TOKENS_CEILING = 16000
+#: 复审只复核原 must_fix 项，预算可以更低，但 reasoning 仍需留余量
+QA_REAUDIT_MAX_TOKENS = 8000
+QA_REAUDIT_MAX_TOKENS_CEILING = 12000
 #: 每卡最多 QA 调用次数（audit + rewrite + re-audit）
 MAX_QA_CALLS = 3
 
 #: 占位符密度（§1.1 第 5 条 / §4.2）
-MAX_PLACEHOLDERS_PER_CARD = 24
+#: W458：24 会把正常写法（一张卡 3–4 个角色/组织 × 多字段）误杀，放宽到 32；
+#: prompt 仍引导精简，真正极端（一句话铺开十几个人名）才拒。
+MAX_PLACEHOLDERS_PER_CARD = 32
+#: 短字段（logline/hook）本身字数少，按 han/40 算只给 2 个名额，与正常写法冲突
+#: （W458 两次重试仍被拒），这里单独给固定上限 4。
+FIELD_PLACEHOLDER_CAP: dict[str, int] = {"logline": 4, "hook": 4}
+#: 其余字段的占位符名额：至少 3 个，长字段随字数放宽
+MIN_PLACEHOLDERS_PER_FIELD = 3
+#: 字段长度容差（W458：只超 2 字就拒整卡不合理，按 ±10% 放行）
+LEN_TOLERANCE_RATIO = 0.1
 #: 两个占位符之间至少要有几个汉字（§4.2 的检查口径取 3；prompt 里要求 6 作为写作目标）
 MIN_PLACEHOLDER_GAP = 3
 #: W456：两个占位符之间只隔一个**连接词/介词**也算合规（`{{P1}}在{{PLACE1}}里…`
@@ -406,6 +416,18 @@ def _cn_to_number(token: str) -> int | None:
     return total + number
 
 
+#: 规模表述（「30 集」「三十集」「60章」「六十章」）；W458：接受中文数字
+_SCALE_RE = re.compile(r"([0-9]+|[零一二三四五六七八九十百千两]+)\s*([集章])")
+
+
+def _mentions_scale(text: str, target: int, unit: str) -> bool:
+    """文本里是否用阿拉伯数字或中文数字写出了目标集数/章数。"""
+    for token, found_unit in _SCALE_RE.findall(text or ""):
+        if found_unit == unit and _cn_to_number(token) == target:
+            return True
+    return False
+
+
 def _as_int(value: Any) -> int | None:
     if isinstance(value, bool) or value is None:
         return None
@@ -543,7 +565,13 @@ def _check_placeholder_density(card: Any) -> list[Violation]:
         if not slots:
             continue
         total += len(slots)
-        limit = max(2, math.ceil(max(1, han_count(text)) / 40))
+        # W458：logline/hook 给固定 4；其余字段至少 3，长字段按字数放宽
+        limit = FIELD_PLACEHOLDER_CAP.get(path)
+        if limit is None:
+            limit = max(
+                MIN_PLACEHOLDERS_PER_FIELD,
+                math.ceil(max(1, han_count(text)) / 40),
+            )
         if len(slots) > limit:
             out.append(Violation(
                 "占位符密度", path, f"{len(slots)} 个占位符（本字段上限 {limit}）",
@@ -587,9 +615,13 @@ def _check_lengths(card: Any) -> list[Violation]:
             out.append(Violation("字段缺失", path, "为空", "必须填写具体内容"))
             return
         length = rendered_len(text)
-        if length < low or length > high:
+        # W458：±10% 容差——只超一两字（或略短）不该拒整卡
+        low_tol = max(1, math.floor(low * (1 - LEN_TOLERANCE_RATIO)))
+        high_tol = math.ceil(high * (1 + LEN_TOLERANCE_RATIO))
+        if length < low_tol or length > high_tol:
             out.append(Violation(
-                "字段长度", path, f"{length} 字（要求 {low}–{high} 字）",
+                "字段长度", path,
+                f"{length} 字（要求 {low}–{high} 字，容差 ±10% 后 {low_tol}–{high_tol}）",
                 "压到区间内，不要堆形容词凑字数",
             ))
 
@@ -642,27 +674,51 @@ def _has_dialogue(text: str) -> bool:
 
 
 def _check_numeric_consistency(card: Any) -> list[Violation]:
-    """同一单位在人物字段里出现不同数值（#54 的「八年修偶 / 十年拆改」）。"""
-    seen: dict[str, list[tuple[str, str]]] = {}
+    """同一单位在**同一个字段的相邻句**里出现不同数值才算矛盾。
+
+    W458：原来的口径把所有人物字段按单位跨字段聚合，于是「金手指能维持三天」
+    与「十五天内拿回匠籍」被判成「同为『天』出现不同数值」——这两句根本不是一个
+    概念（能力时长 vs 截止期限）。现在限定到：
+
+    - 只在同一个字段内比较（不同字段天然是不同概念：能力/目标/障碍/身份）；
+    - 只比较同一句或相邻句（`|句号差| <= 1`），跨段落的不同事不再互相比；
+    - 仍按单位区分年/个月/天/小时/分钟/秒。
+
+    残留风险：跨字段写的同一概念（例如 identity 写八年、golden_finger 写十年资历）
+    不再拦，靠 QA 语义审校兜底。
+    """
+    out: list[Violation] = []
     for path in CONSISTENCY_FIELDS:
         text = _get_text(card, path)
         if not text:
             continue
-        for token, unit in _NUM_UNIT_RE.findall(text):
-            if unit not in CONSISTENCY_UNITS:
+        tokens: list[tuple[int, str, int, str]] = []  # (句号, 数值, 单位index, 原文)
+        for sidx, sentence in enumerate(split_sentences(text)):
+            for token, unit in _NUM_UNIT_RE.findall(sentence):
+                if unit not in CONSISTENCY_UNITS:
+                    continue
+                value = _cn_to_number(token)
+                if value is None:
+                    continue
+                tokens.append((sidx, unit, value, f"{token}{unit}"))
+        by_unit: dict[str, list[tuple[int, int, str]]] = {}
+        for sidx, unit, value, raw in tokens:
+            by_unit.setdefault(unit, []).append((sidx, value, raw))
+        for unit, items in by_unit.items():
+            clash = None
+            for i, a in enumerate(items):
+                for b in items[i + 1:]:
+                    if abs(a[0] - b[0]) <= 1 and a[1] != b[1]:
+                        clash = (a, b)
+                        break
+                if clash:
+                    break
+            if clash is None:
                 continue
-            value = _cn_to_number(token)
-            if value is None:
-                continue
-            seen.setdefault(unit, []).append((path, f"{token}{unit}"))
-    out: list[Violation] = []
-    for unit, pairs in seen.items():
-        numbers = {_cn_to_number(_NUM_UNIT_RE.match(raw).group(1)) for _, raw in pairs}
-        if len(numbers) > 1:
-            detail = "、".join(f"{p}「{raw}」" for p, raw in pairs[:4])
             out.append(Violation(
-                "数值矛盾", CONSISTENCY_FIELDS[0], f"同为「{unit}」出现不同数值：{detail}",
-                "全卡统一同一件事的年资/期限/时长，改一处要同步改另一处",
+                "数值矛盾", path,
+                f"同一概念同为「{unit}」出现不同数值：{clash[0][2]} vs {clash[1][2]}",
+                "同一字段里同一件事的年资/期限/时长要统一，改一处同步改另一处",
             ))
     return out
 
@@ -833,15 +889,15 @@ def _check_story_arc(card: Any) -> list[Violation]:
             "终局要写首段之后还要争到的结果（大典/审计/名册/审判等更高一级的场合）",
         ))
     # why_this_length 必须解释集数与章数
-    why = _normalize_plain(str(arc.get("why_this_length") or ""))
     why_raw = str(arc.get("why_this_length") or "")
-    if episodes is not None and str(episodes) not in why_raw and str(episodes) not in why:
+    # W458：接受中文数字（「三十集」「六十章」）与「N集/N章」写法，不要求精确字面
+    if episodes is not None and not _mentions_scale(why_raw, episodes, "集"):
         out.append(Violation(
             "规模未推导", "story_arc.why_this_length",
             f"没有出现 episodes_target={episodes}",
             "写清每个阶段各需多少集、合计 = 集数",
         ))
-    if chapters is not None and str(chapters) not in why_raw:
+    if chapters is not None and not _mentions_scale(why_raw, chapters, "章"):
         out.append(Violation(
             "规模未推导", "story_arc.why_this_length",
             f"没有出现 target_chapters={chapters}",
@@ -1041,15 +1097,35 @@ def card_view(card: Any) -> dict:
     return view
 
 
+#: W458：把「预算被打满」类错误统一识别为可升档重试（不是内容问题）。
+#: reasoning 模型常见三种表现：finish_reason=length（LLMTruncatedError）、
+#: 空正文（Empty LLM text response）、网关 502 但正文说明「whole output spent on
+#: reasoning / raise max_tokens」。三者都是加预算就能好转，不该直接判 qa_error。
+_BUDGET_ERROR_MARKERS: tuple[str, ...] = (
+    "spent on reasoning",
+    "raise max_tokens",
+    "empty reply",
+    "Empty LLM text response",
+)
+
+
+def _is_budget_error(exc: BaseException) -> bool:
+    if isinstance(exc, LLMTruncatedError):
+        return True
+    message = str(exc or "")
+    return any(marker in message for marker in _BUDGET_ERROR_MARKERS)
+
+
 async def _chat_escalating(
     prompt: str, schema: type[BaseModel], *, system_prompt: str,
     temperature: float, base_max_tokens: int, ceiling: int,
     llm: BaseLLMProvider, model: str | None = None,
 ) -> BaseModel:
-    """一次结构化调用；被截断则**升档一次**重发同一 prompt（不加「请精简」）。
+    """一次结构化调用；预算被打满则**升档一次**重发同一 prompt（不加「请精简」）。
 
     W446/W447 教训：reasoning 模型会先吃掉大量输出预算，同值重发只会再次截断；
-    截断是预算问题不是内容问题，所以升档时 prompt 原样重发。
+    截断是预算问题不是内容问题，所以升档时 prompt 原样重发。W458 起，截断、
+    空回复、reasoning 吃满预算（含网关 502 的这类报错）都走同一条升档路径。
     """
     budget = base_max_tokens
     extra = {"model": model} if model else {}
@@ -1059,10 +1135,12 @@ async def _chat_escalating(
                 prompt, schema, system_prompt=system_prompt,
                 temperature=temperature, max_tokens=budget, **extra,
             )
-        except LLMTruncatedError as e:
+        except Exception as e:  # noqa: BLE001 - 只处理预算类，其余原样抛出
+            if not _is_budget_error(e):
+                raise
             if attempt == 0 and budget < ceiling:
                 logger.warning(
-                    "[inspiration] QA 输出被截断（max_tokens=%d），升档到 %d 重试：%s",
+                    "[inspiration] QA 输出预算不够（max_tokens=%d），升档到 %d 重试：%s",
                     budget, ceiling, e,
                 )
                 budget = max(budget, ceiling)

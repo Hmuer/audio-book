@@ -337,11 +337,13 @@ async def test_retry_with_cliche_correction_then_success():
 async def test_all_attempts_dirty_raises_and_does_not_persist():
     dirty = _base_output(title="青云宗外门少年")
     llm = _ScriptedLLM([dirty])  # 每次都给脏结果
-    with pytest.raises(InspirationError) as exc:
+    # W458：重试用尽后 `raise last` 保留真实异常类型（不再包成 InspirationError），
+    # 否则 pipeline 会把「内容需要人看」误判成系统故障、计入连续失败。
+    with pytest.raises(ClicheNameError) as exc:
         await distill_mod.distill(_cell("玄幻题材信号"), llm)
     assert llm.calls == DISTILL_RETRIES + 1
-    assert "提炼失败" in str(exc.value)
-    assert "ClicheNameError" in str(exc.value)
+    assert "出现 AI 惯用名" in str(exc.value)
+    assert "青云宗" in str(exc.value)
     # 第三次之后不再追加纠正段（没有下一次请求了）
     assert llm.prompts[-1].count(CORRECTION_HEADER) >= 1
 

@@ -203,7 +203,8 @@ def test_placeholder_density_and_adjacency_blocked():
 
 
 def test_placeholder_total_cap():
-    parts = [f"{{{{P{i}}}}}" + "她开锁时听见铜屑落在地上。" for i in range(1, 26)]
+    # W458：全卡上限 24 → 32（25 个不再拒）；33 个才拒
+    parts = [f"{{{{P{i}}}}}" + "她开锁时听见铜屑落在地上。" for i in range(1, 34)]
     card = _card(logline="".join(parts))
     rules = {v.rule for v in quality.check_deterministic(card)}
     assert "占位符密度" in rules
@@ -211,8 +212,9 @@ def test_placeholder_total_cap():
 
 
 def test_numeric_conflict_detected():
+    # W458：只在**同一字段的相邻句**里按单位比较（跨字段「三天 vs 十五天」不再误判）
     card = _card(protagonist_json={
-        "identity": "在旧城开锁铺里做了八年学徒的年轻锁匠",
+        "identity": "在旧城开锁铺里做了八年学徒，后来又去另一家铺子做了十年账房",
         "desire": "十年内把被夺走的匠籍和铺面一起认回来",
         "obstacle": "洗货的掌柜买通了行会，把她做成偷锁的贼",
         "golden_finger": "指腹贴住锁芯就能听见里面齿轮被拨过的痕迹",
